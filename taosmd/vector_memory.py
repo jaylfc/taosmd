@@ -1354,6 +1354,10 @@ class VectorMemory:
                         if raw.startswith("["):
                             # Legacy JSON format
                             emb = json.loads(raw)
+                            # Skip if dimension doesn't match store dimension
+                            if len(emb) != self._token_dim:
+                                logger.warning("Skipping row %s: embedding dimension %d does not match store dimension %d", row["id"], len(emb), self._token_dim)
+                                continue
                         else:
                             # New f32 base64 format
                             try:
@@ -1566,6 +1570,10 @@ class VectorMemory:
                     if raw.startswith("["):
                         # Legacy JSON format
                         emb = json.loads(raw)
+                        # Skip if dimension doesn't match store dimension
+                        if len(emb) != self._token_dim:
+                            logger.warning("Skipping row %s: embedding dimension %d does not match store dimension %d", row["id"], len(emb), self._token_dim)
+                            continue
                     else:
                         # New f32 base64 format - decode without numpy
                         try:
