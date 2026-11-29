@@ -10,7 +10,7 @@ import stat
 
 import pytest
 
-from taosmd.archive import ArchiveStore
+from taosmd.archive import ArchiveStore, _fts_match_query
 
 
 @pytest.mark.asyncio
@@ -590,3 +590,63 @@ async def test_rebuild_ids_unchanged_after_partial_index(tmp_path):
                 if line.strip():
                     assert rows[(str(path), line_number)] == json.loads(line)["seq"]
     await arc2.close()
+
+
+@pytest.mark.asyncio
+async def test_search_fts_anna_lisbon(tmp_path):
+    """(a) Tokenised OR match: stopwords stripped, any term matches."""
+    arc = ArchiveStore(archive_dir=str(tmp_path / "a"), index_path=str(tmp_path / "idx.db"))
+    await arc.init()
+    await arc.record(event_type="conversation", data={"text": "Anna moved to Lisbon in May"}, agent_name="user")
+
+    hits = await arc.search_fts("When did Anna move to Lisbon?")
+    assert len(hits) == 1
+    assert "Lisbon" in hits[0]["summary"] or "Lisbon" in hits[0]["data_json"]
+
+
+@pytest.mark.asyncio
+async def test_search_fts_apostrophe_does_not_raise(tmp_path):
+    """(b) Punctuation in the query is tokenised, never raises FTS syntax errors."""
+    arc = ArchiveStore(archive_dir=str(tmp_path / "a"), index_path=str(tmp_path / "idx.db"))
+    await arc.init()
+    await arc.record(event_type="conversation", data={"text": "Caroline's group met on Tuesday"}, agent_name="user")
+
+    hits = await arc.search_fts("Caroline's group")
+    assert len(hits) == 1
+    assert "Caroline" in hits[0]["summary"] or "Caroline" in hits[0]["data_json"]
+
+
+@pytest.mark.asyncio
+async def test_search_fts_or_matching_ranks_both_terms_first(tmp_path):
+    """(c) OR semantics: single-term matches are returned, both-terms first."""
+    arc = ArchiveStore(archive_dir=str(tmp_path / "a"), index_path=str(tmp_path / "idx.db"))
+    await arc.init()
+    gamma = await arc.record(event_type="conversation", data={"text": "gamma"}, agent_name="user")
+    both = await arc.record(event_type="conversation", data={"text": "alpha gamma alpha gamma"}, agent_name="user")
+    await arc.record(event_type="conversation", data={"text": "delta"}, agent_name="user")
+
+    hits = await arc.search_fts("alpha gamma")
+    assert len(hits) == 2
+    assert hits[0]["id"] == both
+    assert {h["id"] for h in hits} == {both, gamma}
+
+
+@pytest.mark.asyncio
+async def test_search_fts_all_punctuation_returns_empty(tmp_path):
+    """(d) A query with no terms returns [] instead of raising."""
+    arc = ArchiveStore(archive_dir=str(tmp_path / "a"), index_path=str(tmp_path / "idx.db"))
+    await arc.init()
+    await arc.record(event_type="conversation", data={"text": "Anna moved to Lisbon in May"}, agent_name="user")
+
+    assert await arc.search_fts("?!'.,\"()") == []
+
+
+def test_fts_match_query():
+    """(e) Unit tests for the _fts_match_query helper."""
+    assert _fts_match_query("When did Anna move to Lisbon?") == '"anna" OR "move" OR "lisbon"'
+    assert _fts_match_query("Caroline's group") == '"caroline" OR "group"'
+    assert _fts_match_query("!!!") is None
+    assert _fts_match_query("a") == '"a"'
+    assert _fts_match_query("and or the") == '"and" OR "or" OR "the"'
+    assert _fts_match_query("anna anna lisbon") == '"anna" OR "lisbon"'
+    assert _fts_match_query("Anna Lisbon") == '"anna" OR "lisbon"'

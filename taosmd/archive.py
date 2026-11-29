@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 import asyncio
@@ -48,6 +49,55 @@ def _redact_leaves(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_redact_leaves(v) for v in value]
     return value
+
+
+_FTS_STOPWORDS = frozenset(
+    {
+        "when",
+        "did",
+        "what",
+        "the",
+        "a",
+        "an",
+        "to",
+        "of",
+        "in",
+        "is",
+        "was",
+        "do",
+        "does",
+        "how",
+        "who",
+        "where",
+        "and",
+        "or",
+        "my",
+        "your",
+    }
+)
+
+
+def _fts_match_query(text: str) -> str | None:
+    """Turn a free-text question into an FTS5 MATCH expression.
+
+    Splits on word characters, drops single-character tokens and English
+    stopwords (falling back to the raw tokens if that empties the list),
+    de-duplicates keeping order, quotes each term and ORs them together so a
+    turn matching any term is returned. Returns None when there are no terms.
+    """
+    terms = re.findall(r"\w+", text.lower())
+    filtered = [t for t in terms if len(t) > 1 and t not in _FTS_STOPWORDS]
+    if not filtered:
+        filtered = terms
+    seen: set[str] = set()
+    quoted: list[str] = []
+    for term in filtered:
+        if term not in seen:
+            seen.add(term)
+            quoted.append('"' + term + '"')
+    if not quoted:
+        return None
+    return " OR ".join(quoted)
 
 
 # Event types
@@ -1001,18 +1051,22 @@ class ArchiveStore:
         the raw verbatim text, not just extracted triples.
         """
         try:
+            match = _fts_match_query(query)
+            if match is None:
+                return []
             rows = self._conn.execute(
                 """SELECT a.*, highlight(archive_fts, 1, '<b>', '</b>') as highlight
                    FROM archive_fts f
                    JOIN archive_index a ON a.id = f.rowid
                    WHERE archive_fts MATCH ?
-                   ORDER BY rank
+                   ORDER BY bm25(archive_fts)
                    LIMIT ?""",
-                (query, limit),
+                (match, limit),
             ).fetchall()
             return [dict(r) for r in rows]
-        except Exception:
+        except Exception as e:
             # Fallback to LIKE search if FTS query syntax fails
+            logger.debug("FTS MATCH failed for %r, falling back to LIKE search: %r", query, e)
             return await self.query(search=query, limit=limit)
 
     # ------------------------------------------------------------------
