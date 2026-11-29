@@ -741,7 +741,7 @@ async def retrieve(
     search_agents: list[str] | None = None,
     temporal: dict | None = None,
     graph_expansion: int = 0,
-    data_dir: Path | str | None = None,
+    data_dir: str | Path | None = None,
 ) -> list[dict]:
     """Retrieve relevant results from available memory sources.
 
