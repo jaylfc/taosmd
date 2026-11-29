@@ -168,7 +168,7 @@ def test_golden_output(monkeypatch, data_dir):
     assert set(out) == {"context", "guidance", "sessions_included",
                         "sessions_trimmed", "sessions_dropped",
                         "hits_total", "tokens_used", "budget_available", "expanded",
-                        "included", "dropped"}
+                        "included", "dropped", "searched"}
     assert [b["session_id"] for b in out["included"]] == ["s1", "s2", "s3"]
     assert [b["date"] for b in out["included"]] == [
         "2023-05-20 (Sat)", "2023-05-22 (Mon)", "2023-06-01 (Thu)"]

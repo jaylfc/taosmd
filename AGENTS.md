@@ -126,11 +126,16 @@ await vmem.add("User is building taOS, a personal AI operating system on Orange 
 `answer_context` returns the context to answer from (dated session blocks, oldest first, inside a token budget, nothing cut mid-text; every candidate session gets its matching turns first, then spare budget grows sessions to the whole session) plus the instruction to give the reader. It scopes and ranks exactly like `search`. Also `POST /answer-context` and the MCP tool `memory_answer_context`.
 
 ```python
-from taosmd import answer_context, default_budget_tokens
+from taosmd import answer_context, default_budget_tokens, is_abstention
 
 budget = default_budget_tokens(window_tokens=32768, used_tokens=used_by_prompt_and_chat)
 r = await answer_context(question, agent="assistant", budget_tokens=budget)
 # answer from r["context"] following r["guidance"]; r["sessions_dropped"] tells you what did not fit
+if is_abstention(r["context"]):
+    r = await answer_context(question, agent="assistant", budget_tokens=budget, pass_=2, prior=r)
+if is_abstention(r["context"]):
+    reply = not_found_message(r)
+#else: reply = r["context"]
 ```
 
 To get neighbours and session dates for new turns, ingest them with `session_id`, `turn_index` and `session_date` set.

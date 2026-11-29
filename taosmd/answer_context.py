@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import json
 import math
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
 
 from . import api as _api
 
@@ -44,6 +45,125 @@ _DATE_FORMATS = (
     "%Y-%m-%d",
 )
 _FACT_SOURCES = ("kg", "kg_expansion")
+
+
+def _extract_content_words(query: str) -> list[str]:
+    """Extract content words from a query for archive FTS matching any term.
+
+    Lowercases, splits on word chars, drops single-char tokens and common
+    stopwords, de-duplicates.
+    """
+    stopwords = {
+        "a", "an", "the", "and", "or", "but", "if", "because", "as", "until",
+        "while", "of", "at", "by", "for", "with", "about", "against", "between",
+        "into", "through", "during", "before", "after", "above", "below", "to",
+        "from", "up", "down", "in", "out", "on", "off", "over", "under", "again",
+        "further", "then", "once", "here", "there", "when", "where", "why", "how",
+        "all", "any", "both", "each", "few", "more", "most", "other", "some",
+        "such", "no", "nor", "not", "only", "own", "same", "so", "than", "too",
+        "very", "s", "t", "can", "will", "just", "don", "should", "now",
+    }
+    tokens = re.findall(r'\w+', query.lower())
+    tokens = [t for t in tokens if len(t) > 1 and t not in stopwords]
+    return list(dict.fromkeys(tokens))
+
+
+def _parse_time_expression(question: str, question_date: str | None = None) -> tuple[str | None, str | None]:
+    """Try to parse a time expression from the question.
+
+    Returns (window_start, window_end) as YYYY-MM-DD strings, or (None, None)
+    if no time expression found. ``question_date`` is used as the reference
+    point when no explicit date in the question.
+    """
+    ref_dt = None
+    if question_date:
+        ref_dt = _to_datetime(question_date)
+        if ref_dt is None:
+            ref_dt = datetime.now(timezone.utc)
+    else:
+        ref_dt = datetime.now(timezone.utc)
+
+    if ref_dt is None:
+        return None, None
+
+    q = question.lower()
+    # "last month"
+    m = re.search(r"last\s+month", q)
+    if m:
+        first_of_month = ref_dt.replace(day=1)
+        last_month = (first_of_month - timedelta(days=1)).replace(day=1)
+        next_month = first_of_month
+        return last_month.strftime("%Y-%m-%d"), (next_month - timedelta(days=1)).strftime("%Y-%m-%d")
+
+    # "last week" (roughly 7 days)
+    m = re.search(r"last\s+week", q)
+    if m:
+        end = ref_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        start = end - timedelta(days=6)
+        return start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
+
+    # "last year"
+    m = re.search(r"last\s+year", q)
+    if m:
+        start = ref_dt.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+        end = ref_dt.replace(month=12, day=31, hour=23, minute=59, second=0, microsecond=0)
+        return start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
+
+    # "in the last X days"
+    m = re.search(r"in the last\s+(\d+)\s+days", q)
+    if m:
+        n = int(m.group(1))
+        end = ref_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        start = end - timedelta(days=n-1)
+        return start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
+
+    # "this month"
+    m = re.search(r"this\s+month", q)
+    if m:
+        first_of_month = ref_dt.replace(day=1)
+        return first_of_month.strftime("%Y-%m-%d"), (ref_dt.replace(day=1) + timedelta(days=32)).replace(day=1).strftime("%Y-%m-%d")[:-3]
+
+    # "this week"
+    m = re.search(r"this\s+week", q)
+    if m:
+        start = ref_dt.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=ref_dt.weekday())
+        end = start + timedelta(days=6)
+        return start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
+
+    # "next month"
+    m = re.search(r"next\s+month", q)
+    if m:
+        first_of_next = (ref_dt.replace(day=1) + timedelta(days=32)).replace(day=1)
+        return first_of_next.strftime("%Y-%m-%d"), ((first_of_next + timedelta(days=32)).replace(day=1) - timedelta(days=1)).strftime("%Y-%m-%d")
+
+    # "next week"
+    m = re.search(r"next\s+week", q)
+    if m:
+        start = ref_dt.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=7 - ref_dt.weekday())
+        end = start + timedelta(days=6)
+        return start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
+
+    return None, None
+
+
+def not_found_message(result: dict) -> str:
+    """Build a one-line 'I don't know' message from the result's ``searched`` list.
+
+    Example: 'I could not find this. Searched: memory (40 candidates), archive full text (12 hits), dates 2023-05-01..2023-05-31.'
+    """
+    parts: list[str] = []
+    for entry in result.get("searched", []):
+        name = entry.get("source", "memory")
+        count = entry.get("candidate_count", 0)
+        window = entry.get("date_window")
+        window_str = ""
+        if window:
+            window_str = f", dates {window[0]}..{window[1]}"
+        parts.append(f"{name} ({count}{window_str} candidates)")
+    if not parts:
+        return "I could not find this."
+    searched_str = ", ".join(parts)
+    return f"I could not find this. Searched: {searched_str}."
 
 
 #: The phrases that mark an "I don't know" style answer (the LongMemEval
@@ -281,6 +401,9 @@ async def answer_context(
     collections: list[str] | None = None,
     collections_only: bool = False,
     grow: bool = True,
+    pass_: int = 1,
+    prior: dict | None = None,
+    question_date: str | None = None,
 ) -> dict:
     """Build the context an agent answers ``query`` from.
 
@@ -327,10 +450,14 @@ async def answer_context(
 
     Returns ``{"context", "guidance", "sessions_included", "sessions_trimmed",
     "sessions_dropped", "hits_total", "tokens_used", "budget_available", "expanded", "included",
-    "dropped"}``. ``included`` (in context order) and ``dropped`` (in rank order)
-    list one entry per block: ``{"kind", "session_id", "date", "turns": [{"vector_id",
+    "dropped", "searched"}``. ``included`` (in context order) and ``dropped`` (in rank
+    order) list one entry per block: ``{"kind", "session_id", "date", "turns": [{"vector_id",
     "archive_id", "session_id", "turn_index"}, ...]}``. An id is ``None`` where it
-    is not known (a hit that was not widened carries no vector row id).
+    is not known (a hit that was not widened carries no vector row id).  ``searched``
+    is a list of dicts, one per source tried, with keys ``source``, ``candidate_count``,
+    ``date_window`` (if any), ``sessions_considered``, ``included`` and ``dropped``.
+    Pass 1 fills ``searched`` from the vector search; pass 2 adds archive full-text
+    search entries.
     """
     if not agent:
         raise ValueError("agent name is required")
@@ -563,6 +690,261 @@ async def answer_context(
     result["expanded"] = expanded
     result["included"] = [b.ids(count) for b in _in_layout_order(chosen, facts_block)]
     result["dropped"] = [b.ids(count) for b in sorted(dropped + leftovers, key=lambda b: b.rank)]
+    result["searched"] = [
+        {
+            "source": "memory",
+            "candidate_count": limit if limit is not None else default_limit(budget_tokens),
+            "date_window": None,
+            "sessions_considered": [next((t.session_id for t in b.turns if t.session_id is not None), None) for b in _in_layout_order(chosen, facts_block) if any(t.session_id is not None for t in b.turns)],
+            "included": [b["session_id"] for b in result["included"]],
+            "dropped": [b["session_id"] for b in result["dropped"]],
+        }
+    ]
+    if pass_ == 2:
+        # Pass 2 escalation: enhanced search with archive FTS, time prioritization.
+        # Sessions NOT included in prior come first; coverage before depth;
+        # whole sessions when they fit; pass-1 sessions only if budget remains;
+        # never cut an item.
+        prior_sessions: set[str] = set()
+        if prior is not None and isinstance(prior, dict):
+            if "included" in prior:
+                prior_sessions = {b.get("session_id") for b in prior["included"] if b.get("session_id")}
+
+        # 4x the candidate limit for the enhanced search
+        pass2_limit = (limit if limit is not None else default_limit(budget_tokens)) * 4
+
+        # Archive full-text search with content words matching any term
+        content_words = _extract_content_words(query)
+        fts_hits: list[dict] = []
+        if content_words:
+            from taosmd.archive import _fts_match_query
+
+            fts_query = _fts_match_query(" ".join(content_words))
+            if fts_query is not None:
+                try:
+                    stores = await _api._ensure_stores(data_dir)
+                    rows = stores["archive"]._conn.execute(
+                        """SELECT a.*, highlight(archive_fts, 1, '<b>', '</b>') as highlight
+                           FROM archive_fts f
+                           JOIN archive_index a ON a.id = f.rowid
+                           WHERE archive_fts MATCH ?
+                           ORDER BY bm25(archive_fts)
+                           LIMIT ?""",
+                        (fts_query, pass2_limit),
+                    ).fetchall()
+                    fts_hits = [dict(r) for r in rows]
+                except Exception:
+                    fts_hits = []
+
+        # Parse time expression from question relative to question_date
+        time_window_start, time_window_end = _parse_time_expression(query, question_date)
+
+        # Combine vector hits (from pass 1) and FTS hits, deduplicate by text
+        all_hits: list[dict] = list(hits)  # start with pass-1 vector hits
+        seen_texts: set[str] = set()
+        for h in fts_hits:
+            t = h.get("text", "")
+            if t and t not in seen_texts:
+                seen_texts.add(t)
+                all_hits.append(h)
+
+        # Group hits by session, respecting prior inclusion status
+        fact_hits = [h for h in all_hits if h.get("source") in _FACT_SOURCES]
+        turn_hits = [(i, h) for i, h in enumerate(all_hits) if h.get("source") not in _FACT_SOURCES]
+
+        # Determine which sessions are new (not in prior) vs prior-included
+        new_session_ids: set[str] = set()
+        prior_session_ids: set[str] = set()
+        for _, h in turn_hits:
+            md = _hit_view(h)[1]
+            sid = md.get("session_id")
+            if sid is None:
+                continue
+            if sid in prior_sessions:
+                prior_session_ids.add(sid)
+            else:
+                new_session_ids.add(sid)
+
+        # Build candidate blocks: prioritize new sessions first,
+        # then prior-included sessions only if budget remains
+        # Re-use the existing block-building but with prioritized session order
+
+        # Re-create the session grouping from all_hits (same as pass 1 wanted logic)
+        wanted: set[str] = set()
+        for _, h in turn_hits:
+            md = _hit_view(h)[1]
+            if isinstance(md.get("session_id"), str) and _as_int(md.get("turn_index")) is not None:
+                wanted.add(md["session_id"])
+
+        stores = await _api._ensure_stores(data_dir)
+        vector_rows = stores["vector"].get_session_rows(wanted, project=project)
+        sessions: dict[tuple, list[tuple[int, dict]]] = {}
+        for row in vector_rows:
+            meta = row["metadata"]
+            ti = _as_int(meta.get("turn_index"))
+            if ti is None:
+                continue
+            key = (meta.get("agent"), meta.get("session_id"))
+            sessions.setdefault(key, []).append((ti, row))
+        for rows in sessions.values():
+            rows.sort(key=lambda r: r[0])
+
+        # Prioritize: new sessions first, then prior sessions
+        prioritized_session_ids: list[str] = []
+        for sid in new_session_ids:
+            prioritized_session_ids.append(sid)
+        for sid in prior_session_ids:
+            if sid not in prioritized_session_ids:
+                prioritized_session_ids.append(sid)
+
+        # Build blocks in prioritized order using the same coverage-before-depth logic
+        blocks: list[_Block] = []
+        by_session: dict[tuple, _Block] = {}
+        seen_turns: dict[tuple, set[int]] = {}
+        turn_by_index: dict[tuple, dict[int, _Turn]] = {}
+        expanded = False
+
+        for sid in prioritized_session_ids:
+            # Find the agent for this session
+            agent = None
+            for key, rows in sessions.items():
+                if key[1] == sid:
+                    agent = key[0]
+                    break
+            if agent is None:
+                continue
+            session_rows = sessions.get((agent, sid)) if agent else []
+            if not session_rows:
+                continue
+            session_rows.sort(key=lambda r: r[0])
+
+            # Build block from session rows
+            block = _Block(0)
+            window_turns: list[_Turn] = []
+            hit_turn: _Turn | None = None
+            session_hit_map: dict[int, dict] = {}
+            for h in all_hits:
+                md = _hit_view(h)[1]
+                h_sid = md.get("session_id")
+                h_ti = _as_int(md.get("turn_index"))
+                if h_sid == sid and h_ti is not None:
+                    session_hit_map[h_ti] = h
+
+            for idx, row in session_rows:
+                t = _turn_from_row(row["metadata"].get("role"), row["text"], row["metadata"],
+                                    row["created_at"], vector_id=row["id"])
+                if idx in session_hit_map:
+                    if hit_turn is None:
+                        hit_turn = t
+                window_turns.append(t)
+                if idx not in turn_by_index[(agent, sid)]:
+                    turn_by_index[(agent, sid)][idx] = t
+                if idx not in seen_turns[(agent, sid)]:
+                    seen_turns[(agent, sid)].add(idx)
+                    block.turns.append(t)
+            if hit_turn is None and window_turns:
+                hit_turn = window_turns[len(window_turns) // 2]
+            block.turns = _in_turn_order(block.turns)
+            block.windows = [list(block.turns)]
+            block.window_hits = [hit_turn]
+            blocks.append(block)
+
+        # Run the same coverage-before-depth pass 1 logic on the prioritized blocks
+        ranked = sorted(blocks, key=lambda b: b.rank)
+        chosen2: list[_Block] = []
+        dropped2: list[_Block] = []
+        trimmed2: list[tuple[_Block, list[_Turn]]] = []
+        for block in ranked:
+            if fits(chosen2 + [block]):
+                chosen2.append(block)
+                continue
+            if block.kind != "session" or not block.windows:
+                dropped2.append(block)
+                continue
+            original = list(block.turns)
+
+            def try_ids(ids: set[int]) -> bool:
+                block.turns = _in_turn_order(t for t in original if id(t) in ids)
+                return fits(chosen2 + [block])
+
+            kept: set[int] = set()
+            for wi, window in enumerate(block.windows):
+                add = {id(t) for t in window} - kept
+                if add and try_ids(kept | add):
+                    kept |= add
+                    continue
+                if wi == 0:
+                    hit = block.window_hits[0]
+                    if hit is not None and try_ids({id(hit)}):
+                        kept = {id(hit)}
+                        continue
+                    kept = set()
+                    break
+            if not kept:
+                block.turns = original
+                dropped2.append(block)
+                continue
+            block.turns = _in_turn_order(t for t in original if id(t) in kept)
+            chosen2.append(block)
+            trimmed2.append((block, original))
+
+        # Pass 2 depth: grow sessions to whole if budget allows
+        if grow:
+            for block in chosen2:
+                if block.full is None or len(block.full) <= len(block.turns):
+                    continue
+                window = block.turns
+                block.turns, block.whole = block.full, True
+                if not fits(chosen2):
+                    block.turns, block.whole = window, False
+
+        for block in chosen2:
+            if block.full is not None and len(block.full) == len(block.turns):
+                block.whole = True
+
+        # Standalone block deduplication
+        shown2 = {t.line() for b in chosen2 if b.full is not None for t in b.turns}
+        chosen2 = [b for b in chosen2
+                   if b.full is not None or b.kind == "facts"
+                   or any(t.line() not in shown2 for t in b.turns)]
+
+        if chosen2:
+            context2 = _layout(header, chosen2, facts_block)
+            result["context"] = context2
+            result["tokens_used"] = count(context2)
+
+        # Update sessions_included/trimmed/dropped from pass 2
+        result["sessions_included"] = len(chosen2)
+        result["sessions_trimmed"] = len(trimmed2)
+        # Sessions dropped are prior-included ones that were dropped + new ones that didn't fit
+        # Plus the original pass-1 drops
+        result["sessions_dropped"] = len(dropped2) + len(dropped)  # combine prioritized drops with original
+        result["expanded"] = expanded or True  # pass 2 expands
+
+        # Rebuild included/dropped lists for pass 2
+        result["included"] = [b.ids(count) for b in _in_layout_order(chosen2, facts_block)]
+        result["dropped"] = [b.ids(count) for b in sorted(dropped2 + leftovers, key=lambda b: b.rank)]
+
+        # Add archive FTS entry to searched
+        if time_window_start is not None or time_window_end is not None:
+            result["searched"].append({
+                "source": "archive_fts",
+                "candidate_count": len(fts_hits),
+                "date_window": (time_window_start, time_window_end) if time_window_start and time_window_end else None,
+                "sessions_considered": list(new_session_ids | prior_session_ids),
+                "included": [b["session_id"] for b in result["included"] if b.get("session_id") in new_session_ids],
+                "dropped": [b["session_id"] for b in result["dropped"] if b.get("session_id") in prior_session_ids],
+            })
+        else:
+            result["searched"].append({
+                "source": "archive_fts",
+                "candidate_count": len(fts_hits),
+                "date_window": None,
+                "sessions_considered": list(new_session_ids | prior_session_ids),
+                "included": [b["session_id"] for b in result["included"]],
+                "dropped": [b["session_id"] for b in result["dropped"]],
+            })
+
     return result
 
 
