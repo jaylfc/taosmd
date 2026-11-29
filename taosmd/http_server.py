@@ -1723,8 +1723,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 body.get("mode"), body.get("collections"), body.get("collection"),
                 body.get("collections_only", False))
             budget = body.get("budget_tokens")
+            from .answer_context import MAX_BUDGET_TOKENS, MAX_LIMIT  # noqa: PLC0415
             if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
                 raise _BadRequest("'budget_tokens' (non-negative integer) is required")
+            if budget > MAX_BUDGET_TOKENS:
+                raise _BadRequest(f"'budget_tokens' must be <= {MAX_BUDGET_TOKENS}")
             for name in ("reasoning_reserve", "answer_reserve"):
                 if name in body:
                     raise _BadRequest(
@@ -1736,6 +1739,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     raise _BadRequest("'neighbors' must be a non-negative integer")
                 opts["neighbors"] = body["neighbors"]
             if limit_i is not None:
+                if limit_i < 1:
+                    raise _BadRequest("'limit' must be a positive integer")
+                if limit_i > MAX_LIMIT:
+                    raise _BadRequest(f"'limit' must be <= {MAX_LIMIT}")
                 opts["limit"] = limit_i
             if "include_facts" in body:
                 if not isinstance(body["include_facts"], bool):
@@ -1745,6 +1752,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 if isinstance(body["now"], bool) or not isinstance(body["now"], (int, float, str)):
                     raise _BadRequest("'now' must be a date string or unix seconds")
                 opts["now"] = body["now"]
+            if "grow" in body:
+                if not isinstance(body["grow"], bool):
+                    raise _BadRequest("'grow' must be a boolean")
+                opts["grow"] = body["grow"]
             result = runner.run(service.answer_context(
                 query, agent=agent, data_dir=data_dir, budget_tokens=budget, **opts))
             self._send_json(200, result)
