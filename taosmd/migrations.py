@@ -685,6 +685,23 @@ def _open_for_status(path: Path) -> sqlite3.Connection:
         return _db.connect(path)
 
 
+def _conversion_pending(conn: sqlite3.Connection, db: str) -> str | None:
+    """Why the vector store's float32 conversion is still pending, else None.
+
+    The conversion is not a schema step (``migrate`` never runs it and never
+    stamps it); it is reported from the read-only store probe so ``--check``
+    and ``--probe`` agree. Only ``taosmd migrate --convert-vectors`` clears it.
+    """
+    if db != "vector_memory":
+        return None
+    from taosmd import store_probe  # noqa: PLC0415
+
+    state, reason = store_probe.vector_conversion(conn)
+    if state in (store_probe.ProbeState.OLD, store_probe.ProbeState.UNKNOWN):
+        return reason or "vector store is not in the current format"
+    return None
+
+
 def status_all(data_dir: Union[str, Path]) -> list[dict]:
     """Status for every known database in ``data_dir``. Creates nothing.
 
@@ -704,13 +721,17 @@ def status_all(data_dir: Union[str, Path]) -> list[dict]:
                 "latest": latest_version(db),
                 "current": False,
                 "pending": [m.name for m in REGISTRY[db]],
+                "conversion": None,
             })
             continue
         conn = _open_for_status(path)
         try:
             row = status(conn, db)
+            row["conversion"] = _conversion_pending(conn, db)
         finally:
             conn.close()
+        if row["conversion"]:
+            row["current"] = False
         row["path"] = str(path)
         row["exists"] = True
         rows.append(row)

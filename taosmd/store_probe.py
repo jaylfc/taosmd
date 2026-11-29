@@ -49,6 +49,7 @@ __all__ = [
     "KNOWN_MARKER_KEYS",
     "open_readonly",
     "probe_store",
+    "vector_conversion",
 ]
 
 
@@ -218,6 +219,22 @@ def _probe_vector_rows(conn: sqlite3.Connection, user_version: int) -> tuple[Pro
             f"marker says dense_format=f32 but {json_rows} of {total} rows are JSON"
         ), detail
     return ProbeState.CURRENT, "", detail
+
+
+def vector_conversion(conn: sqlite3.Connection) -> tuple[ProbeState, str]:
+    """The probe's verdict on the vector store's float32 conversion.
+
+    ``migrate --check`` and ``--status`` call this so they use the same
+    detection as ``--probe`` instead of a second detector. ``OLD`` means JSON
+    vectors remain (conversion pending), ``UNKNOWN`` means the marker and the
+    rows disagree, or the store could not be read (never reported as current).
+    """
+    try:
+        uv = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        state, reason, _detail = _probe_vector_rows(conn, uv)
+    except sqlite3.Error as exc:
+        return ProbeState.UNKNOWN, f"unreadable: {exc}"
+    return state, reason
 
 
 def _probe_one(db: str, path: Path) -> DbProbe:
