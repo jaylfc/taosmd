@@ -954,6 +954,18 @@ async def retrieve(
             merged = _rrf_merge([results, vector_results])
             results = _filter_project_scope(_deduplicate(merged), project, search_agents)
 
+        # Always query archive if it's in sources but neither primary nor
+        # secondary: archive-only turns (never embedded) are otherwise invisible
+        # on the lite-pi / fast path. One cheap lexical call, no reranker,
+        # no LLM. Scoped and merged the same way as the vector block above.
+        if "archive" in sources and (primary != "archive" and secondary != "archive"):
+            archive_results = await _query_source("archive", sources["archive"], query, fetch_limit,
+                                                  project=project, search_agents=search_agents,
+                                                  fusion=fusion, candidate_limit=candidate_top_k)
+            archive_results = _filter_project_scope(archive_results, project, search_agents)
+            merged = _rrf_merge([results, archive_results])
+            results = _filter_project_scope(_deduplicate(merged), project, search_agents)
+
         if temporal:
             from taosmd.temporal import apply_temporal_stage  # noqa: PLC0415
             results = apply_temporal_stage(results, temporal, query, logger=logger)
