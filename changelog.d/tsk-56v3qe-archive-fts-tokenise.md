@@ -1,0 +1,2 @@
+### Fixed
+- ArchiveStore.search_fts now tokenises the question into lowercase word terms, drops single-character tokens and common English stopwords (falling back to the raw terms if that empties the list), de-duplicates them, quotes each term and ORs them together for the FTS5 MATCH ranked by bm25, so any archived turn containing a query term is found. Punctuation-heavy queries such as "Caroline's group" no longer raise an FTS syntax error, an all-punctuation query returns [], and ranking uses bm25 instead of rank. The query(), schema, and all other methods are unchanged.
