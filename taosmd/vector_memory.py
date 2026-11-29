@@ -358,7 +358,7 @@ class VectorMemory:
         self,
         db_path: str | Path = "data/vector-memory.db",
         qmd_url: str = "http://localhost:7832",
-        embed_mode: str = "qmd",  # "qmd", "local", or "onnx"
+        embed_mode: str = "qmd",  # "qmd", "local", "onnx", or "none"
         local_model: str = "all-MiniLM-L6-v2",
         onnx_path: str = "",
         binary_quant: bool = False,
@@ -588,15 +588,23 @@ class VectorMemory:
                 # falling back to a different embedder than the store was built
                 # with returns meaningless results. Name the dir and the fix.
                 logger.warning(
-                    "ONNX embedder failed to load from %s (%s). Falling back to QMD "
-                    "remote embeddings. If a local embedder was expected, its ONNX "
-                    "files are missing or unreadable; run scripts/setup.sh to fetch "
-                    "them. NOTE: a store's vectors are tied to the embedder that "
-                    "wrote them, so serving a different embedder than the store was "
-                    "built with returns meaningless retrieval.",
+                    "ONNX embedder failed to load from %s (%s). Falling back to "
+                    "no-embedder mode (keyword search only). To enable local "
+                    "embeddings: pip install taosmd[onnx] then run scripts/setup.sh "
+                    "to fetch the model. NOTE: a store's vectors are tied to the "
+                    "embedder that wrote them, so serving a different embedder "
+                    "than the store was built with returns meaningless retrieval.",
                     model_dir, e,
                 )
-                self._embed_mode = "qmd"
+                self._embed_mode = "none"
+        elif self._embed_mode == "none":
+            # No embedder configured: keyword search only (BM25). Embeddings
+            # will be empty strings; vector search is disabled.
+            logger.info(
+                "VectorMemory running in no-embedder mode (keyword search only). "
+                "To enable semantic search: pip install taosmd[onnx] then run "
+                "scripts/setup.sh to fetch the model."
+            )
 
     def _store_mode_signature(self) -> str:
         """The storage-format and vector-space mode of this instance.
@@ -763,6 +771,8 @@ class VectorMemory:
                   "search_document" for indexing, "search_query" for queries.
                   Ignored by models that don't use prefixes (MiniLM).
         """
+        if self._embed_mode == "none":
+            return []
         if self._embed_mode == "onnx" and self._onnx_session is not None:
             return self._embed_onnx(text, task)
         if self._embed_mode == "local" and self._local_model is not None:
@@ -1005,7 +1015,11 @@ class VectorMemory:
         else:
             embedding = await self.embed(text, task="search_document")
             if not embedding:
-                return -1
+                if self._embed_mode == "none":
+                    # No embedder: store empty embedding for BM25-only search
+                    embedding_text = ""
+                else:
+                    return -1
             # In binary-quant mode store only the packed sign bits (1 bit/dim,
             # 32x smaller) — the full-precision floats are intentionally
             # discarded, that footprint saving is the point of the mode.
@@ -1305,6 +1319,10 @@ class VectorMemory:
             search_agents: When set (with project), only return memories from
                 these agent names within the project. Enables cross-agent reads.
         """
+        # No-embedder mode: keyword search only (BM25)
+        if self._embed_mode == "none":
+            return await self.search_bm25(query, limit=limit, project=project, search_agents=search_agents)
+
         query_emb = await self.embed(query, task="search_query")
         if not query_emb:
             return []
