@@ -148,7 +148,7 @@ def test_product_run_no_char_cut_guidance_and_records(mod, monkeypatch, tmp_path
     assert doc["meta"]["reader_ctx_tokens"] == 100_000
 
 
-def test_product_evidence_dropped_is_reported_under_a_small_budget(mod, monkeypatch, tmp_path):
+def test_product_evidence_trimmed_is_reported_under_a_small_budget(mod, monkeypatch, tmp_path):
     ds = tmp_path / "ds.json"
     ds.write_text(json.dumps([_conv()]))
     monkeypatch.setattr(mod.httpx, "AsyncClient", _Client)
@@ -158,7 +158,9 @@ def test_product_evidence_dropped_is_reported_under_a_small_budget(mod, monkeypa
         "--reader-ctx-tokens", "6000", "--answer-limit", "24", "--concurrency", "1"])
     asyncio.run(mod.run(args))
     row = json.loads((tmp_path / "o.json").read_text())["results"][0]
-    assert (row["product"]["sessions_included"], row["product"]["sessions_dropped"]) == (1, 2)
+    p = row["product"]
+    assert (p["sessions_included"], p["sessions_trimmed"], p["sessions_dropped"]) == (3, 2, 0)
+    assert p["sessions_included"] + p["sessions_dropped"] == 3
     assert row["product"]["tokens_used"] > 0
     assert row["evidence_hits"] + row["evidence_dropped"] == 2
     assert row["evidence_dropped"] >= 1

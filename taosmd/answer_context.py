@@ -187,6 +187,8 @@ class _Block:
         self.full: list[_Turn] | None = None  # every turn of the session, if known
         self.whole = False  # True once ``turns`` is the whole session
         self.fixed_text: str | None = None  # a block rendered by hand (facts)
+        self.windows: list[list[_Turn]] = []  # hit windows, best hit first
+        self.window_hits: list[_Turn | None] = []  # the hit turn of each window
 
     def date(self) -> datetime | None:
         explicit = [t.explicit_dt for t in self.turns if t.explicit_dt is not None]
@@ -313,8 +315,18 @@ async def answer_context(
     ``include_facts`` appends knowledge-graph fact hits as a final ``Known
     facts`` block; they are off by default.
 
-    Returns ``{"context", "guidance", "sessions_included", "sessions_dropped",
-    "hits_total", "tokens_used", "budget_available", "expanded", "included",
+    A session whose block does not fit whole is trimmed, not dropped: its hit
+    windows are added best hit first and each one that fits is kept (the bare
+    hit turn if even the best window does not fit). Counts: ``sessions_included``
+    is the sessions with at least one turn in the context, ``sessions_trimmed``
+    the included ones that lost some turns to the budget, ``sessions_dropped``
+    the sessions with no turn in the context; ``sessions_included +
+    sessions_dropped`` is the number of candidate sessions. ``dropped`` names
+    every candidate turn left out (a trimmed session appears there with just its
+    lost turns).
+
+    Returns ``{"context", "guidance", "sessions_included", "sessions_trimmed",
+    "sessions_dropped", "hits_total", "tokens_used", "budget_available", "expanded", "included",
     "dropped"}``. ``included`` (in context order) and ``dropped`` (in rank order)
     list one entry per block: ``{"kind", "session_id", "date", "turns": [{"vector_id",
     "archive_id", "session_id", "turn_index"}, ...]}``. An id is ``None`` where it
@@ -356,6 +368,7 @@ async def answer_context(
         "context": "",
         "guidance": GUIDANCE,
         "sessions_included": 0,
+        "sessions_trimmed": 0,
         "sessions_dropped": 0,
         "hits_total": len(hits),
         "tokens_used": 0,
@@ -394,6 +407,7 @@ async def answer_context(
     blocks: list[_Block] = []
     by_session: dict[tuple, _Block] = {}
     seen_turns: dict[tuple, set[int]] = {}
+    turn_by_index: dict[tuple, dict[int, _Turn]] = {}
     expanded = False
     for rank, hit in turn_hits:
         md = _hit_view(hit)[1]
@@ -403,6 +417,8 @@ async def answer_context(
         if pos is None:
             block = _Block(rank)
             block.turns.append(_turn_from_hit(hit))
+            block.windows = [list(block.turns)]
+            block.window_hits = [block.turns[0] if block.turns else None]
             blocks.append(block)
             continue
         key = (md.get("agent"), sid)
@@ -410,6 +426,9 @@ async def answer_context(
         if block is None:
             block = by_session[key] = _Block(rank)
             seen_turns[key] = set()
+            turn_by_index[key] = {}
+            block.windows = []
+            block.window_hits = []
             blocks.append(block)
             block.full = [
                 _turn_from_row(r["metadata"].get("role"), r["text"], r["metadata"],
@@ -417,14 +436,25 @@ async def answer_context(
                 for _, r in rows
             ]
         block.rank = min(block.rank, rank)
+        window_turns: list[_Turn] = []
+        hit_turn: _Turn | None = None
         for idx, row in rows[max(0, pos - neighbors): pos + neighbors + 1]:
-            if idx in seen_turns[key]:
-                continue
-            seen_turns[key].add(idx)
-            block.turns.append(_turn_from_row(
-                row["metadata"].get("role"), row["text"], row["metadata"], row["created_at"],
-                vector_id=row["id"]))
-        block.turns.sort(key=lambda t: t.index)
+            if idx not in turn_by_index[key]:
+                turn_by_index[key][idx] = _turn_from_row(
+                    row["metadata"].get("role"), row["text"], row["metadata"], row["created_at"],
+                    vector_id=row["id"])
+            t = turn_by_index[key][idx]
+            window_turns.append(t)
+            if idx == ti and hit_turn is None:
+                hit_turn = t
+            if idx not in seen_turns[key]:
+                seen_turns[key].add(idx)
+                block.turns.append(t)
+        if hit_turn is None and window_turns:
+            hit_turn = window_turns[len(window_turns) // 2]
+        block.windows.append(window_turns)
+        block.window_hits.append(hit_turn)
+        block.turns.sort(key=lambda t: t.index if t.index is not None else 0)
         expanded = expanded or neighbors > 0
 
     # A standalone hit whose line is already inside another block adds nothing.
@@ -445,15 +475,49 @@ async def answer_context(
         return count(_layout(header, candidate, facts_block)) <= available
 
     # Pass 1, coverage: every candidate session gets its window before any
-    # session is grown.
+    # session is grown. A session block that does not fit whole is trimmed: its
+    # hit windows are added one at a time, best hit first, and each window that
+    # fits is kept. If even the best hit's window does not fit, the bare hit
+    # turn is tried; the session is dropped only when that does not fit either.
+    # Sessions are still visited in rank order, so a trimmed session never
+    # displaces an earlier one.
     ranked = sorted(blocks, key=lambda b: b.rank)
     chosen: list[_Block] = []
-    dropped: list[_Block] = []
+    dropped: list[_Block] = []  # sessions with no turn in the context
+    trimmed: list[tuple[_Block, list[_Turn]]] = []  # (block, every candidate turn)
     for block in ranked:
         if fits(chosen + [block]):
             chosen.append(block)
-        else:
+            continue
+        if block.kind != "session" or not block.windows:
             dropped.append(block)
+            continue
+        original = list(block.turns)
+
+        def try_ids(ids: set[int]) -> bool:
+            block.turns = _in_turn_order(t for t in original if id(t) in ids)
+            return fits(chosen + [block])
+
+        kept: set[int] = set()
+        for wi, window in enumerate(block.windows):
+            add = {id(t) for t in window} - kept
+            if add and try_ids(kept | add):
+                kept |= add
+                continue
+            if wi == 0:
+                hit = block.window_hits[0]
+                if hit is not None and try_ids({id(hit)}):
+                    kept = {id(hit)}
+                    continue
+                kept = set()
+                break
+        if not kept:
+            block.turns = original
+            dropped.append(block)
+            continue
+        block.turns = _in_turn_order(t for t in original if id(t) in kept)
+        chosen.append(block)
+        trimmed.append((block, original))
 
     # Pass 2, depth: with what is left, grow sessions to the whole session in
     # rank order. A session that does not fit whole keeps its window.
@@ -481,12 +545,29 @@ async def answer_context(
         context = _layout(header, chosen, facts_block)
         result["context"] = context
         result["tokens_used"] = count(context)
+    # What the budget cost the sessions that were included: the candidate turns
+    # that are not in the context (checked after pass 2, which may have grown a
+    # session back to whole).
+    leftovers: list[_Block] = []
+    for block, original in trimmed:
+        have = {id(t) for t in block.turns}
+        lost = [t for t in original if id(t) not in have]
+        if lost:
+            part = _Block(block.rank)
+            part.turns = _in_turn_order(lost)
+            leftovers.append(part)
+
     result["sessions_included"] = len(chosen)
+    result["sessions_trimmed"] = len(leftovers)
     result["sessions_dropped"] = len(dropped)
     result["expanded"] = expanded
     result["included"] = [b.ids(count) for b in _in_layout_order(chosen, facts_block)]
-    result["dropped"] = [b.ids(count) for b in dropped]
+    result["dropped"] = [b.ids(count) for b in sorted(dropped + leftovers, key=lambda b: b.rank)]
     return result
+
+
+def _in_turn_order(turns) -> list[_Turn]:
+    return sorted(turns, key=lambda t: (t.index is None, t.index if t.index is not None else 0))
 
 
 def _in_layout_order(chosen, facts_block):

@@ -1,0 +1,2 @@
+### Fixed
+- `answer_context` now trims a session to the hit windows that fit instead of dropping the whole session when its full block exceeds the budget, so found evidence is no longer discarded with budget left. `sessions_included` counts sessions with any turn in the context, the new `sessions_trimmed` counts included sessions that lost turns to the budget, and `sessions_dropped` counts sessions with no turn in the context. The benchmark runners record `sessions_trimmed` in their product-mode rows.

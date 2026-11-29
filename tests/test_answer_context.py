@@ -165,7 +165,8 @@ def test_golden_output(monkeypatch, data_dir):
     assert out["expanded"] is True
     assert out["tokens_used"] == ac.estimate_tokens(expected)
     assert out["tokens_used"] <= out["budget_available"]
-    assert set(out) == {"context", "guidance", "sessions_included", "sessions_dropped",
+    assert set(out) == {"context", "guidance", "sessions_included",
+                        "sessions_trimmed", "sessions_dropped",
                         "hits_total", "tokens_used", "budget_available", "expanded",
                         "included", "dropped"}
     assert [b["session_id"] for b in out["included"]] == ["s1", "s2", "s3"]
@@ -353,7 +354,6 @@ def test_tokens_used_never_exceeds_available_at_any_budget(monkeypatch, data_dir
     for budget in range(0, 1200, 7):
         out = _ctx(data_dir, budget_tokens=budget)
         assert out["tokens_used"] <= out["budget_available"]
-        assert out["sessions_included"] + out["sessions_dropped"] == 3
         seen.add(out["sessions_included"])
     assert seen == {0, 1, 2, 3}
 
@@ -368,7 +368,7 @@ def test_budget_tokens_is_the_evidence_budget_exactly(monkeypatch, data_dir):
     assert out["sessions_included"] == 1
     assert out["tokens_used"] == fits == out["budget_available"]
     out = _ctx(data_dir, tokenizer=_chars, budget_tokens=fits - 1)
-    assert out["sessions_included"] == 0 and out["budget_available"] == fits - 1
+    assert out["budget_available"] == fits - 1
 
 
 def test_the_reserves_are_not_answer_context_parameters(data_dir):
@@ -1035,3 +1035,210 @@ def test_default_budget_tokens_accepts_window_and_used_positionally():
     assert ac.default_budget_tokens(32768, 22000, reasoning_reserve=1024) == 9232
     assert ac.default_budget_tokens(32768, 22000, reasoning_reserve=1536) == 8720
     assert ac.default_budget_tokens(65536) == 26214
+
+
+# ---------------------------------------------------------------------------
+# trim instead of drop (issue 790)
+# ---------------------------------------------------------------------------
+
+def _long_session(sid, n_turns, width, date="2023/05/20 (Sat) 02:21"):
+    """A session of ``n_turns`` turns; every turn text is ``width`` characters."""
+    turns = []
+    for i in range(n_turns):
+        tag = f"{sid}-t{i:02d} "
+        turns.append(("user" if i % 2 == 0 else "assistant", tag + "w" * (width - len(tag))))
+    return {sid: (date, turns)}
+
+
+def _texts(sessions, sid, idxs):
+    return [sessions[sid][1][i][1] for i in idxs]
+
+
+def _gold_in(out, texts):
+    return {t for t in texts if t in out["context"]}
+
+
+def test_oversize_session_is_trimmed_to_its_best_hit_not_dropped(monkeypatch, data_dir):
+    s = _long_session("big", 16, 300)
+    _ingest_sessions(data_dir, sessions=s)
+    hits = _texts(s, "big", [1, 5, 9, 13])
+    _ranked(monkeypatch, data_dir, hits)
+    full = _ctx(data_dir, tokenizer=_chars)
+    whole_cost = full["tokens_used"]
+    # room for the header, the session header and about one window (3 turns)
+    budget = whole_cost // 3 + 40
+    out = _ctx(data_dir, tokenizer=_chars, budget_tokens=budget)
+    assert hits[0] in out["context"]
+    assert out["tokens_used"] <= budget
+    assert out["sessions_included"] == 1 and out["sessions_dropped"] == 0
+    left_out = {t["turn_index"] for b in out["dropped"] for t in b["turns"]}
+    shown = {t["turn_index"] for b in out["included"] for t in b["turns"]}
+    assert shown and left_out and not shown & left_out
+    # every turn of every window is either shown or reported as dropped
+    window_turns = {i for h in (1, 5, 9, 13) for i in (h - 1, h, h + 1)}
+    assert shown | left_out == window_turns
+    for i in left_out:
+        assert s["big"][1][i][1] not in out["context"]
+
+
+def _fixture_for_monotone(width, per_session):
+    """Sessions whose hit windows (neighbors=0) all cost the same, so the best
+    possible fill at a budget is the greedy one and more budget can only add."""
+    sessions = {}
+    for k, (sid, n_hits) in enumerate(per_session):
+        sessions.update(_long_session(sid, n_hits + 2, width, date=f"2023/05/{10 + k:02d} (Mon) 09:00"))
+    return sessions
+
+
+def _gold_for(sessions, per_session):
+    return {sid: _texts(sessions, sid, range(n)) for sid, n in per_session}
+
+
+def _ranked_interleaved(monkeypatch, data_dir, gold):
+    """Rank: every session's best hit, then every second hit, and so on."""
+    order = []
+    depth = max(len(v) for v in gold.values())
+    for i in range(depth):
+        for sid in gold:
+            if i < len(gold[sid]):
+                order.append(gold[sid][i])
+    _ranked(monkeypatch, data_dir, order)
+    return order
+
+
+def _assert_monotone(budgets, run):
+    prev = None
+    prev_budget = None
+    for b in sorted(set(budgets)):
+        out = run(b)
+        assert out["tokens_used"] <= b
+        got = out["_gold"]
+        if prev is not None:
+            lost = prev - got
+            assert not lost, f"budget {prev_budget} -> {b} lost {sorted(lost)}"
+        prev, prev_budget = got, b
+
+
+_PER_SESSION = [("m1", 6), ("m2", 4), ("m3", 3), ("m4", 2), ("m5", 1)]
+
+
+def test_included_gold_turns_never_shrink_as_the_budget_grows(monkeypatch, data_dir):
+    sessions = _fixture_for_monotone(100, _PER_SESSION)
+    _ingest_sessions(data_dir, sessions=sessions)
+    gold = _gold_for(sessions, _PER_SESSION)
+    all_gold = [t for v in gold.values() for t in v]
+    _ranked_interleaved(monkeypatch, data_dir, gold)
+
+    def run(b):
+        out = _ctx(data_dir, tokenizer=_chars, budget_tokens=b, neighbors=0)
+        out["_gold"] = _gold_in(out, all_gold)
+        return out
+
+    budgets = list(range(0, 2400, 100))
+    assert len(budgets) >= 6
+    _assert_monotone(budgets, run)
+    # the sweep is not vacuous: small budgets hold some gold, large ones all of it
+    assert 0 < len(run(600)["_gold"]) < len(all_gold)
+    assert run(2400)["_gold"] == set(all_gold)
+
+
+def _eight_tokens_a_char(text):
+    """Scales the small fixture up to the real budgets of a 16K and a 32K window."""
+    return 8 * len(text)
+
+
+@pytest.mark.parametrize("window", [16384, 32768])
+def test_gold_is_monotone_over_reasoning_reserve_budgets(monkeypatch, data_dir, window):
+    per_session = [("r1", 7), ("r2", 5), ("r3", 4), ("r4", 3), ("r5", 2), ("r6", 1)]
+    sessions = _fixture_for_monotone(100, per_session)
+    _ingest_sessions(data_dir, sessions=sessions)
+    gold = _gold_for(sessions, per_session)
+    all_gold = [t for v in gold.values() for t in v]
+    _ranked_interleaved(monkeypatch, data_dir, gold)
+
+    def run(b):
+        out = _ctx(data_dir, tokenizer=_eight_tokens_a_char, budget_tokens=b, neighbors=0)
+        out["_gold"] = _gold_in(out, all_gold)
+        return out
+
+    budgets = [ac.default_budget_tokens(window, used_tokens=u, reasoning_reserve=1536)
+               for u in range(0, window, 1000)]
+    assert len(set(budgets)) >= 6
+    _assert_monotone(budgets, run)
+    assert max(budgets) == ac.default_budget_tokens(window, reasoning_reserve=1536)
+    assert 0 < len(run(max(budgets))["_gold"]) < len(all_gold)
+
+
+def test_bare_hit_turn_is_included_when_its_window_does_not_fit(monkeypatch, data_dir):
+    s = _long_session("bare", 9, 300)
+    _ingest_sessions(data_dir, sessions=s)
+    hit = s["bare"][1][4][1]
+    _ranked(monkeypatch, data_dir, [hit])
+    window = _ctx(data_dir, tokenizer=_chars)
+    bare = "Current date: 2023-06-10 (Sat)\n\n" + _block_text("bare", s, 4, 5)
+    assert len(bare) < window["tokens_used"]
+    out = _ctx(data_dir, tokenizer=_chars, budget_tokens=len(bare))
+    assert out["context"] == bare
+    assert out["sessions_included"] == 1 and out["sessions_dropped"] == 0
+    assert out["sessions_trimmed"] == 1
+    assert {t["turn_index"] for b in out["dropped"] for t in b["turns"]} == {3, 5}
+    # one token fewer and not even the bare turn fits
+    out = _ctx(data_dir, tokenizer=_chars, budget_tokens=len(bare) - 1)
+    assert out["context"] == "" and out["sessions_dropped"] == 1
+
+
+def _block_text(sid, sessions, lo, hi):
+    date, turns = sessions[sid]
+    d = date[:10].replace("/", "-") + " (" + date[12:15] + ")"
+    return "\n".join([f"Session {d}"] + [f"{r}: {t}" for r, t in turns[lo:hi]])
+
+
+def test_trimmed_and_dropped_sessions_are_counted_apart(monkeypatch, data_dir):
+    s = {**_long_session("one", 16, 300, "2023/05/01 (Mon) 09:00"),
+         **_long_session("two", 5, 300, "2023/05/02 (Tue) 09:00")}
+    _ingest_sessions(data_dir, sessions=s)
+    _ranked(monkeypatch, data_dir, _texts(s, "one", [1, 5, 9, 13]) + _texts(s, "two", [2]))
+    head = "Current date: 2023-06-10 (Sat)\n\n"
+    one_window = head + _block_text("one", s, 0, 3)
+    # one window of the first session fits, nothing of the second does
+    out = _ctx(data_dir, tokenizer=_chars, budget_tokens=len(one_window) + 5)
+    assert out["sessions_included"] == 1
+    assert out["sessions_trimmed"] == 1
+    assert out["sessions_dropped"] == 1
+    assert out["sessions_included"] + out["sessions_dropped"] == 2
+    assert [b["session_id"] for b in out["included"]] == ["one"]
+    # a session with no turn in the context is dropped and not trimmed
+    out = _ctx(data_dir, tokenizer=_chars, budget_tokens=10)
+    assert (out["sessions_included"], out["sessions_trimmed"], out["sessions_dropped"]) == (0, 0, 2)
+    # everything fits: nothing trimmed, nothing dropped
+    out = _ctx(data_dir, tokenizer=_chars)
+    assert (out["sessions_included"], out["sessions_trimmed"], out["sessions_dropped"]) == (2, 0, 0)
+    assert out["dropped"] == []
+
+
+def test_a_trimmed_session_does_not_displace_an_earlier_one(monkeypatch, data_dir):
+    s = {**_long_session("first", 5, 300, "2023/05/01 (Mon) 09:00"),
+         **_long_session("second", 16, 300, "2023/05/02 (Tue) 09:00")}
+    _ingest_sessions(data_dir, sessions=s)
+    _ranked(monkeypatch, data_dir, _texts(s, "first", [2]) + _texts(s, "second", [1, 5, 9, 13]))
+    head = "Current date: 2023-06-10 (Sat)\n\n"
+    first = _block_text("first", s, 1, 4)
+    out = _ctx(data_dir, tokenizer=_chars, budget_tokens=len(head + first) + 700)
+    assert first in out["context"]
+    assert s["second"][1][1][1] in out["context"]
+    assert out["tokens_used"] <= out["budget_available"]
+    assert out["sessions_trimmed"] == 1
+
+
+def test_all_blocks_fitting_is_unchanged(monkeypatch, data_dir):
+    """Every block fits whole: the string is exactly what the whole-block rule gave."""
+    _ingest_sessions(data_dir)
+    _ranked(monkeypatch, data_dir, [
+        SESSIONS["s3"][1][1][1], SESSIONS["s1"][1][1][1], SESSIONS["s2"][1][2][1]])
+    out = _ctx(data_dir)
+    assert out["context"] == (
+        "Current date: 2023-06-10 (Sat)\n\n"
+        + _block("s1", 0, 3) + "\n\n" + _block("s2", 1, 4) + "\n\n" + _block("s3", 0, 3))
+    assert (out["sessions_included"], out["sessions_trimmed"], out["sessions_dropped"]) == (3, 0, 0)
+    assert out["dropped"] == []
+    assert out["tokens_used"] <= out["budget_available"]

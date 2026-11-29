@@ -1269,12 +1269,15 @@ async def run_benchmark(
             for key in ("included", "dropped"):
                 for block in product_meta[key]:
                     block["session_id"] = names.get(block["session_id"], block["session_id"])
+            in_ctx = {b["session_id"] for b in prod["included"]}
+            out_ctx = {b["session_id"] for b in prod["dropped"]}
             product_meta["evidence"] = {
                 "turns_included": count_in(prod["included"], gold["turns"]),
                 "turns_dropped": count_in(prod["dropped"], gold["turns"]),
                 "turns_total": len(gold["turns"]),
-                "sessions_included": len(gold["sessions"] & {b["session_id"] for b in prod["included"]}),
-                "sessions_dropped": len(gold["sessions"] & {b["session_id"] for b in prod["dropped"]}),
+                "sessions_included": len(gold["sessions"] & in_ctx),
+                "sessions_trimmed": len(gold["sessions"] & in_ctx & out_ctx),
+                "sessions_dropped": len(gold["sessions"] & (out_ctx - in_ctx)),
                 "sessions_total": len(gold["sessions"]),
             }
         else:

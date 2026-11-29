@@ -140,12 +140,13 @@ async def test_product_mode_has_no_character_cut_and_uses_guidance(mod, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_small_budget_drops_whole_sessions_and_says_so(mod, monkeypatch, tmp_path):
+async def test_small_budget_trims_sessions_and_says_so(mod, monkeypatch, tmp_path):
     client = _Client()
     doc = await _run(mod, monkeypatch, tmp_path, client, reader_ctx_tokens=6_000)
     row = doc["results"][0]["product"]
-    # each session is about 4,300 tokens, so one fits and the other two are dropped whole
-    assert (row["sessions_included"], row["sessions_dropped"]) == (1, 2)
+    # each session is about 4,300 tokens, so only one fits whole; the others are trimmed to their hit
+    assert (row["sessions_included"], row["sessions_trimmed"], row["sessions_dropped"]) == (3, 2, 0)
+    assert row["sessions_included"] + row["sessions_dropped"] == 3
     assert 0 < row["tokens_used"] <= row["budget_available"] <= 6_000
 
 
@@ -279,11 +280,12 @@ async def test_included_dropped_and_gold_evidence_are_written_per_question(mod, 
     assert p["included"][1]["turns"] == list(range(8))
     assert p["dropped"] == []
     assert p["evidence"] == {"turns_included": 1, "turns_dropped": 0, "turns_total": 1,
-                             "sessions_included": 1, "sessions_dropped": 0, "sessions_total": 1}
+                             "sessions_included": 1, "sessions_trimmed": 0, "sessions_dropped": 0,
+                             "sessions_total": 1}
 
 
 @pytest.mark.asyncio
-async def test_evidence_in_a_dropped_session_is_reported_as_dropped(mod, monkeypatch, tmp_path):
+async def test_evidence_in_a_trimmed_session_is_reported_as_trimmed(mod, monkeypatch, tmp_path):
     item = _item()
     item["haystack_session_ids"] = ["sess_a", "sess_b", "sess_c"]
     item["answer_session_ids"] = ["sess_a", "sess_b", "sess_c"]
@@ -291,7 +293,8 @@ async def test_evidence_in_a_dropped_session_is_reported_as_dropped(mod, monkeyp
         item["haystack_sessions"][si][3]["has_answer"] = True
     doc = await _run(mod, monkeypatch, tmp_path, _Client(), item=item, reader_ctx_tokens=6_000)
     ev = doc["results"][0]["product"]["evidence"]
-    assert ev["sessions_dropped"] >= 1
+    assert ev["sessions_dropped"] == 0
+    assert ev["sessions_trimmed"] >= 1
     assert ev["sessions_included"] + ev["sessions_dropped"] == 3
     assert ev["turns_included"] + ev["turns_dropped"] == 3
 
