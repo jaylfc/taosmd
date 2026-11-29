@@ -1099,3 +1099,67 @@ def test_update_stats_lands_in_given_data_dir(tmp_path, monkeypatch):
     assert a3_rec["last_ingest_at"] == 12345, (
         f"expected last_ingest_at=12345, got {a3_rec.get('last_ingest_at')}"
     )
+
+
+def test_ingest_sets_last_ingest_at_in_served_dir(tmp_path, monkeypatch):
+    """ingest must set last_ingest_at in the served data_dir registry."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("TAOSMD_DATA_DIR", raising=False)
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+
+    asyncio.run(taosmd.ingest("hello", agent="a1", data_dir=str(data_dir)))
+
+    from taosmd.agents import get_agent
+
+    record = get_agent("a1", data_dir=str(data_dir))
+    assert record["last_ingest_at"] > 0
+    assert not (home / ".taosmd").exists()
+
+
+def test_ingest_batch_sets_last_ingest_at_in_served_dir(tmp_path, monkeypatch):
+    """ingest_batch must set last_ingest_at in the served data_dir registry."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("TAOSMD_DATA_DIR", raising=False)
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+
+    asyncio.run(
+        taosmd.ingest_batch(
+            [{"text": "hello", "id": "h1"}],
+            agent="a1",
+            data_dir=str(data_dir),
+        )
+    )
+
+    from taosmd.agents import get_agent
+
+    record = get_agent("a1", data_dir=str(data_dir))
+    assert record["last_ingest_at"] > 0
+    assert not (home / ".taosmd").exists()
+
+
+def test_service_stats_reads_served_dir(tmp_path, monkeypatch):
+    """service.stats must read registry state from the served data_dir."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("TAOSMD_DATA_DIR", raising=False)
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+
+    asyncio.run(taosmd.ingest("hello", agent="a1", data_dir=str(data_dir)))
+
+    from taosmd import service
+
+    out = asyncio.run(service.stats(agent="a1", data_dir=str(data_dir)))
+    assert out["registered"] is True
+    assert out["last_ingest_at"] > 0
+    assert not (home / ".taosmd").exists()
