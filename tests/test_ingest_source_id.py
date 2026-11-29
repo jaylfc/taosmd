@@ -1,0 +1,296 @@
+"""Idempotent ingest keyed on an optional per-turn ``source_id``.
+
+Retrying a turn with the same (shelf, source_id) stores exactly one archive
+row and one vector row; the retried call reports a duplicate carrying the
+existing row's ids. Without ``source_id`` nothing changes. Real stores in a
+tmp data dir with a deterministic fake embedder (no ONNX/QMD needed).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+
+import pytest
+
+import taosmd
+from taosmd import api as taosmd_api
+from taosmd import http_server
+
+TEXT = "The turn to retry exactly as written."
+SOURCE_ID = "t1|alice"
+
+
+class _ServerCtx:
+    def __init__(self, url, httpd, stores):
+        self.url = url
+        self.httpd = httpd
+        self.stores = stores
+
+    def run(self, coro):
+        return self.httpd.service_loop.run(coro)
+
+
+def _patch_embedder(stores: dict) -> None:
+    """Deterministic 8-dim hash embedder so identical texts match."""
+    vmem = stores["vector"]
+
+    async def _fake_embed(text: str, task: str = "search_document") -> list[float]:
+        h = hash(text) & 0xFFFFFFFF
+        return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
+
+    vmem.embed = _fake_embed  # type: ignore[assignment]
+
+
+@pytest.fixture
+def isolated(tmp_path, monkeypatch):
+    """Isolated data dir + clean stores cache, torn down after the test."""
+    data_dir = tmp_path / "taosmd-data"
+    data_dir.mkdir()
+    monkeypatch.setattr(taosmd_api, "_stores_cache", {})
+    yield data_dir
+    for stores in list(taosmd_api._stores_cache.values()):
+        for store in (stores.get("archive"), stores.get("vector"),
+                      stores.get("kg"), stores.get("claims")):
+            if store and hasattr(store, "close"):
+                try:
+                    asyncio.run(store.close())
+                except Exception:
+                    pass
+
+
+@pytest.fixture
+def live_server_ctx(tmp_path, monkeypatch):
+    data_dir = tmp_path / "taosmd-data"
+    data_dir.mkdir()
+    monkeypatch.setattr(taosmd_api, "_stores_cache", {})
+    httpd = http_server.make_server("127.0.0.1", 0, data_dir=str(data_dir))
+    stores = httpd.service_loop.run(taosmd_api._ensure_stores(str(data_dir)))
+    _patch_embedder(stores)
+    host, port = httpd.server_address[:2]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield _ServerCtx(f"http://{host}:{port}", httpd, stores)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+        for s in list(taosmd_api._stores_cache.values()):
+            for store in (s.get("archive"), s.get("vector"), s.get("kg")):
+                if store and hasattr(store, "close"):
+                    try:
+                        httpd.service_loop.run(store.close())
+                    except Exception:
+                        pass
+        httpd.service_loop.close()
+
+
+def _post(base_url: str, payload: dict) -> tuple[int, dict]:
+    import urllib.error
+    import urllib.request
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        f"{base_url}/ingest", data=data,
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode())
+
+
+def _turn(source_id=SOURCE_ID):
+    return {"role": "user", "content": TEXT, "source_id": source_id}
+
+
+def _ingest(data_dir, agent="alice", source_id=SOURCE_ID, project=None):
+    return asyncio.run(taosmd.ingest(
+        _turn(source_id), agent=agent, project=project,
+        data_dir=str(data_dir)))
+
+
+def _archive_rows(stores, agent):
+    return asyncio.run(stores["archive"].query(
+        event_type="conversation", agent_name=agent))
+
+
+def _vector_rows(stores):
+    rows = stores["vector"]._conn.execute(
+        "SELECT id, text, metadata_json FROM vector_memory ORDER BY id").fetchall()
+    return [(r[0], r[1], json.loads(r[2])) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# (a) same turn, same source_id, twice -> one row; second call is a duplicate
+# ---------------------------------------------------------------------------
+
+def test_same_source_id_is_stored_once(isolated):
+    stores = asyncio.run(taosmd_api._ensure_stores(str(isolated)))
+    _patch_embedder(stores)
+
+    first = _ingest(isolated)
+    assert first["archived"] == 1
+    assert "duplicate" not in first
+
+    second = _ingest(isolated)
+    assert second["archived"] == 0
+    assert second["duplicate"] is True
+    assert second["agent"] == "alice"
+
+    archive_rows = _archive_rows(stores, "alice")
+    assert len(archive_rows) == 1
+    vector_rows = _vector_rows(stores)
+    assert len(vector_rows) == 1
+
+    # source_id lands in the stored user metadata of both rows.
+    assert json.loads(archive_rows[0]["data_json"])["source_id"] == SOURCE_ID
+    assert vector_rows[0][2]["source_id"] == SOURCE_ID
+
+    assert second["archive_id"] == archive_rows[0]["id"]
+    assert second["vector_id"] == vector_rows[0][0]
+
+    # Still exactly one row on each side after the retry.
+    assert len(_archive_rows(stores, "alice")) == 1
+    assert len(_vector_rows(stores)) == 1
+
+
+# ---------------------------------------------------------------------------
+# (b) same idempotency over HTTP POST /ingest
+# ---------------------------------------------------------------------------
+
+def test_source_id_idempotent_over_http(live_server_ctx):
+    ctx = live_server_ctx
+    body1 = _post(ctx.url, {"text": TEXT, "agent": "alice", "source_id": SOURCE_ID})
+    assert body1[0] == 200, body1
+    assert body1[1]["archived"] == 1
+
+    body2 = _post(ctx.url, {"text": TEXT, "agent": "alice", "source_id": SOURCE_ID})
+    assert body2[0] == 200, body2
+    assert body2[1]["duplicate"] is True
+    assert body2[1]["archived"] == 0
+
+    # Store access must run on the server's thread-affine loop.
+    async def _counts():
+        arc = await ctx.stores["archive"].query(
+            event_type="conversation", agent_name="alice")
+        vrows = ctx.stores["vector"]._conn.execute(
+            "SELECT id, text, metadata_json FROM vector_memory ORDER BY id"
+        ).fetchall()
+        return arc, [(r[0], r[1], json.loads(r[2])) for r in vrows]
+    archive_rows, vector_rows = ctx.run(_counts())
+    assert len(archive_rows) == 1
+    assert len(vector_rows) == 1
+
+
+# ---------------------------------------------------------------------------
+# (c) same source_id on two different shelves -> two turns
+# ---------------------------------------------------------------------------
+
+def test_source_id_is_scoped_to_shelf(isolated):
+    stores = asyncio.run(taosmd_api._ensure_stores(str(isolated)))
+    _patch_embedder(stores)
+
+    _ingest(isolated, agent="alice")
+    _ingest(isolated, agent="bob")
+
+    assert len(_archive_rows(stores, "alice")) == 1
+    assert len(_archive_rows(stores, "bob")) == 1
+    assert len(_vector_rows(stores)) == 2
+
+
+# ---------------------------------------------------------------------------
+# (d) no source_id -> unchanged behaviour, two calls store two rows
+# ---------------------------------------------------------------------------
+
+def test_no_source_id_stores_twice(isolated):
+    stores = asyncio.run(taosmd_api._ensure_stores(str(isolated)))
+    _patch_embedder(stores)
+
+    first = asyncio.run(taosmd.ingest(
+        {"role": "user", "content": TEXT}, agent="alice",
+        data_dir=str(isolated)))
+    second = asyncio.run(taosmd.ingest(
+        {"role": "user", "content": TEXT}, agent="alice",
+        data_dir=str(isolated)))
+    assert first["archived"] == 1 and "duplicate" not in first
+    assert second["archived"] == 1 and "duplicate" not in second
+
+    assert len(_archive_rows(stores, "alice")) == 2
+    assert len(_vector_rows(stores)) == 2
+
+
+# ---------------------------------------------------------------------------
+# validation
+# ---------------------------------------------------------------------------
+
+def test_source_id_validation(isolated):
+    with pytest.raises(ValueError, match="source_id"):
+        asyncio.run(taosmd.ingest(
+            {"role": "user", "content": "x", "source_id": ""},
+            agent="alice", data_dir=str(isolated)))
+    with pytest.raises(ValueError, match="source_id"):
+        asyncio.run(taosmd.ingest(
+            {"role": "user", "content": "x", "source_id": 7},
+            agent="alice", data_dir=str(isolated)))
+    with pytest.raises(ValueError, match="source_id"):
+        asyncio.run(taosmd.ingest(
+            {"role": "user", "content": "x", "source_id": "x" * 513},
+            agent="alice", data_dir=str(isolated)))
+    # exactly 512 chars is fine
+    result = asyncio.run(taosmd.ingest(
+        {"role": "user", "content": "x", "source_id": "y" * 512},
+        agent="alice", data_dir=str(isolated)))
+    assert result["archived"] == 1
+
+
+# ---------------------------------------------------------------------------
+# (e) concurrency: 20 simultaneous ingests of the same (shelf, source_id)
+# ---------------------------------------------------------------------------
+
+def test_concurrent_same_source_id_stores_one_row(isolated):
+    stores = asyncio.run(taosmd_api._ensure_stores(str(isolated)))
+    _patch_embedder(stores)
+
+    async def _all():
+        return await asyncio.gather(*[
+            taosmd.ingest(_turn(), agent="alice", data_dir=str(isolated))
+            for _ in range(20)
+        ])
+    results = asyncio.run(_all())
+
+    stored = [r for r in results if not r.get("duplicate")]
+    dupes = [r for r in results if r.get("duplicate")]
+    assert len(stored) == 1, f"expected exactly one stored turn, got {len(stored)}"
+    assert len(dupes) == 19
+    assert stored[0]["archived"] == 1
+
+    archive_id = _archive_rows(stores, "alice")[0]["id"]
+    vector_id = _vector_rows(stores)[0][0]
+    for r in dupes:
+        assert r["archive_id"] == archive_id
+        assert r["vector_id"] == vector_id
+
+    assert len(_archive_rows(stores, "alice")) == 1
+    assert len(_vector_rows(stores)) == 1
+
+
+# ---------------------------------------------------------------------------
+# (f) answer_context after a retried ingest shows the turn once
+# ---------------------------------------------------------------------------
+
+def test_answer_context_after_retry_shows_turn_once(isolated):
+    stores = asyncio.run(taosmd_api._ensure_stores(str(isolated)))
+    _patch_embedder(stores)
+
+    first = _ingest(isolated)
+    assert first["archived"] == 1
+    second = _ingest(isolated)
+    assert second["duplicate"] is True
+
+    out = asyncio.run(taosmd.answer_context(
+        TEXT, agent="alice", data_dir=str(isolated),
+        budget_tokens=100_000))
+    assert out["hits_total"] == 1, out
+    assert out["context"].count(TEXT) == 1, out["context"]

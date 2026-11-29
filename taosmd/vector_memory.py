@@ -1179,10 +1179,54 @@ class VectorMemory:
             except (json.JSONDecodeError, TypeError):
                 continue
             inner = meta.get("metadata")
-            sid = inner.get("source_id") if isinstance(inner, dict) else None
+            sid = meta.get("source_id")
+            if sid is None:
+                sid = inner.get("source_id") if isinstance(inner, dict) else None
             if sid:
                 out.add(str(sid))
         return out
+
+    def find_row_by_source_id(
+        self, source_id: str, agent: str | None = None, project: str | None = None,
+    ) -> dict | None:
+        """Find the existing vector row carrying ``source_id`` in its metadata.
+
+        The dedup key is (agent, project, source_id): the same source_id on two
+        different shelves (or projects) is two different turns. Rows tagged with
+        a different agent are excluded; untagged rows are included when agent is
+        None. Every physically-present row is considered (include_expired),
+        mirroring existing_source_ids(): a TTL-expired row still exists on disk.
+
+        Returns ``{"id", "text", "metadata", "created_at", "archive_span_id"}``
+        for the matching row, or None when nothing is stored under that key.
+        The archive_span_id links back to the row's archive index id (single
+        ingest and ingest_batch both stamp it on the vector metadata).
+        """
+        for row in self._load_active_rows(
+            search_agents=[agent] if agent else None, include_expired=True
+        ):
+            try:
+                meta = json.loads(row["metadata_json"])
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if not isinstance(meta, dict):
+                continue
+            sid = meta.get("source_id")
+            if sid is None:
+                inner = meta.get("metadata")
+                sid = inner.get("source_id") if isinstance(inner, dict) else None
+            if sid is None or str(sid) != source_id:
+                continue
+            if meta.get("project") != project:
+                continue
+            return {
+                "id": row["id"],
+                "text": row["text"],
+                "metadata": meta,
+                "created_at": row["created_at"],
+                "archive_span_id": meta.get("archive_span_id"),
+            }
+        return None
 
     async def search_bm25(
         self,
