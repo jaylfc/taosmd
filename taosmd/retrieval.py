@@ -15,6 +15,9 @@ logger = logging.getLogger(__name__)
 
 from taosmd.agents import is_task_enabled  # noqa: E402
 
+# Archive hit text is truncated to this many characters.
+ARCHIVE_TEXT_MAX_CHARS = 2000
+
 # ---------------------------------------------------------------------------
 # Normalised result schema (for reference):
 # {
@@ -132,33 +135,41 @@ def _adapt_archive(results: list[dict]) -> list[dict]:
 
     Input fields: id, summary, data_json, event_type, timestamp.
 
-    Text is the summary if present; otherwise falls back to parsed data_json
-    content (stringified).
+    Text is taken from data_json["content"] if present and non-empty,
+    else data_json["text"] if present and non-empty, otherwise falls
+    back to the summary. Text is truncated to ARCHIVE_TEXT_MAX_CHARS.
     """
     adapted = []
     for rank, r in enumerate(results):
         summary = r.get("summary", "")
-        if summary:
-            text = summary
-        else:
-            raw = r.get("data_json", "")
-            if raw:
-                try:
-                    data = json.loads(raw)
-                    text = str(data)
-                except (json.JSONDecodeError, TypeError):
-                    text = raw
-            else:
-                text = ""
+        text = summary
+        raw = r.get("data_json", "")
+        if raw:
+            try:
+                data = json.loads(raw)
+                if isinstance(data, dict):
+                    content = data.get("content")
+                    if isinstance(content, str) and content:
+                        text = content
+                    else:
+                        text_val = data.get("text")
+                        if isinstance(text_val, str) and text_val:
+                            text = text_val
+            except (json.JSONDecodeError, TypeError):
+                pass
 
-        score = r.get("score")
+        if len(text) > ARCHIVE_TEXT_MAX_CHARS:
+            text = text[:ARCHIVE_TEXT_MAX_CHARS]
+
+        source_score = 1.0 / (1 + rank)
         adapted.append(
             {
                 "text": text,
                 "source": "archive",
                 "source_id": str(r["id"]),
                 "rank": rank,
-                "source_score": float(score) if score is not None else None,
+                "source_score": source_score,
+                "score_kind": "bm25-rank",
                 "metadata": r,
             }
         )
@@ -242,6 +253,10 @@ def _deduplicate(results: list[dict], threshold: float = 0.8) -> list[dict]:
     >= threshold, the result with the lower rrf_score is dropped. Uses an
     O(n^2) approach; n is expected to be small (<100 results).
 
+    Before the Jaccard pass, archive hits whose source_id matches the
+    archive_span_id found in _user_metadata of any non-archive hit are
+    dropped.
+
     Args:
         results: List of normalised result dicts (should have "rrf_score").
         threshold: Jaccard similarity threshold above which results are
@@ -250,6 +265,22 @@ def _deduplicate(results: list[dict], threshold: float = 0.8) -> list[dict]:
     Returns:
         Filtered list with near-duplicates removed.
     """
+    # Collect archive_span_ids from non-archive hits
+    archive_span_ids: set[str] = set()
+    for hit in results:
+        if hit.get("source") != "archive":
+            um = _user_metadata(hit)
+            span_id = um.get("archive_span_id")
+            if isinstance(span_id, str):
+                archive_span_ids.add(span_id)
+
+    # Drop archive hits that match a vector hit's archive_span_id
+    if archive_span_ids:
+        results = [
+            r for r in results
+            if not (r.get("source") == "archive" and r.get("source_id") in archive_span_ids)
+        ]
+
     to_remove: set[int] = set()
 
     for i in range(len(results)):
