@@ -113,6 +113,7 @@ def product_meta(result: dict) -> dict:
         "tokens_used": result["tokens_used"],
         "sessions_dropped": result["sessions_dropped"],
         "sessions_included": result["sessions_included"],
+        "sessions_trimmed": result["sessions_trimmed"],
         "hits_total": result["hits_total"],
         "budget_available": result["budget_available"],
         "expanded": result["expanded"],

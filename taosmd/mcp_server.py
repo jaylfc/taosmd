@@ -239,9 +239,9 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         first gets its matching turns with ``neighbors`` turns either side;
         budget left over then grows sessions to the whole session, best
         match first. ``budget_tokens`` is the evidence budget for the returned
-        string (see ``default_budget_tokens``). A block that does not fit is
-        dropped whole, never cut. Returns ``{"context", "guidance",
-        "sessions_included", "sessions_dropped", "hits_total", "tokens_used",
+        string (see ``default_budget_tokens``). A session that does not fit whole
+        is trimmed to the hits that fit, never cut mid-turn. Returns ``{"context", "guidance",
+        "sessions_included", "sessions_trimmed", "sessions_dropped", "hits_total", "tokens_used",
         "budget_available", "expanded"}``; answer from ``context`` following
         ``guidance``.
         """

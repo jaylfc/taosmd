@@ -100,11 +100,11 @@ Endpoints
                            collection hits carry ``collection_id``/``file_path``/``source``
                            metadata); ``collections_only`` restricts to them.
 ``POST /answer-context``   ``{"query", "agent", "budget_tokens", "limit"?, "project"?, "also_include"?, "mode"?, "collection"?, "collections"?: [...], "collections_only"?, "now"?, "neighbors"?, "include_facts"?}``
-                           -> ``{"context", "guidance", "sessions_included", "sessions_dropped",
-                           "hits_total", "tokens_used", "budget_available", "expanded"}``.
+                           -> ``{"context", "guidance", "sessions_included", "sessions_trimmed",
+                           "sessions_dropped", "hits_total", "tokens_used", "budget_available", "expanded"}``.
                            The context an agent answers from: ``Current date:`` line, then dated
                            session blocks oldest first, each turn kept whole and in order, inside
-                           ``budget_tokens`` (a block that does not fit is dropped, never cut).
+                           ``budget_tokens`` (a session that does not fit is trimmed to the hits that fit, never cut mid-turn).
                            Same auth, token binding, scoping and grants as ``/search``.
                            ``/ingest`` also takes optional ``role``, ``session_id``,
                            ``turn_index`` and ``session_date`` so a turn can be placed in its
