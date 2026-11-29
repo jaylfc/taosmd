@@ -41,7 +41,10 @@ def _sanitise_field(value: str | None) -> tuple[str | None, bool]:
     """
     if not isinstance(value, str) or not value:
         return value, False
-    sanitised = "".join(" " if (ord(c) < 32 or ord(c) == 127) else c for c in value)
+    sanitised = "".join(
+        " " if (ord(c) < 32 or ord(c) == 127 or 128 <= ord(c) <= 159) else c
+        for c in value
+    )
     if len(sanitised) > _FIELD_MAX_LEN:
         sanitised = sanitised[:_FIELD_MAX_LEN]
     return sanitised, sanitised != value
@@ -177,6 +180,9 @@ class _Turn:
                  session_id=None, vector_id=None, archive_id=None):
         role_s, _ = _sanitise_field(role) if isinstance(role, str) else (role, False)
         sid_s, _ = _sanitise_field(session_id) if isinstance(session_id, str) else (session_id, False)
+        if isinstance(explicit_dt, str):
+            explicit_dt, _ = _sanitise_field(explicit_dt)
+            explicit_dt = _to_datetime(explicit_dt)
         self.role = role_s or "unknown"
         self.text = text
         self.index = index
@@ -239,7 +245,10 @@ class _Block:
 
 
 def _turn_from_row(role, text, meta: dict, created_at, vector_id=None) -> _Turn:
-    explicit = _to_datetime(meta.get("session_date")) or _to_datetime(meta.get("timestamp"))
+    sdate = meta.get("session_date")
+    if isinstance(sdate, str):
+        sdate, _ = _sanitise_field(sdate)
+    explicit = _to_datetime(sdate) or _to_datetime(meta.get("timestamp"))
     archive_id = meta.get("archive_span_id")
     sid = meta.get("session_id")
     return _Turn(
