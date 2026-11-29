@@ -1,3 +1,3 @@
 ### Fixed
 
-- One malformed embedding row (invalid JSON or dimension mismatch) no longer makes the vector store unopenable. During f32 migration, such rows are now skipped with a warning, logged by row ID, and counted in the migration result. All other rows are still converted. Readers already skip unreadable rows, matching v0.4.0 behaviour.
+- One malformed embedding row no longer hides or breaks a vector store. Search (numpy and pure-Python paths) skips a row whose embedding is not valid JSON or base64 float32, is empty, has a non-numeric or non-finite element, or has a length different from the store's own dimension (the most common row length, not the embedder or token dimension). Each skipped row is warned about once per process and listed in `VectorMemory.skipped_rows`; the row itself is never deleted or rewritten. A clean store of any dimension stays fully searchable.

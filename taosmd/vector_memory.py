@@ -23,6 +23,9 @@ from .api import _is_lfs_pointer
 
 logger = logging.getLogger(__name__)
 
+#: (db path, row id) pairs already warned about in this process.
+_WARNED_ROWS: set = set()
+
 
 # Default token embedding dimension (all-MiniLM-L6-v2 backbone). Kept as a
 # module-level constant for backward-compat imports in existing tests.
@@ -410,6 +413,8 @@ class VectorMemory:
         # when a pylate ColBERT model is loaded (e.g. 128 for colbertv2.0).
         # All token-blob storage and reshape sites use this, not _EMBED_DIM.
         self._token_dim: int = _EMBED_DIM
+        #: row id -> reason for rows skipped by search (never deleted or rewritten)
+        self.skipped_rows: dict = {}
         # BM25 index cache: rebuilt lazily and invalidated whenever the active
         # corpus changes (add / supersede).  Keyed by fusion mode because
         # bm25_rrf and bm25_lemma_rrf index different text forms.
@@ -661,6 +666,73 @@ class VectorMemory:
         if row is None:
             return False
         return "dense_format" not in self._parse_mode(row["value"])
+
+    # ------------------------------------------------------------------
+    # Dense row reading. One unreadable row must never hide the store.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _read_dense_row(raw, use_numpy: bool = True):
+        """Decode one dense embedding. Returns (vector, "") or (None, reason).
+
+        Accepts the legacy JSON float list and base64 little-endian float32.
+        Anything else (not text, bad JSON, empty, a non-numeric or non-finite
+        element, bad base64, a byte count that is not a multiple of 4) is
+        reported as a reason and left for the caller to skip.
+        """
+        if not isinstance(raw, str):
+            return None, "embedding is not text"
+        if raw.lstrip().startswith("["):
+            try:
+                vec = json.loads(raw)
+            except (ValueError, RecursionError):
+                return None, "invalid JSON"
+            if not isinstance(vec, list) or not vec:
+                return None, "empty list"
+            for x in vec:
+                if type(x) not in (int, float) or x != x or x in (float("inf"), float("-inf")):
+                    return None, "non-numeric or non-finite element"
+            return vec, ""
+        try:
+            blob = base64.b64decode(raw, validate=True)
+        except (base64.binascii.Error, ValueError):
+            return None, "unrecognised encoding"
+        if not blob or len(blob) % 4:
+            return None, "unrecognised encoding"
+        if use_numpy:
+            import numpy as np
+            return np.frombuffer(blob, dtype="<f4"), ""
+        import struct
+        return [v[0] for v in struct.iter_unpack("<f", blob)], ""
+
+    def _note_bad_row(self, row_id, reason: str) -> None:
+        """Count a skipped row and warn once per row id per process."""
+        self.skipped_rows[row_id] = reason
+        key = (self._db_path, row_id)
+        if key not in _WARNED_ROWS:
+            _WARNED_ROWS.add(key)
+            logger.warning("Skipping row %s in search: %s", row_id, reason)
+
+    def _rows_matching_store_dim(self, lengths: list[int], ids: list) -> list[int]:
+        """Indices of rows whose length equals the store dimension.
+
+        The store dimension is the most common length among the rows themselves
+        (ties go to the smaller length), never the embedder or the token
+        dimension, so a clean store of any width stays fully searchable.
+        """
+        if not lengths:
+            return []
+        counts: dict[int, int] = {}
+        for n in lengths:
+            counts[n] = counts.get(n, 0) + 1
+        dim = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0][0]
+        keep = []
+        for i, n in enumerate(lengths):
+            if n == dim:
+                keep.append(i)
+            else:
+                self._note_bad_row(ids[i], f"wrong length {n} (store dimension {dim})")
+        return keep
 
     def _embedder_identity(self) -> str:
         """A stable name for the embedding model, machine-path independent.
@@ -1350,21 +1422,12 @@ class VectorMemory:
                     elif self.binary_quant:
                         emb = base64.b64decode(raw)
                     else:
-                        # Dense store: try f32 base64 first, fall back to JSON for safety
-                        if raw.startswith("["):
-                            # Legacy JSON format
-                            emb = json.loads(raw)
-                            # Skip if dimension doesn't match store dimension
-                            if len(emb) != self._token_dim:
-                                logger.warning("Skipping row %s: embedding dimension %d does not match store dimension %d", row["id"], len(emb), self._token_dim)
-                                continue
-                        else:
-                            # New f32 base64 format
-                            try:
-                                emb = np.frombuffer(base64.b64decode(raw), dtype="<f4")
-                            except (base64.binascii.Error, ValueError) as e:
-                                logger.warning("Failed to decode f32 embedding for row %s: %s", row["id"], e)
-                                continue
+                        # Dense store: JSON float list (legacy) or base64 float32.
+                        # A row that cannot be read is skipped, never raised on.
+                        emb, why = self._read_dense_row(raw)
+                        if emb is None:
+                            self._note_bad_row(row["id"], why)
+                            continue
                     if emb is not None and len(emb):
                         ids.append(row["id"])
                         texts.append(row["text"])
@@ -1373,6 +1436,17 @@ class VectorMemory:
                         emb_list.append(emb)
                 except (json.JSONDecodeError, TypeError, ValueError, base64.binascii.Error):
                     continue
+
+            if not (self.late_interaction or self.binary_quant) and emb_list:
+                keep = self._rows_matching_store_dim(
+                    [len(e) for e in emb_list], ids
+                )
+                if len(keep) != len(emb_list):
+                    ids = [ids[i] for i in keep]
+                    texts = [texts[i] for i in keep]
+                    metas = [metas[i] for i in keep]
+                    created = [created[i] for i in keep]
+                    emb_list = [emb_list[i] for i in keep]
 
             if not emb_list:
                 return []
@@ -1562,29 +1636,20 @@ class VectorMemory:
                 raise RuntimeError("binary_quant=True requires numpy for packed-bit search")
             if self.late_interaction:
                 raise RuntimeError("late_interaction requires numpy")
-            scored = []
+            parsed = []
             for row in rows:
+                emb, why = self._read_dense_row(row["embedding"], use_numpy=False)
+                if emb is None:
+                    self._note_bad_row(row["id"], why)
+                    continue
+                parsed.append((row, emb))
+            keep = self._rows_matching_store_dim(
+                [len(e) for _, e in parsed], [r["id"] for r, _ in parsed]
+            )
+            scored = []
+            for i in keep:
+                row, emb = parsed[i]
                 try:
-                    raw = row["embedding"]
-                    # Dense store: try f32 base64 first, fall back to JSON for safety
-                    if raw.startswith("["):
-                        # Legacy JSON format
-                        emb = json.loads(raw)
-                        # Skip if dimension doesn't match store dimension
-                        if len(emb) != self._token_dim:
-                            logger.warning("Skipping row %s: embedding dimension %d does not match store dimension %d", row["id"], len(emb), self._token_dim)
-                            continue
-                    else:
-                        # New f32 base64 format - decode without numpy
-                        try:
-                            decoded = base64.b64decode(raw)
-                            # Unpack little-endian float32 manually
-                            import struct
-                            emb = list(struct.iter_unpack("<f", decoded))
-                            emb = [v[0] for v in emb]
-                        except (base64.binascii.Error, ValueError, struct.error) as e:
-                            logger.warning("Failed to decode f32 embedding for row %s: %s", row["id"], e)
-                            continue
                     sim = cosine_similarity(query_emb, emb)
                     scored.append({
                         "id": row["id"],
