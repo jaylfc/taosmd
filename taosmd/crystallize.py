@@ -99,7 +99,10 @@ class CrystalStore:
             model: Model name for summarisation. When None, resolves from
                 config (role "crystallize") with fallback "qwen3:4b".
             kg: Optional KG to store extracted lessons as triples.
-            data_dir: Optional taosmd data dir for config resolution.
+            data_dir: Optional taosmd data dir for config resolution. The per-agent
+                librarian gate reads the agent registry from this dir so a served install's
+                agent (registered there by ingest) is seen, not the default registry where it
+                is unknown.
 
         Returns:
             Crystal dict with narrative, outcomes, lessons, files_affected.

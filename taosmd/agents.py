@@ -787,6 +787,8 @@ def effective_fanout(
         worker_capabilities: Optional dict with keys ``gpu_vram_gb`` and
             ``turboquant``. Pass ``None`` (or omit) for Pi-class workers with
             no GPU information.
+        data_dir: Optional taosmd data dir. Defaults to ``$TAOSMD_DATA_DIR``
+            or ``~/.taosmd``.
 
     Returns:
         Integer K (1, 3, 10, or 20).

@@ -788,6 +788,10 @@ async def retrieve(
         worker_capabilities: Dict describing the runtime worker, passed through
             to ``effective_fanout``. Recognised keys: ``gpu_vram_gb`` (float)
             and ``turboquant`` (bool). Pass ``None`` for Pi-class workers.
+        data_dir: Optional taosmd data dir passed to ``effective_fanout`` and
+            the verification gate so the agent registry is read from the same
+            dir the agent was registered in. Defaults to ``$TAOSMD_DATA_DIR``
+            or ``~/.taosmd``.
         adjacent_neighbors: When > 0, attach ±N positional neighbours to each
             surviving hit as a ``neighbors`` field. Looks up the vector source
             via ``get_by_position`` using the hit's
