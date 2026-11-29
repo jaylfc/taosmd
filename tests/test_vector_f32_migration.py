@@ -577,10 +577,11 @@ class TestGateEReadPaths:
             json.dumps([[0.1]] * 384),
             json.dumps([0.1] * 383 + [True]),
             "AAAAAA==",
+            "AAAA",
             "not base64 !!",
         ],
         ids=["truncated", "wrong-len", "non-numeric", "empty", "null-elem", "nested",
-             "bool-elem", "short-f32", "garbage"],
+             "bool-elem", "one-float", "odd-bytes", "garbage"],
     )
     def test_bad_row_skipped_others_found_row_untouched(self, tmp_path, no_numpy, bad):
         db = str(tmp_path / "s.db")
