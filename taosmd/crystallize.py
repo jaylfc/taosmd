@@ -87,6 +87,7 @@ class CrystalStore:
         llm_url: str = "http://localhost:11434",
         model: str = "qwen3:4b",
         kg: TemporalKnowledgeGraph | None = None,
+        data_dir: str | Path | None = None,
     ) -> dict:
         """Crystallize a session into a compact digest.
 
@@ -97,6 +98,10 @@ class CrystalStore:
             llm_url: Ollama-compatible LLM endpoint.
             model: Model name for summarisation.
             kg: Optional KG to store extracted lessons as triples.
+            data_dir: Optional taosmd data dir. The per-agent librarian gate
+                reads the agent registry from this dir so a served install's
+                agent (registered there by ingest) is seen, not the default
+                registry where it is unknown.
 
         Returns:
             Crystal dict with narrative, outcomes, lessons, files_affected.
@@ -108,7 +113,7 @@ class CrystalStore:
 
         # Gate: named agents with crystallise disabled return early.
         # Anonymous callers (agent_name is None or "") always run.
-        if agent_name and not is_task_enabled(agent_name, "crystallise"):
+        if agent_name and not is_task_enabled(agent_name, "crystallise", data_dir=data_dir):
             logger.debug(
                 "CrystalStore.crystallize: crystallise disabled for agent=%r, skipping",
                 agent_name,

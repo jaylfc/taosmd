@@ -156,3 +156,110 @@ def test_cli_explicit_data_dir_still_honored(monkeypatch, tmp_path, capsys):
     out = capsys.readouterr().out
     assert rc == 0
     assert "epsilon" in out
+
+
+def test_crystallize_and_reflect_read_served_data_dir(tmp_path, monkeypatch):
+    """Ingest into a served dir; crystallize/reflect with that data_dir must not gate off.
+
+    Regression for #731: ingest registers the agent only in the served data
+    dir. ``CrystalStore.crystallize`` and ``InsightStore.reflect`` gate on the
+    agent's librarian config, so they must read the agent registry from that
+    same dir. With ``data_dir`` omitted they read the default registry, where
+    the agent is unknown, and every librarian task reads as disabled.
+    """
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+
+    import taosmd
+    from taosmd import api as taosmd_api
+    from taosmd.crystallize import CrystalStore
+    from taosmd.reflect import InsightStore
+    from taosmd.agents import is_task_enabled
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("TAOSMD_DATA_DIR", raising=False)
+    # Point the default resolver at the throwaway dir so a no-data_dir read
+    # lands there (and finds no agent), not at the real ~/.taosmd.
+    monkeypatch.setattr("taosmd.config._DEFAULT_DATA_DIR", str(home / ".taosmd"))
+
+    data_dir = tmp_path / "served"
+    data_dir.mkdir()
+
+    stores = asyncio.run(taosmd_api._ensure_stores(str(data_dir)))
+
+    async def _fake_embed(text: str, task: str = "search_document") -> list[float]:
+        return [0.1] * 8
+
+    stores["vector"].embed = _fake_embed  # type: ignore[assignment]
+
+    asyncio.run(taosmd.ingest("hello world", agent="svc-agent", data_dir=str(data_dir)))
+
+    # Without data_dir the default registry knows nothing about the agent:
+    # every librarian task reads as disabled there.
+    assert is_task_enabled("svc-agent", "crystallise") is False
+    assert is_task_enabled("svc-agent", "reflect") is False
+
+    turns = [
+        {"role": "user", "content": "hello", "timestamp": 1000.0},
+        {"role": "assistant", "content": "world", "timestamp": 1005.0},
+    ]
+
+    insight = {
+        "id": "i1",
+        "insight": "x",
+        "confidence": 0.5,
+        "reinforced": False,
+        "cluster": "uses",
+    }
+
+    async def _run() -> tuple[dict, list[dict], AsyncMock]:
+        cs = CrystalStore(db_path=str(tmp_path / "crystals.db"))
+        await cs.init()
+        try:
+            result = await cs.crystallize(
+                session_id="s1",
+                turns=turns,
+                agent_name="svc-agent",
+                llm_url="http://fake:11434",
+                model="test-model",
+                data_dir=str(data_dir),
+            )
+        finally:
+            await cs.close()
+
+        kg_stub = AsyncMock()
+        kg_stub.timeline = AsyncMock(
+            return_value=[
+                {"subject": "Alice", "predicate": "uses", "object": "Postgres", "id": "t1"},
+                {"subject": "Alice", "predicate": "uses", "object": "Redis", "id": "t2"},
+            ]
+        )
+        store = InsightStore(db_path=str(tmp_path / "insights.db"))
+        await store.init()
+        try:
+            with patch.object(
+                store, "_synthesize_cluster", AsyncMock(return_value=insight)
+            ) as spy:
+                reflected = await store.reflect(
+                    kg=kg_stub, agent_name="svc-agent", data_dir=str(data_dir)
+                )
+        finally:
+            await store.close()
+
+        return result, reflected, spy
+
+    result, reflected, spy = asyncio.run(_run())
+
+    # The gate must see the agent in the served dir and run, not skip.
+    assert result.get("skipped") is not True, result
+    assert "id" in result
+    # Reflect must not short-circuit to []: the cluster synthesizer ran.
+    assert spy.await_count >= 1
+    assert reflected == [insight]
+
+    for store in (stores.get("archive"), stores.get("vector"), stores.get("kg")):
+        if store and hasattr(store, "close"):
+            asyncio.run(store.close())
+    taosmd_api._stores_cache.pop(str(data_dir), None)

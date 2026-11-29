@@ -446,7 +446,7 @@ def test_fact_extraction_gate_disabled_skips_llm(registry, tmp_path):
     # Patch is_task_enabled to use our tmp registry so it sees "alice"
     import taosmd.memory_extractor as me
 
-    with patch("taosmd.agents.is_task_enabled", side_effect=registry.is_task_enabled):
+    with patch("taosmd.agents.is_task_enabled", side_effect=lambda name, task, data_dir=None: registry.is_task_enabled(name, task)):
         spy = AsyncMock(return_value=[])
         with patch.object(me, "extract_facts_with_llm", spy):
             # We need a minimal KG stub with add_triple_with_contradiction_check
@@ -477,7 +477,7 @@ def test_fact_extraction_gate_enabled_calls_llm(registry, tmp_path):
 
     import taosmd.memory_extractor as me
 
-    with patch("taosmd.agents.is_task_enabled", side_effect=registry.is_task_enabled):
+    with patch("taosmd.agents.is_task_enabled", side_effect=lambda name, task, data_dir=None: registry.is_task_enabled(name, task)):
         spy = AsyncMock(return_value=[])
         with patch.object(me, "extract_facts_with_llm", spy):
             kg_stub = AsyncMock()
@@ -505,7 +505,7 @@ def test_fact_extraction_gate_none_agent_runs_llm(registry, tmp_path):
     import taosmd.memory_extractor as me
 
     # No agent registered at all — anonymous install
-    with patch("taosmd.agents.is_task_enabled", side_effect=registry.is_task_enabled):
+    with patch("taosmd.agents.is_task_enabled", side_effect=lambda name, task, data_dir=None: registry.is_task_enabled(name, task)):
         spy = AsyncMock(return_value=[])
         with patch.object(me, "extract_facts_with_llm", spy):
             kg_stub = AsyncMock()
@@ -542,7 +542,7 @@ def test_crystallize_gate_disabled_returns_skipped(registry, tmp_path):
 
     turns = [{"role": "user", "content": "hello", "timestamp": 1000.0}]
 
-    with patch("taosmd.agents.is_task_enabled", side_effect=registry.is_task_enabled):
+    with patch("taosmd.agents.is_task_enabled", side_effect=lambda name, task, data_dir=None: registry.is_task_enabled(name, task)):
         cs = cr.CrystalStore(db_path=str(tmp_path / "crystals.db"))
         spy = AsyncMock(return_value=("narrative", [], [], []))
         with patch.object(cs, "_llm_crystallize", spy):
@@ -572,7 +572,7 @@ def test_crystallize_gate_enabled_calls_llm(registry, tmp_path):
     turns = [{"role": "user", "content": "hello", "timestamp": 1000.0},
              {"role": "assistant", "content": "world", "timestamp": 1005.0}]
 
-    with patch("taosmd.agents.is_task_enabled", side_effect=registry.is_task_enabled):
+    with patch("taosmd.agents.is_task_enabled", side_effect=lambda name, task, data_dir=None: registry.is_task_enabled(name, task)):
         cs = cr.CrystalStore(db_path=str(tmp_path / "crystals.db"))
         spy = AsyncMock(return_value=("narrative", [], [], []))
         with patch.object(cs, "_llm_crystallize", spy):
@@ -599,7 +599,7 @@ def test_crystallize_gate_none_agent_runs_llm(registry, tmp_path):
     turns = [{"role": "user", "content": "hello", "timestamp": 1000.0},
              {"role": "assistant", "content": "world", "timestamp": 1005.0}]
 
-    with patch("taosmd.agents.is_task_enabled", side_effect=registry.is_task_enabled):
+    with patch("taosmd.agents.is_task_enabled", side_effect=lambda name, task, data_dir=None: registry.is_task_enabled(name, task)):
         cs = cr.CrystalStore(db_path=str(tmp_path / "crystals.db"))
         spy = AsyncMock(return_value=("narrative", [], [], []))
         with patch.object(cs, "_llm_crystallize", spy):
@@ -631,7 +631,7 @@ def test_reflect_gate_disabled_returns_empty(registry, tmp_path):
 
     import taosmd.reflect as rf
 
-    with patch("taosmd.agents.is_task_enabled", side_effect=registry.is_task_enabled):
+    with patch("taosmd.agents.is_task_enabled", side_effect=lambda name, task, data_dir=None: registry.is_task_enabled(name, task)):
         store = rf.InsightStore(db_path=str(tmp_path / "insights.db"))
         kg_stub = AsyncMock()
         spy = AsyncMock(return_value=None)
@@ -658,7 +658,7 @@ def test_reflect_gate_enabled_calls_synthesize(registry, tmp_path):
         {"subject": "Alice", "predicate": "uses", "object": "Redis", "id": "t2"},
     ]
 
-    with patch("taosmd.agents.is_task_enabled", side_effect=registry.is_task_enabled):
+    with patch("taosmd.agents.is_task_enabled", side_effect=lambda name, task, data_dir=None: registry.is_task_enabled(name, task)):
         store = rf.InsightStore(db_path=str(tmp_path / "insights.db"))
         kg_stub = AsyncMock()
         kg_stub.timeline = AsyncMock(return_value=triples)
@@ -683,7 +683,7 @@ def test_reflect_gate_anonymous_always_runs(registry, tmp_path):
         {"subject": "Alice", "predicate": "uses", "object": "Redis", "id": "t2"},
     ]
 
-    with patch("taosmd.agents.is_task_enabled", side_effect=registry.is_task_enabled):
+    with patch("taosmd.agents.is_task_enabled", side_effect=lambda name, task, data_dir=None: registry.is_task_enabled(name, task)):
         store = rf.InsightStore(db_path=str(tmp_path / "insights.db"))
         kg_stub = AsyncMock()
         kg_stub.timeline = AsyncMock(return_value=triples)

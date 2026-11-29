@@ -1022,6 +1022,10 @@ def test_ingest_registers_agent_in_given_data_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     # Ensure TAOSMD_DATA_DIR is not steal the show
     monkeypatch.delenv("TAOSMD_DATA_DIR", raising=False)
+    # Point the default resolver at the throwaway dir so any fallback write
+    # lands there instead of the real ~/.taosmd; the assertion below is then
+    # not vacuous.
+    monkeypatch.setattr("taosmd.config._DEFAULT_DATA_DIR", str(home / ".taosmd"))
 
     data_dir = tmp_path / "data"
     data_dir.mkdir()
@@ -1046,6 +1050,10 @@ def test_ingest_batch_registers_agent_in_given_data_dir(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("TAOSMD_DATA_DIR", raising=False)
+    # Point the default resolver at the throwaway dir so any fallback write
+    # lands there instead of the real ~/.taosmd; the assertion below is then
+    # not vacuous.
+    monkeypatch.setattr("taosmd.config._DEFAULT_DATA_DIR", str(home / ".taosmd"))
 
     data_dir = tmp_path / "data"
     data_dir.mkdir()
@@ -1081,6 +1089,10 @@ def test_update_stats_lands_in_given_data_dir(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("TAOSMD_DATA_DIR", raising=False)
+    # Point the default resolver at the throwaway dir so any fallback write
+    # lands there instead of the real ~/.taosmd; the assertion below is then
+    # not vacuous.
+    monkeypatch.setattr("taosmd.config._DEFAULT_DATA_DIR", str(home / ".taosmd"))
 
     data_dir = tmp_path / "data"
     data_dir.mkdir()
@@ -1112,6 +1124,10 @@ def test_ingest_sets_last_ingest_at_in_served_dir(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("TAOSMD_DATA_DIR", raising=False)
+    # Point the default resolver at the throwaway dir so any fallback write
+    # lands there instead of the real ~/.taosmd; the assertion below is then
+    # not vacuous.
+    monkeypatch.setattr("taosmd.config._DEFAULT_DATA_DIR", str(home / ".taosmd"))
 
     data_dir = tmp_path / "data"
     data_dir.mkdir()
@@ -1140,6 +1156,10 @@ def test_ingest_batch_sets_last_ingest_at_in_served_dir(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("TAOSMD_DATA_DIR", raising=False)
+    # Point the default resolver at the throwaway dir so any fallback write
+    # lands there instead of the real ~/.taosmd; the assertion below is then
+    # not vacuous.
+    monkeypatch.setattr("taosmd.config._DEFAULT_DATA_DIR", str(home / ".taosmd"))
 
     data_dir = tmp_path / "data"
     data_dir.mkdir()
@@ -1177,6 +1197,10 @@ async def _service_stats_reads_served_dir_impl(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("TAOSMD_DATA_DIR", raising=False)
+    # Point the default resolver at the throwaway dir so any fallback write
+    # lands there instead of the real ~/.taosmd; the assertion below is then
+    # not vacuous.
+    monkeypatch.setattr("taosmd.config._DEFAULT_DATA_DIR", str(home / ".taosmd"))
 
     data_dir = tmp_path / "data"
     data_dir.mkdir()

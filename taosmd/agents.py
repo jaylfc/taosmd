@@ -590,24 +590,24 @@ def _registry(data_dir: Path | str | None = None) -> AgentRegistry:
     return AgentRegistry(data_dir)
 
 
-def register_agent(name: str, *, display_name: str = "", clobber: bool = False) -> dict:
-    return _registry().register_agent(name, display_name=display_name, clobber=clobber)
+def register_agent(name: str, *, display_name: str = "", clobber: bool = False, data_dir: Path | str | None = None) -> dict:
+    return _registry(data_dir).register_agent(name, display_name=display_name, clobber=clobber)
 
 
-def list_agents() -> list[dict]:
-    return _registry().list_agents()
+def list_agents(data_dir: Path | str | None = None) -> list[dict]:
+    return _registry(data_dir).list_agents()
 
 
-def agent_exists(name: str) -> bool:
-    return _registry().agent_exists(name)
+def agent_exists(name: str, data_dir: Path | str | None = None) -> bool:
+    return _registry(data_dir).agent_exists(name)
 
 
 def get_agent(name: str, data_dir: Path | str | None = None) -> dict:
     return _registry(data_dir).get_agent(name)
 
 
-def delete_agent(name: str, *, drop_data: bool = False) -> None:
-    _registry().delete_agent(name, drop_data=drop_data)
+def delete_agent(name: str, *, drop_data: bool = False, data_dir: Path | str | None = None) -> None:
+    _registry(data_dir).delete_agent(name, drop_data=drop_data)
 
 
 def ensure_agent(name: str, *, display_name: str = "", data_dir: Path | str | None = None) -> dict:
@@ -663,8 +663,8 @@ def set_agent_generator_profile(name: str, profile_id: str | None, data_dir=None
     return _registry(data_dir).set_agent_generator_profile(name, profile_id)
 
 
-def get_librarian(name: str) -> dict:
-    return _registry().get_librarian(name)
+def get_librarian(name: str, data_dir: Path | str | None = None) -> dict:
+    return _registry(data_dir).get_librarian(name)
 
 
 def set_librarian(
@@ -676,8 +676,9 @@ def set_librarian(
     clear_model: bool = False,
     fanout: str | None = None,
     fanout_auto_scale: bool | None = None,
+    data_dir: Path | str | None = None,
 ) -> dict:
-    return _registry().set_librarian(
+    return _registry(data_dir).set_librarian(
         name,
         enabled=enabled,
         model=model,
@@ -688,13 +689,14 @@ def set_librarian(
     )
 
 
-def is_task_enabled(name: str, task: str) -> bool:
-    return _registry().is_task_enabled(name, task)
+def is_task_enabled(name: str, task: str, data_dir: Path | str | None = None) -> bool:
+    return _registry(data_dir).is_task_enabled(name, task)
 
 
 def effective_fanout(
     agent_name: str,
     worker_capabilities: dict | None = None,
+    data_dir: Path | str | None = None,
 ) -> int:
     """Resolve the retrieval fan-out K for an agent given its worker capabilities.
 
@@ -707,11 +709,13 @@ def effective_fanout(
         worker_capabilities: Optional dict with keys ``gpu_vram_gb`` and
             ``turboquant``. Pass ``None`` (or omit) for Pi-class workers with
             no GPU information.
+        data_dir: Optional taosmd data dir. Defaults to ``$TAOSMD_DATA_DIR``
+            or ``~/.taosmd``.
 
     Returns:
         Integer K (1, 3, 10, or 20).
     """
-    return _registry().effective_fanout(agent_name, worker_capabilities)
+    return _registry(data_dir).effective_fanout(agent_name, worker_capabilities)
 
 
 __all__ = [

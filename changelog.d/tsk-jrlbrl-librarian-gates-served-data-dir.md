@@ -1,0 +1,3 @@
+### Fixed
+
+- Librarian task gates (crystallise, reflect, fact extraction, verification, fan-out) now read the agent registry from the served data_dir instead of the default $HOME/.taosmd, so a served install's agent (registered there by api.ingest) is seen and its librarian tasks are not wrongly disabled. The module-level taosmd.agents wrappers (register_agent, list_agents, agent_exists, delete_agent, get_librarian, set_librarian, is_task_enabled, effective_fanout) gain an optional data_dir parameter, and CrystalStore.crystallize, InsightStore.reflect, and retrieve() thread data_dir through to the gate.

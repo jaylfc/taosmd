@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -755,6 +756,7 @@ async def retrieve(
     search_agents: list[str] | None = None,
     temporal: dict | None = None,
     graph_expansion: int = 0,
+    data_dir: str | Path | None = None,
 ) -> list[dict]:
     """Retrieve relevant results from available memory sources.
 
@@ -801,6 +803,10 @@ async def retrieve(
         worker_capabilities: Dict describing the runtime worker, passed through
             to ``effective_fanout``. Recognised keys: ``gpu_vram_gb`` (float)
             and ``turboquant`` (bool). Pass ``None`` for Pi-class workers.
+        data_dir: Optional taosmd data dir passed to ``effective_fanout`` and
+            the verification gate so the agent registry is read from the same
+            dir the agent was registered in. Defaults to ``$TAOSMD_DATA_DIR``
+            or ``~/.taosmd``.
         adjacent_neighbors: When > 0, attach ±N positional neighbours to each
             surviving hit as a ``neighbors`` field. Looks up the vector source
             via ``get_by_position`` using the hit's
@@ -877,7 +883,7 @@ async def retrieve(
     # Resolve effective K from per-agent fanout config when an agent is given.
     if agent is not None:
         from taosmd.agents import effective_fanout as _effective_fanout  # noqa: PLC0415
-        limit = _effective_fanout(agent, worker_capabilities)
+        limit = _effective_fanout(agent, worker_capabilities, data_dir=data_dir)
 
     fetch_limit = max(limit * 3, result_limit)
 
@@ -915,7 +921,7 @@ async def retrieve(
         if llm_reranker is not None:
             results = await _apply_llm_rerank(query, results, llm_reranker, result_limit)
 
-        if verify and is_task_enabled(agent_name, "verification"):
+        if verify and is_task_enabled(agent_name, "verification", data_dir=data_dir):
             results = await _apply_verification(query, results, agent_name)
 
         if temporal:
