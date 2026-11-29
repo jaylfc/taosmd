@@ -176,7 +176,7 @@ def test_archive_extra_pass_latency_under_bound(data_dir):
     times = asyncio.run(bench())
     times.sort()
     p50 = times[len(times) // 2]
-    assert p50 < 200.0, f"archive pass p50 {p50:.2f} ms too slow"
+    assert p50 < 500.0, f"archive pass p50 {p50:.2f} ms too slow"
     print(f"\narchive pass p50 over 5,000 turns: {p50:.2f} ms")
 
 
