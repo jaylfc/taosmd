@@ -149,6 +149,12 @@ def resolve_model(role: str, *, fallback: str | None = None, data_dir=None) -> s
     An install without a `models` section gets exactly `fallback`, i.e.
     today's hard-coded value.
 
+    For the `cross_encoder_path` role:
+      - without explicit config, `fallback` is returned unchanged (the
+        relative default, e.g. "models/cross-encoder-onnx");
+      - with an explicit config value and a `data_dir`, `<data_dir>/<value>`
+        is used when that directory exists, otherwise `fallback` is returned.
+
     Args:
         role: One of the recognised model roles (crystallize, reflect,
             query_expansion, cross_encoder_path, cross_encoder_provider).
@@ -159,7 +165,18 @@ def resolve_model(role: str, *, fallback: str | None = None, data_dir=None) -> s
         The configured model string, or `fallback` if unset/empty.
     """
     from . import config as _config  # local import to avoid cycle
+    from pathlib import Path
     configured = _config.get_model_role(role, data_dir=data_dir)
-    if configured is not None:
-        return configured
-    return fallback
+    result = configured if configured is not None else fallback
+    if result is not None and role == "cross_encoder_path" and data_dir is not None:
+        p = Path(result)
+        if p.is_absolute():
+            return result
+        if configured is not None:
+            # Explicit config: prefer the served data dir's copy, fall back
+            # to the relative default when it is absent.
+            candidate = Path(data_dir) / result
+            if candidate.exists():
+                return str(candidate)
+            return fallback
+    return result

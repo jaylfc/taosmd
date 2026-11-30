@@ -460,7 +460,7 @@ def _fetch_reranker_onnx(dest: str, on_progress) -> str | None:
 
 
 def ensure_reranker_model(onnx_path: str = "models/cross-encoder-onnx",
-                          on_progress=None, block: bool = False) -> str:
+                          on_progress=None, block: bool = False, data_dir=None) -> str:
     """Ensure the bge-v2-m3 ONNX is present; download with visible progress.
 
     Returns "ready" if present, "downloading" if a background fetch is in
@@ -472,7 +472,16 @@ def ensure_reranker_model(onnx_path: str = "models/cross-encoder-onnx",
     This function only marks "ready" if _reranker_present(onnx_path) is True
     after the fetch attempt; otherwise it marks "error" and emits an error
     progress event naming the missing path and the export command.
+
+    If `data_dir` is provided and `onnx_path` is a relative path, it is
+    resolved relative to `data_dir` so the reranker model is found in the
+    store's model directory regardless of the process's current directory.
     """
+    from pathlib import Path
+    if data_dir is not None:
+        p = Path(onnx_path)
+        if not p.is_absolute():
+            onnx_path = str(Path(data_dir) / onnx_path)
     on_progress = on_progress or (lambda e: None)
     if _reranker_present(onnx_path):
         return "ready"
