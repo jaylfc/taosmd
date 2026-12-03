@@ -367,12 +367,18 @@ def test_version_matches_pyproject(live_server):
             break
     assert pyproject_version is not None, "could not parse version from pyproject.toml"
 
-    # Module version must match pyproject
-    assert __version__ == pyproject_version, f"{__version__} != {pyproject_version}"
+    # In a git checkout with the release anchor the version comes from the
+    # tag (pyproject.toml still carries the stale committed value there).
+    import taosmd
+
+    expected = taosmd._git_version(repo_root) or pyproject_version
+
+    # Module version must match
+    assert __version__ == expected, f"{__version__} != {expected}"
 
     # GET /health version must also match
     _, health_body = _get(f"{live_server}/health")
-    assert health_body["version"] == pyproject_version
+    assert health_body["version"] == expected
 
 
 def test_version_never_raises_without_metadata(monkeypatch, tmp_path):
@@ -388,8 +394,10 @@ def test_version_never_raises_without_metadata(monkeypatch, tmp_path):
         lambda _: (_ for _ in ()).throw(importlib.metadata.PackageNotFoundError),
     )
     # Point pyproject to the real one
+    # (a copy outside any git checkout, so the tag-derived version is not used)
     repo_root = Path(__file__).parent.parent
-    pyproject_path = repo_root / "pyproject.toml"
+    pyproject_path = tmp_path / "pyproject.toml"
+    pyproject_path.write_bytes((repo_root / "pyproject.toml").read_bytes())
     monkeypatch.setattr(taosmd, "_PYPROJECT_PATH", pyproject_path)
 
     # Reload the resolution
@@ -535,14 +543,17 @@ def test_foreign_pyproject_is_ignored(monkeypatch, tmp_path):
     assert taosmd._resolve_version() == "1.2.3"
 
 
-def test_line_reader_matches_tomllib_on_repo_pyproject(monkeypatch):
+def test_line_reader_matches_tomllib_on_repo_pyproject(monkeypatch, tmp_path):
     """tomllib and the stdlib line reader must agree on the real pyproject."""
     import sys
 
     import taosmd
 
     repo_root = Path(__file__).parent.parent
-    monkeypatch.setattr(taosmd, "_PYPROJECT_PATH", repo_root / "pyproject.toml")
+    # a copy outside any git checkout, so the tag-derived version is not used
+    copy = tmp_path / "pyproject.toml"
+    copy.write_bytes((repo_root / "pyproject.toml").read_bytes())
+    monkeypatch.setattr(taosmd, "_PYPROJECT_PATH", copy)
 
     with_tomllib = taosmd._resolve_version()
     assert with_tomllib == "0.4.1"
