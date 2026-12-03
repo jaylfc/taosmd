@@ -158,7 +158,7 @@ class AgentRecord:
 _legacy_registry_warned = False
 # Once-per-process guards for non-default data_dir registry upgrade/mismatch.
 _upgrade_copied: set[str] = set()
-_upgrade_warned: set[str] = set()
+_upgrade_warned: set = set()
 
 
 class AgentRegistry:
@@ -241,7 +241,12 @@ class AgentRegistry:
         if same_path or not default_path.exists():
             return
 
-        served_key = str(self.registry_path)
+        # Key the once-per-process guards on the resolved path, so a trailing
+        # slash or a symlink spelling of the same dir counts as one registry.
+        try:
+            served_key = str(self.registry_path.resolve())
+        except OSError:
+            served_key = str(self.registry_path)
         if self.registry_path.exists():
             # Both registries exist. Warn once per process only when they
             # differ and the served one was not produced by this upgrade copy.
@@ -264,30 +269,41 @@ class AgentRegistry:
 
         if served_key in _upgrade_copied:
             return
-        self.registry_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             default_data = json.loads(default_path.read_text())
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
             default_data = None
-        if default_data is None:
-            try:
-                shutil.copy2(default_path, self.registry_path)
-            except OSError as exc:
-                logger.warning(
-                    "taosmd: failed to copy default agent registry %s to %s: %s",
-                    default_path, self.registry_path, exc,
-                )
-                return
         else:
-            default_data["migrated_from"] = str(default_path)
-            try:
-                self.registry_path.write_text(json.dumps(default_data, indent=2))
-            except OSError as exc:
-                logger.warning(
-                    "taosmd: failed to copy default agent registry %s to %s: %s",
-                    default_path, self.registry_path, exc,
-                )
+            if not isinstance(default_data, dict):
+                # Valid JSON but not a registry: copying it would leave a
+                # served file the registry cannot read. Leave things alone.
+                if ("not-object", served_key) not in _upgrade_warned:
+                    _upgrade_warned.add(("not-object", served_key))
+                    logger.warning(
+                        "taosmd: default agent registry %s is not a JSON object; "
+                        "not copying it to %s.",
+                        default_path, self.registry_path,
+                    )
                 return
+        tmp = self.registry_path.with_suffix(".json.tmp")
+        try:
+            self.registry_path.parent.mkdir(parents=True, exist_ok=True)
+            if default_data is None:
+                shutil.copy2(default_path, tmp)
+                tmp.replace(self.registry_path)
+            else:
+                default_data["migrated_from"] = str(default_path)
+                self._write(default_data)
+        except OSError as exc:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            logger.warning(
+                "taosmd: failed to copy default agent registry %s to %s: %s",
+                default_path, self.registry_path, exc,
+            )
+            return
         _upgrade_copied.add(served_key)
         logger.info(
             "taosmd: copied agent registry from default %s to served %s; "

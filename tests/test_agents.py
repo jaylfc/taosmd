@@ -991,6 +991,11 @@ def test_cli_agent_commands_use_data_dir(tmp_path):
     served.mkdir()
     env = os.environ.copy()
     env.pop("TAOSMD_DATA_DIR", None)
+    # A child process is not covered by the in-process conftest fixture: give it
+    # a HOME with no registry so the upgrade cannot copy a real one in.
+    home = tmp_path / "home"
+    home.mkdir()
+    env["HOME"] = str(home)
     cmd = [sys.executable, "-m", "taosmd.cli", "--data-dir", str(served),
            "agent", "add", "bob"]
     r = subprocess.run(cmd, capture_output=True, text=True, env=env)
