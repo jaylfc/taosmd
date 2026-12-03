@@ -241,15 +241,6 @@ def _normalize_transcript(transcript) -> list[dict]:
     )
 
 
-def _store_recipe_on_ingest(agent: str, data_dir) -> None:
-    """Best effort: a recipe problem must never lose a write."""
-    from taosmd import recipes as _recipes  # noqa: PLC0415
-    try:
-        _recipes.store_recipe_on_ingest(agent, data_dir=data_dir)
-    except Exception:
-        logger.warning("could not store a recipe for agent %r", agent, exc_info=True)
-
-
 async def ingest(transcript, *, agent: str, project: str | None = None, data_dir=None) -> dict:
     """Shelve a transcript into the zero-loss archive and embed it for search.
 
@@ -288,7 +279,6 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
 
     from taosmd.agents import ensure_agent, update_stats
     ensure_agent(agent, data_dir=data_dir)
-    _store_recipe_on_ingest(agent, data_dir)
 
     archived = 0
     vector_failures = 0
@@ -410,7 +400,6 @@ async def ingest_batch(
 
     from taosmd.agents import ensure_agent, update_stats
     ensure_agent(agent, data_dir=data_dir)
-    _store_recipe_on_ingest(agent, data_dir)
 
     seen = stores["vector"].existing_source_ids(agent=agent)
     ingested = 0

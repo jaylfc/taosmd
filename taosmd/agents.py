@@ -569,6 +569,8 @@ class AgentRegistry:
                     lib["tasks"] = lib_tasks
                 if fanout is not None:
                     lib["fanout"]["default"] = fanout
+                    # Tells an explicit "low" from the untouched default.
+                    lib["fanout"]["explicit"] = True
                 if fanout_auto_scale is not None:
                     lib["fanout"]["auto_scale"] = bool(fanout_auto_scale)
                 a["librarian"] = lib
@@ -804,7 +806,7 @@ def effective_fanout(
 
 
 def has_custom_fanout(name: str, data_dir: Path | str | None = None) -> bool:
-    """True when a registered agent's stored fan-out is not the default one."""
+    """True when a registered agent's fan-out was set, or differs from the default."""
     try:
         lib = _registry(data_dir).get_librarian(name)
     except AgentNotFoundError:
