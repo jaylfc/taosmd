@@ -399,27 +399,46 @@ def apply_recipe(agent: str, recipe_id: str, data_dir=None) -> Recipe:
     return recipe
 
 
-def resolve_recipe(agent: str, data_dir=None) -> Recipe:
-    """Resolve the active recipe: per-agent -> global default -> recommend()[0].
+def resolve_recipe_in_memory(agent: str, data_dir=None) -> tuple[Recipe, dict | None]:
+    """Resolve the active recipe without storing anything.
 
-    On a fresh agent with nothing configured, lazily materialise recommend()[0]
-    via apply_recipe so the choice is stored and visible (write-through).
+    Same order as :func:`resolve_recipe`: per-agent, then the global default,
+    then ``recommend()[0]``. The agent need not be registered. Returns
+    ``(recipe, librarian)`` where ``librarian`` is the block applying the
+    recipe would have stored, or None when the agent already has a recipe
+    applied (its stored record is then the source of truth).
     """
-    rid = _agents.get_applied_recipe(agent, data_dir=data_dir)
+    try:
+        rid = _agents.get_applied_recipe(agent, data_dir=data_dir)
+        stored = _agents.get_agent_retrieval_config(agent, data_dir=data_dir) if rid else {}
+    except _agents.AgentNotFoundError:
+        rid, stored = None, {}
     if rid and get_recipe(rid):
         # Merge stored (possibly manually-edited) retrieval_config over the recipe.
         recipe = get_recipe(rid)
-        stored = _agents.get_agent_retrieval_config(agent, data_dir=data_dir)
         if stored:
             merged = Recipe.from_dict(recipe.to_dict())
             merged.retrieval.update(stored)
-            return merged
-        return recipe
+            return merged, None
+        return recipe, None
     gid = _config.get_default_recipe(data_dir=data_dir)
-    if gid and get_recipe(gid):
-        return apply_recipe(agent, gid, data_dir=data_dir)
-    top = recommend(None)[0]
-    return apply_recipe(agent, top.id, data_dir=data_dir)
+    recipe = get_recipe(gid) if gid else None
+    if recipe is None:
+        recipe = recommend(None)[0]
+    return recipe, _librarian_for(recipe)
+
+
+def resolve_recipe(agent: str, data_dir=None) -> Recipe:
+    """Resolve the active recipe: per-agent -> global default -> recommend()[0].
+
+    On a fresh agent with nothing configured, lazily materialise the choice
+    via apply_recipe so it is stored and visible (write-through). Write paths
+    use this; read paths (search) use :func:`resolve_recipe_in_memory`.
+    """
+    recipe, librarian = resolve_recipe_in_memory(agent, data_dir=data_dir)
+    if librarian is None:
+        return recipe
+    return apply_recipe(agent, recipe.id, data_dir=data_dir)
 
 
 import threading

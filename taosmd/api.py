@@ -797,12 +797,10 @@ async def search(
 
     stores = await _ensure_stores(data_dir)
 
-    from taosmd.agents import ensure_agent
     from taosmd.retrieval import retrieve as _retrieve
     from taosmd import recipes as _recipes  # noqa: PLC0415
-    # Register against the same data_dir the recipe layer resolves against, so
-    # resolve_recipe() can read/write this agent's record.
-    ensure_agent(agent, data_dir=data_dir)
+    # A read never registers the agent or stores a recipe for it: the recipe is
+    # resolved in memory below. Registration belongs to the write paths.
 
     search_agents = _resolve_search_agents(
         agent, project, also_include, collections, collections_only, data_dir,
@@ -833,7 +831,11 @@ async def search(
     # and map its retrieval knobs onto the retrieve() call below. The recipe is
     # the baseline; persisted runtime controls (dashboard / PUT /controls) then
     # override reranker, fusion, and adjacency for this query.
-    recipe = _recipes.resolve_recipe(agent, data_dir=data_dir)
+    recipe, implied_librarian = _recipes.resolve_recipe_in_memory(agent, data_dir=data_dir)
+    # With no stored recipe, retrieval's fan-out comes from the librarian block
+    # applying the recipe would have stored (nothing is stored on a read).
+    from taosmd.agents import fanout_for_librarian  # noqa: PLC0415
+    fanout_k = fanout_for_librarian(implied_librarian) if implied_librarian is not None else None
     rc = _apply_runtime_overrides(recipe.retrieval, _config.get_runtime_overrides(data_dir))
 
     # Build the reranker the recipe asks for; degrade (not block) when absent.
@@ -875,6 +877,7 @@ async def search(
         project=project,
         search_agents=search_agents,
         data_dir=data_dir,
+        fanout_k=fanout_k,
     )
     hits = [_format_hit(hit) for hit in raw]
     if degraded and hits:

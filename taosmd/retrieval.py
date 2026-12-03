@@ -742,6 +742,7 @@ async def retrieve(
     temporal: dict | None = None,
     graph_expansion: int = 0,
     data_dir: Path | str | None = None,
+    fanout_k: int | None = None,
 ) -> list[dict]:
     """Retrieve relevant results from available memory sources.
 
@@ -851,6 +852,9 @@ async def retrieve(
             Phase 1 is valid-time only; no ``as_of`` query surface is exposed
             (that is Phase 2). Default 0 (off): EventQA validation (E-025) is
             pending, so enabling it without benchmarking is discouraged.
+        fanout_k: Fan-out K to use instead of the registry lookup for ``agent``.
+            Read paths pass the K of a recipe's librarian block that is not
+            stored; None keeps the stored per-agent value.
 
     Returns:
         List of normalised result dicts, sorted by relevance, length <= limit.
@@ -863,7 +867,10 @@ async def retrieve(
     # Resolve effective K from per-agent fanout config when an agent is given.
     if agent is not None:
         from taosmd.agents import effective_fanout as _effective_fanout  # noqa: PLC0415
-        limit = _effective_fanout(agent, worker_capabilities, data_dir=data_dir)
+        limit = (
+            fanout_k if fanout_k is not None
+            else _effective_fanout(agent, worker_capabilities, data_dir=data_dir)
+        )
 
     fetch_limit = max(limit * 3, result_limit)
 

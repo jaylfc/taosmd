@@ -915,7 +915,7 @@ def test_budget_sized_limit_is_not_capped_by_the_recipe_pool(data_dir, monkeypat
         id="pool20", name="pool20", ingest={}, generator={}, librarian={},
         retrieval={"strategy": "thorough", "limit": 5, "candidate_top_k": 20, "fusion": "boost",
                    "reranker": "none", "adjacent_neighbors": 0})
-    monkeypatch.setattr(recipes, "resolve_recipe", lambda agent, data_dir=None: recipe)
+    monkeypatch.setattr(recipes, "resolve_recipe_in_memory", lambda agent, data_dir=None: (recipe, None))
     small = asyncio.run(taosmd_api.search("p3x1", agent="a", data_dir=data_dir, limit=50))
     assert len(small) < 30  # search itself stays capped by the recipe pool (20, plus a kg/archive hit)
     out = asyncio.run(taosmd.answer_context(

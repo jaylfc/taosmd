@@ -161,6 +161,33 @@ _upgrade_copied: set[str] = set()
 _upgrade_warned: set[str] = set()
 
 
+def fanout_for_librarian(lib: dict, worker_capabilities: dict | None = None) -> int:
+    """Resolve the fan-out K from a librarian block (stored or in memory).
+
+    The rule :meth:`AgentRegistry.effective_fanout` applies to a stored
+    record, usable on a block that was never stored (read paths resolve a
+    recipe's librarian block this way without writing it).
+    """
+    fo = lib.get("fanout") or _default_fanout()
+    level = fo.get("default", "low")
+    if level not in FANOUT_LEVELS:
+        level = "low"
+
+    if fo.get("auto_scale", True) and worker_capabilities is not None:
+        caps = worker_capabilities
+        has_capable_gpu = (
+            caps.get("gpu_vram_gb", 0) >= 12
+            and caps.get("turboquant", False)
+        )
+        if has_capable_gpu:
+            current_idx = _FANOUT_ORDER.index(level)
+            # Bump one tier; clamp at the top.
+            bumped_idx = min(current_idx + 1, len(_FANOUT_ORDER) - 1)
+            level = _FANOUT_ORDER[bumped_idx]
+
+    return FANOUT_LEVELS[level]
+
+
 class AgentRegistry:
     """File-backed registry of agents on this taosmd install.
 
@@ -594,25 +621,7 @@ class AgentRegistry:
             lib = self.get_librarian(name)
         except AgentNotFoundError:
             return FANOUT_LEVELS["low"]
-
-        fo = lib.get("fanout") or _default_fanout()
-        level = fo.get("default", "low")
-        if level not in FANOUT_LEVELS:
-            level = "low"
-
-        if fo.get("auto_scale", True) and worker_capabilities is not None:
-            caps = worker_capabilities
-            has_capable_gpu = (
-                caps.get("gpu_vram_gb", 0) >= 12
-                and caps.get("turboquant", False)
-            )
-            if has_capable_gpu:
-                current_idx = _FANOUT_ORDER.index(level)
-                # Bump one tier; clamp at the top.
-                bumped_idx = min(current_idx + 1, len(_FANOUT_ORDER) - 1)
-                level = _FANOUT_ORDER[bumped_idx]
-
-        return FANOUT_LEVELS[level]
+        return fanout_for_librarian(lib, worker_capabilities)
 
 
 
@@ -816,5 +825,6 @@ __all__ = [
     "set_librarian",
     "is_task_enabled",
     "effective_fanout",
+    "fanout_for_librarian",
     "run_if_enabled",
 ]
