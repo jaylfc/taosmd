@@ -300,3 +300,94 @@ def test_unopenable_gz_counts_as_unreadable_and_rebuild_refuses(tmp_path, monkey
             await store.close()
 
     asyncio.run(go())
+
+
+def _seqless_store(tmp_path, n=3):
+    """A closed store with n records whose raw lines carry no seq and no map."""
+    import asyncio
+    import json
+    import sqlite3
+
+    from taosmd.archive import ArchiveStore
+
+    async def build():
+        store = ArchiveStore(tmp_path / "archive", str(tmp_path / "i.db"))
+        await store.init()
+        for i in range(n):
+            await store.record("conversation", {"content": f"m{i}"}, summary=f"m{i}")
+        await store.close()
+
+    asyncio.run(build())
+    raw = next((tmp_path / "archive").rglob("*.jsonl"))
+    lines = [json.loads(x) for x in raw.read_text().splitlines()]
+    for rec in lines:
+        rec.pop("seq", None)
+    raw.write_text("".join(json.dumps(r) + "\n" for r in lines))
+    for side in (tmp_path / "archive").rglob("legacy-id-map"):
+        side.unlink()
+    conn = sqlite3.connect(tmp_path / "i.db")
+    conn.execute("DELETE FROM archive_settings WHERE key LIKE 'legacy%'")
+    conn.commit()
+    conn.close()
+    return raw
+
+
+def test_invalid_utf8_plain_file_does_not_stop_the_store_opening(tmp_path):
+    import asyncio
+
+    from taosmd.archive import ArchiveStore
+
+    raw = _seqless_store(tmp_path)
+    raw.write_bytes(raw.read_bytes() + b"\xff\xfe broken\n")
+
+    async def go():
+        store = ArchiveStore(tmp_path / "archive", str(tmp_path / "i.db"))
+        await store.init()
+        try:
+            assert store._read_int_setting(store.LEGACY_MAP_PENDING_KEY) == 1
+            with pytest.raises(RuntimeError):
+                await store.rebuild()
+            assert store._conn.execute("SELECT COUNT(*) FROM archive_index").fetchone()[0] == 3
+        finally:
+            await store.close()
+
+    asyncio.run(go())
+
+
+def test_stale_second_opener_does_not_clear_a_pending_row(tmp_path, monkeypatch):
+    """Another process marked row 1 pending after this one read its watermark."""
+    import asyncio
+    import sqlite3
+
+    from taosmd.archive import ArchiveStore
+
+    _seqless_store(tmp_path)
+    conn = sqlite3.connect(tmp_path / "i.db")
+    conn.execute("INSERT INTO archive_settings (key, value) VALUES ('legacy_id_map_watermark', '3')")
+    conn.execute("INSERT INTO archive_settings (key, value) VALUES ('legacy_id_map_audited', '1')")
+    conn.commit()
+    conn.close()
+
+    real = ArchiveStore._load_legacy_map_watermark
+
+    def load_then_race(self):
+        real(self)
+        other = sqlite3.connect(tmp_path / "i.db")
+        other.execute("UPDATE archive_settings SET value = '0' WHERE key = 'legacy_id_map_watermark'")
+        other.execute("INSERT INTO archive_settings (key, value) VALUES ('legacy_id_map_pending', '1')")
+        other.commit()
+        other.close()
+
+    monkeypatch.setattr(ArchiveStore, "_load_legacy_map_watermark", load_then_race)
+
+    async def go():
+        store = ArchiveStore(tmp_path / "archive", str(tmp_path / "i.db"))
+        await store.init()
+        try:
+            assert store._read_int_setting(store.LEGACY_MAP_PENDING_KEY) == 1
+            await store.record("conversation", {"content": "new"}, summary="new")
+            assert store._read_int_setting(store.LEGACY_MAP_WATERMARK_KEY) == 0
+        finally:
+            await store.close()
+
+    asyncio.run(go())

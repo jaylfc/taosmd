@@ -230,12 +230,13 @@ class ArchiveStore:
         # Build the legacy id map for index rows whose raw line has no seq
         # (written by older code). Idempotent; only rows above the stored
         # watermark are examined, so a reopen costs one indexed query.
-        self._load_legacy_map_watermark()
         try:
             # A store last opened by code that let the watermark pass unmapped
             # rows needs one full look; after that the watermark and the
             # pending marker are trustworthy and a reopen is one query.
             audited = self._read_int_setting(self.LEGACY_MAP_AUDITED_KEY) > 0
+            # Read after the flag, so the watermark is at least as new as it.
+            self._load_legacy_map_watermark()
             self._extend_legacy_map(only_above_watermark=audited)
             if not audited:
                 self._conn.execute(
@@ -832,7 +833,7 @@ class ArchiveStore:
                 try:
                     archive_path = self._archive_file_for(cached_path)
                     cached_lines = self._read_archive_lines(archive_path) if archive_path else []
-                except OSError:
+                except (OSError, UnicodeDecodeError):
                     cached_ok = False
                     cached_lines = []
             if not cached_ok:
@@ -878,6 +879,7 @@ class ArchiveStore:
                 fh.write("\n".join(entries) + "\n")
                 fh.flush()
                 os.fsync(fh.fileno())
+        scanned_above = self._legacy_map_watermark
         pending_min = min(pending) if pending else 0
         top = max((row["id"] for row in rows), default=0)
         try:
@@ -894,7 +896,19 @@ class ArchiveStore:
                 self._raise_setting_to(self.LEGACY_MAP_WATERMARK_KEY, top)
             else:
                 new_mark = self._legacy_map_watermark
-            if self._read_int_setting(self.LEGACY_MAP_PENDING_KEY) != pending_min:
+            # A pass that started above a pending row (another process marked
+            # it after this one read its watermark) never looked at that row,
+            # so it must neither clear the marker nor move the watermark.
+            stored = self._read_int_setting(self.LEGACY_MAP_PENDING_KEY)
+            if only_above_watermark and 0 < stored <= scanned_above:
+                pending_min = stored
+                new_mark = stored - 1
+                self._conn.execute(
+                    """INSERT INTO archive_settings (key, value) VALUES (?, ?)
+                       ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                    (self.LEGACY_MAP_WATERMARK_KEY, str(new_mark)),
+                )
+            elif stored != pending_min:
                 self._conn.execute(
                     """INSERT INTO archive_settings (key, value) VALUES (?, ?)
                        ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
