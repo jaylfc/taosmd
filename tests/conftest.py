@@ -110,6 +110,25 @@ def _live_backend_available() -> bool:
 
 
 @pytest.fixture(autouse=True)
+def _no_real_default_registry(monkeypatch, tmp_path_factory):
+    """Keep the agent registry upgrade away from the developer's real ~/.taosmd.
+
+    AgentRegistry upgrades a stranded default-dir registry into any other data
+    dir it is built for. Pointing the default location at a path that never
+    exists means no test can read the real file or copy it into a tmp dir.
+    Tests of the upgrade itself patch ``_default_registry_path`` again (that
+    runs after this fixture and wins).
+    """
+    from taosmd import agents
+
+    nowhere = tmp_path_factory.getbasetemp() / "no-default-registry" / ".taosmd" / "agents.json"
+    monkeypatch.setattr(
+        agents.AgentRegistry, "_default_registry_path", lambda self: nowhere
+    )
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _no_reranker_network(monkeypatch):
     """Stop any test from triggering a real reranker model download."""
     from taosmd import recipes
