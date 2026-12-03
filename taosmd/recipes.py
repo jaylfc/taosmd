@@ -399,6 +399,34 @@ def apply_recipe(agent: str, recipe_id: str, data_dir=None) -> Recipe:
     return recipe
 
 
+# One hardware probe per process for reads: an agent without a stored recipe
+# would otherwise start nvidia-smi on every search. Keyed on the probe function
+# so a replaced probe is never answered from the cache.
+_probe_cache: dict = {}
+
+
+def _cached_probe() -> dict:
+    if local_probe not in _probe_cache:
+        _probe_cache.clear()
+        _probe_cache[local_probe] = local_probe()
+    return _probe_cache[local_probe]
+
+
+def store_recipe_on_ingest(agent: str, data_dir=None) -> None:
+    """Store the resolved recipe for a registered agent nobody has configured.
+
+    Task gating and the nightly run read the stored record, so an agent with
+    data needs the recipe a first search used to store. Does nothing when a
+    recipe or retrieval config is stored or the librarian block was changed.
+    """
+    rec = _agents.get_agent(agent, data_dir=data_dir)
+    if rec.get("applied_recipe_id") or rec.get("retrieval_config"):
+        return
+    if _agents.get_librarian(agent, data_dir=data_dir) != _agents._default_librarian():
+        return
+    resolve_recipe(agent, data_dir=data_dir)
+
+
 def resolve_recipe_in_memory(agent: str, data_dir=None) -> tuple[Recipe, dict | None]:
     """Resolve the active recipe without storing anything.
 
@@ -424,7 +452,7 @@ def resolve_recipe_in_memory(agent: str, data_dir=None) -> tuple[Recipe, dict | 
     gid = _config.get_default_recipe(data_dir=data_dir)
     recipe = get_recipe(gid) if gid else None
     if recipe is None:
-        recipe = recommend(None)[0]
+        recipe = recommend(_cached_probe())[0]
     return recipe, _librarian_for(recipe)
 
 

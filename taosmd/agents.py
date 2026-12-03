@@ -803,6 +803,15 @@ def effective_fanout(
     return _registry(data_dir).effective_fanout(agent_name, worker_capabilities)
 
 
+def has_custom_fanout(name: str, data_dir: Path | str | None = None) -> bool:
+    """True when a registered agent's stored fan-out is not the default one."""
+    try:
+        lib = _registry(data_dir).get_librarian(name)
+    except AgentNotFoundError:
+        return False
+    return (lib.get("fanout") or _default_fanout()) != _default_fanout()
+
+
 __all__ = [
     "AgentRegistry",
     "AgentRecord",
@@ -826,5 +835,6 @@ __all__ = [
     "is_task_enabled",
     "effective_fanout",
     "fanout_for_librarian",
+    "has_custom_fanout",
     "run_if_enabled",
 ]

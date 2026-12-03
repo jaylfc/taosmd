@@ -241,9 +241,22 @@ def test_never_seen_agent_read_creates_no_registry_file(surface, data_dir):
     assert _registry_bytes(data_dir) is None
 
 
+def _forget_recipe(data_dir, name):
+    """Put a registered agent back to the state before any recipe was stored."""
+    reg = taosmd_agents.AgentRegistry(data_dir)
+    data = reg._read()
+    for a in data["agents"]:
+        if a["name"] == name:
+            a.pop("applied_recipe_id", None)
+            a.pop("retrieval_config", None)
+            a.pop("librarian", None)
+    reg._write(data)
+
+
 @pytest.mark.parametrize("surface", SURFACES, indirect=True)
 def test_known_agent_without_recipe_read_leaves_the_registry_untouched(surface, data_dir):
     _seed(surface.run, data_dir, "known")
+    _forget_recipe(data_dir, "known")
     rec = taosmd_agents.AgentRegistry(data_dir).get_agent("known")
     assert not rec.get("applied_recipe_id")
     before = _registry_bytes(data_dir)
@@ -404,3 +417,53 @@ def test_stored_retrieval_edits_still_apply_on_a_read(data_dir):
     assert recipe.retrieval["candidate_top_k"] == 77
     assert implied is None  # the stored record is the source of truth
     assert _registry_bytes(data_dir) == before
+
+
+# ----- a stored fan-out wins; ingest stores the recipe a search used to -------
+
+
+@pytest.mark.parametrize("level,want", [("high", "high"), ("med", "med")])
+def test_search_uses_a_fanout_the_user_set(data_dir, monkeypatch, level, want):
+    taosmd_agents.AgentRegistry(data_dir).register_agent("mine")
+    taosmd_agents.AgentRegistry(data_dir).set_librarian("mine", fanout=level)
+    import taosmd.retrieval as retrieval
+
+    seen = {}
+
+    async def fake(query, **kw):
+        seen.update(kw)
+        return []
+
+    monkeypatch.setattr(retrieval, "retrieve", fake)
+    monkeypatch.setattr(recipes, "recommend", lambda *_: [recipes.get_recipe("lite-pi")])
+    asyncio.run(taosmd_api.search("x", agent="mine", data_dir=data_dir))
+    k = seen["fanout_k"]
+    if k is None:
+        k = taosmd_agents.effective_fanout("mine", data_dir=data_dir)
+    assert k == taosmd_agents.FANOUT_LEVELS[want]
+
+
+def test_ingest_of_a_new_agent_stores_the_recipe_a_search_used_to(data_dir, monkeypatch):
+    monkeypatch.setattr(recipes, "recommend", lambda *_: [recipes.get_recipe("lite-pi")])
+    asyncio.run(taosmd_api.ingest("hello", agent="fresh", data_dir=data_dir))
+    rec = taosmd_agents.AgentRegistry(data_dir).get_agent("fresh")
+    assert rec["applied_recipe_id"] == "lite-pi"
+    assert not taosmd_agents.is_task_enabled("fresh", "fact_extraction", data_dir=data_dir)
+
+
+def test_ingest_never_replaces_settings_the_user_changed(data_dir, monkeypatch):
+    monkeypatch.setattr(recipes, "recommend", lambda *_: [recipes.get_recipe("lite-pi")])
+    taosmd_agents.AgentRegistry(data_dir).register_agent("mine")
+    taosmd_agents.AgentRegistry(data_dir).set_librarian("mine", fanout="high")
+    before = taosmd_agents.AgentRegistry(data_dir).get_librarian("mine")
+    asyncio.run(taosmd_api.ingest("hello", agent="mine", data_dir=data_dir))
+    assert taosmd_agents.AgentRegistry(data_dir).get_librarian("mine") == before
+
+
+def test_ingest_survives_a_recipe_failure(data_dir, monkeypatch):
+    def boom(*_):
+        raise RuntimeError("probe failed")
+
+    monkeypatch.setattr(recipes, "recommend", boom)
+    asyncio.run(taosmd_api.ingest("hello", agent="fresh", data_dir=data_dir))
+    assert taosmd_agents.AgentRegistry(data_dir).agent_exists("fresh")
