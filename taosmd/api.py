@@ -847,7 +847,7 @@ async def search(
         else:
             # Kick off a progress-reporting download in the background; this
             # one search runs without the reranker rather than blocking.
-            _recipes.ensure_reranker_model(block=False, data_dir=stores["data_dir"])
+            _recipes.ensure_reranker_model(onnx_path=ce._onnx_path, block=False, data_dir=stores["data_dir"])
             degraded = "reranker-downloading"
 
     # per-agent fanout (recipe-derived via librarian.fanout) governs retrieval breadth; recipe.retrieval.candidate_top_k sets the pre-rerank pool. retrieval.limit is advisory in SP1.

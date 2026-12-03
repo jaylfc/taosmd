@@ -448,3 +448,95 @@ def test_reranker_uses_served_data_dir_path(tmp_path, monkeypatch):
     onnx_path, data_dir = run_search()
     assert onnx_path == "models/cross-encoder-onnx", f"reranker path: {onnx_path}"
     assert data_dir == str(served_data_dir), f"data_dir: {data_dir}"
+
+
+def test_resolve_model_relative_config_absent_keeps_configured(tmp_path):
+    """An explicit relative cross_encoder_path that is absent under data_dir is
+    kept unchanged, never substituted by the default."""
+    from taosmd import generator_profiles as gp
+    from taosmd import config as cfg
+
+    data_dir = tmp_path / "taosmd"
+    data_dir.mkdir()
+
+    cfg.set_model_role("cross_encoder_path", "models/custom-ce", data_dir=str(data_dir))
+    # No models/custom-ce directory under data_dir.
+    assert not (data_dir / "models" / "custom-ce").exists()
+
+    assert gp.resolve_model(
+        "cross_encoder_path", fallback="models/cross-encoder-onnx", data_dir=str(data_dir)
+    ) == "models/custom-ce"
+
+
+def test_search_passes_reranker_resolved_path_to_ensure_reranker_model(tmp_path, monkeypatch):
+    """Through the REAL api.search with the reranker unavailable, the path given
+    to ensure_reranker_model equals the constructed CrossEncoderReranker's
+    _onnx_path -- with and without config -- so check, error message and loader
+    agree."""
+    from taosmd import api as taosmd_api
+    from taosmd.cross_encoder import CrossEncoderReranker
+    from taosmd import recipes as recipes_module
+
+    def make_recipe():
+        from taosmd.recipes import Recipe
+        return Recipe(
+            id="test-rerank",
+            name="test-rerank",
+            retrieval={"reranker": "bge-v2-m3", "strategy": "thorough", "limit": 5,
+                       "candidate_top_k": 20, "fusion": "boost", "adjacent_neighbors": 0,
+                       "graph_expansion": 0, "llm_reranker": False, "late_interaction": False,
+                       "colbert_model": "", "embed_model": "minilm-onnx"},
+            ingest={},
+            generator={},
+            librarian={},
+        )
+
+    def run(data_dir, config, served_dir_rel=None):
+        data_dir.mkdir()
+        if config is not None:
+            (data_dir / "config.json").write_text(json.dumps(config))
+            if served_dir_rel is not None:
+                (data_dir / served_dir_rel).mkdir(parents=True)
+
+        captured = {"ensure_path": None, "onnx_path": None}
+        original_init = CrossEncoderReranker.__init__
+
+        def capturing_init(self, onnx_path=None, min_confidence=None, *,
+                           provider=None, data_dir=None):
+            original_init(self, onnx_path=onnx_path, min_confidence=min_confidence,
+                          provider=provider, data_dir=data_dir)
+            captured["onnx_path"] = self._onnx_path
+
+        def fake_ensure(onnx_path="models/cross-encoder-onnx", on_progress=None,
+                        block=False, data_dir=None):
+            captured["ensure_path"] = onnx_path
+            return "downloading"
+
+        monkeypatch.setattr(CrossEncoderReranker, "__init__", capturing_init)
+        monkeypatch.setattr(CrossEncoderReranker, "available", property(lambda self: False))
+        monkeypatch.setattr(taosmd_api, "_stores_cache", {})
+        monkeypatch.setattr(recipes_module, "ensure_reranker_model", fake_ensure)
+
+        test_recipe = make_recipe()
+        monkeypatch.setattr(recipes_module, "resolve_recipe",
+                            lambda agent, data_dir=None: test_recipe)
+
+        import asyncio
+        asyncio.run(taosmd_api.search(
+            query="test", agent="test-agent", data_dir=str(data_dir), limit=5))
+        return captured["onnx_path"], captured["ensure_path"]
+
+    # No config -> reranker resolves the relative default.
+    onnx_path, ensure_path = run(tmp_path / "no-config", None)
+    assert ensure_path == onnx_path == "models/cross-encoder-onnx", (
+        f"ensure_path={ensure_path!r} onnx_path={onnx_path!r}")
+
+    # With config -> reranker resolves the configured (served) path. The served
+    # dir exists under data_dir, so _onnx_path is <data_dir>/models/custom-ce,
+    # while the old defaulted call passed the relative default.
+    served = "models/custom-ce"
+    onnx_path, ensure_path = run(tmp_path / "with-config",
+                                 {"models": {"cross_encoder_path": served,
+                                             "cross_encoder_provider": "CPUExecutionProvider"}},
+                                 served_dir_rel=served)
+    assert ensure_path == onnx_path, f"ensure_path={ensure_path!r} onnx_path={onnx_path!r}"

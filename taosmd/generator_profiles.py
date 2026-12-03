@@ -153,7 +153,8 @@ def resolve_model(role: str, *, fallback: str | None = None, data_dir=None) -> s
       - without explicit config, `fallback` is returned unchanged (the
         relative default, e.g. "models/cross-encoder-onnx");
       - with an explicit config value and a `data_dir`, `<data_dir>/<value>`
-        is used when that directory exists, otherwise `fallback` is returned.
+        is used when that directory exists, otherwise the configured value is
+        returned unchanged (the default is never substituted).
 
     Args:
         role: One of the recognised model roles (crystallize, reflect,
@@ -173,10 +174,11 @@ def resolve_model(role: str, *, fallback: str | None = None, data_dir=None) -> s
         if p.is_absolute():
             return result
         if configured is not None:
-            # Explicit config: prefer the served data dir's copy, fall back
-            # to the relative default when it is absent.
+            # Explicit relative config: prefer the served data dir's copy;
+            # otherwise keep the configured value unchanged, never substitute
+            # the default.
             candidate = Path(data_dir) / result
             if candidate.exists():
                 return str(candidate)
-            return fallback
+            return result
     return result
