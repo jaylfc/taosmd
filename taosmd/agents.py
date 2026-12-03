@@ -278,10 +278,17 @@ class AgentRegistry:
                     default_path, self.registry_path, exc,
                 )
                 return
+        elif not isinstance(default_data, dict):
+            logger.warning(
+                "taosmd: default agent registry at %s contains non-object JSON; "
+                "skipping upgrade and leaving served registry uncreated.",
+                default_path,
+            )
+            return
         else:
             default_data["migrated_from"] = str(default_path)
             try:
-                self.registry_path.write_text(json.dumps(default_data, indent=2))
+                self._write(default_data)
             except OSError as exc:
                 logger.warning(
                     "taosmd: failed to copy default agent registry %s to %s: %s",
@@ -317,8 +324,16 @@ class AgentRegistry:
         # Atomic write: tmp + rename so a crash mid-write can't leave a
         # truncated registry on disk.
         tmp = self.registry_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2))
-        tmp.replace(self.registry_path)
+        try:
+            tmp.write_text(json.dumps(data, indent=2))
+            tmp.replace(self.registry_path)
+        except OSError:
+            # Clean up tmp file on failure
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def _agent_dir(self, name: str) -> Path:
         return self.data_dir / "agent-memory" / name

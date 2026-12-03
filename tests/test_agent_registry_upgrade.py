@@ -1,5 +1,7 @@
 import hashlib
+import json
 import logging
+from unittest.mock import patch
 
 import taosmd.agents as agents_mod
 
@@ -98,3 +100,86 @@ def test_c_both_differ_one_warning_per_process(tmp_path, monkeypatch, caplog):
 def test_d_no_pytest_current_test_reference():
     src = open("taosmd/agents.py").read()
     assert "PYTEST_CURRENT_TEST" not in src
+
+
+def test_e_non_object_default_registry_skips_upgrade(tmp_path, monkeypatch, caplog):
+    """Default agents.json with non-object JSON (list, string, number) should not crash.
+
+    AgentRegistry() should construct, list_agents() == [], one WARNING logged,
+    and no served agents.json should be created.
+    """
+    home = _isolate_home(tmp_path, monkeypatch)
+    default_dir = home / ".taosmd"
+    default_dir.mkdir()
+    served_dir = tmp_path / "served"
+    served_dir.mkdir()
+    monkeypatch.setenv("TAOSMD_DATA_DIR", str(served_dir))
+
+    agents_mod._upgrade_copied.clear()
+    agents_mod._upgrade_warned.clear()
+
+    for invalid_content in ("[]", '"x"', "3"):
+        (default_dir / "agents.json").write_text(invalid_content)
+        agents_mod._upgrade_copied.clear()
+        agents_mod._upgrade_warned.clear()
+
+        with caplog.at_level(logging.WARNING, logger="taosmd.agents"):
+            reg = agents_mod.AgentRegistry()
+
+        assert reg.list_agents() == []
+        assert not (served_dir / "agents.json").exists()
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert "non-object JSON" in warnings[0].message
+        assert str(default_dir / "agents.json") in warnings[0].message
+        caplog.clear()
+
+
+def test_f_atomic_write_failure_leaves_no_served_file(tmp_path, monkeypatch, caplog):
+    """If the atomic replace step raises OSError, no served agents.json is left behind
+    and the constructor does not raise.
+    """
+    home = _isolate_home(tmp_path, monkeypatch)
+    default_dir = home / ".taosmd"
+    default_dir.mkdir()
+    served_dir = tmp_path / "served"
+    served_dir.mkdir()
+    monkeypatch.setenv("TAOSMD_DATA_DIR", str(served_dir))
+
+    # Write a valid dict registry to default
+    default_data = {
+        "agents": [{
+            "name": "bob",
+            "display_name": "Bob",
+            "created_at": 12345,
+            "last_ingest_at": 0,
+            "total_chunks": 0,
+            "librarian": {"enabled": True, "tasks": {}}
+        }]
+    }
+    (default_dir / "agents.json").write_text(json.dumps(default_data))
+
+    agents_mod._upgrade_copied.clear()
+    agents_mod._upgrade_warned.clear()
+
+    # Patch Path.replace to raise OSError, testing the actual _write cleanup logic
+    from pathlib import Path
+    original_replace = Path.replace
+    def failing_replace(self, target):
+        if self.name.endswith(".json.tmp"):
+            raise OSError("simulated replace failure")
+        return original_replace(self, target)
+
+    with patch.object(Path, "replace", failing_replace):
+        with caplog.at_level(logging.WARNING, logger="taosmd.agents"):
+            reg = agents_mod.AgentRegistry()
+
+    # Constructor should not raise
+    assert reg.list_agents() == []
+    # No served file should exist
+    assert not (served_dir / "agents.json").exists()
+    # No tmp file should be left behind (cleaned up by _write)
+    assert not (served_dir / "agents.json.tmp").exists()
+    # Warning should be logged
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("failed to copy default agent registry" in r.message for r in warnings)
