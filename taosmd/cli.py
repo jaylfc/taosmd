@@ -1268,18 +1268,28 @@ def _migrate_cmd(args: argparse.Namespace) -> int:
                     # Unstamped but the schema is already there: the runner
                     # will stamp it and execute nothing.
                     line += f"  stamp only, schema already at {r['detected_baseline']}"
+                if r["exists"] and r.get("conversion"):
+                    line += f"  convert: {r['conversion']}"
                 print(line)
         if args.check:
             pending = [r for r in rows if r["exists"] and not r["current"]]
+            convert = [r for r in pending if r.get("conversion")]
             if pending:
                 if not args.json:
                     # The JSON payload already carries the pending state; a
                     # trailing plain-text line would corrupt the stream for
                     # anything piping this into jq.
-                    print(
-                        f"{len(pending)} database(s) have pending migrations; "
-                        "run `taosmd migrate` to apply them."
-                    )
+                    if len(convert) < len(pending):
+                        print(
+                            f"{len(pending) - len(convert)} database(s) have "
+                            "pending migrations; run `taosmd migrate` to apply them."
+                        )
+                    if convert:
+                        print(
+                            "the vector store needs the float32 conversion; "
+                            "run `taosmd migrate --convert-vectors` "
+                            "(`taosmd migrate` does not convert it)."
+                        )
                 return 1
         return 0
 

@@ -484,3 +484,140 @@ def test_dense_format_applies_only_to_dense_stores(tmp_path):
         "late_interaction store should have dense_format=none"
     )
     asyncio.run(vm_li.close())
+
+
+# ---------------------------------------------------------------------------
+# Gate E: one malformed row must never hide or break the store (read paths)
+# ---------------------------------------------------------------------------
+
+import logging  # noqa: E402
+import sys  # noqa: E402
+
+_LEGACY_MARKER = "late_interaction=0;binary_quant=0;embedder=qmd:qmd"
+
+
+def _vec(dim: int, seed: int) -> list[float]:
+    rng = np.random.default_rng(seed)
+    v = rng.normal(0, 1, dim).astype(np.float32)
+    return (v / np.linalg.norm(v)).tolist()
+
+
+def _build_store(db_path: str, dim: int, n: int, overrides: dict | None = None,
+                 f32: bool = False) -> None:
+    """A dense store of n rows. overrides maps 1-based row id -> raw embedding text."""
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE vector_memory (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL,"
+        " embedding TEXT NOT NULL, metadata_json TEXT NOT NULL DEFAULT '{}',"
+        " created_at REAL NOT NULL, valid_to REAL)"
+    )
+    conn.execute("CREATE TABLE store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    for i in range(1, n + 1):
+        vec = _vec(dim, i)
+        emb = _json_to_f32b64(vec) if f32 else json.dumps(vec)
+        if overrides and i in overrides:
+            emb = overrides[i]
+        conn.execute(
+            "INSERT INTO vector_memory (text, embedding, created_at) VALUES (?, ?, ?)",
+            (f"doc {i}", emb, float(i)),
+        )
+    marker = _LEGACY_MARKER + (";dense_format=f32" if f32 else "")
+    marker = marker if f32 else _LEGACY_MARKER
+    conn.execute("INSERT INTO store_meta VALUES ('mode', ?)", (marker,))
+    conn.commit()
+    conn.close()
+
+
+def _search(db_path: str, dim: int, no_numpy: bool, k: int = 10):
+    async def go():
+        vm = VectorMemory(db_path=db_path, embed_mode="qmd")
+        await vm.init()
+
+        async def _embed(text, task="search_document"):
+            return _vec(dim, 3)
+
+        vm.embed = _embed  # type: ignore[assignment]
+        try:
+            return vm, await vm.search("doc", limit=k, hybrid=False)
+        finally:
+            await vm.close()
+
+    if no_numpy:
+        with patch.dict(sys.modules, {"numpy": None}):
+            return asyncio.run(go())
+    return asyncio.run(go())
+
+
+def _all_rows(db_path: str):
+    conn = sqlite3.connect(db_path)
+    rows = conn.execute("SELECT id, embedding FROM vector_memory ORDER BY id").fetchall()
+    marker = conn.execute("SELECT value FROM store_meta").fetchall()
+    conn.close()
+    return rows, marker
+
+
+class TestGateEReadPaths:
+    @pytest.mark.parametrize("no_numpy", [False, True], ids=["numpy", "fallback"])
+    @pytest.mark.parametrize("dim,f32", [(768, False), (768, True), (128, False)])
+    def test_clean_non_384_store_fully_visible(self, tmp_path, no_numpy, dim, f32):
+        db = str(tmp_path / "s.db")
+        _build_store(db, dim, 30, f32=f32)
+        _, hits = _search(db, dim, no_numpy, k=30)
+        assert len(hits) == 30
+
+    @pytest.mark.parametrize("no_numpy", [False, True], ids=["numpy", "fallback"])
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            "[0.1, 0.2",
+            json.dumps([0.1] * 389),
+            json.dumps([0.1] * 383 + ["abc"]),
+            "[]",
+            json.dumps([0.1] * 383 + [None]),
+            json.dumps([[0.1]] * 384),
+            json.dumps([0.1] * 383 + [True]),
+            "AAAAAA==",
+            "AAAA",
+            "not base64 !!",
+        ],
+        ids=["truncated", "wrong-len", "non-numeric", "empty", "null-elem", "nested",
+             "bool-elem", "one-float", "odd-bytes", "garbage"],
+    )
+    def test_bad_row_skipped_others_found_row_untouched(self, tmp_path, no_numpy, bad):
+        db = str(tmp_path / "s.db")
+        _build_store(db, 384, 20, overrides={10: bad})
+        before = _all_rows(db)
+        vm, hits = _search(db, 384, no_numpy, k=30)
+        assert sorted(h["id"] for h in hits) == [i for i in range(1, 21) if i != 10]
+        assert 10 in vm.skipped_rows
+        assert _all_rows(db) == before  # no row or marker rewritten
+
+    def test_warns_once_per_row_per_process(self, tmp_path, caplog):
+        db = str(tmp_path / "s.db")
+        _build_store(db, 384, 20, overrides={10: "[0.1, 0.2"})
+        caplog.set_level(logging.WARNING, logger="taosmd.vector_memory")
+        for _ in range(3):
+            _search(db, 384, False)
+        msgs = [r.getMessage() for r in caplog.records if "row 10" in r.getMessage()]
+        assert len(msgs) == 1
+
+    def test_null_embedding_row_does_not_raise(self, tmp_path):
+        db = str(tmp_path / "s.db")
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "CREATE TABLE vector_memory (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL,"
+            " embedding TEXT, metadata_json TEXT NOT NULL DEFAULT '{}',"
+            " created_at REAL NOT NULL, valid_to REAL)"
+        )
+        conn.execute("CREATE TABLE store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        for i in range(1, 6):
+            conn.execute(
+                "INSERT INTO vector_memory (text, embedding, created_at) VALUES (?, ?, ?)",
+                (f"doc {i}", None if i == 3 else json.dumps(_vec(384, i)), float(i)),
+            )
+        conn.execute("INSERT INTO store_meta VALUES ('mode', ?)", (_LEGACY_MARKER,))
+        conn.commit()
+        conn.close()
+        for no_numpy in (False, True):
+            _, hits = _search(db, 384, no_numpy)
+            assert sorted(h["id"] for h in hits) == [1, 2, 4, 5]
