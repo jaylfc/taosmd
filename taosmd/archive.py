@@ -727,7 +727,7 @@ class ArchiveStore:
                 with gzip.open(path, "rt", encoding="utf-8") as fh:
                     for line in fh:
                         lines.append(line)
-            except (OSError, EOFError, zlib.error, UnicodeDecodeError) as exc:
+            except (gzip.BadGzipFile, EOFError, zlib.error, UnicodeDecodeError) as exc:
                 if str(path) not in self._warned_files:
                     self._warned_files.add(str(path))
                     logger.warning(

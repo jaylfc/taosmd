@@ -259,3 +259,44 @@ async def test_repeated_opens_with_a_pending_row_do_not_regrow_the_map(tmp_path,
         await a.close()
     entries = _map_entries(tmp_path)
     assert sorted(e["id"] for e in entries) == [1, 3]
+
+
+def test_unopenable_gz_counts_as_unreadable_and_rebuild_refuses(tmp_path, monkeypatch):
+    """A .gz that stats but cannot be opened is unreadable, not damaged."""
+    import asyncio
+    import gzip
+
+    from taosmd.archive import ArchiveStore
+
+    async def go():
+        store = ArchiveStore(tmp_path / "archive", str(tmp_path / "i.db"))
+        await store.init()
+        for i in range(3):
+            await store.record("conversation", {"content": f"m{i}"}, summary=f"m{i}")
+        await store.close()
+        raw = next((tmp_path / "archive").rglob("*.jsonl"))
+        gz = raw.parent / (raw.name + ".gz")
+        gz.write_bytes(gzip.compress(raw.read_bytes()))
+        raw.unlink()
+
+        real_open = gzip.open
+
+        def deny(path, *args, **kwargs):
+            if str(path) == str(gz):
+                raise PermissionError(13, "denied")
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(gzip, "open", deny)
+        store = ArchiveStore(tmp_path / "archive", str(tmp_path / "i.db"))
+        await store.init()
+        try:
+            with pytest.raises((RuntimeError, OSError)):
+                await store.rebuild()
+            count = store._conn.execute("SELECT COUNT(*) FROM archive_index").fetchone()[0]
+            assert count == 3
+            monkeypatch.setattr(gzip, "open", real_open)
+            assert (await store.rebuild())["indexed"] == 3
+        finally:
+            await store.close()
+
+    asyncio.run(go())
