@@ -207,6 +207,8 @@ class ArchiveStore:
         # re-scanning raw files on every init.
         self._legacy_map_watermark: int = 0
         self._warned_files: set[str] = set()
+        # Rows the last legacy-map pass could not read (see _extend_legacy_map).
+        self._legacy_unreadable: int = 0
 
     async def init(self) -> None:
         self._archive_dir.mkdir(parents=True, exist_ok=True)
@@ -228,9 +230,21 @@ class ArchiveStore:
         # Build the legacy id map for index rows whose raw line has no seq
         # (written by older code). Idempotent; only rows above the stored
         # watermark are examined, so a reopen costs one indexed query.
-        self._load_legacy_map_watermark()
         try:
-            self._extend_legacy_map(only_above_watermark=True)
+            # A store last opened by code that let the watermark pass unmapped
+            # rows needs one full look; after that the watermark and the
+            # pending marker are trustworthy and a reopen is one query.
+            audited = self._read_int_setting(self.LEGACY_MAP_AUDITED_KEY) > 0
+            # Read after the flag, so the watermark is at least as new as it.
+            self._load_legacy_map_watermark()
+            self._extend_legacy_map(only_above_watermark=audited)
+            if not audited:
+                self._conn.execute(
+                    """INSERT INTO archive_settings (key, value) VALUES (?, '1')
+                       ON CONFLICT(key) DO UPDATE SET value = '1'""",
+                    (self.LEGACY_MAP_AUDITED_KEY,),
+                )
+                self._conn.commit()
         except OSError:
             # Read-only directory: rebuild() retries and raises if it still
             # cannot write the map.
@@ -489,7 +503,11 @@ class ArchiveStore:
                 # Counter and legacy-map watermark move in the same transaction
                 # as the row, so they can never disagree with the index.
                 self._raise_setting_to("archive_seq_counter", seq)
-                self._raise_setting_to(self.LEGACY_MAP_WATERMARK_KEY, seq)
+                # The watermark may only pass a row when no earlier legacy row
+                # is still waiting for a map entry.
+                move_watermark = self._read_int_setting(self.LEGACY_MAP_PENDING_KEY) == 0
+                if move_watermark:
+                    self._raise_setting_to(self.LEGACY_MAP_WATERMARK_KEY, seq)
 
                 self._conn.commit()
             except BaseException:
@@ -500,7 +518,7 @@ class ArchiveStore:
                 if raw_written:
                     self._burn_seq(seq)
                 raise
-            if seq > self._legacy_map_watermark:
+            if move_watermark and seq > self._legacy_map_watermark:
                 self._legacy_map_watermark = seq
         return seq
 
@@ -710,7 +728,7 @@ class ArchiveStore:
                 with gzip.open(path, "rt", encoding="utf-8") as fh:
                     for line in fh:
                         lines.append(line)
-            except (OSError, EOFError, zlib.error, UnicodeDecodeError) as exc:
+            except (gzip.BadGzipFile, EOFError, zlib.error, UnicodeDecodeError) as exc:
                 if str(path) not in self._warned_files:
                     self._warned_files.add(str(path))
                     logger.warning(
@@ -737,6 +755,11 @@ class ArchiveStore:
 
     LEGACY_ID_MAP = "legacy-id-map"
     LEGACY_MAP_WATERMARK_KEY = "legacy_id_map_watermark"
+    # Lowest index id whose raw file could not be read in the last pass (0 =
+    # none). While it is set the watermark stays below it.
+    LEGACY_MAP_PENDING_KEY = "legacy_id_map_pending"
+    # Set once a full pass has run under this rule.
+    LEGACY_MAP_AUDITED_KEY = "legacy_id_map_audited"
 
     def _legacy_map_path(self) -> Path:
         return self._archive_dir / self.LEGACY_ID_MAP
@@ -787,37 +810,47 @@ class ArchiveStore:
                 "SELECT id, file_path, line_number FROM archive_index WHERE id > ? ORDER BY file_path, line_number",
                 (self._legacy_map_watermark,),
             ).fetchall()
-            known: dict[tuple[str, int, str], int] = {}
         else:
             rows = self._conn.execute(
                 "SELECT id, file_path, line_number FROM archive_index ORDER BY file_path, line_number"
             ).fetchall()
-            known = self._load_legacy_map()
-        if not rows:
-            return 0
-
+        # Rows above a held-back watermark may already be mapped (only an
+        # unreadable one blocked it); skip those so reopens never re-append.
+        known = self._load_legacy_map() if rows else {}
+        # Rows whose raw file could not be read or stat'ed (an OSError). They
+        # get no map entry and hold the watermark back until a later pass can
+        # read them. A file that is simply gone, or a line number past the end
+        # of a file, is a stable state and is skipped without blocking.
+        pending: list[int] = []
         entries: list[str] = []
         cached_path: str | None = None
         cached_lines: list[str] = []
+        cached_ok = True
         for row in rows:
             if row["file_path"] != cached_path:
                 cached_path = row["file_path"]
-                archive_path = self._archive_file_for(cached_path)
+                cached_ok = True
                 try:
+                    archive_path = self._archive_file_for(cached_path)
                     cached_lines = self._read_archive_lines(archive_path) if archive_path else []
-                except OSError:
+                except (OSError, UnicodeDecodeError):
+                    cached_ok = False
                     cached_lines = []
+            if not cached_ok:
+                pending.append(row["id"])
+                continue
             sha256 = ""
             has_seq = False
             ln = row["line_number"]
-            if 1 <= ln <= len(cached_lines):
-                try:
-                    record = json.loads(cached_lines[ln - 1].strip())
-                    sha256 = record.get("sha256") or ""
-                    seq = record.get("seq")
-                    has_seq = isinstance(seq, int) and not isinstance(seq, bool)
-                except (json.JSONDecodeError, TypeError, AttributeError):
-                    pass
+            if not 1 <= ln <= len(cached_lines):
+                continue
+            try:
+                record = json.loads(cached_lines[ln - 1].strip())
+                sha256 = record.get("sha256") or ""
+                seq = record.get("seq")
+                has_seq = isinstance(seq, int) and not isinstance(seq, bool)
+            except (json.JSONDecodeError, TypeError, AttributeError):
+                pass
             if has_seq:
                 continue
             name = self._index_name(row["file_path"])
@@ -830,6 +863,13 @@ class ArchiveStore:
                 )
             )
         appended = len(entries)
+        if pending:
+            logger.warning(
+                "legacy id map: %d index rows point at archive files that could not be read; "
+                "they stay unmapped and are retried on the next open",
+                len(pending),
+            )
+        self._legacy_unreadable = len(pending)
         if entries:
             path = self._legacy_map_path()
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -839,18 +879,49 @@ class ArchiveStore:
                 fh.write("\n".join(entries) + "\n")
                 fh.flush()
                 os.fsync(fh.fileno())
-        top = max(row["id"] for row in rows)
-        if top > self._legacy_map_watermark:
-            try:
+        scanned_above = self._legacy_map_watermark
+        pending_min = min(pending) if pending else 0
+        top = max((row["id"] for row in rows), default=0)
+        try:
+            if pending:
+                # Never past an unmapped row; a full pass may lower it.
+                new_mark = pending_min - 1
+                self._conn.execute(
+                    """INSERT INTO archive_settings (key, value) VALUES (?, ?)
+                       ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                    (self.LEGACY_MAP_WATERMARK_KEY, str(new_mark)),
+                )
+            elif top > self._legacy_map_watermark:
+                new_mark = top
                 self._raise_setting_to(self.LEGACY_MAP_WATERMARK_KEY, top)
-                self._conn.commit()
-            except BaseException:
-                try:
-                    self._conn.rollback()
-                except sqlite3.Error:
-                    pass
-                raise
-            self._legacy_map_watermark = top
+            else:
+                new_mark = self._legacy_map_watermark
+            # A pass that started above a pending row (another process marked
+            # it after this one read its watermark) never looked at that row,
+            # so it must neither clear the marker nor move the watermark.
+            stored = self._read_int_setting(self.LEGACY_MAP_PENDING_KEY)
+            if only_above_watermark and 0 < stored <= scanned_above:
+                pending_min = stored
+                new_mark = stored - 1
+                self._conn.execute(
+                    """INSERT INTO archive_settings (key, value) VALUES (?, ?)
+                       ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                    (self.LEGACY_MAP_WATERMARK_KEY, str(new_mark)),
+                )
+            elif stored != pending_min:
+                self._conn.execute(
+                    """INSERT INTO archive_settings (key, value) VALUES (?, ?)
+                       ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                    (self.LEGACY_MAP_PENDING_KEY, str(pending_min)),
+                )
+            self._conn.commit()
+        except BaseException:
+            try:
+                self._conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise
+        self._legacy_map_watermark = new_mark
         return appended
 
     async def freeze_legacy_id_map(self) -> int:
@@ -896,6 +967,12 @@ class ArchiveStore:
             # Make sure every row the old index knows about is in the map
             # before the index is thrown away (no-op when already mapped).
             self._extend_legacy_map(only_above_watermark=False)
+            if self._legacy_unreadable:
+                raise RuntimeError(
+                    f"rebuild refused: {self._legacy_unreadable} index rows point at archive "
+                    "files that cannot be read right now, so their ids cannot be kept. "
+                    "Nothing was changed; make the files readable and run it again."
+                )
             legacy_map = self._load_legacy_map()
             files = self._iter_archive_files()
 
