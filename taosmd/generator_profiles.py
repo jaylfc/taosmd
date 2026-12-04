@@ -149,6 +149,11 @@ def resolve_model(role: str, *, fallback: str | None = None, data_dir=None) -> s
     An install without a `models` section gets exactly `fallback`, i.e.
     today's hard-coded value.
 
+    For the `cross_encoder_path` role, if the result (config value or
+    fallback) is a relative path and `data_dir` is provided, it is resolved
+    relative to `<data_dir>/models/` so the reranker model is found in the
+    store's model directory regardless of the process's current directory.
+
     Args:
         role: One of the recognised model roles (crystallize, reflect,
             query_expansion, cross_encoder_path, cross_encoder_provider).
@@ -159,7 +164,11 @@ def resolve_model(role: str, *, fallback: str | None = None, data_dir=None) -> s
         The configured model string, or `fallback` if unset/empty.
     """
     from . import config as _config  # local import to avoid cycle
+    from pathlib import Path
     configured = _config.get_model_role(role, data_dir=data_dir)
-    if configured is not None:
-        return configured
-    return fallback
+    result = configured if configured is not None else fallback
+    if result is not None and role == "cross_encoder_path" and data_dir is not None:
+        p = Path(result)
+        if not p.is_absolute():
+            result = str(Path(data_dir) / result)
+    return result
