@@ -8,8 +8,8 @@ the expected strings below are exact.
 
 from __future__ import annotations
 
-import zlib
 import asyncio
+import hashlib
 import importlib
 import json
 import threading
@@ -59,8 +59,10 @@ def _patch_embedder(stores: dict) -> None:
     vmem = stores["vector"]
 
     async def _fake_embed(text: str, task: str = "search_document") -> list[float]:
-        h = zlib.crc32(text.encode("utf-8"))
-        return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
+        # Deterministic, and signed: all-positive vectors score so high that the
+        # keyword boost caps many rows at 1.0, and their tie order is CPU-specific.
+        bits = hashlib.sha256(text.encode("utf-8")).digest()
+        return [1.0 if bits[i // 8] >> (i % 8) & 1 else -1.0 for i in range(256)]
 
     vmem.embed = _fake_embed  # type: ignore[assignment]
 
