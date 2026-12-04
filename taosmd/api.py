@@ -844,8 +844,8 @@ async def search(
     reranker = None
     degraded = None
     if rc.get("reranker") == "bge-v2-m3":
-        from taosmd.cross_encoder import CrossEncoderReranker  # noqa: PLC0415
-        ce = CrossEncoderReranker(data_dir=stores["data_dir"])
+        from taosmd.cross_encoder import get_cached_reranker  # noqa: PLC0415
+        ce = get_cached_reranker(data_dir=stores["data_dir"])
         if ce.available:
             reranker = ce
         else:

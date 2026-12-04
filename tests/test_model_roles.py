@@ -13,6 +13,8 @@ import json
 
 import pytest
 
+from tests.test_cross_encoder import _CEFakeTokenizer, _install_fake_onnxruntime  # noqa: E402
+
 
 def _run(coro):
     return asyncio.run(coro)
@@ -458,3 +460,146 @@ def test_reranker_uses_served_data_dir_path(tmp_path, monkeypatch):
         f"Expected onnx_path='models/cross-encoder-onnx', got {captured_path['onnx_path']}"
     assert captured_path["data_dir"] == str(served_data_dir), \
         f"Expected data_dir={served_data_dir}, got {captured_path['data_dir']}"
+
+
+# --- api.search reranker session cache --------------------------------------
+
+
+def _reranker_recipe():
+    from taosmd.recipes import Recipe
+    return Recipe(
+        id="test-rerank",
+        name="test-rerank",
+        retrieval={"reranker": "bge-v2-m3", "strategy": "thorough", "limit": 5, "candidate_top_k": 20,
+                   "fusion": "boost", "adjacent_neighbors": 0, "graph_expansion": 0, "llm_reranker": False,
+                   "late_interaction": False, "colbert_model": "", "embed_model": "minilm-onnx"},
+        ingest={},
+        generator={},
+        librarian={},
+    )
+
+
+def _served_model_data_dir(tmp_path):
+    served_data_dir = tmp_path / "served-data"
+    served_data_dir.mkdir()
+    model_dir = served_data_dir / "models" / "cross-encoder-onnx"
+    model_dir.mkdir(parents=True)
+    (model_dir / "model.onnx").write_bytes(b"placeholder")
+    config_path = served_data_dir / "config.json"
+    config_path.write_text(json.dumps({
+        "models": {
+            "cross_encoder_path": str(model_dir),
+            "cross_encoder_provider": "CPUExecutionProvider"
+        }
+    }))
+    return served_data_dir
+
+
+def test_api_search_shares_reranker_session_across_searches(tmp_path, monkeypatch):
+    """Two real api.search() calls in one process load the ONNX session once."""
+    from taosmd import api as taosmd_api
+    from taosmd import recipes as recipes_module
+    import transformers
+
+    codes = {"alpha": 1.0, "beta": 2.0}
+    loaded = _install_fake_onnxruntime(monkeypatch, codes)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained",
+                        lambda *a, **k: _CEFakeTokenizer(codes))
+
+    served_data_dir = _served_model_data_dir(tmp_path)
+    monkeypatch.setattr(recipes_module, "resolve_recipe",
+                        lambda agent, data_dir=None: _reranker_recipe())
+    monkeypatch.setattr(taosmd_api, "_stores_cache", {})
+
+    asyncio.run(taosmd_api.search("test", agent="test-agent",
+                                  data_dir=str(served_data_dir), limit=5))
+    asyncio.run(taosmd_api.search("test", agent="test-agent",
+                                  data_dir=str(served_data_dir), limit=5))
+
+    assert len(loaded) == 1
+
+
+def test_api_search_different_model_path_loads_second_session(tmp_path, monkeypatch):
+    """A different model path loads a second session."""
+    from taosmd import api as taosmd_api
+    from taosmd import recipes as recipes_module
+    import transformers
+
+    codes = {"alpha": 1.0, "beta": 2.0}
+    loaded = _install_fake_onnxruntime(monkeypatch, codes)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained",
+                        lambda *a, **k: _CEFakeTokenizer(codes))
+
+    first = _served_model_data_dir(tmp_path)
+    second = tmp_path / "served-data-2"
+    second.mkdir()
+    model_dir = second / "models" / "cross-encoder-onnx"
+    model_dir.mkdir(parents=True)
+    (model_dir / "model.onnx").write_bytes(b"placeholder")
+    (second / "config.json").write_text(json.dumps({
+        "models": {
+            "cross_encoder_path": str(model_dir),
+            "cross_encoder_provider": "CPUExecutionProvider"
+        }
+    }))
+    monkeypatch.setattr(recipes_module, "resolve_recipe",
+                        lambda agent, data_dir=None: _reranker_recipe())
+    monkeypatch.setattr(taosmd_api, "_stores_cache", {})
+
+    asyncio.run(taosmd_api.search("test", agent="test-agent",
+                                  data_dir=str(first), limit=5))
+    asyncio.run(taosmd_api.search("test", agent="test-agent",
+                                  data_dir=str(second), limit=5))
+
+    assert len(loaded) == 2
+
+
+def test_api_search_concurrent_searches_load_session_once(tmp_path, monkeypatch):
+    """8 concurrent api.search() calls load the ONNX session once."""
+    from taosmd import api as taosmd_api
+    from taosmd import recipes as recipes_module
+    import transformers
+
+    codes = {"alpha": 1.0, "beta": 2.0}
+    loaded = _install_fake_onnxruntime(monkeypatch, codes)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained",
+                        lambda *a, **k: _CEFakeTokenizer(codes))
+
+    served_data_dir = _served_model_data_dir(tmp_path)
+    monkeypatch.setattr(recipes_module, "resolve_recipe",
+                        lambda agent, data_dir=None: _reranker_recipe())
+    monkeypatch.setattr(taosmd_api, "_stores_cache", {})
+
+    async def run_all():
+        return await asyncio.gather(*[
+            taosmd_api.search("test", agent="test-agent",
+                              data_dir=str(served_data_dir), limit=5)
+            for _ in range(8)
+        ])
+
+    asyncio.run(run_all())
+
+    assert len(loaded) == 1
+
+
+def test_api_search_missing_model_degrade_path_unchanged(tmp_path, monkeypatch):
+    """Absent reranker model degrades without error, results come back unranked."""
+    from taosmd import api as taosmd_api
+    from taosmd import recipes as recipes_module
+
+    served_data_dir = tmp_path / "served-data"
+    served_data_dir.mkdir()
+    config_path = served_data_dir / "config.json"
+    config_path.write_text(json.dumps({
+        "models": {
+            "cross_encoder_path": "models/cross-encoder-onnx",
+            "cross_encoder_provider": "CPUExecutionProvider"
+        }
+    }))
+    monkeypatch.setattr(recipes_module, "resolve_recipe",
+                        lambda agent, data_dir=None: _reranker_recipe())
+    monkeypatch.setattr(taosmd_api, "_stores_cache", {})
+
+    hits = asyncio.run(taosmd_api.search("test", agent="test-agent",
+                                         data_dir=str(served_data_dir), limit=5))
+    assert hits == []
