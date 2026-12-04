@@ -18,7 +18,7 @@ import pytest
 
 from taosmd.archive import ArchiveStore
 
-from ._seal_support import TOKEN, TOKEN2, jsonl_lines, keywrap_module, last_record
+from ._seal_support import TOKEN, jsonl_lines, keywrap_module, last_record
 
 OVERHEAD = 80_000
 
