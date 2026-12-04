@@ -81,9 +81,12 @@ Endpoints
                            ``commit``/``built_at`` are best-effort and may be ``null``.
                            See :mod:`taosmd.capabilities`.
 ``POST /ingest``           ``{"text", "agent", "project"?}`` -> ingest result
-                           (does not accept per-turn user metadata; use ``/ingest/batch``
-                           for ``forget_after`` and other metadata).
-                           When one or more vector writes fail (embedder down), the result
+                            (a turn dict; optional ``role``, ``session_id``,
+                            ``turn_index``, ``session_date`` and ``source_id``
+                            fields are forwarded verbatim; ``source_id`` makes a
+                            retried turn idempotent on (shelf, source_id),
+                            same contract as ``/ingest/batch``)
+                            When one or more vector writes fail (embedder down), the result
                            adds ``"vector_failures": int`` and ``"degraded": true``: the
                            turns are archived but not searchable until reconcile repairs
                            the gap.
@@ -1568,9 +1571,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if not ok:
                 return
             opts = {"project": project} if project else {}
-            # Optional session structure, so /answer-context can rebuild the
-            # turn's neighbours and date the session. Plain text stays plain.
-            turn_fields = {k: body[k] for k in ("role", "session_id", "turn_index", "session_date")
+            # Optional turn fields forwarded verbatim, so /answer-context can
+            # rebuild the turn's neighbours and date the session. Plain text
+            # stays plain. source_id makes a retried turn idempotent on
+            # (shelf, source_id), same contract as /ingest/batch.
+            turn_fields = {k: body[k] for k in ("role", "session_id", "turn_index", "session_date", "source_id")
                            if body.get(k) is not None}
             transcript = {"role": "unknown", "content": text, **turn_fields} if turn_fields else text
             result = runner.run(service.ingest(transcript, agent=agent, data_dir=data_dir, **opts))
