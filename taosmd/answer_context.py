@@ -29,6 +29,27 @@ GUIDANCE = (
     "date). Say you don't know only if a fact you need is missing."
 )
 
+MAX_LIMIT = 500
+MAX_BUDGET_TOKENS = 262144
+_FIELD_MAX_LEN = 200
+
+
+def _sanitise_field(value: str | None) -> tuple[str | None, bool]:
+    """Replace control chars with space and cap at _FIELD_MAX_LEN.
+
+    Returns (sanitised, changed). None/empty passes through unchanged.
+    """
+    if not isinstance(value, str) or not value:
+        return value, False
+    sanitised = "".join(
+        " " if (ord(c) < 32 or ord(c) == 127 or 128 <= ord(c) <= 159) else c
+        for c in value
+    )
+    if len(sanitised) > _FIELD_MAX_LEN:
+        sanitised = sanitised[:_FIELD_MAX_LEN]
+    return sanitised, sanitised != value
+
+
 def default_limit(budget_tokens: int) -> int:
     """Candidate hits for a budget: more room, more candidate sessions."""
     return max(20, budget_tokens // 250)
@@ -157,12 +178,17 @@ class _Turn:
 
     def __init__(self, role, text, index, explicit_dt, stored_dt,
                  session_id=None, vector_id=None, archive_id=None):
-        self.role = role or "unknown"
+        role_s, _ = _sanitise_field(role) if isinstance(role, str) else (role, False)
+        sid_s, _ = _sanitise_field(session_id) if isinstance(session_id, str) else (session_id, False)
+        if isinstance(explicit_dt, str):
+            explicit_dt, _ = _sanitise_field(explicit_dt)
+            explicit_dt = _to_datetime(explicit_dt)
+        self.role = role_s or "unknown"
         self.text = text
         self.index = index
         self.explicit_dt = explicit_dt  # session_date / timestamp the writer gave
         self.stored_dt = stored_dt  # when the row was stored
-        self.session_id = session_id
+        self.session_id = sid_s
         self.vector_id = vector_id  # vector row id, when known
         self.archive_id = archive_id  # archive line id, when known
 
@@ -219,7 +245,10 @@ class _Block:
 
 
 def _turn_from_row(role, text, meta: dict, created_at, vector_id=None) -> _Turn:
-    explicit = _to_datetime(meta.get("session_date")) or _to_datetime(meta.get("timestamp"))
+    sdate = meta.get("session_date")
+    if isinstance(sdate, str):
+        sdate, _ = _sanitise_field(sdate)
+    explicit = _to_datetime(sdate) or _to_datetime(meta.get("timestamp"))
     archive_id = meta.get("archive_span_id")
     sid = meta.get("session_id")
     return _Turn(
@@ -338,8 +367,14 @@ async def answer_context(
         raise ValueError("neighbors must be >= 0")
     if isinstance(budget_tokens, bool) or not isinstance(budget_tokens, int) or budget_tokens < 0:
         raise ValueError("budget_tokens must be a non-negative integer")
+    if budget_tokens > MAX_BUDGET_TOKENS:
+        raise ValueError(f"budget_tokens must be <= {MAX_BUDGET_TOKENS}")
     if limit is None:
         limit = default_limit(budget_tokens)
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    if limit > MAX_LIMIT:
+        raise ValueError(f"limit must be <= {MAX_LIMIT}")
     count = tokenizer if tokenizer is not None else estimate_tokens
 
     if now is None:
@@ -457,10 +492,18 @@ async def answer_context(
         block.turns.sort(key=lambda t: t.index if t.index is not None else 0)
         expanded = expanded or neighbors > 0
 
-    # A standalone hit whose line is already inside another block adds nothing.
+    # A standalone hit whose line is already inside another block is kept for
+    # now: the containing session block may be dropped for budget later (issue 3),
+    # in which case the standalone hit must survive. Dedup happens after selection.
     in_sessions = {t.line() for b in by_session.values() for t in b.turns}
-    blocks = [b for b in blocks
-              if b in by_session.values() or any(t.line() not in in_sessions for t in b.turns)]
+    shadowed_standalone: list[_Block] = []
+    filtered_blocks: list[_Block] = []
+    for b in blocks:
+        if b in by_session.values() or any(t.line() not in in_sessions for t in b.turns):
+            filtered_blocks.append(b)
+        else:
+            shadowed_standalone.append(b)
+    blocks = filtered_blocks
 
     facts_block = None
     if include_facts and fact_hits:
@@ -533,6 +576,20 @@ async def answer_context(
     for block in chosen:
         if block.full is not None and len(block.full) == len(block.turns):
             block.whole = True
+
+    # Restore standalone hits that were shadowed only by session blocks that
+    # ended up dropped for budget (issue 3): keep the hit if its line is not in
+    # the chosen context and it still fits.
+    if shadowed_standalone:
+        shown_now = {t.line() for b in chosen for t in b.turns}
+        for block in shadowed_standalone:
+            if any(t.line() in shown_now for t in block.turns):
+                continue
+            if fits(chosen + [block]):
+                chosen.append(block)
+                shown_now.update(t.line() for t in block.turns)
+            else:
+                dropped.append(block)
 
     # A standalone block whose lines all ended up inside a session block (a
     # session grown in pass 2) is a repeat of text already in the context.
