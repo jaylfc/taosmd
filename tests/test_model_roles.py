@@ -438,10 +438,10 @@ def test_reranker_uses_served_data_dir_path(tmp_path, monkeypatch):
         librarian={},
     )
 
-    # Mock resolve_recipe to return our test recipe
+    # Mock the read-path resolver to return our test recipe
     def mock_resolve_recipe(agent, data_dir=None):
-        return test_recipe
-    monkeypatch.setattr(recipes_module, "resolve_recipe", mock_resolve_recipe)
+        return test_recipe, None
+    monkeypatch.setattr(recipes_module, "resolve_recipe_in_memory", mock_resolve_recipe)
 
     # Run search through the real API with served data dir
     import asyncio

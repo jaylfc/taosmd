@@ -161,6 +161,33 @@ _upgrade_copied: set[str] = set()
 _upgrade_warned: set = set()
 
 
+def fanout_for_librarian(lib: dict, worker_capabilities: dict | None = None) -> int:
+    """Resolve the fan-out K from a librarian block (stored or in memory).
+
+    The rule :meth:`AgentRegistry.effective_fanout` applies to a stored
+    record, usable on a block that was never stored (read paths resolve a
+    recipe's librarian block this way without writing it).
+    """
+    fo = lib.get("fanout") or _default_fanout()
+    level = fo.get("default", "low")
+    if level not in FANOUT_LEVELS:
+        level = "low"
+
+    if fo.get("auto_scale", True) and worker_capabilities is not None:
+        caps = worker_capabilities
+        has_capable_gpu = (
+            caps.get("gpu_vram_gb", 0) >= 12
+            and caps.get("turboquant", False)
+        )
+        if has_capable_gpu:
+            current_idx = _FANOUT_ORDER.index(level)
+            # Bump one tier; clamp at the top.
+            bumped_idx = min(current_idx + 1, len(_FANOUT_ORDER) - 1)
+            level = _FANOUT_ORDER[bumped_idx]
+
+    return FANOUT_LEVELS[level]
+
+
 class AgentRegistry:
     """File-backed registry of agents on this taosmd install.
 
@@ -581,6 +608,8 @@ class AgentRegistry:
                     lib["tasks"] = lib_tasks
                 if fanout is not None:
                     lib["fanout"]["default"] = fanout
+                    # Tells an explicit "low" from the untouched default.
+                    lib["fanout"]["explicit"] = True
                 if fanout_auto_scale is not None:
                     lib["fanout"]["auto_scale"] = bool(fanout_auto_scale)
                 a["librarian"] = lib
@@ -633,25 +662,7 @@ class AgentRegistry:
             lib = self.get_librarian(name)
         except AgentNotFoundError:
             return FANOUT_LEVELS["low"]
-
-        fo = lib.get("fanout") or _default_fanout()
-        level = fo.get("default", "low")
-        if level not in FANOUT_LEVELS:
-            level = "low"
-
-        if fo.get("auto_scale", True) and worker_capabilities is not None:
-            caps = worker_capabilities
-            has_capable_gpu = (
-                caps.get("gpu_vram_gb", 0) >= 12
-                and caps.get("turboquant", False)
-            )
-            if has_capable_gpu:
-                current_idx = _FANOUT_ORDER.index(level)
-                # Bump one tier; clamp at the top.
-                bumped_idx = min(current_idx + 1, len(_FANOUT_ORDER) - 1)
-                level = _FANOUT_ORDER[bumped_idx]
-
-        return FANOUT_LEVELS[level]
+        return fanout_for_librarian(lib, worker_capabilities)
 
 
 
@@ -833,6 +844,15 @@ def effective_fanout(
     return _registry(data_dir).effective_fanout(agent_name, worker_capabilities)
 
 
+def has_custom_fanout(name: str, data_dir: Path | str | None = None) -> bool:
+    """True when a registered agent's fan-out was set, or differs from the default."""
+    try:
+        lib = _registry(data_dir).get_librarian(name)
+    except AgentNotFoundError:
+        return False
+    return (lib.get("fanout") or _default_fanout()) != _default_fanout()
+
+
 __all__ = [
     "AgentRegistry",
     "AgentRecord",
@@ -855,5 +875,7 @@ __all__ = [
     "set_librarian",
     "is_task_enabled",
     "effective_fanout",
+    "fanout_for_librarian",
+    "has_custom_fanout",
     "run_if_enabled",
 ]

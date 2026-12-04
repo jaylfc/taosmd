@@ -9,6 +9,7 @@ the expected strings below are exact.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
 import json
 import threading
@@ -58,8 +59,10 @@ def _patch_embedder(stores: dict) -> None:
     vmem = stores["vector"]
 
     async def _fake_embed(text: str, task: str = "search_document") -> list[float]:
-        h = hash(text) & 0xFFFFFFFF
-        return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
+        # Deterministic, and signed: all-positive vectors score so high that the
+        # keyword boost caps many rows at 1.0, and their tie order is CPU-specific.
+        bits = hashlib.sha256(text.encode("utf-8")).digest()
+        return [1.0 if bits[i // 8] >> (i % 8) & 1 else -1.0 for i in range(256)]
 
     vmem.embed = _fake_embed  # type: ignore[assignment]
 
@@ -915,7 +918,7 @@ def test_budget_sized_limit_is_not_capped_by_the_recipe_pool(data_dir, monkeypat
         id="pool20", name="pool20", ingest={}, generator={}, librarian={},
         retrieval={"strategy": "thorough", "limit": 5, "candidate_top_k": 20, "fusion": "boost",
                    "reranker": "none", "adjacent_neighbors": 0})
-    monkeypatch.setattr(recipes, "resolve_recipe", lambda agent, data_dir=None: recipe)
+    monkeypatch.setattr(recipes, "resolve_recipe_in_memory", lambda agent, data_dir=None: (recipe, None))
     small = asyncio.run(taosmd_api.search("p3x1", agent="a", data_dir=data_dir, limit=50))
     assert len(small) < 30  # search itself stays capped by the recipe pool (20, plus a kg/archive hit)
     out = asyncio.run(taosmd.answer_context(
