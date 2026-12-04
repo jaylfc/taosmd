@@ -460,3 +460,35 @@ def test_a_key_that_fails_its_self_test_never_publishes_a_public_file(kw, monkey
     monkeypatch.setattr(kw, "_roundtrip", lambda k: False)
     kw._load_keys(keys, mint=False, repair=True)
     assert not (keys / kw.PUBLIC_KEY_FILE).exists()
+
+
+def test_after_the_install_key_vanishes_no_further_wraps_are_made_to_it(kw, monkeypatch, tmp_path):
+    keys = tmp_path / "keys"
+    h = _spool_some(kw, monkeypatch, keys, n=7)
+    log = h._hybrid_log(h.kid)
+    it = h.rewrap_iter(batch=2)
+    next(it)
+    (keys / kw.PRIVATE_KEY_FILE).unlink()
+    (keys / kw.PUBLIC_KEY_FILE).unlink()
+    size = log.stat().st_size
+    for _ in it:
+        pass
+    assert log.stat().st_size == size  # no wraps to a key that is gone
+
+
+@pytest.mark.asyncio
+async def test_a_wrap_log_name_outside_wraps_is_archive_data(kw, tmp_path):
+    store = ArchiveStore(
+        archive_dir=tmp_path / "archive", index_path=tmp_path / "i.db", keys_dir=tmp_path / "archive" / "keys",
+    )
+    await store.init()
+    try:
+        keys = tmp_path / "archive" / "keys"
+        keys.mkdir(parents=True, exist_ok=True)
+        (keys / ("a" * 64 + ".jsonl")).write_text("")
+        (keys / "wraps").mkdir(exist_ok=True)
+        (keys / "wraps" / ("b" * 64 + ".jsonl")).write_text("")
+        names = [p.name for p in store._iter_archive_files()]
+        assert ("a" * 64 + ".jsonl") in names and ("b" * 64 + ".jsonl") not in names
+    finally:
+        await store.close()
