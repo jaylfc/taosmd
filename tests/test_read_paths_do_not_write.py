@@ -11,6 +11,7 @@ These tests use temporary data dirs and a HOME inside tmp_path only.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import threading
 import urllib.error
@@ -31,8 +32,10 @@ def _patch_embedder(stores: dict) -> None:
     vmem = stores["vector"]
 
     async def _fake_embed(text: str, task: str = "search_document") -> list[float]:
-        h = hash(text) & 0xFFFFFFFF
-        return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
+        # Deterministic and signed: hash() is salted per run, and all-positive
+        # vectors make boosted scores tie at the cap in a CPU-specific order.
+        bits = hashlib.sha256(text.encode("utf-8")).digest()
+        return [1.0 if bits[i // 8] >> (i % 8) & 1 else -1.0 for i in range(256)]
 
     vmem.embed = _fake_embed  # type: ignore[assignment]
 
