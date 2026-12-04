@@ -262,7 +262,7 @@ def test_a_stale_hybrid_log_entry_is_never_returned_for_another_dek(kw, monkeypa
 
 def test_count_entries_agrees_with_reading_them_all(kw, tmp_path):
     p = tmp_path / "x.jsonl"
-    p.write_bytes(b'{"a":1}\n\n[1]\nnot json\n{"b":2}\n{"torn":')
+    p.write_bytes(b'{"a":1}\n\n[1]\nnot json\n{"b":2}\n{"c":3}')  # the last line has no newline
     assert kw._count_entries(p) == len(kw._read_entries(p)) == 2
     assert kw._count_entries(tmp_path / "missing.jsonl") == 0
 
