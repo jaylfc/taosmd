@@ -174,3 +174,94 @@ def test_close_stops_waiting_for_a_record_abandoned_on_another_loop(kw, monkeypa
         task.cancel()
         private.run_until_complete(asyncio.sleep(0.05))
         private.close()
+
+
+# ------------------------------------------------------------------ the progress note is only a hint
+
+
+def _small(kw, monkeypatch, tmp_path, n=601):
+    keys = tmp_path / "keys"
+    log = _big_spool(kw, monkeypatch, keys, n)
+    s = kw.Sealer(keys)
+    s.open()
+    skid = log.name[len("spool-"):-len(".jsonl")]
+    return keys, log, s, skid, s._ensure_hybrid()
+
+
+def _all_open(kw, keys, n):
+    h = kw.Sealer(keys)
+    h.open()
+    for i in range(1, n, 97):
+        assert h.get_dek(f"{i:016x}", f"{i:032x}") == bytes([i % 251]) * 32
+
+
+def _note(s, skid, keys_obj, file_size, **kw_args):
+    doc = {"v": 1, "kid": keys_obj.kid, "size": file_size, "phase": "verify", "offset": file_size, "entries": 600,
+           "opened": 600, "failed": 0, "bad": 0, "torn": False}
+    doc.update(kw_args)
+    s._progress_path(skid).write_text(json.dumps(doc))
+
+
+@pytest.mark.parametrize("what", ["size", "kid", "mid-line"])
+def test_a_note_that_does_not_match_is_ignored_and_never_loses_a_key(kw, monkeypatch, tmp_path, what):
+    keys, log, s, skid, ko = _small(kw, monkeypatch, tmp_path)
+    size = log.stat().st_size
+    if what == "size":
+        _note(s, skid, ko, size, size=size + 1)
+    elif what == "kid":
+        _note(s, skid, ko, size, kid="0" * 64)
+    else:
+        _note(s, skid, ko, size, phase="wrap", offset=10)
+    s.rewrap_spool()
+    assert not log.exists()
+    _all_open(kw, keys, 601)
+
+
+def test_the_verify_pass_checks_the_hybrid_log_on_disk(kw, monkeypatch, tmp_path):
+    keys, log, s, skid, ko = _small(kw, monkeypatch, tmp_path)
+    it = s.rewrap_iter(200)
+    while True:
+        assert s.rewrap_step(it) is not None
+        try:
+            if json.loads(s._progress_path(skid).read_text())["phase"] == "verify":
+                break
+        except (OSError, ValueError):
+            pass
+    open(s._hybrid_log(ko.kid), "wb").close()  # the verified wraps vanish before the verify
+    for _ in it:
+        pass
+    assert log.exists(), "a spool file was deleted that was no longer covered by the hybrid log"
+    s.rewrap_spool()  # the next pass notices, wraps again and finishes
+    assert not log.exists()
+    _all_open(kw, keys, 601)
+
+
+def test_progress_only_moves_forward(kw, monkeypatch, tmp_path):
+    keys, log, s, skid, ko = _small(kw, monkeypatch, tmp_path)
+    size = log.stat().st_size
+    base = {"entries": 3, "opened": 3, "failed": 0, "bad": 0, "torn": False}
+    s._save_progress(skid, ko, size, {"phase": "verify", "offset": 50, **base})
+    s._save_progress(skid, ko, size, {"phase": "wrap", "offset": 10, **base})
+    doc = s._read_progress(skid, ko.kid, size)
+    assert (doc["phase"], doc["offset"]) == ("verify", 50)
+
+
+def test_a_stale_hybrid_log_entry_is_never_returned_for_another_dek(kw, monkeypatch, tmp_path):
+    keys = tmp_path / "keys"
+    s = kw.Sealer(keys)
+    s.open()
+    for i in range(1, 3):
+        assert s.wrap(bytes([i]) * 32, f"{i:016x}", f"{i:032x}") == "hybrid"
+    log = s._hybrid_log(s._ensure_hybrid().kid)
+    assert [e["dek_id"] for e in s._index.lookup(log, f"{1:016x}")] == [f"{1:016x}"]
+    lines = log.read_bytes().splitlines(keepends=True)
+    log.write_bytes(lines[1] + lines[0] + lines[1])  # same inode, entries swapped, one appended
+    for e in s._index.lookup(log, f"{1:016x}"):
+        assert e["dek_id"] == f"{1:016x}"
+
+
+def test_count_entries_agrees_with_reading_them_all(kw, tmp_path):
+    p = tmp_path / "x.jsonl"
+    p.write_bytes(b'{"a":1}\n\n[1]\nnot json\n{"b":2}\n{"torn":')
+    assert kw._count_entries(p) == len(kw._read_entries(p)) == 2
+    assert kw._count_entries(tmp_path / "missing.jsonl") == 0
