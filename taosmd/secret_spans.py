@@ -235,6 +235,9 @@ def seal_record(*, hits, summary, data, original_summary, original_data, dek: by
     # A path table over half the input (or 64 KB) is the growth that blows a line up
     # (many leaves under a long key): seal the whole tree instead.
     bulk = n_spans > CAP_SPANS or table > min(PATH_TABLE_CAP, len(plain_tree) // 2)
+    if bulk and len(plain_tree) > MAX_PLAIN:
+        # Reveal inflates at most MAX_PLAIN: never seal what could not be opened.
+        raise ValueError("record too large to seal")
     items: list[tuple] = []  # (p, start, end, kind, replacement, z, plaintext bytes)
     lost = 0
     if bulk:

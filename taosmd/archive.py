@@ -21,6 +21,7 @@ import re
 import secrets
 import sqlite3
 import time
+import weakref
 import asyncio
 import zlib
 from datetime import datetime, timezone
@@ -215,6 +216,11 @@ CREATE INDEX IF NOT EXISTS idx_a2a_import_dedup_key ON a2a_import_dedup(key);
 INDEX_SCHEMA = INDEX_SCHEMA + A2A_ALARM_STATE_SCHEMA + A2A_IMPORT_DEDUP_SCHEMA
 
 
+# The file names the keys code writes under wraps/ (hybrid log per key, spool log
+# per spool key): anything else in such a directory is archive data.
+_WRAP_LOG_NAME = re.compile(r"(?:[0-9a-f]{64}|spool-[0-9a-f]{16})\.jsonl")
+
+
 def _inside(path: Path, root: Path) -> bool:
     try:
         Path(os.path.abspath(path)).relative_to(os.path.abspath(root))
@@ -230,6 +236,13 @@ def _inside(path: Path, root: Path) -> bool:
 
 class ArchiveStore:
     """Append-only event archive with daily JSONL files and SQLite index."""
+
+    # Re-wrapping spooled keys is bounded in time at both ends of a store's life:
+    # init drains for at most this long (a short-lived process still makes
+    # progress), then leaves the rest to a background task; close() drains for at
+    # most this long. Whatever is not drained stays on disk for the next open.
+    INIT_DRAIN_SECONDS = 1.0
+    CLOSE_DRAIN_SECONDS = 5.0
 
     def __init__(
         self,
@@ -267,7 +280,10 @@ class ArchiveStore:
         self._line_counts: dict[str, int] = {}
         # Write lock: serialises sequence allocation, the raw JSONL write and
         # the index insert so a record's id is fixed before the line lands.
-        self._write_lock = asyncio.Lock()
+        # One lock per event loop: a store opened on one loop and used from another
+        # (in one thread, one after the other) must not wait on a lock of a dead loop.
+        self._write_locks: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+        self._inflight = 0  # records past their argument checks (close waits for them)
         # Monotonically increasing record sequence. Seeded on init (see
         # _seed_seq_counter); every increment is durably persisted before the
         # raw write so restarts never reuse a value.
@@ -323,10 +339,19 @@ class ArchiveStore:
         # does not raise, and a failed re-wrap only leaves the spool in place.
         self._sealer = keywrap.Sealer(self._keys_dir, refuse=self._keys_refuse)
         self._sealer.open()
-        # Re-wrapping spooled keys can take long on a big spool: it runs after
-        # init returns, as a task close() waits for.
+        # Re-wrapping spooled keys: a bounded pass here (a process that opens the
+        # store, records and exits still makes progress), the rest in a background
+        # task. The re-wrap takes no archive lock (it only touches key files, under
+        # the keywrap file locks), so a task left behind on a finished loop can
+        # never strand a lock.
         self._closing = False
-        self._rewrap_task = asyncio.ensure_future(self._background_rewrap())
+        try:
+            drained = await self.rewrap_spool(budget=self.INIT_DRAIN_SECONDS)
+        except Exception:
+            logger.warning("could not re-wrap spooled secret keys on open", exc_info=True)
+            drained = {"complete": True}
+        if not drained.get("complete", True):
+            self._rewrap_task = asyncio.ensure_future(self._background_rewrap())
 
     async def wait_background(self) -> None:
         """Wait for the re-wrap that init started (it ends on its own)."""
@@ -344,10 +369,18 @@ class ArchiveStore:
         self._closing = True
         task, self._rewrap_task = self._rewrap_task, None
         if task is not None and not task.done() and task.get_loop() is asyncio.get_running_loop():
+            task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        # (a task of another, finished loop cannot be waited for; its work resumes at the next open)
-        # A record in flight (its off-loop wrap, its transaction) holds the write
-        # lock: closing waits for it instead of pulling the connection away.
+        # Drain what is left, within a time bound; the rest is drained next time.
+        self._closing = False
+        try:
+            await self.rewrap_spool(budget=self.CLOSE_DRAIN_SECONDS)
+        except Exception:
+            logger.warning("could not re-wrap spooled secret keys on close", exc_info=True)
+        self._closing = True
+        # Records in flight (a wrap off the loop, a transaction) finish first.
+        while self._inflight:
+            await asyncio.sleep(0.005)
         async with self._write_lock:
             self._close_resources()
 
@@ -584,7 +617,13 @@ class ArchiveStore:
             return -1
 
         self._check_record_args(event_type, data, agent_name, app_id, project, summary)
+        self._inflight += 1
+        try:
+            return await self._record_checked(event_type, data, agent_name, app_id, summary, project)
+        finally:
+            self._inflight -= 1
 
+    async def _record_checked(self, event_type, data, agent_name, app_id, summary, project) -> int:
         # Deep-copy caller's data so we never mutate it. A bare deepcopy can
         # raise on values that cannot be copied (e.g. threading.Lock() -> "cannot
         # pickle '_thread.lock' object"); on ANY Exception fall back to a
@@ -606,22 +645,23 @@ class ArchiveStore:
         else:
             line_data, derived = data, plain
 
+        prep = None
+        if hits:
+            # The wrap (key locks, fsync) happens off the event loop and BEFORE the
+            # archive write lock: a record that waits for a key lock must not make
+            # plain records wait behind it. Records are ordered by the write lock as
+            # before, so seq order is the order in which records reach it. The seq is
+            # not known yet; the spans are encrypted after it is, because the seq is
+            # bound into them.
+            try:
+                prep = await asyncio.to_thread(self._seal_prepare, hits)
+            except RuntimeError:
+                # The executor is shut down (interpreter exit, loop teardown): wrap
+                # inline rather than lose the turn; if that fails too the secret is
+                # redacted (_seal_prepare never raises).
+                prep = self._seal_prepare(hits)
+
         async with self._write_lock:
-            if self._conn is None:
-                raise RuntimeError("ArchiveStore is not initialised")
-            prep = None
-            if hits:
-                # The wrap (locks, fsync) happens off the event loop, with the
-                # write lock held so record order is unchanged, and before any
-                # transaction is open. The seq is not known yet; the spans are
-                # encrypted after it is, because the seq is bound into them.
-                try:
-                    prep = await asyncio.to_thread(self._seal_prepare, hits)
-                except RuntimeError:
-                    # The executor is shut down (interpreter exit, loop teardown):
-                    # wrap inline rather than lose the turn; if that fails too the
-                    # secret is redacted (_seal_prepare never raises).
-                    prep = self._seal_prepare(hits)
             if self._conn is None:
                 raise RuntimeError("ArchiveStore is not initialised")
             if self._conn.in_transaction:
@@ -731,6 +771,14 @@ class ArchiveStore:
                 self._legacy_map_watermark = seq
         return seq
 
+    @property
+    def _write_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._write_locks.get(loop)
+        if lock is None:
+            lock = self._write_locks[loop] = asyncio.Lock()
+        return lock
+
     # ------------------------------------------------------------------
     # Sealed secrets
     # ------------------------------------------------------------------
@@ -749,24 +797,31 @@ class ArchiveStore:
                     "reveal": False}
         return self._sealer.status()
 
-    async def rewrap_spool(self) -> dict:
+    async def rewrap_spool(self, budget: float | None = None) -> dict:
         """Move spooled data keys to hybrid wraps once those work (see keywrap.Sealer).
 
-        Runs off the event loop in bounded batches; the write lock is held per
-        batch only, so records interleave and keep their order and seq.
+        Runs off the event loop in bounded batches and takes no archive lock: it
+        only touches key files, under the keywrap file locks, so records are not
+        stalled by it. With ``budget`` (seconds) it stops after the batch that
+        crosses the deadline; the report then says ``complete: False`` and what is
+        left stays on disk.
         """
-        report = {"rewrapped": 0, "kept": 0, "failed": 0, "files_removed": 0}
-        if self._sealer is None:
+        report = {"rewrapped": 0, "kept": 0, "failed": 0, "files_removed": 0, "complete": True}
+        sealer = self._sealer
+        if sealer is None:
             return report
-        it = self._sealer.rewrap_iter()
-        done = object()
+        deadline = None if budget is None else time.monotonic() + budget
+        it = sealer.rewrap_iter()
         while not self._closing:
-            async with self._write_lock:
-                step = await asyncio.to_thread(next, it, done)
-            if step is done:
+            if deadline is not None and time.monotonic() >= deadline:
+                report["complete"] = False
                 return report
-            for k in report:
+            step = await asyncio.to_thread(sealer.rewrap_step, it)
+            if step is None:
+                return report
+            for k in ("rewrapped", "kept", "failed", "files_removed"):
                 report[k] += step.get(k, 0)
+        report["complete"] = False
         return report
 
     async def reveal(self, event: dict) -> dict:
@@ -963,7 +1018,8 @@ class ArchiveStore:
 
     def _is_keys_path(self, path: Path) -> bool:
         """True for a wrap log or spool key (never archive data); nothing else is skipped."""
-        return os.path.abspath(path).startswith(self._keys_skip)
+        p = os.path.abspath(path)
+        return p.startswith(self._keys_skip) and _WRAP_LOG_NAME.fullmatch(os.path.basename(p)) is not None
 
     def _rglob(self, pattern: str):
         """rglob over the archive dir, skipping any keys directory."""

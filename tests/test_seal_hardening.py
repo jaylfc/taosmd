@@ -715,10 +715,12 @@ async def test_scans_skip_only_wrap_logs_and_spool_files(kw, tmp_path):
         await store.record("conversation", {"c": "plain"}, summary="s")
         stray = tmp_path / "archive" / "keys"
         (stray / "wraps").mkdir(parents=True)
-        (stray / "wraps" / "abc.jsonl").write_text('{"seq": 99999}\n')
+        (stray / "wraps" / ("a" * 64 + ".jsonl")).write_text('{"seq": 99999}\n')
+        (stray / "wraps" / "abc.jsonl").write_text("")
         (stray / "other.jsonl").write_text("")
         names = [p.name for p in store._iter_archive_files()]
-        assert "abc.jsonl" not in names and "other.jsonl" in names  # a name is not a reason to skip
+        # only the names the keys code writes are skipped; any other name is archive data
+        assert ("a" * 64 + ".jsonl") not in names and "other.jsonl" in names and "abc.jsonl" in names
     finally:
         await store.close()
 

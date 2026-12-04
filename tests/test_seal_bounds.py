@@ -504,25 +504,16 @@ async def test_init_and_scans_make_a_constant_number_of_path_resolutions(kw, mon
 
 
 @pytest.mark.asyncio
-async def test_init_returns_before_the_rewrap_and_close_waits_for_it(kw, monkeypatch, tmp_path):
+async def test_what_init_leaves_over_goes_to_a_task_that_close_finishes(kw, monkeypatch, tmp_path):
     _spool_some(kw, monkeypatch, tmp_path / "keys", n=2)
-    gate = threading.Event()
-    real = kw.Sealer.rewrap_iter
-
-    def gated(self, batch=None):
-        gate.wait(10)
-        yield from real(self, batch)
-
-    monkeypatch.setattr(kw.Sealer, "rewrap_iter", gated)
+    monkeypatch.setattr(ArchiveStore, "INIT_DRAIN_SECONDS", 0.0)
     store = _store(tmp_path)
     await store.init()
-    assert store._rewrap_task is not None and not store._rewrap_task.done()
-    closer = asyncio.ensure_future(store.close())
-    await asyncio.sleep(0.1)
-    assert not closer.done()  # close waits for the task
-    gate.set()
-    await closer
-    assert store._rewrap_task is None
+    task = store._rewrap_task
+    assert task is not None
+    await store.close()
+    assert task.done() and store._rewrap_task is None
+    assert not _spool_logs(tmp_path / "keys")
 
 
 # ------------------------------------------------------------------ N10: deep records
@@ -745,25 +736,6 @@ def test_a_log_that_grows_after_verification_is_not_deleted(kw, monkeypatch, tmp
     monkeypatch.setattr(h, "_opens_to", growing)
     h.rewrap_spool(batch=100)
     assert log.exists() and list((keys / "spool").glob("*.key"))
-
-
-@pytest.mark.asyncio
-async def test_close_waits_for_the_background_rewrap_task(kw, monkeypatch, tmp_path):
-    store = _store(tmp_path)
-    release = asyncio.Event()
-
-    async def slow_rewrap():
-        await release.wait()
-        return {}
-
-    await store.init()
-    monkeypatch.setattr(store, "rewrap_spool", slow_rewrap)
-    store._rewrap_task = asyncio.ensure_future(store._background_rewrap())
-    closer = asyncio.ensure_future(store.close())
-    await asyncio.sleep(0.1)
-    assert not closer.done()
-    release.set()
-    await closer
 
 
 def test_the_reveal_index_parses_each_line_once_not_per_lookup(kw, monkeypatch, tmp_path):
