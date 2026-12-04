@@ -175,26 +175,29 @@ Line shape (`secret_schema: 2`):
   (they stay redacted), `tree` the SHA-256 of the redacted tree, `paths` the SHA-256
   of `enc_paths`.
 - `enc_paths`: each distinct leaf path once (a list of dict keys and list indexes).
-- `enc_spans`: `[{p, start, end, kind, replacement, nonce, ct}]`; `p` indexes
+- `enc_spans`: `[{p, start, end, kind, replacement, z, nonce, ct}]`; `p` indexes
   `enc_paths`, `start`/`end` are code point offsets into the original leaf.
-- Over `CAP_SPANS` (256) spans in one record, one `bulk` entry (`p: -1`) seals the
-  canonical JSON of `[[path, original_leaf_text], ...]` for every leaf that had a
-  secret. This bounds the work and the growth of the line whatever the input; line
-  growth stays within a small constant factor of the input (tested at 1 MB of
-  secrets and with 50 KB dict keys).
+- Size is bounded. If the canonical path table would exceed 64 KB or half the size of
+  the canonical input, or there are more than `CAP_SPANS` (256) spans, the record
+  seals ONE `tree` entry instead (`p: -1`, no path table, `enc_paths: []`): the
+  original `{summary, data}` tree as compact JSON, zlib-compressed (`z: 1`) when that
+  is smaller, at most 256 MB when inflated. Reveal restores summary and data whole,
+  key order included. A line is therefore at most the redacted record, plus growth
+  under twice the input, plus a fixed overhead (at most 256 entries and the header),
+  whatever the shape (long keys, long lists, many leaves, bus messages).
 
 AAD of entry `i` (AES-256-GCM, fresh 12-byte nonce each):
 
     canonical(["taosmd-seal", v, alg, line_key, dek_id, seq, app_id, agent_name,
                project, event_type, timestamp, n, lost, tree, paths])
-    + b"|" + canonical([i, p, start, end, kind])
+    + b"|" + canonical([i, p, start, end, kind, replacement, z])
 
 `canonical(x)` is `json.dumps(x, sort_keys=True, separators=(",", ":"),
 ensure_ascii=True)` encoded as ASCII. The values are those stored on the line, so the
 AAD is rebuilt from the line itself. `seq` is allocated inside the archive
 transaction, so the spans are encrypted after it is known and the wrap (blocking,
 off the event loop, before the transaction) is made first. Reveal is all or nothing:
-a missing, extra, reordered or altered entry, an edited line field, a changed
+a missing, extra, reordered or altered entry (every field of an entry is bound), an edited line field, a changed
 redacted text or path table, or a wrap that does not open raises; there is no partial
 result. Lone surrogates are sealed with `surrogatepass`; a span that cannot be
 encoded is counted in `lost` and stays redacted while the rest are sealed.
@@ -246,8 +249,11 @@ index; if that is inside the archive directory sealing is refused
 there is no classical fallback. Appends write every byte or raise, and a failed
 append is truncated back. keywrap has two cross-process locks (`keys/.keywrap.lock`
 for keys and the hybrid log, `keys/.spool.lock` for the spool, always taken in that
-order) with a bounded wait (2 s): past it the wrap falls to the spool, then to
-redaction, and the state says `lock_timeout`.
+order) with a bounded wait (2 s): past it the wrap falls to the spool; a spool lock
+that stays busy is tried three times in all (a line is never written before its wrap
+is durable, so the key is not queued in memory) and only then is the secret
+redacted, counted in `counts.lock_redacted` and reported as `lock_timeout`. A
+forked child resets all lock state (`os.register_at_fork`).
 
 ### Sealing state
 
@@ -298,3 +304,22 @@ fragment of a secret survives in a truncated summary.
 Not wired: the reason, counts and fix text are in `ArchiveStore.sealing_status()` only;
 the probe output and dashboard are not changed in this card (they need a design
 decision about what an unauthenticated or shared surface may show).
+
+Key identity: a failed round trip is sticky for that key file (until it changes), and
+hybrid logs that name a different key than the private key derives mean
+`roundtrip_failed`, never a silent new identity; a damaged private key never mints.
+A spool key is deleted only by the re-wrap of its own closed file, after this pass
+verified at least one entry naming it, with the log unchanged since it was read.
+The reveal index keeps `dek_id -> (offset, length)` and reads an entry on demand.
+Init does not re-wrap: it starts a background task (`close()` waits for it, and it
+stops between batches); `wait_background()` joins it. Directories: sealing is refused
+(`keys_dir_in_archive`) when either the archive or the keys directory contains the
+other, and scans skip only files under `<keys_dir>/wraps` and `<keys_dir>/spool`,
+compared by prefix. Hybrid is retried after `keys_dir_unwritable`. Reveal copies
+only the containers on the path of each restored leaf (iterative), so depth is limited
+by JSON, not by recursion.
+
+Known limits: the secret detectors are quadratic on some inputs (unchanged from
+master); a bulk `tree` entry of incompressible text is about 1.34x the input in
+ciphertext on top of the redacted record; a lone surrogate or an integer beyond 64
+bits in an unscanned field breaks `rebuild()` exactly as on master (separate card).
