@@ -129,14 +129,14 @@ def test_unreadable_private_key_is_never_replaced(kw, hybrid_ok, tmp_path, caplo
     s.wrap(_dek(1), "d1")
     priv = keys / kw.PRIVATE_KEY_FILE
     priv.write_text("not json at all {{{")
-    before = {p.name: p.read_bytes() for p in keys.iterdir() if p.is_file()}
+    before = {p.name: p.read_bytes() for p in keys.iterdir() if p.is_file() and not p.name.startswith(".")}
     s2 = kw.Sealer(keys)
     with caplog.at_level(logging.ERROR):
         s2.open()
         assert s2.state == "spooled"
         assert s2.reason == "key_unreadable"
         assert s2.wrap(_dek(2), "d2") == "spool"
-    after = {p.name: p.read_bytes() for p in keys.iterdir() if p.is_file()}
+    after = {p.name: p.read_bytes() for p in keys.iterdir() if p.is_file() and not p.name.startswith(".")}
     assert after == before
     assert not list(keys.glob("*.tmp")) and sorted(after) == sorted(before)
     assert "restore keys/ from backup" in (s2.status()["fix"])
@@ -167,6 +167,8 @@ def test_missing_public_is_rebuilt_from_private(kw, hybrid_ok, tmp_path):
     s2 = kw.Sealer(keys)
     s2.open()
     assert s2.state == "ready"
+    assert not (keys / kw.PUBLIC_KEY_FILE).exists()  # opening writes nothing
+    s2.wrap(_dek(5), "d5")
     assert json.loads((keys / kw.PUBLIC_KEY_FILE).read_bytes()) == json.loads(pub)
     assert s2.get_dek("d1") == _dek(1)
 
@@ -182,7 +184,8 @@ def test_public_file_that_disagrees_with_private_is_not_trusted(kw, hybrid_ok, t
     (keys / kw.PUBLIC_KEY_FILE).write_bytes((tmp_path / "other" / kw.PUBLIC_KEY_FILE).read_bytes())
     s2 = kw.Sealer(keys)
     s2.open()
-    assert s2.state == "spooled"
+    assert s2.state == "spooled" and s2.reason == "roundtrip_failed"
+    assert s2.status()["public_key_file"] == "mismatch"
     assert s2.wrap(_dek(2), "d2") == "spool"
 
 
@@ -204,6 +207,7 @@ def test_corrupt_private_intact_public_spools_and_reveals(kw, hybrid_ok, tmp_pat
     assert s2.wrap(_dek(2), "d2") == "spool"
     assert s2.rewrap_spool()["rewrapped"] == 0  # no spool key deleted while not ready
     assert list((keys / "spool").glob("*.key"))
+    assert s2.wrap(_dek(3), "d3") == "spool"  # still spools: never seals to the wrong identity
     # restore the key: reveal works, and rewrap now moves d2 to hybrid
     (keys / kw.PRIVATE_KEY_FILE).write_text(good)
     s3 = kw.Sealer(keys)
@@ -211,7 +215,7 @@ def test_corrupt_private_intact_public_spools_and_reveals(kw, hybrid_ok, tmp_pat
     assert s3.state == "ready"
     assert s3.get_dek("d2") == _dek(2)
     rep = s3.rewrap_spool()
-    assert rep["rewrapped"] == 1 and rep["failed"] == 0
+    assert rep["rewrapped"] == 2 and rep["failed"] == 0
     assert not list((keys / "spool").glob("*.key"))
     assert s3.get_dek("d2") == _dek(2) and s3.get_dek("d1") == _dek(1)
 
@@ -602,7 +606,11 @@ def test_rewrap_crash_at_every_point_keeps_every_dek_openable(kw, hybrid_ok, mon
         rep = done.rewrap_spool()
         assert rep["failed"] == 0, (point, rep)
         assert _spool_logs(keys) == [], point
-        assert not list((keys / "spool").glob("*.key")), point
+        if point == "rewrap_after_unlink_file":
+            # the log is gone but its key was left: never auto-deleted, reported
+            assert done.status()["orphan_spool_keys"] == 1
+        else:
+            assert not list((keys / "spool").glob("*.key")), point
         final = kw.Sealer(keys)
         final.open()
         for i in range(4):
@@ -667,7 +675,7 @@ def test_rewrap_does_nothing_when_hybrid_is_not_ready(kw, monkeypatch, tmp_path)
     assert s.get_dek("d1") == _dek(1)
 
 
-def test_orphan_spool_key_with_no_entries_is_cleaned(kw, hybrid_ok, monkeypatch, tmp_path):
+def test_orphan_spool_key_with_no_entries_is_left_alone_and_reported(kw, hybrid_ok, monkeypatch, tmp_path):
     keys = tmp_path / "keys"
     h = _spool_some(kw, monkeypatch, keys, n=2, rotate_at=10)
     crash_at(monkeypatch, kw, "rewrap_after_unlink_file")
@@ -678,7 +686,8 @@ def test_orphan_spool_key_with_no_entries_is_cleaned(kw, hybrid_ok, monkeypatch,
     h2 = kw.Sealer(keys)
     h2.open()
     h2.rewrap_spool()
-    assert not list((keys / "spool").glob("*.key"))
+    assert list((keys / "spool").glob("*.key"))  # ruling: never delete on an inferred orphan
+    assert h2.status()["orphan_spool_keys"] == 1
 
 
 # ------------------------------------------------------------ two processes
@@ -783,20 +792,21 @@ def test_failed_self_test_round_trip_means_spooled_not_ready(kw, hybrid_ok, tmp_
     s2.open()
     assert s2.state == "spooled" and s2.reason == "roundtrip_failed"
     monkeypatch.undo()
-    assert s2.wrap(_dek(2), "d2") == "spool"
+    # state follows the last real outcome, and hybrid is retried once it works again
+    assert s2.wrap(_dek(2), "d2") == "hybrid" and s2.state == "ready"
 
 
 def test_rewrap_keeps_the_spool_when_the_hybrid_append_is_lost(kw, hybrid_ok, monkeypatch, tmp_path):
     keys = tmp_path / "keys"
     h = _spool_some(kw, monkeypatch, keys, n=3, rotate_at=10)
-    real = kw._append_line
+    real = kw._append_lines
 
-    def lossy(path, entry):
+    def lossy(path, entries):
         if not path.name.startswith("spool-"):
             return  # the hybrid append silently went nowhere
-        return real(path, entry)
+        return real(path, entries)
 
-    monkeypatch.setattr(kw, "_append_line", lossy)
+    monkeypatch.setattr(kw, "_append_lines", lossy)
     rep = h.rewrap_spool()
     assert rep["failed"] >= 1 and rep["rewrapped"] == 0
     assert _spool_logs(keys) and list((keys / "spool").glob("*.key"))
@@ -908,7 +918,7 @@ print("wrapped", flush=True)
 
 def test_keywrap_lock_is_held_across_processes(kw, tmp_path):
     keys = tmp_path / "keys"
-    with kw._KeysLock(keys):
+    with kw._KeysLock(keys, "spool"):
         p = run_py(_HOLD, str(keys), home=tmp_path / "home")
         assert p.stdout.readline().strip() == "started"
         time.sleep(1.0)

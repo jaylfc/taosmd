@@ -215,6 +215,19 @@ CREATE INDEX IF NOT EXISTS idx_a2a_import_dedup_key ON a2a_import_dedup(key);
 INDEX_SCHEMA = INDEX_SCHEMA + A2A_ALARM_STATE_SCHEMA + A2A_IMPORT_DEDUP_SCHEMA
 
 
+def _inside(path: Path, root: Path) -> bool:
+    try:
+        Path(os.path.abspath(path)).relative_to(os.path.abspath(root))
+        return True
+    except ValueError:
+        pass
+    try:
+        Path(os.path.realpath(path)).relative_to(os.path.realpath(root))
+        return True
+    except ValueError:
+        return False
+
+
 class ArchiveStore:
     """Append-only event archive with daily JSONL files and SQLite index."""
 
@@ -229,6 +242,9 @@ class ArchiveStore:
         # Sealing key material: never under the archive dir. Treat it like the
         # install private key when copying or backing up the data directory.
         self._keys_dir = Path(keys_dir) if keys_dir is not None else Path(self._index_path).parent / "keys"
+        # Keys inside the archive dir would be scanned, compressed and counted as
+        # archive data: refuse to seal there (the archive itself keeps working).
+        self._keys_refuse = "keys_dir_in_archive" if _inside(self._keys_dir, self._archive_dir) else None
         self._sealer: keywrap.Sealer | None = None
         self._conn: sqlite3.Connection | None = None
         self._current_file: Any = None
@@ -294,7 +310,7 @@ class ArchiveStore:
             logger.warning("could not extend the legacy id map on open", exc_info=True)
         # Sealing has its own state and never makes init fail: Sealer.open()
         # does not raise, and a failed re-wrap only leaves the spool in place.
-        self._sealer = keywrap.Sealer(self._keys_dir)
+        self._sealer = keywrap.Sealer(self._keys_dir, refuse=self._keys_refuse)
         self._sealer.open()
         try:
             await self.rewrap_spool()
@@ -419,65 +435,89 @@ class ArchiveStore:
             self._current_date = date_str
         return self._current_file, str(path)
 
-    def _protect_secrets(self, event_type: str, ts: float, summary: str, data: dict):
-        """Seal (or, as a last resort, redact) every secret span of one record.
+    @staticmethod
+    def _check_record_args(event_type, data, agent_name, app_id, project, summary) -> None:
+        """TypeError before any write for arguments the store cannot hold.
 
-        Returns ``(summary, data, derived, extra)``: the redacted summary and
-        data that go on the raw line, the redacted copy for the index and FTS
-        (the same tree, so every derived view shows exactly what the line shows),
-        and the extra top-level line keys. No secret: the inputs come back
-        unchanged and ``extra`` is empty.
+        Master rejected a non-string summary before writing anything, and a value
+        the index cannot bind used to leave an orphan raw line that made every
+        later rebuild() fail. Reject up front, so nothing reaches the raw file.
+        """
+        if not isinstance(summary, str):
+            raise TypeError(f"summary must be a string, not {type(summary).__name__}")
+        if not isinstance(data, dict):
+            raise TypeError(f"data must be a dict, not {type(data).__name__}")
+        for name, value in (("event_type", event_type), ("agent_name", agent_name),
+                            ("app_id", app_id), ("project", project)):
+            if value is not None and not isinstance(value, (str, int, float, bytes)):
+                raise TypeError(f"{name} must be a string, number or None, not {type(value).__name__}")
 
-        With a secret, one fresh data key seals every span of the record
-        (``enc_spans`` + ``secret_schema``). The wrap of that key is on disk
-        (fsynced) before this returns, so before the line is written. The wrap
-        is hybrid when ready, else spooled; only when neither can be made is the
-        secret redacted, and then the line says ``"sealing": "unavailable"``.
-        A secret is never written in the clear.
+    def _scan_secrets(self, summary: str, data: dict):
+        """Find every secret on the ORIGINAL text of the summary and of every string leaf.
+
+        Returns ``(plain, red_summary, red_data, hits)``: a JSON-plain snapshot of
+        ``data`` (tuples become lists, non-JSON leaves become str()), the same
+        trees with each secret span replaced by its placeholder, and
+        ``hits = [(path, original_text, spans)]``. Pure and linear; no key work.
         """
         from .secret_filter import find_secret_spans
 
-        # A JSON-plain snapshot: paths and string leaves are exactly what the
-        # line will hold (tuples become lists, non-JSON leaves become str()).
         plain = json.loads(json.dumps(data, default=str))
         hits: list = []
         red_data = _scan_tree(plain, ["data"], hits)
         red_summary = summary
-        if isinstance(summary, str) and summary:
+        if summary:
             spans = find_secret_spans(summary)
             if spans:
                 hits.append((["summary"], summary, spans))
                 red_summary = _splice(summary, spans)
-        if not hits:
-            return summary, data, plain, {}
+        return plain, red_summary, red_data, hits
 
+    def _seal_prepare(self, hits: list):
+        """Make and persist the wrap of a fresh data key: ``(dek, dek_id, line_key)`` or None.
+
+        Blocking (locks, fsync): run it off the event loop. The wrap is on disk
+        before this returns, so before the line is written. None means nothing
+        could wrap (the state says why) and the record is redacted instead.
+        """
         sealer = self._sealer
-        extra: dict = {"sealing": "unavailable"}
-        if sealer is not None:
-            try:
-                dek = os.urandom(32)
-                dek_id = secrets.token_hex(8)
-                sealer.wrap(dek, dek_id)
-                # After the wrap: a missing library is the Sealer's state (one
-                # log line per start), not an error per record.
-                from .secret_spans import encode_leaf
+        if sealer is None:
+            return None
+        dek, dek_id, line_key = os.urandom(32), secrets.token_hex(8), secrets.token_hex(16)
+        try:
+            sealer.wrap(dek, dek_id, line_key)
+        except keywrap.SealingUnavailable:
+            return None  # state and reason are already set and logged once
+        except Exception as exc:
+            logger.error("wrapping a record key failed (%s); its secrets are redacted", type(exc).__name__)
+            return None
+        return dek, dek_id, line_key
 
-                provider = keywrap.RecordProvider(dek_id, dek)
-                entries: list[dict] = []
-                for path, text, spans in hits:
-                    _, enc = encode_leaf(
-                        text, spans, ts=ts, event_type=event_type, path=path, provider=provider
-                    )
-                    entries.extend(enc)
-                extra = {"enc_spans": entries, "secret_schema": 2}
-            except keywrap.SealingUnavailable:
-                pass  # state and reason are already set and logged once
+    def _seal_finish(self, prep, hits, red_summary, red_data, *, seq, event_type, agent_name,
+                     app_id, project, ts) -> dict:
+        """The extra line keys for a record with secrets, once its seq is known.
+
+        Sealed: ``secret_schema``, ``seal``, ``enc_paths``, ``enc_spans`` (see
+        taosmd.secret_spans). Otherwise the secret stays redacted and the line
+        says ``"sealing": "unavailable"``. A secret is never written in the clear.
+        """
+        sealer = self._sealer
+        if prep is not None:
+            try:
+                from .secret_spans import seal_record
+
+                dek, dek_id, line_key = prep
+                return seal_record(
+                    hits=hits, summary=red_summary, data=red_data, dek=dek, dek_id=dek_id,
+                    line_key=line_key, seq=seq, app_id=app_id, agent_name=agent_name,
+                    project=project, event_type=event_type, ts=ts,
+                )
             except Exception as exc:
                 # Type only: never a message that could carry text from the record.
                 logger.error("sealing a record failed (%s); its secrets are redacted", type(exc).__name__)
-        if "sealing" in extra and sealer is not None:
+        if sealer is not None:
             sealer.counts["redacted"] += 1
-        return red_summary, red_data, red_data, extra
+        return {"sealing": "unavailable"}
 
     async def record(
         self,
@@ -508,6 +548,8 @@ class ArchiveStore:
         if event_type in USER_ACTIVITY_EVENTS and not self._user_tracking_enabled:
             return -1
 
+        self._check_record_args(event_type, data, agent_name, app_id, project, summary)
+
         # Deep-copy caller's data so we never mutate it. A bare deepcopy can
         # raise on values that cannot be copied (e.g. threading.Lock() -> "cannot
         # pickle '_thread.lock' object"); on ANY Exception fall back to a
@@ -521,9 +563,12 @@ class ArchiveStore:
 
         ts = time.time()
         # Find secrets on the ORIGINAL text of every string leaf (summary and
-        # all of data), then seal or redact them. ``derived`` is the redacted
-        # copy used for the index and FTS.
-        summary, data, derived, extra = self._protect_secrets(event_type, ts, summary, data)
+        # all of data). ``derived`` is the redacted copy used for the index and FTS.
+        plain, red_summary, red_data, hits = self._scan_secrets(summary, data)
+        if hits:
+            summary, line_data, derived = red_summary, red_data, red_data
+        else:
+            line_data, derived = data, plain
 
         async with self._write_lock:
             if self._conn is None:
@@ -532,11 +577,24 @@ class ArchiveStore:
                 # Master's record() committed whatever was pending; keep that
                 # rather than failing BEGIN with "within a transaction".
                 self._conn.commit()
+            prep = None
+            if hits:
+                # The wrap (locks, fsync) happens off the event loop, with the
+                # write lock held so record order is unchanged, and before any
+                # transaction is open. The seq is not known yet; the spans are
+                # encrypted after it is, because the seq is bound into them.
+                prep = await asyncio.to_thread(self._seal_prepare, hits)
             self._conn.execute("BEGIN IMMEDIATE")
             seq = 0
             raw_written = False
             try:
                 seq = self._allocate_seq()
+                extra = {}
+                if hits:
+                    extra = self._seal_finish(
+                        prep, hits, red_summary, red_data, seq=seq, event_type=event_type,
+                        agent_name=agent_name, app_id=app_id, project=project, ts=ts,
+                    )
 
                 event = {
                     "seq": seq,
@@ -546,7 +604,7 @@ class ArchiveStore:
                     "app_id": app_id,
                     "project": project,
                     "summary": summary,
-                    "data": data,
+                    "data": line_data,
                 }
                 event.update(extra)
 
@@ -647,11 +705,23 @@ class ArchiveStore:
         return self._sealer.status()
 
     async def rewrap_spool(self) -> dict:
-        """Move spooled data keys to hybrid wraps once those work (see keywrap.Sealer)."""
+        """Move spooled data keys to hybrid wraps once those work (see keywrap.Sealer).
+
+        Runs off the event loop in bounded batches; the write lock is held per
+        batch only, so records interleave and keep their order and seq.
+        """
+        report = {"rewrapped": 0, "kept": 0, "failed": 0, "files_removed": 0}
         if self._sealer is None:
-            return {"rewrapped": 0, "kept": 0, "failed": 0, "files_removed": 0}
-        async with self._write_lock:
-            return self._sealer.rewrap_spool()
+            return report
+        it = self._sealer.rewrap_iter()
+        done = object()
+        while True:
+            async with self._write_lock:
+                step = await asyncio.to_thread(next, it, done)
+            if step is done:
+                return report
+            for k in report:
+                report[k] += step.get(k, 0)
 
     async def reveal(self, event: dict) -> dict:
         """Return ``event`` with every sealed secret span decrypted.
@@ -661,37 +731,18 @@ class ArchiveStore:
         redacted form; this is the only path that opens a key. Lines without
         ``enc_spans`` (written before sealing, or redacted because sealing was
         unavailable) come back unchanged: their redaction is permanent. The
-        caller's dict is never mutated. Raises when a span or wrap does not
-        open (wrong key, altered data) or names a format this build does not
-        know; it never returns a partly decrypted event.
+        caller's dict is never mutated. All or nothing: a missing, extra or
+        altered entry, an edited line, or a wrap that does not open raises;
+        a format this build does not know raises UnsupportedFormat.
         """
-        if not event.get("enc_spans"):
+        if not any(k in event for k in ("enc_spans", "seal", "enc_paths", "secret_schema")):
             return copy.deepcopy(event)
         if self._sealer is None:
             raise RuntimeError("ArchiveStore is not initialised")
-        schema = event.get("secret_schema")
-        if schema != 2:
-            raise keywrap.UnsupportedFormat(f"unsupported secret_schema {schema!r}; this build reads 2")
-        from .secret_spans import reveal_leaf
+        from .secret_spans import open_record
 
-        event = copy.deepcopy(event)
-        ts, event_type = event.get("timestamp"), event.get("event_type")
-        provider = keywrap.RevealProvider(self._sealer)
-        by_path: dict[tuple, list[dict]] = {}
-        for entry in event["enc_spans"]:
-            by_path.setdefault(tuple(entry["path"]), []).append(entry)
-        for path, entries in by_path.items():
-            target = event
-            for part in path[:-1]:
-                target = target[part]
-            leaf = target[path[-1]]
-            if isinstance(leaf, str):
-                target[path[-1]] = reveal_leaf(
-                    leaf, entries, ts=ts, event_type=event_type, provider=provider
-                )
-        event.pop("enc_spans", None)
-        event.pop("secret_schema", None)
-        return event
+        sealer = self._sealer
+        return await asyncio.to_thread(open_record, event, sealer.get_dek)
 
     # ------------------------------------------------------------------
     # Record sequence: stable ids across index rebuilds
@@ -809,7 +860,7 @@ class ArchiveStore:
     def _max_seq_in_tail(self, max_bytes: int = 4 << 20) -> int:
         """Highest ``seq`` in the last ``max_bytes`` of the newest raw file."""
         newest = None
-        for path in self._archive_dir.rglob("*.jsonl*"):
+        for path in self._rglob("*.jsonl*"):
             if not path.name.endswith((".jsonl", ".jsonl.gz")):
                 continue
             if newest is None or str(path) > str(newest):
@@ -864,11 +915,28 @@ class ArchiveStore:
                     max_seq = seq
         return max_seq
 
+    def _is_keys_path(self, path: Path) -> bool:
+        """True for anything under a sealing keys directory (never archive data)."""
+        if _inside(path, self._keys_dir):
+            return True
+        try:
+            rel = path.relative_to(self._archive_dir).parts[:-1]
+        except ValueError:
+            return False
+        for i, part in enumerate(rel):
+            if part == "keys" and (self._archive_dir.joinpath(*rel[: i + 1]) / keywrap.PRIVATE_KEY_FILE).exists():
+                return True
+        return False
+
+    def _rglob(self, pattern: str):
+        """rglob over the archive dir, skipping any keys directory."""
+        return [p for p in self._archive_dir.rglob(pattern) if not self._is_keys_path(p)]
+
     def _iter_archive_files(self) -> list[Path]:
         """Every raw archive file (.jsonl and .jsonl.gz), oldest-first by path."""
         files = (
-            list(self._archive_dir.rglob("*.jsonl"))
-            + list(self._archive_dir.rglob("*.jsonl.gz"))
+            list(self._rglob("*.jsonl"))
+            + list(self._rglob("*.jsonl.gz"))
         )
         # A compress that was interrupted (or whose .gz failed verification)
         # leaves both DD.jsonl and DD.jsonl.gz; the plain file is the source.
@@ -1631,11 +1699,11 @@ class ArchiveStore:
         newest = self._conn.execute("SELECT MAX(timestamp) as ts FROM archive_index").fetchone()["ts"]
 
         # Count JSONL files
-        file_count = sum(1 for _ in self._archive_dir.rglob("*.jsonl"))
-        gz_count = sum(1 for _ in self._archive_dir.rglob("*.jsonl.gz"))
+        file_count = sum(1 for _ in self._rglob("*.jsonl"))
+        gz_count = sum(1 for _ in self._rglob("*.jsonl.gz"))
 
         # Disk usage
-        total_bytes = sum(f.stat().st_size for f in self._archive_dir.rglob("*") if f.is_file())
+        total_bytes = sum(f.stat().st_size for f in self._rglob("*") if f.is_file())
 
         return {
             "total_events": total,
@@ -1665,7 +1733,7 @@ class ArchiveStore:
         """
         cutoff = time.time() - (days_old * 86400)
         compressed = 0
-        for jsonl in self._archive_dir.rglob("*.jsonl"):
+        for jsonl in self._rglob("*.jsonl"):
             if jsonl.stat().st_mtime < cutoff:
                 gz_path = jsonl.with_suffix(".jsonl.gz")
                 if gz_path.exists():

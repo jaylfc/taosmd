@@ -383,6 +383,15 @@ class CatalogPipeline:
         """
         archive_files = sorted(self._archive_dir.glob("**/*.jsonl"))
         archive_files += sorted(self._archive_dir.glob("**/*.jsonl.gz"))
+        # Sealing key material is never archive data.
+        def _in_keys(f) -> bool:
+            for parent in f.relative_to(self._archive_dir).parents:
+                d = self._archive_dir / parent
+                if parent.name == "keys" and (d / "install_key.json").exists():
+                    return True
+            return False
+
+        archive_files = [f for f in archive_files if not _in_keys(f)]
 
         dates_seen: set[str] = set()
         results = []

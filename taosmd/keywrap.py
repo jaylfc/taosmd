@@ -3,7 +3,8 @@
 Every archive record that carries secret spans gets a fresh random 32-byte data
 key (DEK). The DEK encrypts the spans (taosmd.secret_spans, AES-256-GCM) and is
 itself wrapped, and the wrap is appended to a log under ``keys_dir`` and fsynced
-before the archive line is written. The archive line carries only the ``dek_id``.
+before the archive line is written. The archive line carries the ``dek_id`` and
+the ``line_key`` of its wrap.
 
 Two wraps exist, tried in this order:
 
@@ -15,21 +16,24 @@ Two wraps exist, tried in this order:
    ``info``: a changed value feeds a different key schedule and fails to open.
    Entry: ``{v, alg, line_key, dek_id, recipient_kid, wrapped_dek}`` in
    ``wraps/<recipient_kid>.jsonl``.
-2. Spool (when the hybrid wrap cannot run on this install). AES-256-GCM under a
-   random local spool key, ``spool/<kid>.key``. Entry:
+2. Spool (when the hybrid wrap cannot run on this install right now).
+   AES-256-GCM under a random local spool key, ``spool/<kid>.key``. Entry:
    ``{v, alg: "A256GCM-SPOOL", line_key, dek_id, kid, nonce, wrapped_dek}`` in
    ``wraps/spool-<kid>.jsonl``, with v, alg, line_key, dek_id and kid in the AAD.
-   When the hybrid wrap is ready again, ``Sealer.rewrap_spool()`` moves every
+   When the hybrid wrap works again, ``Sealer.rewrap_iter()`` moves every
    spooled DEK to a verified hybrid wrap and then removes the whole closed spool
    file and its key.
 
 Sealing is its own state (``ready`` / ``spooled`` / ``unavailable`` plus a
-reason code) and never makes archive init fail: see ``Sealer``. When the state
-is ``unavailable`` the archive redacts the secret and says so on the line.
+reason code) that follows the last real outcome and never makes archive init
+fail. When the state is ``unavailable`` the archive redacts the secret and says
+so on the line.
 
 Key material lives in ``keys_dir`` (directory 0700, files 0600, created
-atomically, never replaced once they exist). Anything that copies the data
-directory must treat ``keys/`` like the install private key.
+atomically, never replaced once they exist). Nothing is ever deleted on the
+strength of a listing: a directory that cannot be listed aborts the step.
+Anything that copies the data directory must treat ``keys/`` like the install
+private key.
 
 Every on-disk format here carries ``v`` and ``alg`` and refuses unknown values:
 there is no fallback to a classical-only wrap.
@@ -40,12 +44,15 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import itertools
 import json
 import logging
 import os
 import re
 import secrets
 import threading
+import time
+import weakref
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -61,10 +68,21 @@ PUBLIC_KEY_FILE = "install_public.json"
 WRAPS_DIR = "wraps"
 SPOOL_DIR = "spool"
 LOCK_FILE = ".keywrap.lock"
+SPOOL_LOCK_FILE = ".spool.lock"
 
 # One spool key wraps at most this many DEKs before the next wrap uses a new key.
 # Far below the AES-GCM random-nonce limit (2^32); the spool is short-lived anyway.
 SPOOL_ROTATE_AT = 1 << 20
+# How long a record waits for another process's keywrap lock before it falls to
+# the next wrap (hybrid, then spool, then redaction). Never an unbounded wait.
+LOCK_TIMEOUT = 2.0
+# After a hybrid failure, hybrid is tried again no sooner than this many seconds.
+HYBRID_RETRY_SECONDS = 5.0
+# Spool entries moved per lock hold during a re-wrap.
+REWRAP_BATCH = 200
+
+_BIN = getattr(os, "O_BINARY", 0)  # Windows: no newline translation of raw key bytes
+_os_write = os.write  # a seam: tests make writes short or failing
 
 # Named points where tests make the process "die" (see _crash). A no-op in
 # production: _crash_hook is None.
@@ -101,6 +119,10 @@ class RevealUnavailable(WrapError):
     """Secrets cannot be opened right now (the install private key is unusable)."""
 
 
+class LockTimeout(OSError):
+    """Another process held a keywrap lock past the deadline."""
+
+
 class SealingUnavailable(Exception):
     """No wrap, hybrid or spool, could be made. ``reason`` is a REASONS code."""
 
@@ -110,18 +132,19 @@ class SealingUnavailable(Exception):
 
 
 # --------------------------------------------------------------------------
-# State texts. No paths and no library error strings: these reach /health
-# callers only as the state enum, but the log and probe text must be safe too.
+# State texts. No paths and no library error strings.
 # --------------------------------------------------------------------------
 
 _LIMITED = "Secret sealing is limited: "
 _OFF = "Secret sealing is off: "
 _ML = "(needs cryptography 48+ and OpenSSL 3.5+)"
+_BACKUP_FIX = "Fix: restore keys/ from backup. Do not delete it: sealed secrets open only with it."
+_DISK_FIX = "Fix: check free disk space and that the keys directory is writable, then restart."
+_REMOVED = "Secrets in new messages are being removed, not sealed, and cannot be recovered later."
 
 REASONS: dict[str, tuple[str, str]] = {
     "crypto_missing": (
-        _OFF + "the cryptography library is not installed. Memory still works. "
-        "Secrets in new messages are being removed, not sealed, and cannot be recovered later.",
+        _OFF + "the cryptography library is not installed. Memory still works. " + _REMOVED,
         "Fix: install cryptography 48 or newer (pip install 'cryptography>=48') and restart.",
     ),
     "crypto_old": (
@@ -139,31 +162,38 @@ REASONS: dict[str, tuple[str, str]] = {
     "key_unreadable": (
         _LIMITED + "the install key cannot be read. Memory still works. Secrets in new messages are "
         "sealed under a local spool key; earlier sealed secrets cannot be opened until the key is back.",
-        "Fix: restore keys/ from backup. Do not delete it: sealed secrets open only with it.",
+        _BACKUP_FIX,
     ),
     "roundtrip_failed": (
         _LIMITED + "the install key failed its self-test. Memory still works. Secrets in new messages are "
         "sealed under a local spool key; earlier sealed secrets may not open.",
-        "Fix: restore keys/ from backup. Do not delete it: sealed secrets open only with it.",
+        _BACKUP_FIX,
     ),
     "wrap_failed": (
         _LIMITED + "wrapping a data key failed at write time. Memory still works. Secrets in new messages "
         "are sealed under a local spool key and re-sealed later.",
-        "Fix: check free disk space and that the keys directory is writable, then restart.",
+        _DISK_FIX,
+    ),
+    "lock_timeout": (
+        _LIMITED + "another process is holding the key lock. Memory still works. Secrets in new "
+        "messages are sealed under a local spool key while it lasts, and re-sealed later.",
+        "Fix: check for a stuck taosmd process using the same data directory.",
     ),
     "keys_dir_unwritable": (
-        _OFF + "the keys directory cannot be written. Memory still works. "
-        "Secrets in new messages are being removed, not sealed, and cannot be recovered later.",
+        _OFF + "the keys directory cannot be written. Memory still works. " + _REMOVED,
         "Fix: make the keys directory writable by this user and restart.",
     ),
+    "keys_dir_in_archive": (
+        _OFF + "the keys directory would sit inside the archive directory, where the archive "
+        "scans and compression would damage it. Memory still works. " + _REMOVED,
+        "Fix: keep the index and keys outside the archive directory and restart.",
+    ),
     "spool_failed": (
-        _OFF + "no key could be written. Memory still works. "
-        "Secrets in new messages are being removed, not sealed, and cannot be recovered later.",
-        "Fix: check free disk space and that the keys directory is writable, then restart.",
+        _OFF + "no key could be written. Memory still works. " + _REMOVED,
+        _DISK_FIX,
     ),
     "sealing_error": (
-        _OFF + "an unexpected error stopped sealing. Memory still works. "
-        "Secrets in new messages are being removed, not sealed, and cannot be recovered later.",
+        _OFF + "an unexpected error stopped sealing. Memory still works. " + _REMOVED,
         "Fix: restart; if it persists, report it with the server log.",
     ),
 }
@@ -185,6 +215,7 @@ def describe(reason: str | None) -> tuple[str, str]:
 _PROC_LOCK = threading.Lock()
 _PROC_STATES: dict[int, str] = {}
 _LOGGED: set[str] = set()
+_TOKENS = itertools.count(1)
 
 
 def _reset_process_state() -> None:
@@ -194,10 +225,16 @@ def _reset_process_state() -> None:
     _MLKEM_CACHE.clear()
 
 
+def _drop_state(token: int) -> None:
+    with _PROC_LOCK:
+        _PROC_STATES.pop(token, None)
+
+
 def process_sealing_state() -> str:
-    """Worst sealing state of any open Sealer in this process, or ``unknown``.
+    """Worst sealing state of any live Sealer in this process, or ``unknown``.
 
     The enum only: no reason, count or path (this feeds an unauthenticated route).
+    A Sealer that is closed or garbage collected no longer counts.
     """
     with _PROC_LOCK:
         states = list(_PROC_STATES.values())
@@ -270,6 +307,28 @@ def _b64d(text, what: str = "value") -> bytes:
         raise WrapError(f"{what} is not valid base64") from None
 
 
+def _exists(path: Path) -> bool:
+    """True/False for present/absent; any other OSError is raised, never read as 'absent'."""
+    try:
+        os.stat(path)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _scan(path: Path) -> list[str]:
+    """Names in a directory. A missing directory is empty; every other error RAISES.
+
+    Path.glob swallows directory errors and returns nothing, which would read as
+    'no log names this key'. Nothing here may act on an empty-by-error listing.
+    """
+    try:
+        with os.scandir(path) as it:
+            return [e.name for e in it]
+    except FileNotFoundError:
+        return []
+
+
 def _fsync_dir(path: Path) -> None:
     try:
         fd = os.open(str(path), os.O_RDONLY)
@@ -292,28 +351,43 @@ def _ensure_dir(path: Path) -> None:
             pass
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    """Write every byte or raise. A short write is retried; no progress is an error."""
+    view = memoryview(data)
+    off = 0
+    while off < len(view):
+        n = _os_write(fd, view[off:])
+        if not n or n < 0:
+            raise OSError("write made no progress")
+        off += n
+
+
 def _create_new(path: Path, data: bytes) -> bool:
     """Create ``path`` with ``data`` mode 0600, atomically, never replacing.
 
-    Writes a temp file, fsyncs it, then hard-links it into place: the final path
-    either does not exist or holds the complete content, and a second creator
-    gets False instead of overwriting. Returns True when this call created it.
+    Writes a temp file, fsyncs it, reads it back and compares, then hard-links it
+    into place: the final path either does not exist or holds the complete,
+    verified content, and a second creator gets False instead of overwriting.
+    Returns True when this call created it.
     """
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _BIN, 0o600)
     try:
         try:
-            os.write(fd, data)
+            _write_all(fd, data)
             os.fsync(fd)
         finally:
             os.close(fd)
+        with open(tmp, "rb") as f:
+            if f.read() != data:
+                raise OSError("file did not read back")
         try:
             os.link(tmp, path)
         except FileExistsError:
             return False
         except OSError:
             # No hard links here: the keywrap lock makes check-then-rename safe.
-            if path.exists():
+            if _exists(path):
                 return False
             os.replace(tmp, path)
         _fsync_dir(path.parent)
@@ -327,60 +401,98 @@ def _create_new(path: Path, data: bytes) -> bool:
 
 def _replace_atomic(path: Path, data: bytes) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _BIN, 0o600)
     try:
-        os.write(fd, data)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.replace(tmp, path)
+        try:
+            _write_all(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     _fsync_dir(path.parent)
 
 
-def _append_line(path: Path, entry: dict) -> None:
-    """Append one JSON line and fsync (file, and its directory when new).
+def _append_lines(path: Path, entries: list[dict]) -> None:
+    """Append JSON lines and fsync (file, and its directory when new). Caller holds the lock.
 
-    A crash can leave a torn last line with no newline; the next append starts a
-    new line instead of gluing onto it. Readers skip lines that do not parse.
+    Every byte is written or this raises, and a failed append is truncated back
+    to its starting size, so a half-written entry never stays. A crash can still
+    leave a torn last line with no newline; the next append starts a new line
+    instead of gluing onto it. Readers skip lines that do not parse.
     """
-    data = (json.dumps(entry, separators=(",", ":")) + "\n").encode("utf-8")
-    new = not path.exists()
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+    data = b"".join((json.dumps(e, separators=(",", ":")) + "\n").encode("utf-8") for e in entries)
+    new = not _exists(path)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | _BIN, 0o600)
     try:
         size = os.fstat(fd).st_size
-        if size:
-            os.lseek(fd, size - 1, os.SEEK_SET)
-            if os.read(fd, 1) != b"\n":
-                data = b"\n" + data
-        os.write(fd, data)
-        os.fsync(fd)
+        try:
+            if size:
+                os.lseek(fd, size - 1, os.SEEK_SET)
+                if os.read(fd, 1) != b"\n":
+                    data = b"\n" + data
+            _write_all(fd, data)
+            os.fsync(fd)
+        except BaseException:
+            try:
+                os.ftruncate(fd, size)
+                os.fsync(fd)
+            except OSError:
+                pass
+            raise
     finally:
         os.close(fd)
     if new:
         _fsync_dir(path.parent)
 
 
-def _read_entries(path: Path) -> list[dict]:
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
-        return []
-    out = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
+def _append_line(path: Path, entry: dict) -> None:
+    _append_lines(path, [entry])
+
+
+def _parse_lines(raw: bytes) -> tuple[list[dict], int, bool]:
+    """(entries, unparseable_count, torn_tail). A final line with no newline is 'torn'."""
+    torn = bool(raw) and not raw.endswith(b"\n")
+    lines = raw.split(b"\n")
+    if torn:
+        lines = lines[:-1]  # the unfinished last line is not judged
+    out: list[dict] = []
+    bad = 0
+    for line in lines:
+        if not line.strip():
             continue
         try:
-            obj = json.loads(line)
-        except ValueError:
-            continue  # a torn line from a crash
+            obj = json.loads(line.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            bad += 1
+            continue
         if isinstance(obj, dict):
             out.append(obj)
-    return out
+        else:
+            bad += 1
+    return out, bad, torn
+
+
+def _read_log(path: Path) -> tuple[list[dict], int, bool]:
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return [], 0, False
+    return _parse_lines(raw)
+
+
+def _read_entries(path: Path) -> list[dict]:
+    return _read_log(path)[0]
 
 
 # --------------------------------------------------------------------------
-# Cross-process lock (keywrap's own: not the archive's)
+# Cross-process lock (keywrap's own: not the archive's), with a deadline
 # --------------------------------------------------------------------------
 
 try:  # pragma: no cover - platform split
@@ -397,31 +509,50 @@ class _LockState:
         self.fd: int | None = None
 
 
-_LOCKS: dict[str, _LockState] = {}
+_LOCKS: dict[tuple[str, str], _LockState] = {}
 _LOCKS_GUARD = threading.Lock()
 
 
 class _KeysLock:
-    """Thread lock plus an flock on ``keys_dir/.keywrap.lock``; re-entrant per thread."""
+    """Thread lock plus an flock on ``keys_dir/<lock file>``; re-entrant per thread.
 
-    def __init__(self, keys_dir: Path):
+    The wait is bounded (``timeout`` seconds, default LOCK_TIMEOUT): past it
+    LockTimeout is raised, so a stuck holder never wedges a caller. ``which`` is
+    ``"keys"`` (key creation and the hybrid log) or ``"spool"`` (spool keys and
+    logs); a re-wrap takes both, always in that order.
+    """
+
+    def __init__(self, keys_dir: Path, which: str = "keys", timeout: float | None = None):
         self._dir = Path(keys_dir)
-        key = str(self._dir.absolute())
+        self._file = LOCK_FILE if which == "keys" else SPOOL_LOCK_FILE
+        self._timeout = LOCK_TIMEOUT if timeout is None else timeout
+        key = (str(self._dir.absolute()), self._file)
         with _LOCKS_GUARD:
             self._state = _LOCKS.setdefault(key, _LockState())
 
     def __enter__(self):
         st = self._state
-        st.rlock.acquire()
+        deadline = time.monotonic() + self._timeout
+        if not st.rlock.acquire(timeout=max(self._timeout, 0)):
+            raise LockTimeout("keywrap lock is busy")
         try:
             if st.depth == 0:
                 _ensure_dir(self._dir)
-                fd = os.open(self._dir / LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+                fd = os.open(self._dir / self._file, os.O_RDWR | os.O_CREAT | _BIN, 0o600)
                 try:
-                    if _fcntl is not None:
-                        _fcntl.flock(fd, _fcntl.LOCK_EX)
-                    else:  # pragma: no cover
-                        _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
+                    while True:
+                        try:
+                            if _fcntl is not None:
+                                _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                            else:  # pragma: no cover
+                                _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
+                            break
+                        except OSError as exc:
+                            if _fcntl is not None and exc.errno not in (11, 35):  # EAGAIN / EWOULDBLOCK
+                                raise
+                            if time.monotonic() >= deadline:
+                                raise LockTimeout("keywrap lock is busy") from None
+                            time.sleep(0.01)
                 except BaseException:
                     os.close(fd)
                     raise
@@ -484,10 +615,17 @@ _HEX16 = re.compile(r"[0-9a-f]{16}")
 class _Keys:
     """The install key pair (``private`` is None when only the public key is usable)."""
 
-    def __init__(self, kid: str, public, private=None):
+    def __init__(self, kid: str, public, private=None, ident=None, public_file="ok"):
         self.kid = kid
         self.public = public
         self.private = private
+        self.ident = ident  # (dev, ino, mtime_ns, size) of the private key file when loaded
+        self.public_file = public_file  # "ok", "missing", "mismatch" or "damaged"
+
+
+def _ident(path: Path):
+    st = os.stat(path)
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
 
 
 def _kid_of(v, alg, x_pub_b64: str, m_pub_b64: str) -> str:
@@ -554,26 +692,25 @@ def _parse_private(path: Path):
     )
 
 
-def _load_keys(keys_dir: Path, *, mint: bool) -> tuple[_Keys | None, str | None]:
+def _load_keys(keys_dir: Path, *, mint: bool, repair: bool = False) -> tuple[_Keys | None, str | None]:
     """Open the install key. Never raises for a bad key.
 
     Returns ``(keys, reason)``. ``(None, None)``: no key files exist (and ``mint``
     is False). ``reason`` set: the key exists but is not usable; ``keys`` may
-    still hold a usable public half. A key that exists is NEVER replaced.
+    still hold a usable public half. A key that exists is NEVER replaced, and
+    none is minted when any listing fails or hybrid wraps already exist (the key
+    was lost, not never made).
     """
     priv_p, pub_p = keys_dir / PRIVATE_KEY_FILE, keys_dir / PUBLIC_KEY_FILE
     try:
-        have_priv, have_pub = priv_p.exists(), pub_p.exists()
+        have_priv, have_pub = _exists(priv_p), _exists(pub_p)
+        if not have_priv and not have_pub:
+            names = _scan(keys_dir / WRAPS_DIR)
+            if any(n.endswith(".jsonl") and not n.startswith("spool-") for n in names):
+                return None, "key_unreadable"
     except OSError:
         return None, "key_unreadable"
     if not have_priv and not have_pub:
-        # Hybrid wraps on disk but no key at all: the key was lost, not never made.
-        # A fresh key could not open them and would hide the loss, so never mint.
-        try:
-            if any(not p.name.startswith("spool-") for p in (keys_dir / WRAPS_DIR).glob("*.jsonl")):
-                return None, "key_unreadable"
-        except OSError:
-            pass
         if not mint:
             return None, None
         return _mint(keys_dir)
@@ -581,27 +718,45 @@ def _load_keys(keys_dir: Path, *, mint: bool) -> tuple[_Keys | None, str | None]
         if have_priv:
             if os.name == "posix":
                 try:
-                    if (priv_p.stat().st_mode & 0o077) and priv_p.stat().st_uid == os.getuid():
+                    st = os.stat(priv_p)
+                    if (st.st_mode & 0o077) and st.st_uid == os.getuid():
                         os.chmod(priv_p, 0o600)
                 except OSError:
                     pass
+            ident = _ident(priv_p)
             x_priv, m_priv = _parse_private(priv_p)
             x_pub = x_priv.public_key().public_bytes_raw()
             m_pub = m_priv.public_key().public_bytes_raw()
             doc = _public_doc(x_pub, m_pub)
+            pub_state = "ok"
             if have_pub:
-                _, fx, fm = _parse_public(pub_p)
-                if (fx, fm) != (x_pub, m_pub):
-                    return None, "key_unreadable"
-            else:
+                # The private half is authoritative: a damaged public file is
+                # reported, an intact one that the private half does not
+                # reproduce means the private key is damaged or swapped.
                 try:
-                    with _KeysLock(keys_dir):
-                        _create_new(pub_p, json.dumps(doc, separators=(",", ":")).encode())
-                except OSError:
-                    pass  # a read-only keys dir can still use the key in memory
+                    _, fx, fm = _parse_public(pub_p)
+                    if (fx, fm) != (x_pub, m_pub):
+                        pub_state = "mismatch"
+                except Exception:
+                    pub_state = "damaged"
+            else:
+                pub_state = "missing"
+                if repair:  # only on the write path: opening for reads writes nothing
+                    try:
+                        with _KeysLock(keys_dir):
+                            if _create_new(pub_p, json.dumps(doc, separators=(",", ":")).encode()):
+                                pub_state = "ok"
+                    except OSError:
+                        pass  # a read-only keys dir can still use the key in memory
+            if pub_state == "mismatch":
+                # Earlier wraps name the public key's id and would not open.
+                # Never seal to the new identity; keep the key for reveal only.
+                hpke = _load_hpke()
+                hp = hpke.MLKEM768X25519PrivateKey(m_priv, x_priv)
+                return _Keys(doc["kid"], hp.public_key(), hp, ident, pub_state), "roundtrip_failed"
             hpke = _load_hpke()
             hybrid_priv = hpke.MLKEM768X25519PrivateKey(m_priv, x_priv)
-            return _Keys(doc["kid"], hybrid_priv.public_key(), hybrid_priv), None
+            return _Keys(doc["kid"], hybrid_priv.public_key(), hybrid_priv, ident, pub_state), None
         doc, x_pub, m_pub = _parse_public(pub_p)
         return _Keys(doc["kid"], _hybrid_public(x_pub, m_pub), None), "key_unreadable"
     except Exception:
@@ -613,10 +768,14 @@ def _mint(keys_dir: Path) -> tuple[_Keys | None, str | None]:
 
     try:
         with _KeysLock(keys_dir):
-            # Another process may have created the pair while we waited.
+            # Another process may have created the pair while we waited, and the
+            # guard against minting over a lost key must be re-checked under the lock.
             priv_p, pub_p = keys_dir / PRIVATE_KEY_FILE, keys_dir / PUBLIC_KEY_FILE
-            if priv_p.exists() or pub_p.exists():
-                return _load_keys(keys_dir, mint=False)
+            if _exists(priv_p) or _exists(pub_p):
+                return _load_keys(keys_dir, mint=False, repair=True)
+            names = _scan(keys_dir / WRAPS_DIR)
+            if any(n.endswith(".jsonl") and not n.startswith("spool-") for n in names):
+                return None, "key_unreadable"
             x = x25519.X25519PrivateKey.generate()
             m = mlkem.MLKEM768PrivateKey.generate()
             doc = {
@@ -626,9 +785,11 @@ def _mint(keys_dir: Path) -> tuple[_Keys | None, str | None]:
                 "mlkem768_seed": _b64e(m.private_bytes_raw()),
             }
             if not _create_new(priv_p, json.dumps(doc, separators=(",", ":")).encode()):
-                return _load_keys(keys_dir, mint=False)
+                return _load_keys(keys_dir, mint=False, repair=True)
             _crash("key_created")
-            return _load_keys(keys_dir, mint=False)
+            return _load_keys(keys_dir, mint=False, repair=True)
+    except LockTimeout:
+        return None, "lock_timeout"
     except OSError:
         return None, "keys_dir_unwritable"
 
@@ -646,32 +807,56 @@ def _roundtrip(keys: _Keys) -> bool:
         return False
 
 
-class RecordProvider:
-    """Key provider for one record being sealed: ``current()`` is its own DEK."""
+def _probe_writable(keys_dir: Path) -> bool:
+    """Could keys be written here? Looks only; creates nothing (reads must not write)."""
+    p = keys_dir
+    try:
+        if _exists(p):
+            return p.is_dir() and os.access(p, os.W_OK | os.X_OK)
+        while True:
+            p = p.parent
+            if _exists(p):
+                return p.is_dir() and os.access(p, os.W_OK | os.X_OK)
+            if p == p.parent:
+                return False
+    except OSError:
+        return False
 
-    def __init__(self, dek_id: str, dek: bytes):
-        self._id, self._dek = dek_id, dek
 
-    def current(self) -> tuple[str, bytes]:
-        return self._id, self._dek
+class _LogIndex:
+    """Incremental dek_id index of append-only wrap logs, so reveal does not rescan them."""
 
-    def get(self, kid: str) -> bytes:
-        if kid == self._id:
-            return self._dek
-        raise KeyError(kid)
+    def __init__(self) -> None:
+        self._files: dict[str, list] = {}  # path -> [ino, offset, {dek_id: [entry, ...]}]
+        self._lock = threading.Lock()
 
+    def clear(self) -> None:
+        with self._lock:
+            self._files.clear()
 
-class RevealProvider:
-    """Key provider for reveal: any ``dek_id`` is unwrapped from the logs."""
-
-    def __init__(self, sealer: "Sealer"):
-        self._sealer = sealer
-
-    def current(self) -> tuple[str, bytes]:
-        raise KeyError("reveal provider has no current key")
-
-    def get(self, kid: str) -> bytes:
-        return self._sealer.get_dek(kid)
+    def lookup(self, path: Path, dek_id: str) -> list[dict]:
+        key = str(path)
+        with self._lock:
+            try:
+                st = os.stat(path)
+            except FileNotFoundError:
+                self._files.pop(key, None)
+                return []
+            rec = self._files.get(key)
+            if rec is None or rec[0] != st.st_ino or st.st_size < rec[1]:
+                rec = [st.st_ino, 0, {}]
+                self._files[key] = rec
+            if st.st_size > rec[1]:
+                with open(path, "rb") as f:
+                    f.seek(rec[1])
+                    raw = f.read(st.st_size - rec[1])
+                end = raw.rfind(b"\n") + 1  # only whole lines; a torn tail waits
+                for e in _parse_lines(raw[:end])[0]:
+                    d = e.get("dek_id")
+                    if isinstance(d, str):
+                        rec[2].setdefault(d, []).append(e)
+                rec[1] += end
+            return list(rec[2].get(dek_id, ()))
 
 
 class Sealer:
@@ -679,35 +864,45 @@ class Sealer:
 
     ``open()`` never raises. It looks at the library and at any existing key
     (read-only: no key is created until the first secret needs sealing) and sets
-    ``state``:
+    ``state``; afterwards ``state`` follows the last real outcome:
 
-    ``ready``        hybrid wrap works (the key, if it exists, passed a round trip)
-    ``spooled``      hybrid is not usable; DEKs are wrapped under the local spool key
-    ``unavailable``  nothing can wrap; the archive redacts and says so on the line
+    ``ready``        the last wrap was hybrid (or none yet and hybrid looks usable)
+    ``spooled``      the last wrap was a spool wrap; ``reason`` says why hybrid was not used
+    ``unavailable``  the last wrap failed completely; the archive redacts and says so
+
+    Hybrid is retried (no sooner than HYBRID_RETRY_SECONDS after a failure), so a
+    transient fault does not demote a process for its whole life.
     """
 
-    def __init__(self, keys_dir):
+    def __init__(self, keys_dir, refuse: str | None = None):
         self.keys_dir = Path(keys_dir)
+        self.refuse = refuse
         self.state = "unavailable"
         self.reason: str | None = "sealing_error"
         self.kid: str | None = None
         self._keys: _Keys | None = None
+        self._had_key = False
+        self._capable = False  # hybrid can work on this install (library + ML-KEM)
+        self._aes_ok = False
+        self._open_reason: str | None = "sealing_error"
+        self._hybrid_retry_at = 0.0
         self.counts = {"hybrid": 0, "spooled": 0, "redacted": 0}
         self._spool_counts: dict[str, int] = {}
-        self._spool_verified: set[str] = set()
+        self._index = _LogIndex()
+        self._token = next(_TOKENS)
+        self._finalizer = weakref.finalize(self, _drop_state, self._token)
 
     # ---------------------------------------------------------------- state
 
     def _set(self, state: str, reason: str | None) -> None:
         self.state, self.reason = state, reason
         with _PROC_LOCK:
-            _PROC_STATES[id(self)] = state
+            _PROC_STATES[self._token] = state
         if reason is not None:
             _log_once(reason)
 
     def close(self) -> None:
-        with _PROC_LOCK:
-            _PROC_STATES.pop(id(self), None)
+        self._finalizer()
 
     def open(self) -> None:
         try:
@@ -716,44 +911,67 @@ class Sealer:
             self._set("unavailable", "sealing_error")
 
     def _open(self) -> None:
-        self._keys, self.kid = None, None
+        self._keys, self.kid, self._had_key = None, None, False
+        self._capable = self._aes_ok = False
+        if self.refuse:
+            self._open_reason = self.refuse
+            self._set("unavailable", self.refuse)
+            return
         try:
             _load_aesgcm()
+            self._aes_ok = True
         except ImportError:
+            self._open_reason = "crypto_missing"
             self._set("unavailable", "crypto_missing")
+            return
+        if not _probe_writable(self.keys_dir):
+            # Sealing is not possible, but opening for reading and reveal still is.
+            self._open_reason = "keys_dir_unwritable"
+            self._aes_ok = False
+            self._set("unavailable", "keys_dir_unwritable")
             return
         try:
             _load_hpke()
         except ImportError:
+            self._open_reason = "crypto_old"
             self._set("spooled", "crypto_old")
             return
         if not _mlkem_supported():
+            self._open_reason = "mlkem_unsupported"
             self._set("spooled", "mlkem_unsupported")
             return
+        self._capable = True
         keys, reason = _load_keys(self.keys_dir, mint=False)
+        if keys is not None:
+            self._keys, self.kid, self._had_key = keys, keys.kid, True
         if reason is not None:
-            self._keys = keys
-            self.kid = keys.kid if keys else None
+            self._open_reason = reason
             self._set("spooled", reason)
             return
-        if keys is None:
-            self._set("ready", None)  # no key yet: minted when a secret first needs it
-            return
-        if not _roundtrip(keys):
-            self._keys, self.kid = keys, keys.kid
+        if keys is not None and not _roundtrip(keys):
+            self._open_reason = "roundtrip_failed"
             self._set("spooled", "roundtrip_failed")
             return
-        self._keys, self.kid = keys, keys.kid
-        self._set("ready", None)
+        self._open_reason = None
+        self._set("ready", None)  # no key yet is fine: minted when a secret first needs it
+
+    def _orphan_spool_keys(self) -> int | None:
+        try:
+            logs = {n[len("spool-"):-len(".jsonl")] for n in _scan(self.keys_dir / WRAPS_DIR)
+                    if n.startswith("spool-") and n.endswith(".jsonl")}
+            return sum(1 for n in _scan(self.keys_dir / SPOOL_DIR) if n.endswith(".key") and n[:-4] not in logs)
+        except OSError:
+            return None
 
     def status(self) -> dict:
         text, fix = describe(self.reason)
-        spooled = 0
+        spooled: int | None = 0
         try:
-            for p in (self.keys_dir / WRAPS_DIR).glob("spool-*.jsonl"):
-                spooled += len(_read_entries(p))
+            for n in _scan(self.keys_dir / WRAPS_DIR):
+                if n.startswith("spool-") and n.endswith(".jsonl"):
+                    spooled += len(_read_entries(self.keys_dir / WRAPS_DIR / n))
         except OSError:
-            pass
+            spooled = None
         return {
             "state": self.state,
             "reason": self.reason,
@@ -761,21 +979,46 @@ class Sealer:
             "fix": fix,
             "counts": dict(self.counts),
             "spooled_entries": spooled,
+            "orphan_spool_keys": self._orphan_spool_keys(),
+            "public_key_file": self._keys.public_file if self._keys else None,
             "reveal": bool(self._keys and self._keys.private is not None),
         }
 
     # ---------------------------------------------------------------- hybrid
 
     def _ensure_hybrid(self) -> _Keys:
+        """The usable install key, re-checked against the file on disk each time.
+
+        A key file that changed or vanished since it was loaded is reloaded, never
+        trusted from memory: sealing to a key whose file is gone would write wraps
+        nothing can open. A key is minted only when none was ever seen.
+        """
         keys = self._keys
-        if keys is not None and keys.private is not None and self.state == "ready":
-            return keys
-        keys, reason = _load_keys(self.keys_dir, mint=True)
-        if reason is not None or keys is None:
-            raise SealingUnavailable(reason or "wrap_failed")
+        if keys is not None and keys.private is not None:
+            try:
+                same = keys.ident == _ident(self.keys_dir / PRIVATE_KEY_FILE)
+            except OSError:
+                same = False
+            if same:
+                if keys.public_file == "mismatch":
+                    raise SealingUnavailable("roundtrip_failed")
+                if keys.public_file == "missing":
+                    again, _r = _load_keys(self.keys_dir, mint=False, repair=True)
+                    if again is not None and again.private is not None and _r is None:
+                        self._keys = keys = again
+                return keys
+            keys, reason = _load_keys(self.keys_dir, mint=False, repair=True)
+            if keys is None or keys.private is None or reason is not None:
+                raise SealingUnavailable(reason or "key_unreadable")
+        else:
+            keys, reason = _load_keys(self.keys_dir, mint=not self._had_key, repair=True)
+            if reason is not None or keys is None:
+                if keys is None and reason is None:
+                    reason = "key_unreadable"
+                raise SealingUnavailable(reason or "wrap_failed")
         if not _roundtrip(keys):
             raise SealingUnavailable("roundtrip_failed")
-        self._keys, self.kid = keys, keys.kid
+        self._keys, self.kid, self._had_key = keys, keys.kid, True
         return keys
 
     def _hybrid_log(self, kid: str) -> Path:
@@ -857,7 +1100,6 @@ class Sealer:
         _crash("spool_key_created")
         if path.read_bytes() != key:  # read back before first use
             raise WrapError("spool key did not read back")
-        self._spool_verified.add(skid)
         _replace_atomic(cur, skid.encode("ascii"))
         _crash("spool_current_written")
         self._spool_counts[skid] = 0
@@ -865,7 +1107,7 @@ class Sealer:
 
     def _spool_wrap(self, dek: bytes, dek_id: str, line_key: str) -> None:
         AESGCM = _load_aesgcm()
-        with _KeysLock(self.keys_dir):
+        with _KeysLock(self.keys_dir, "spool"):
             skid, key = self._spool_key_locked()
             nonce = os.urandom(12)
             ct = AESGCM(key).encrypt(nonce, dek, _spool_aad(V, ALG_SPOOL, line_key, dek_id, skid))
@@ -886,46 +1128,77 @@ class Sealer:
 
     # ------------------------------------------------------------------ API
 
-    def wrap(self, dek: bytes, dek_id: str) -> str:
+    def wrap(self, dek: bytes, dek_id: str, line_key: str | None = None) -> str:
         """Wrap ``dek`` and persist the wrap (fsynced). Returns ``"hybrid"`` or ``"spool"``.
 
         Raises SealingUnavailable when neither works. Never returns plaintext
-        or a classical-only wrap. Only Exception is caught: a simulated crash
-        (BaseException) passes straight through.
+        or a classical-only wrap. Blocking (locks, fsync): callers on an event
+        loop run it in a thread. Only Exception is caught: a simulated crash
+        (BaseException) passes straight through. The state is set from this
+        call's outcome.
         """
-        line_key = secrets.token_hex(16)
-        if self.state == "ready":
+        line_key = line_key or secrets.token_hex(16)
+        if self.refuse or not self._aes_ok and self._open_reason in ("crypto_missing", "keys_dir_in_archive"):
+            raise SealingUnavailable(self.refuse or "crypto_missing")
+        why = self._open_reason
+        if self._capable and time.monotonic() >= self._hybrid_retry_at:
             try:
                 self._hybrid_wrap(dek, dek_id, line_key)
                 self.counts["hybrid"] += 1
+                self._open_reason = None
+                self._set("ready", None)
                 return "hybrid"
             except SealingUnavailable as exc:
-                self._set("spooled", exc.reason)
+                why = exc.reason
+            except LockTimeout:
+                why = "lock_timeout"
             except Exception:
-                self._set("spooled", "wrap_failed")
-        if self.reason == "crypto_missing":
-            raise SealingUnavailable("crypto_missing")
+                why = "wrap_failed"
+            self._hybrid_retry_at = time.monotonic() + HYBRID_RETRY_SECONDS
+            self._open_reason = why
+        elif self._capable:
+            why = self._open_reason or "wrap_failed"
         try:
             self._spool_wrap(dek, dek_id, line_key)
+        except LockTimeout:
+            self._set("unavailable", "lock_timeout")
+            raise SealingUnavailable("lock_timeout") from None
         except Exception:
-            reason = "keys_dir_unwritable" if not self.keys_dir.is_dir() else "spool_failed"
+            reason = "keys_dir_unwritable" if not _probe_writable(self.keys_dir) else "spool_failed"
             self._set("unavailable", reason)
             raise SealingUnavailable(reason) from None
         self.counts["spooled"] += 1
+        self._set("spooled", why or "wrap_failed")
         return "spool"
 
-    def get_dek(self, dek_id: str) -> bytes:
-        """Open the DEK for ``dek_id`` from the wrap logs. KeyError if none names it."""
-        candidates: list[tuple[str, dict]] = []
+    def get_dek(self, dek_id: str, line_key: str | None = None) -> bytes:
+        """Open the DEK for ``dek_id`` from the wrap logs. KeyError if none names it.
+
+        With ``line_key`` only wraps carrying that line key count: a wrap moved
+        onto another record does not open it. One rescan on a miss covers a
+        re-wrap in another process that moved the entry while we looked.
+        """
+        try:
+            return self._get_dek(dek_id, line_key)
+        except (KeyError, WrapError) as first:
+            if isinstance(first, (UnsupportedFormat, RevealUnavailable)):
+                raise
+            self._index.clear()
+            return self._get_dek(dek_id, line_key)
+
+    def _get_dek(self, dek_id: str, line_key: str | None) -> bytes:
         wdir = self.keys_dir / WRAPS_DIR
         try:
-            logs = sorted(wdir.glob("*.jsonl"))
+            names = sorted(_scan(wdir), key=lambda n: (n.startswith("spool-"), n))
         except OSError:
-            logs = []
-        for p in sorted(logs, key=lambda q: q.name.startswith("spool-")):
-            kind = "spool" if p.name.startswith("spool-") else "hybrid"
-            for e in _read_entries(p):
-                if e.get("dek_id") == dek_id:
+            raise RevealUnavailable("the wrap logs cannot be listed right now") from None
+        candidates: list[tuple[str, dict]] = []
+        for n in names:
+            if not n.endswith(".jsonl"):
+                continue
+            kind = "spool" if n.startswith("spool-") else "hybrid"
+            for e in self._index.lookup(wdir / n, dek_id):
+                if line_key is None or e.get("line_key") == line_key:
                     candidates.append((kind, e))
         if not candidates:
             raise KeyError(dek_id)
@@ -948,6 +1221,7 @@ class Sealer:
                 raise RevealUnavailable("the install key is not available")
             self._keys = keys
             self.kid = keys.kid
+            self._had_key = True
         info = _wrap_info(
             v=entry["v"], alg=entry["alg"], line_key=entry["line_key"],
             dek_id=entry["dek_id"], kid=entry["recipient_kid"],
@@ -981,55 +1255,57 @@ class Sealer:
 
     # --------------------------------------------------------------- rewrap
 
-    def rewrap_spool(self) -> dict:
+    def rewrap_spool(self, batch: int | None = None) -> dict:
+        """Run a whole re-wrap (see rewrap_iter) and return the merged report."""
+        report = {"rewrapped": 0, "kept": 0, "failed": 0, "files_removed": 0}
+        for step in self.rewrap_iter(batch):
+            for k in report:
+                report[k] += step.get(k, 0)
+        return report
+
+    def rewrap_iter(self, batch: int | None = None):
         """Move spooled DEKs to verified hybrid wraps, then drop closed spool files.
 
-        Runs only when the hybrid wrap is ready, under the keywrap lock. Steps
-        (each is crash safe: every DEK opens at every point, and a re-run
-        finishes the job):
+        A generator: it yields a partial report after each batch of at most
+        ``batch`` entries and holds no lock between batches, so records and other
+        processes are never stalled for long. Steps (each is crash safe: every DEK
+        opens at every point, and a re-run finishes the job):
 
         1. close the active spool file (clear ``spool/current``);
         2. per closed spool file: open each entry, hybrid-wrap it (skipped when a
-           verified hybrid wrap already exists: hybrid wins), append + fsync;
-        3. read the hybrid log back and check every DEK opens to the same value;
+           verified hybrid wrap already exists: hybrid wins), open the new wrap
+           and compare, append + fsync once per batch;
+        3. read the hybrid log back and check every DEK of the file opens;
         4. only then unlink the whole spool file, then its key.
 
-        Any entry that fails to open keeps its file and key, and is reported.
-        Returns ``{"rewrapped", "kept", "failed", "files_removed"}``.
+        Anything unparseable in a spool file is a FAILURE that keeps the file and
+        key (only an unfinished final line is tolerated, and the file is still
+        kept). A directory that cannot be listed aborts the pass. Spool keys that
+        no log names are left alone and reported, never deleted.
         """
-        report = {"rewrapped": 0, "kept": 0, "failed": 0, "files_removed": 0}
-        if self.state != "ready":
-            return report
+        batch = batch or REWRAP_BATCH
+        if not (self._capable and self._aes_ok):
+            return
         wdir, sdir = self.keys_dir / WRAPS_DIR, self.keys_dir / SPOOL_DIR
         try:
-            have_logs = bool(list(wdir.glob("spool-*.jsonl")))
-            have_keys = bool(list(sdir.glob("*.key")))
-        except OSError:
-            return report
-        if not have_logs and not have_keys:
-            return report
-        try:
+            if not any(n.startswith("spool-") for n in _scan(wdir)) and not _scan(sdir):
+                return
             keys = self._ensure_hybrid()
-        except SealingUnavailable:
-            return report
-        with _KeysLock(self.keys_dir):
-            cur = sdir / "current"
-            if cur.exists():
-                cur.unlink()
-                _fsync_dir(sdir)
-            _crash("rewrap_closed")
-            for log in sorted(wdir.glob("spool-*.jsonl")):
-                self._rewrap_one(keys, log, report)
-            # keys no entry names (left by a crash after the file was removed)
-            names = {p.name[len("spool-"):-len(".jsonl")] for p in wdir.glob("spool-*.jsonl")}
-            for kf in sdir.glob("*.key"):
-                if kf.stem not in names:
-                    try:
-                        kf.unlink()
-                    except OSError:
-                        pass
-            _fsync_dir(sdir)
-        return report
+        except (OSError, SealingUnavailable):
+            return
+        try:
+            with _KeysLock(self.keys_dir), _KeysLock(self.keys_dir, "spool"):
+                cur = sdir / "current"
+                if _exists(cur):
+                    cur.unlink()
+                    _fsync_dir(sdir)
+                _crash("rewrap_closed")
+                closed = sorted(n for n in _scan(wdir) if n.startswith("spool-") and n.endswith(".jsonl"))
+        except (OSError, LockTimeout):
+            yield {"failed": 1}
+            return
+        for name in closed:
+            yield from self._rewrap_file(keys, wdir / name, batch)
 
     def _hybrid_index(self, keys: _Keys) -> dict[str, list[dict]]:
         idx: dict[str, list[dict]] = {}
@@ -1048,49 +1324,69 @@ class Sealer:
                 continue
         return False
 
-    def _rewrap_one(self, keys: _Keys, log: Path, report: dict) -> None:
+    def _rewrap_file(self, keys: _Keys, log: Path, batch: int):
         skid = log.name[len("spool-"):-len(".jsonl")]
-        entries = _read_entries(log)
+        try:
+            entries, bad, torn = _read_log(log)
+        except OSError:
+            yield {"failed": 1}
+            return
         opened: list[tuple[str, bytes, dict]] = []
-        failed = 0
+        failed = bad
         for e in entries:
             try:
                 opened.append((e["dek_id"], self._open_spool(e), e))
             except (WrapError, KeyError):
                 failed += 1
-        _ensure_dir(self.keys_dir / WRAPS_DIR)
-        idx = self._hybrid_index(keys)  # once per file, not once per DEK
-        for dek_id, dek, e in opened:
-            if self._opens_to(idx, dek_id, dek):
-                continue
-            entry = self._hybrid_entry(keys, dek, dek_id, e["line_key"])
-            wrapped = _b64d(entry["wrapped_dek"])
-            info = _wrap_info(v=V, alg=ALG_WRAP, line_key=e["line_key"], dek_id=dek_id, kid=keys.kid)
-            if self._open_raw(wrapped, info) != dek:  # open the new wrap and compare
-                failed += 1
-                continue
-            _append_line(self._hybrid_log(keys.kid), entry)
-            _crash("rewrap_hybrid_appended")
-        # Read the log back from disk: every DEK must open from what was written.
-        idx = self._hybrid_index(keys)
-        verified = all(self._opens_to(idx, i, d) for i, d, _ in opened)
-        if failed or not verified:
-            report["failed"] += failed + (0 if verified else 1)
-            report["kept"] += len(entries)
+        for i in range(0, len(opened), batch):
+            chunk = opened[i:i + batch]
+            try:
+                with _KeysLock(self.keys_dir):
+                    _ensure_dir(self.keys_dir / WRAPS_DIR)
+                    idx = self._hybrid_index(keys)  # once per batch, not once per DEK
+                    fresh: list[dict] = []
+                    for dek_id, dek, e in chunk:
+                        if self._opens_to(idx, dek_id, dek):
+                            continue
+                        entry = self._hybrid_entry(keys, dek, dek_id, e["line_key"])
+                        info = _wrap_info(v=V, alg=ALG_WRAP, line_key=e["line_key"], dek_id=dek_id, kid=keys.kid)
+                        if self._open_raw(_b64d(entry["wrapped_dek"]), info) != dek:  # open the new wrap and compare
+                            failed += 1
+                            continue
+                        fresh.append(entry)
+                    if fresh:
+                        _append_lines(self._hybrid_log(keys.kid), fresh)
+                        for _ in fresh:
+                            _crash("rewrap_hybrid_appended")
+            except LockTimeout:
+                yield {"failed": 0, "kept": len(entries)}
+                return
+            yield {}
+        try:
+            with _KeysLock(self.keys_dir), _KeysLock(self.keys_dir, "spool"):
+                # Read the log back from disk: every DEK must open from what was written.
+                idx = self._hybrid_index(keys)
+                verified = all(self._opens_to(idx, i, d) for i, d, _ in opened)
+                keep = bool(failed or not verified or torn)
+                if not keep:
+                    _crash("rewrap_before_unlink_file")
+                    try:
+                        log.unlink()
+                    except FileNotFoundError:
+                        pass
+                    _fsync_dir(log.parent)
+                    _crash("rewrap_after_unlink_file")
+                    try:
+                        self._spool_key_path(skid).unlink()
+                    except FileNotFoundError:
+                        pass
+                    _fsync_dir(self.keys_dir / SPOOL_DIR)
+                    _crash("rewrap_after_unlink_key")
+        except LockTimeout:
+            yield {"kept": len(entries)}
             return
-        _crash("rewrap_before_unlink_file")
-        try:
-            log.unlink()
-        except FileNotFoundError:
-            pass
-        _fsync_dir(log.parent)
-        _crash("rewrap_after_unlink_file")
-        try:
-            self._spool_key_path(skid).unlink()
-        except FileNotFoundError:
-            pass
-        _fsync_dir(self.keys_dir / SPOOL_DIR)
-        _crash("rewrap_after_unlink_key")
+        if keep:
+            yield {"failed": failed + (0 if verified else 1), "kept": len(entries) + bad}
+            return
         self._spool_counts.pop(skid, None)
-        report["rewrapped"] += len(opened)
-        report["files_removed"] += 1
+        yield {"rewrapped": len(opened), "files_removed": 1}

@@ -27,6 +27,7 @@ import os
 import time
 from collections.abc import Iterable
 from pathlib import Path
+from .secret_filter import safe_summary
 
 logger = logging.getLogger(__name__)
 
@@ -288,7 +289,7 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
             "conversation",
             item,
             agent_name=agent,
-            summary=raw_text[:80],
+            summary=safe_summary(raw_text, 80),
             project=project,
         )
         archived += 1
@@ -418,7 +419,7 @@ async def ingest_batch(
                 "conversation",
                 {"content": raw_text, "metadata": user_md},
                 agent_name=agent,
-                summary=raw_text[:80],
+                summary=safe_summary(raw_text, 80),
                 project=project,
             )
         else:

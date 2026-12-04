@@ -135,6 +135,16 @@ def redact_secrets(text: str) -> tuple[str, list[str]]:
     return redacted, found
 
 
+def safe_summary(text: str, limit: int) -> str:
+    """``text[:limit]`` with secrets removed FIRST, on the full text.
+
+    Cutting before detecting can leave the head of a secret that no pattern
+    matches any more. Redacting the whole text and then cutting leaves at most
+    part of a placeholder, never a fragment of a secret.
+    """
+    return redact_secrets(text)[0][:limit]
+
+
 def contains_secrets(text: str) -> bool:
     """Check if text contains any known secret patterns."""
     for _, pattern, _ in SECRET_PATTERNS:

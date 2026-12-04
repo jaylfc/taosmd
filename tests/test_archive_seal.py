@@ -112,13 +112,12 @@ async def test_hybrid_round_trip_and_plaintext_nowhere(tmp_path, kw):
         record = last_record(tmp_path / "archive")
         assert record["secret_schema"] == 2
         assert "sealing" not in record
-        paths = {tuple(e["path"]) for e in record["enc_spans"]}
+        paths = {tuple(x) for x in record["enc_paths"]}
         assert ("summary",) in paths
         assert ("data", "content") in paths
         assert ("data", "result") in paths  # outside the old five keys
         assert ("data", "nested", 0, "messages", 0, "body") in paths
-        for e in record["enc_spans"]:
-            assert e["v"] == 1 and e["alg"] == "A256GCM"
+        assert record["seal"]["v"] == 1 and record["seal"]["alg"] == "A256GCM"
         assert record["data"]["plain"] == "no secrets here"
         assert "[REDACTED:anthropic_key]" in record["data"]["content"]
 
@@ -216,7 +215,10 @@ def _flip(b64: str) -> str:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["ct", "nonce", "v", "alg", "kid", "kind", "start", "path"])
+@pytest.mark.parametrize(
+    "change",
+    ["ct", "nonce", "seal_v", "seal_alg", "dek_id", "line_key", "kind", "start", "p", "n", "tree", "paths", "seq", "agent"],
+)
 async def test_tampered_span_entry_refuses_to_reveal(tmp_path, kw, change):
     store, recs = await _sealed_two(tmp_path, kw)
     try:
@@ -226,18 +228,30 @@ async def test_tampered_span_entry_refuses_to_reveal(tmp_path, kw, change):
             e["ct"] = _flip(e["ct"])
         elif change == "nonce":
             e["nonce"] = _flip(e["nonce"])
-        elif change == "v":
-            e["v"] = 2
-        elif change == "alg":
-            e["alg"] = "A128GCM"
-        elif change == "kid":
-            e["kid"] = recs[1]["enc_spans"][0]["kid"]
+        elif change == "seal_v":
+            rec["seal"]["v"] = 2
+        elif change == "seal_alg":
+            rec["seal"]["alg"] = "A128GCM"
+        elif change == "dek_id":
+            rec["seal"]["dek_id"] = recs[1]["seal"]["dek_id"]
+        elif change == "line_key":
+            rec["seal"]["line_key"] = recs[1]["seal"]["line_key"]
         elif change == "kind":
             e["kind"] = "password_field"
         elif change == "start":
             e["start"] += 1
-        elif change == "path":
-            e["path"] = ["data", "other"]
+        elif change == "p":
+            e["p"] = 99
+        elif change == "n":
+            rec["seal"]["n"] += 1
+        elif change == "tree":
+            rec["seal"]["tree"] = recs[1]["seal"]["tree"]
+        elif change == "paths":
+            rec["seal"]["paths"] = "0" * 64
+        elif change == "seq":
+            rec["seq"] += 1000
+        elif change == "agent":
+            rec["agent_name"] = "someone-else"
         with pytest.raises(REVEAL_ERRORS):
             await store.reveal(rec)
     finally:
@@ -245,12 +259,17 @@ async def test_tampered_span_entry_refuses_to_reveal(tmp_path, kw, change):
 
 
 @pytest.mark.asyncio
-async def test_removing_v_or_alg_from_a_span_is_refused(tmp_path, kw):
+async def test_removing_seal_fields_is_refused(tmp_path, kw):
     store, recs = await _sealed_two(tmp_path, kw)
     try:
-        for key in ("v", "alg"):
+        for key in ("v", "alg", "line_key", "dek_id", "n", "lost", "tree", "paths"):
             rec = copy.deepcopy(recs[0])
-            del rec["enc_spans"][0][key]
+            del rec["seal"][key]
+            with pytest.raises(REVEAL_ERRORS):
+                await store.reveal(rec)
+        for key in ("seal", "enc_paths"):
+            rec = copy.deepcopy(recs[0])
+            del rec[key]
             with pytest.raises(REVEAL_ERRORS):
                 await store.reveal(rec)
     finally:
@@ -259,17 +278,17 @@ async def test_removing_v_or_alg_from_a_span_is_refused(tmp_path, kw):
 
 @pytest.mark.asyncio
 async def test_v_and_alg_are_bound_in_the_aad(tmp_path, kw):
-    """A span re-labelled to the other value must fail the AEAD check itself."""
+    """A header re-labelled to another version or algorithm gives different AAD bytes."""
     from taosmd import secret_spans
 
     store, recs = await _sealed_two(tmp_path, kw)
     try:
         rec = recs[0]
-        e = rec["enc_spans"][0]
-        aad = secret_spans._aad(rec["timestamp"], rec["event_type"], e["path"], e["start"], e["end"], e["kind"], e["kid"], 1, "A256GCM")
-        other_v = secret_spans._aad(rec["timestamp"], rec["event_type"], e["path"], e["start"], e["end"], e["kind"], e["kid"], 2, "A256GCM")
-        other_alg = secret_spans._aad(rec["timestamp"], rec["event_type"], e["path"], e["start"], e["end"], e["kind"], e["kid"], 1, "X")
-        assert aad != other_v and aad != other_alg
+        seal = rec["seal"]
+        args = (rec["seq"], rec["app_id"], rec["agent_name"], rec["project"], rec["event_type"], rec["timestamp"])
+        base = secret_spans._header(seal, *args)
+        assert base != secret_spans._header({**seal, "v": 2}, *args)
+        assert base != secret_spans._header({**seal, "alg": "X"}, *args)
     finally:
         await store.close()
 
@@ -649,8 +668,8 @@ async def test_wrap_is_on_disk_before_the_line_is_written(tmp_path, kw, monkeypa
     order = []
     real = kw.Sealer.wrap
 
-    def spy(self, dek, dek_id):
-        out = real(self, dek, dek_id)
+    def spy(self, dek, dek_id, line_key=None):
+        out = real(self, dek, dek_id, line_key)
         wraps = list((tmp_path / "keys" / "wraps").glob("*.jsonl"))
         order.append(("wrapped", dek_id, bool(wraps) and dek_id in wraps[0].read_text(), len(jsonl_lines(tmp_path / "archive")) if (tmp_path / "archive").exists() else 0))
         return out
@@ -883,7 +902,7 @@ async def test_span_with_unknown_version_or_alg_gets_a_clear_refusal(tmp_path, k
     store, recs = await _sealed_two(tmp_path, kw)
     try:
         rec = copy.deepcopy(recs[0])
-        rec["enc_spans"][0][field] = value
+        rec["seal"][field] = value
         with pytest.raises(kw.UnsupportedFormat) as err:
             await store.reveal(rec)
         assert "unsupported" in str(err.value)
