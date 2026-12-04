@@ -243,6 +243,8 @@ class ArchiveStore:
     # most this long. Whatever is not drained stays on disk for the next open.
     INIT_DRAIN_SECONDS = 1.0
     CLOSE_DRAIN_SECONDS = 5.0
+    # close() waits at most this long for records still being written.
+    INFLIGHT_WAIT_SECONDS = 5.0
 
     def __init__(
         self,
@@ -379,8 +381,14 @@ class ArchiveStore:
             logger.warning("could not re-wrap spooled secret keys on close", exc_info=True)
         self._closing = True
         # Records in flight (a wrap off the loop, a transaction) finish first.
-        while self._inflight:
+        # A record abandoned mid-wrap on a loop that no longer runs can never finish,
+        # so the wait is bounded; whatever it did not finish stays on disk (an
+        # unreferenced wrap is harmless) and its caller never got an id.
+        give_up = time.monotonic() + self.INFLIGHT_WAIT_SECONDS
+        while self._inflight and time.monotonic() < give_up:
             await asyncio.sleep(0.005)
+        if self._inflight:
+            logger.warning("closing with %d record(s) still unfinished (abandoned on another loop?)", self._inflight)
         async with self._write_lock:
             self._close_resources()
 

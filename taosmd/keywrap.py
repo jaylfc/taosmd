@@ -494,6 +494,25 @@ def _read_entries(path: Path) -> list[dict]:
     return _read_log(path)[0]
 
 
+def _count_entries(path: Path) -> int:
+    """How many entries ``_read_entries`` would return, one line at a time (flat memory)."""
+    n = 0
+    try:
+        with open(path, "rb") as f:
+            for line in f:
+                if not line.endswith(b"\n") or not line.strip():
+                    continue  # an unfinished last line, or a blank one
+                try:
+                    obj = json.loads(line)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if isinstance(obj, dict):
+                    n += 1
+    except FileNotFoundError:
+        return 0
+    return n
+
+
 # --------------------------------------------------------------------------
 # Cross-process lock (keywrap's own: not the archive's), with a deadline
 # --------------------------------------------------------------------------
@@ -934,8 +953,8 @@ class _LogIndex:
                         obj = json.loads(f.read(length))
                     except (ValueError, UnicodeDecodeError):
                         continue
-                    if isinstance(obj, dict):
-                        out.append(obj)
+                    if isinstance(obj, dict) and obj.get("dek_id") == dek_id:
+                        out.append(obj)  # an entry that names another DEK is never returned
                 return out
 
 
@@ -1060,13 +1079,28 @@ class Sealer:
         except OSError:
             return None
 
+    def _spool_remaining(self, name: str) -> int:
+        """Entries in a spool file not yet moved to the hybrid log (a finished
+        prefix, noted in the progress file, no longer counts)."""
+        path = self.keys_dir / WRAPS_DIR / name
+        total = _count_entries(path)
+        keys = self._keys
+        if keys is not None:
+            try:
+                prog = self._read_progress(name[len("spool-"):-len(".jsonl")], keys.kid, path.stat().st_size)
+            except OSError:
+                prog = None
+            if prog is not None:
+                return max(0, total - prog["entries"])
+        return total
+
     def status(self) -> dict:
         text, fix = describe(self.reason)
         spooled: int | None = 0
         try:
             for n in _scan(self.keys_dir / WRAPS_DIR):
                 if n.startswith("spool-") and n.endswith(".jsonl"):
-                    spooled += len(_read_entries(self.keys_dir / WRAPS_DIR / n))
+                    spooled += self._spool_remaining(n)
         except OSError:
             spooled = None
         return {
@@ -1180,7 +1214,7 @@ class Sealer:
 
     def _spool_count(self, skid: str) -> int:
         if skid not in self._spool_counts:
-            self._spool_counts[skid] = len(_read_entries(self._spool_log(skid)))
+            self._spool_counts[skid] = _count_entries(self._spool_log(skid))
         return self._spool_counts[skid]
 
     def _spool_key_locked(self) -> tuple[str, bytes]:
@@ -1471,97 +1505,228 @@ class Sealer:
                      "spool keys were kept")
         return {"kept": kept}
 
+    # -- progress of one closed spool file ---------------------------------
+    #
+    # A big spool file is moved in steps of ``batch`` entries, and what a pass
+    # finished is written down (``spool/<skid>.progress``, replaced atomically,
+    # monotonic) so the next open continues instead of starting over: every
+    # bounded drain moves entries out of the spool. The note is only a hint. It is
+    # bound to the hybrid key id and to the exact size of the file, and a note
+    # that does not match is ignored (the whole file is done again, which is
+    # safe: a DEK that already has a verified hybrid wrap is skipped).
+
+    def _progress_path(self, skid: str) -> Path:
+        return self.keys_dir / SPOOL_DIR / f"{skid}.progress"
+
+    def _read_progress(self, skid: str, kid: str, size: int) -> dict | None:
+        try:
+            doc = json.loads(self._progress_path(skid).read_bytes())
+        except (OSError, ValueError):
+            return None
+        if not isinstance(doc, dict) or doc.get("v") != 1 or doc.get("kid") != kid or doc.get("size") != size:
+            return None
+        if doc.get("phase") not in ("wrap", "verify") or not isinstance(doc.get("torn"), bool):
+            return None
+        for k in ("offset", "entries", "opened", "failed", "bad"):
+            v = doc.get(k)
+            if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+                return None
+        if doc["offset"] > size:
+            return None
+        return doc
+
+    @staticmethod
+    def _progress_rank(doc: dict) -> tuple[int, int]:
+        return (1 if doc["phase"] == "verify" else 0, doc["offset"])
+
+    def _save_progress(self, skid: str, keys: _Keys, size: int, doc: dict) -> None:
+        doc = {"v": 1, "kid": keys.kid, "size": size, **doc}
+        try:
+            with _KeysLock(self.keys_dir, "spool"):
+                old = self._read_progress(skid, keys.kid, size)
+                if old is not None and self._progress_rank(old) > self._progress_rank(doc):
+                    return  # another process got further
+                # No fsync: the note is a hint, a lost or torn one is ignored, and the
+                # hybrid wraps it speaks of were fsynced before it was written.
+                path = self._progress_path(skid)
+                tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+                try:
+                    tmp.write_bytes(json.dumps(doc, separators=(",", ":")).encode())
+                    os.replace(tmp, path)
+                except BaseException:
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+                    raise
+        except (OSError, LockTimeout):
+            pass  # only a hint: the next pass does a little more work
+
+    def _drop_progress(self, skid: str) -> None:
+        try:
+            self._progress_path(skid).unlink()
+        except OSError:
+            pass
+
+    @staticmethod
+    def _spool_chunks(log: Path, start: int, batch: int):
+        """``(entries, unparseable, torn, end_offset)`` for ``batch`` lines at a time from ``start``."""
+        with open(log, "rb") as f:
+            f.seek(start)
+            pos = start
+            while True:
+                lines = []
+                for _ in range(batch):
+                    ln = f.readline()
+                    if not ln:
+                        break
+                    lines.append(ln)
+                if not lines:
+                    return
+                raw = b"".join(lines)
+                pos += len(raw)
+                entries, bad, torn = _parse_lines(raw)
+                yield entries, bad, torn, pos
+
+    @staticmethod
+    def _at_line_start(log: Path, offset: int) -> bool:
+        if offset == 0:
+            return True
+        try:
+            with open(log, "rb") as f:
+                f.seek(offset - 1)
+                return f.read(1) == b"\n"
+        except OSError:
+            return False
+
     def _rewrap_file(self, keys: _Keys, log: Path, batch: int):
         skid = log.name[len("spool-"):-len(".jsonl")]
         try:
-            raw = log.read_bytes()
+            size0 = log.stat().st_size
         except FileNotFoundError:
             yield {"kept": 0}  # nothing to verify: nothing is deleted
             return
         except OSError:
             yield {"failed": 1}
             return
-        size0 = len(raw)
-        entries, bad, torn = _parse_lines(raw)
-        opened: list[tuple[str, bytes, dict]] = []
-        failed = bad
-        for e in entries:
-            try:
-                if e.get("kid") != skid:
-                    raise WrapError("entry names another spool key")
-                opened.append((e["dek_id"], self._open_spool(e), e))
-            except (WrapError, KeyError):
-                failed += 1
-        for i in range(0, len(opened), batch):
-            chunk = opened[i:i + batch]
-            if not self._install_key_unchanged(keys):
-                yield self._abort_rewrap(len(entries))
-                return
-            try:
-                with _KeysLock(self.keys_dir):
-                    _ensure_dir(self.keys_dir / WRAPS_DIR)
-                    idx = self._hybrid_index(keys)  # once per batch, not once per DEK
-                    fresh: list[dict] = []
-                    for dek_id, dek, e in chunk:
-                        if self._opens_to(idx, dek_id, dek):
-                            continue
-                        entry = self._hybrid_entry(keys, dek, dek_id, e["line_key"])
-                        info = _wrap_info(v=V, alg=ALG_WRAP, line_key=e["line_key"], dek_id=dek_id, kid=keys.kid)
-                        if self._open_raw(_b64d(entry["wrapped_dek"]), info) != dek:  # open the new wrap and compare
-                            failed += 1
-                            continue
-                        fresh.append(entry)
-                    if fresh:
-                        _append_lines(self._hybrid_log(keys.kid), fresh)
-                        for _ in fresh:
-                            _crash("rewrap_hybrid_appended")
-            except LockTimeout:
-                yield {"kept": len(entries)}
-                return
-            yield {}
-        # Verify from what is on disk, in batches and WITHOUT the spool lock: the
-        # hybrid log is append-only and a closed spool file takes no new entries,
-        # so a long verify must not make other processes time out and redact.
-        idx = self._hybrid_index(keys)
-        verified = True
-        for i in range(0, len(opened), batch):
-            if not all(self._opens_to(idx, d_id, d) for d_id, d, _ in opened[i:i + batch]):
-                verified = False
-                break
-            yield {}
-        keep = bool(failed or not verified or torn or not opened)
-        aborted = False
-        if not keep:
-            try:
-                with _KeysLock(self.keys_dir, "spool"):
-                    # Only a file that is exactly what was verified is removed, and
-                    # only while the install key is still the one it was verified to.
-                    if not self._install_key_unchanged(keys, deep=True):
-                        aborted = True
-                    elif log.stat().st_size != size0:
-                        keep = True
-                    else:
-                        _crash("rewrap_before_unlink_file")
-                        log.unlink()
-                        _fsync_dir(log.parent)
-                        _crash("rewrap_after_unlink_file")
+        prog = self._read_progress(skid, keys.kid, size0)
+        if prog is not None and not self._at_line_start(log, prog["offset"]):
+            prog = None
+        if prog is None:
+            prog = {"phase": "wrap", "offset": 0, "entries": 0, "opened": 0, "failed": 0, "bad": 0, "torn": False}
+        failed, bad, torn = prog["failed"], prog["bad"], prog["torn"]
+        n_entries, n_opened = prog["entries"], prog["opened"]
+        try:
+            if prog["phase"] == "wrap":
+                for ents, nbad, ctorn, end in self._spool_chunks(log, prog["offset"], batch):
+                    if not self._install_key_unchanged(keys):
+                        yield self._abort_rewrap(n_entries + len(ents))
+                        return
+                    opened: list[tuple[str, bytes, dict]] = []
+                    for e in ents:
                         try:
-                            self._spool_key_path(skid).unlink()
-                        except FileNotFoundError:
-                            pass
-                        _fsync_dir(self.keys_dir / SPOOL_DIR)
-                        _crash("rewrap_after_unlink_key")
-            except LockTimeout:
-                yield {"kept": len(entries)}
+                            if e.get("kid") != skid:
+                                raise WrapError("entry names another spool key")
+                            opened.append((e["dek_id"], self._open_spool(e), e))
+                        except (WrapError, KeyError):
+                            failed += 1
+                    try:
+                        with _KeysLock(self.keys_dir):
+                            _ensure_dir(self.keys_dir / WRAPS_DIR)
+                            idx = self._hybrid_index(keys)  # once per batch, not once per DEK
+                            fresh: list[dict] = []
+                            for dek_id, dek, e in opened:
+                                if self._opens_to(idx, dek_id, dek):
+                                    continue
+                                entry = self._hybrid_entry(keys, dek, dek_id, e["line_key"])
+                                info = _wrap_info(v=V, alg=ALG_WRAP, line_key=e["line_key"], dek_id=dek_id, kid=keys.kid)
+                                if self._open_raw(_b64d(entry["wrapped_dek"]), info) != dek:  # open the new wrap and compare
+                                    failed += 1
+                                    continue
+                                fresh.append(entry)
+                            if fresh:
+                                _append_lines(self._hybrid_log(keys.kid), fresh)
+                                for _ in fresh:
+                                    _crash("rewrap_hybrid_appended")
+                    except LockTimeout:
+                        yield {"kept": n_entries + len(ents)}
+                        return
+                    n_entries += len(ents)
+                    n_opened += len(opened)
+                    bad += nbad
+                    torn = torn or ctorn
+                    self._save_progress(skid, keys, size0, {
+                        "phase": "wrap", "offset": end, "entries": n_entries, "opened": n_opened,
+                        "failed": failed, "bad": bad, "torn": torn})
+                    yield {}
+                prog["phase"], prog["offset"] = "verify", 0
+                if not (failed or bad or torn or not n_opened):
+                    self._save_progress(skid, keys, size0, {
+                        "phase": "verify", "offset": 0, "entries": n_entries, "opened": n_opened,
+                        "failed": 0, "bad": 0, "torn": False})
+            if failed or bad or torn or not n_opened:
+                # Defective or empty: kept, with its key. The note is dropped so the
+                # next pass looks at the whole file again (a restored key may help).
+                self._drop_progress(skid)
+                yield {"failed": failed + bad, "kept": n_entries + bad}
                 return
-            except FileNotFoundError:
-                yield {"kept": len(entries)}
-                return
-            if aborted:
-                yield self._abort_rewrap(len(entries))
-                return
+            # Verify from what is on disk, in batches and WITHOUT the spool lock: the
+            # hybrid log is append-only and a closed spool file takes no new entries,
+            # so a long verify must not make other processes time out and redact.
+            for ents, _nbad, _ctorn, end in self._spool_chunks(log, prog["offset"], batch):
+                if not self._install_key_unchanged(keys):
+                    yield self._abort_rewrap(n_entries)
+                    return
+                idx = self._hybrid_index(keys)
+                try:
+                    good = all(self._opens_to(idx, e["dek_id"], self._open_spool(e)) for e in ents)
+                except (WrapError, KeyError):
+                    good = False
+                if not good:
+                    self._drop_progress(skid)
+                    yield {"failed": 1, "kept": n_entries + bad}
+                    return
+                self._save_progress(skid, keys, size0, {
+                    "phase": "verify", "offset": end, "entries": n_entries, "opened": n_opened,
+                    "failed": 0, "bad": 0, "torn": False})
+                yield {}
+        except FileNotFoundError:
+            yield {"kept": n_entries}  # re-wrapped away by another process
+            return
+        except OSError:
+            yield {"failed": 1}
+            return
+        keep = False
+        aborted = False
+        try:
+            with _KeysLock(self.keys_dir, "spool"):
+                # Only a file that is exactly what was verified is removed, and
+                # only while the install key is still the one it was verified to.
+                if not self._install_key_unchanged(keys, deep=True):
+                    aborted = True
+                elif log.stat().st_size != size0:
+                    keep = True
+                else:
+                    _crash("rewrap_before_unlink_file")
+                    log.unlink()
+                    _fsync_dir(log.parent)
+                    _crash("rewrap_after_unlink_file")
+                    try:
+                        self._spool_key_path(skid).unlink()
+                    except FileNotFoundError:
+                        pass
+                    _fsync_dir(self.keys_dir / SPOOL_DIR)
+                    _crash("rewrap_after_unlink_key")
+                    self._drop_progress(skid)
+        except (LockTimeout, FileNotFoundError):
+            yield {"kept": n_entries}
+            return
+        if aborted:
+            yield self._abort_rewrap(n_entries)
+            return
         if keep:
-            yield {"failed": failed + (0 if verified else 1), "kept": len(entries) + bad}
+            self._drop_progress(skid)
+            yield {"failed": 0, "kept": n_entries + bad}
             return
         self._spool_counts.pop(skid, None)
-        yield {"rewrapped": len(opened), "files_removed": 1}
+        yield {"rewrapped": n_opened, "files_removed": 1}

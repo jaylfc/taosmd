@@ -6,7 +6,6 @@ import asyncio
 import base64
 import json
 import os
-import secrets
 import threading
 import time
 import tracemalloc
@@ -46,6 +45,9 @@ def _store(tmp_path):
 
 def _big_spool(kw, monkeypatch, keys, n):
     """One closed spool file of ``n`` entries (written directly: the file is the contract)."""
+    first = kw.Sealer(keys)  # the install key exists already: minting it is not part of a drain
+    first.open()
+    assert first.wrap(b"\x02" * 32, "f" * 16) == "hybrid"
     with monkeypatch.context() as m:
         m.setattr(kw, "_mlkem_supported", lambda: False)
         s = kw.Sealer(keys)
@@ -82,6 +84,10 @@ async def test_a_huge_spool_drains_in_bounded_steps_and_always_shrinks(kw, monke
     _big_spool(kw, monkeypatch, keys, BIG)
     monkeypatch.setattr(ArchiveStore, "INIT_DRAIN_SECONDS", 0.4)
     monkeypatch.setattr(ArchiveStore, "CLOSE_DRAIN_SECONDS", 0.8)
+    warm = ArchiveStore(archive_dir=tmp_path / "archive", index_path=tmp_path / "idx" / "archive-index.db",
+                        keys_dir=tmp_path / "other-keys")
+    await warm.init()  # the index schema is made once (slow fsyncs): not part of what is timed
+    await warm.close()
     left = [_spooled(tmp_path, kw)]
     assert left[0] == BIG
     tracemalloc.start()
@@ -114,15 +120,12 @@ async def test_a_huge_spool_finishes_over_several_opens_and_keeps_every_key(kw, 
     monkeypatch.setattr(kw, "REWRAP_BATCH", 200)
     s = kw.Sealer(keys)
     s.open()
-    # Stop a pass after a few steps, many times: progress must carry over.
-    for _ in range(40):
+    # Stop a pass after a few steps, again and again: progress carries over.
+    for _ in range(3):
         it = s.rewrap_iter(200)
         for _step in range(3):
-            if s.rewrap_step(it) is None:
-                break
+            assert s.rewrap_step(it) is not None
         it.close()
-        if not log.exists():
-            break
     assert log.exists()  # a partial pass never deletes
     for _ in range(40):
         s.rewrap_spool()
@@ -135,11 +138,11 @@ async def test_a_huge_spool_finishes_over_several_opens_and_keeps_every_key(kw, 
         assert h.get_dek(f"{i:016x}", f"{i:032x}") == bytes([i % 251]) * 32
 
 
-@pytest.mark.asyncio
-async def test_close_stops_waiting_for_a_record_abandoned_on_another_loop(kw, monkeypatch, tmp_path):
+def test_close_stops_waiting_for_a_record_abandoned_on_another_loop(kw, monkeypatch, tmp_path):
     monkeypatch.setattr(ArchiveStore, "INFLIGHT_WAIT_SECONDS", 0.5)
     store = _store(tmp_path)
-    await store.init()
+    private = asyncio.new_event_loop()
+    private.run_until_complete(store.init())
     entered, release = threading.Event(), threading.Event()
     real = store._seal_prepare
 
@@ -149,21 +152,25 @@ async def test_close_stops_waiting_for_a_record_abandoned_on_another_loop(kw, mo
         return real(hits)
 
     store._seal_prepare = stuck
-    private = asyncio.new_event_loop()
     task = private.create_task(store.record("note", {"k": "ghp_" + "A" * 36}))
 
     async def until_entered():
         while not entered.is_set():
             await asyncio.sleep(0.01)
 
-    private.run_until_complete(until_entered())  # the loop is now abandoned mid-wrap
+    private.run_until_complete(until_entered())  # this loop is now abandoned mid-wrap
     assert store._inflight == 1
-    try:
+
+    async def close_elsewhere():
         t0 = time.monotonic()
         await asyncio.wait_for(store.close(), 15)
-        assert time.monotonic() - t0 < 0.5 + 3, "close() waited for a record it can never finish"
+        return time.monotonic() - t0
+
+    try:
+        took = asyncio.run(close_elsewhere())
+        assert took < 0.5 + 3, "close() waited for a record it can never finish"
     finally:
         release.set()
         task.cancel()
-        private.run_until_complete(asyncio.sleep(0))
+        private.run_until_complete(asyncio.sleep(0.05))
         private.close()

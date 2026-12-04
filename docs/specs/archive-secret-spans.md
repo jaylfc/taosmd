@@ -301,16 +301,40 @@ incremented. An entry that does not open, a line that does not parse, an entry t
 names another spool key, an empty or missing log, or an unfinished final line keeps the
 file and key. A directory that cannot be listed aborts the pass. A spool key that no log
 names is never deleted: it is counted as `orphan_spool_keys` in `sealing_status()`.
+A closed spool file is streamed, 200 entries at a time, never read whole: it is moved
+in two phases (wrap every entry, then verify every entry from disk), and what a pass
+finished is written to `keys/spool/<kid>.progress` (replaced atomically, not fsynced:
+it is a hint, bound to the hybrid key id and the exact file size, and one that does
+not match is ignored, which only costs repeated work). The next open continues from
+there, so every bounded drain moves entries out of the spool and a file of any size
+finishes over several opens. `sealing_status()["spooled_entries"]` counts the entries
+not yet moved to the hybrid log. A defective file (an entry that does not open, an
+unparseable line, an unfinished last line) keeps its progress note dropped when its
+pass ends, so the next pass looks at the whole file again.
+Measured on a 100,001-entry spool file (the fourth review's case; before: init 8.9 s,
+close 17.6 s, peak RSS 332 MB, nothing moved): with the default budgets each open
+took 1.04 to 1.13 s and each close 5.0 to 5.2 s, about 6,000 entries moved per open and
+close, peak RSS 48 MB to 63 MB (the growth is the offset index of the hybrid log, a few
+dozen bytes per entry). The rate here is about 1,000 entries a second, mostly fsync
+time on this disk, so a spool this size takes about 17 open and close cycles to finish.
 The hybrid log is read through the offset index, so peak memory does not grow with the
 log (measured: 54 MB log with 30,000 wraps, 600 spooled keys: RSS 46 MB to 57 MB;
 before, 57 MB to 309 MB). Every step is crash safe: each `dek_id` opens after a crash
 at any point and a re-run finishes the job.
 
+The install key is checked again under the spool lock before the unlink, but there
+remains a window of a few syscalls between that final check and the unlink in which
+the key files can be deleted from outside: it cannot be locked against an outside
+deletion, and such a deletion leaves the spool file already removed.
+
 When it runs: `init()` runs a pass bounded to `INIT_DRAIN_SECONDS` (1 s) so a process
 that opens the store, records and exits still makes progress, and leaves any rest to a
 background task; `close()` cancels that task and drains for at most
 `CLOSE_DRAIN_SECONDS` (5 s). Whatever is not drained stays on disk and is drained at
-the next open; nothing is lost. `close()` also waits for records in flight. The write
+the next open; nothing is lost. `close()` also waits for records in flight, for at most
+`INFLIGHT_WAIT_SECONDS` (5 s): a record abandoned mid-wrap on an event loop that no
+longer runs can never finish, so past that `close()` logs a warning and closes anyway
+(an unreferenced wrap is harmless, and that record's caller never got an id). The write
 lock is per event loop, so a store opened on one loop works from another.
 
 ### Reveal and operations
