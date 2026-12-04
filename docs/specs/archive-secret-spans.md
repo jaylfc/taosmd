@@ -309,8 +309,9 @@ not match is ignored, which only costs repeated work). The next open continues f
 there, so every bounded drain moves entries out of the spool and a file of any size
 finishes over several opens. `sealing_status()["spooled_entries"]` counts the entries
 not yet moved to the hybrid log. A defective file (an entry that does not open, an
-unparseable line, an unfinished last line) keeps its progress note dropped when its
-pass ends, so the next pass looks at the whole file again.
+unparseable line, an unfinished last line) is kept with its key, and its progress
+note is dropped when its pass ends, so the next pass looks at the whole file again
+(a restored spool key, say, then lets it finish).
 Measured on a 100,001-entry spool file (the fourth review's case; before: init 8.9 s,
 close 17.6 s, peak RSS 332 MB, nothing moved): with the default budgets each open
 took 1.04 to 1.13 s and each close 5.0 to 5.2 s, about 6,000 entries moved per open and
