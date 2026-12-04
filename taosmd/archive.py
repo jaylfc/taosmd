@@ -343,8 +343,9 @@ class ArchiveStore:
     async def close(self) -> None:
         self._closing = True
         task, self._rewrap_task = self._rewrap_task, None
-        if task is not None:
+        if task is not None and not task.done() and task.get_loop() is asyncio.get_running_loop():
             await asyncio.gather(task, return_exceptions=True)
+        # (a task of another, finished loop cannot be waited for; its work resumes at the next open)
         # A record in flight (its off-loop wrap, its transaction) holds the write
         # lock: closing waits for it instead of pulling the connection away.
         async with self._write_lock:
