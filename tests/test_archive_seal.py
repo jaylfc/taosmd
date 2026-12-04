@@ -875,3 +875,17 @@ async def test_both_key_files_deleted_is_not_a_fresh_start(tmp_path, kw):
         assert "enc_spans" in last_record(tmp_path / "archive")
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field,value", [("v", 2), ("v", True), ("alg", "A128GCM")])
+async def test_span_with_unknown_version_or_alg_gets_a_clear_refusal(tmp_path, kw, field, value):
+    store, recs = await _sealed_two(tmp_path, kw)
+    try:
+        rec = copy.deepcopy(recs[0])
+        rec["enc_spans"][0][field] = value
+        with pytest.raises(kw.UnsupportedFormat) as err:
+            await store.reveal(rec)
+        assert "unsupported" in str(err.value)
+    finally:
+        await store.close()

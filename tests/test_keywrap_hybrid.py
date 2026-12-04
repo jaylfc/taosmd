@@ -860,3 +860,60 @@ def test_rewrap_of_thousands_of_entries_is_not_quadratic(kw, hybrid_ok, monkeypa
     took = time.time() - t0
     assert rep["rewrapped"] == 1500 and rep["failed"] == 0
     assert took < 60  # about a second on a laptop; a per-entry re-read of the log would not finish
+
+
+def test_spool_aad_binds_each_field(kw):
+    ref = kw._spool_aad(1, kw.ALG_SPOOL, "l", "d", "k")
+    others = [
+        kw._spool_aad(2, kw.ALG_SPOOL, "l", "d", "k"),
+        kw._spool_aad(1, "x", "l", "d", "k"),
+        kw._spool_aad(1, kw.ALG_SPOOL, "m", "d", "k"),
+        kw._spool_aad(1, kw.ALG_SPOOL, "l", "e", "k"),
+        kw._spool_aad(1, kw.ALG_SPOOL, "l", "d", "j"),
+    ]
+    assert all(o != ref for o in others) and len(set(others)) == 5
+
+
+def test_create_new_never_replaces_an_existing_file(kw, tmp_path):
+    d = tmp_path / "files"
+    d.mkdir()
+    p = d / "k"
+    assert kw._create_new(p, b"first") is True
+    assert kw._create_new(p, b"second") is False
+    assert p.read_bytes() == b"first"
+    assert [x.name for x in d.iterdir()] == ["k"]
+
+
+def test_spool_key_that_does_not_read_back_is_not_used(kw, monkeypatch, tmp_path):
+    _force_spool(monkeypatch, kw)
+    real = kw._create_new
+    monkeypatch.setattr(kw, "_create_new", lambda path, data: real(path, data[::-1]))
+    s = kw.Sealer(tmp_path / "keys")
+    s.open()
+    with pytest.raises(kw.SealingUnavailable):
+        s.wrap(_dek(1), "d1")
+    assert _spool_logs(tmp_path / "keys") == []
+
+
+_HOLD = r"""
+import sys, time
+from taosmd import keywrap
+keywrap._mlkem_supported = lambda: False
+s = keywrap.Sealer(sys.argv[1]); s.open()
+print("started", flush=True)
+s.wrap(b"k" * 32, "held")
+print("wrapped", flush=True)
+"""
+
+
+def test_keywrap_lock_is_held_across_processes(kw, tmp_path):
+    keys = tmp_path / "keys"
+    with kw._KeysLock(keys):
+        p = run_py(_HOLD, str(keys), home=tmp_path / "home")
+        assert p.stdout.readline().strip() == "started"
+        time.sleep(1.0)
+        assert p.poll() is None  # still blocked on our lock: not wrapped yet
+        assert not _spool_logs(keys)
+    out, err = p.communicate(timeout=60)
+    assert p.returncode == 0, err
+    assert "wrapped" in out and len(_spool_logs(keys)) == 1
