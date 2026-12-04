@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 from taosmd.retrieval import (
+    _adapt_archive,
     _adapt_catalog,
     _adapt_kg,
     _adapt_vector,
@@ -837,3 +839,178 @@ def test_retrieve_graph_expansion_on_appends_derived_block_fast():
     assert len(derived) == 1, "expected exactly one derived KG-facts block in fast mode"
     assert derived[0]["derived"] is True
     assert derived[0]["text"].startswith("Related facts:")
+
+
+# ---------------------------------------------------------------------------
+# _adapt_archive — new behavior tests
+# ---------------------------------------------------------------------------
+
+
+def test_adapt_archive_uses_full_content():
+    """Archive hit text comes from data_json['content'], not the 80-char summary."""
+    raw = [
+        {
+            "id": 1,
+            "summary": "So, a long update about the weekend. So, a ...",
+            "data_json": json.dumps({"content": "So, a long update about the weekend. So, a long update about the project we discussed. The weekend was great and we made good progress on the taOS memory system."}),
+            "event_type": "conversation",
+            "timestamp": 1744531200.0,
+        }
+    ]
+    results = _adapt_archive(raw)
+    assert len(results) == 1
+    assert results[0]["text"] == "So, a long update about the weekend. So, a long update about the project we discussed. The weekend was great and we made good progress on the taOS memory system."
+
+
+def test_adapt_archive_truncates_at_2000():
+    """Archive hit text is truncated to ARCHIVE_TEXT_MAX_CHARS (2000)."""
+    import taosmd.retrieval as retrieval
+    long_content = "x" * 2500
+    raw = [
+        {
+            "id": 1,
+            "summary": "short summary",
+            "data_json": json.dumps({"content": long_content}),
+            "event_type": "conversation",
+            "timestamp": 1744531200.0,
+        }
+    ]
+    results = _adapt_archive(raw)
+    assert len(results[0]["text"]) == retrieval.ARCHIVE_TEXT_MAX_CHARS
+    assert results[0]["text"] == "x" * 2000
+
+
+def test_adapt_archive_source_score():
+    """source_score is 1.0 / (1 + rank) for archive hits."""
+    raw = [
+        {"id": 1, "summary": "s1", "data_json": json.dumps({"content": "c1"}), "event_type": "conversation", "timestamp": 1.0},
+        {"id": 2, "summary": "s2", "data_json": json.dumps({"content": "c2"}), "event_type": "conversation", "timestamp": 2.0},
+        {"id": 3, "summary": "s3", "data_json": json.dumps({"content": "c3"}), "event_type": "conversation", "timestamp": 3.0},
+    ]
+    results = _adapt_archive(raw)
+    assert results[0]["source_score"] == 1.0  # 1.0 / (1 + 0)
+    assert abs(results[1]["source_score"] - 0.5) < 1e-9  # 1.0 / (1 + 1)
+    assert abs(results[2]["source_score"] - 1.0/3.0) < 1e-9  # 1.0 / (1 + 2)
+
+
+def test_adapt_archive_score_kind():
+    """Each archive hit has score_kind set to 'bm25-rank'."""
+    raw = [
+        {"id": 1, "summary": "s1", "data_json": json.dumps({"content": "c1"}), "event_type": "conversation", "timestamp": 1.0},
+    ]
+    results = _adapt_archive(raw)
+    assert results[0]["score_kind"] == "bm25-rank"
+
+
+def test_adapt_archive_fallback_to_text_key():
+    """When data_json has 'text' key (non-empty str), use that."""
+    raw = [
+        {"id": 1, "summary": "fallback summary", "data_json": json.dumps({"text": "full content from text key"}), "event_type": "conversation", "timestamp": 1.0},
+    ]
+    results = _adapt_archive(raw)
+    assert results[0]["text"] == "full content from text key"
+
+
+def test_adapt_archive_fallback_to_summary():
+    """Missing or invalid data_json falls back to the summary."""
+    # Missing data_json
+    raw1 = [{"id": 1, "summary": "fallback summary", "event_type": "conversation", "timestamp": 1.0}]
+    results1 = _adapt_archive(raw1)
+    assert results1[0]["text"] == "fallback summary"
+
+    # Empty data_json
+    raw2 = [{"id": 1, "summary": "fallback summary", "data_json": "", "event_type": "conversation", "timestamp": 1.0}]
+    results2 = _adapt_archive(raw2)
+    assert results2[0]["text"] == "fallback summary"
+
+    # Invalid JSON
+    raw3 = [{"id": 1, "summary": "fallback summary", "data_json": "{not json}", "event_type": "conversation", "timestamp": 1.0}]
+    results3 = _adapt_archive(raw3)
+    assert results3[0]["text"] == "fallback summary"
+
+    # JSON without content or text
+    raw4 = [{"id": 1, "summary": "fallback summary", "data_json": json.dumps({"other": "value"}), "event_type": "conversation", "timestamp": 1.0}]
+    results4 = _adapt_archive(raw4)
+    assert results4[0]["text"] == "fallback summary"
+
+    # Empty content string
+    raw5 = [{"id": 1, "summary": "fallback summary", "data_json": json.dumps({"content": ""}), "event_type": "conversation", "timestamp": 1.0}]
+    results5 = _adapt_archive(raw5)
+    assert results5[0]["text"] == "fallback summary"
+
+
+# ---------------------------------------------------------------------------
+# _deduplicate — archive vs vector dedupe tests
+# ---------------------------------------------------------------------------
+
+
+def test_deduplicate_drops_archive_matching_vector():
+    """Archive hit whose source_id matches a vector hit's archive_span_id is dropped."""
+    vector_hit = {
+        "text": "full vector content about taOS project",
+        "source": "vector",
+        "source_id": "vec-1",
+        "rank": 0,
+        "source_score": 0.95,
+        "metadata": {"metadata": {"archive_span_id": "arch-1"}},  # nested vector metadata
+        "rrf_score": 0.02,
+    }
+    archive_hit = {
+        "text": "truncated archive content about taOS",
+        "source": "archive",
+        "source_id": "arch-1",  # matches vector's archive_span_id
+        "rank": 0,
+        "source_score": 1.0,
+        "metadata": {"id": "arch-1", "summary": "truncated", "data_json": "{}"},
+        "rrf_score": 0.015,
+    }
+    unrelated_hit = {
+        "text": "completely different topic about Python",
+        "source": "kg",
+        "source_id": "kg-1",
+        "rank": 0,
+        "source_score": 0.8,
+        "metadata": {},
+        "rrf_score": 0.01,
+    }
+
+    results = [vector_hit, archive_hit, unrelated_hit]
+    filtered = _deduplicate(results)
+
+    # Archive hit should be dropped, vector and unrelated kept
+    assert len(filtered) == 2
+    sources_ids = {(r["source"], r["source_id"]) for r in filtered}
+    assert ("vector", "vec-1") in sources_ids
+    assert ("kg", "kg-1") in sources_ids
+    assert ("archive", "arch-1") not in sources_ids
+
+
+def test_deduplicate_keeps_archive_no_match():
+    """Archive hit with no matching vector hit is kept."""
+    vector_hit = {
+        "text": "full vector content about taOS project",
+        "source": "vector",
+        "source_id": "vec-1",
+        "rank": 0,
+        "source_score": 0.95,
+        "metadata": {"metadata": {"archive_span_id": "arch-999"}},  # different ID
+        "rrf_score": 0.02,
+    }
+    archive_hit = {
+        "text": "archive content about taOS",
+        "source": "archive",
+        "source_id": "arch-1",  # does NOT match vector's archive_span_id
+        "rank": 0,
+        "source_score": 1.0,
+        "metadata": {"id": "arch-1", "summary": "archive", "data_json": "{}"},
+        "rrf_score": 0.015,
+    }
+
+    results = [vector_hit, archive_hit]
+    filtered = _deduplicate(results)
+
+    # Both should be kept
+    assert len(filtered) == 2
+    sources_ids = {(r["source"], r["source_id"]) for r in filtered}
+    assert ("vector", "vec-1") in sources_ids
+    assert ("archive", "arch-1") in sources_ids
