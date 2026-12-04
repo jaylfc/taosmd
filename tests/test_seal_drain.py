@@ -265,3 +265,16 @@ def test_count_entries_agrees_with_reading_them_all(kw, tmp_path):
     p.write_bytes(b'{"a":1}\n\n[1]\nnot json\n{"b":2}\n{"torn":')
     assert kw._count_entries(p) == len(kw._read_entries(p)) == 2
     assert kw._count_entries(tmp_path / "missing.jsonl") == 0
+
+
+def test_a_file_that_failed_is_looked_at_again_once_the_cause_is_gone(kw, monkeypatch, tmp_path):
+    keys, log, s, skid, ko = _small(kw, monkeypatch, tmp_path, n=401)
+    key_file = keys / "spool" / f"{skid}.key"
+    hidden = key_file.with_suffix(".hidden")
+    key_file.rename(hidden)  # the spool key is briefly unreadable: every entry fails to open
+    report = s.rewrap_spool()
+    assert report["failed"] and log.exists()
+    hidden.rename(key_file)
+    s.rewrap_spool()
+    assert not log.exists()
+    _all_open(kw, keys, 401)
