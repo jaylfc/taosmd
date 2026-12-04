@@ -650,7 +650,8 @@ async def test_mixed_span_and_tree_entries_are_refused_even_when_authentic(kw):
             "tree": ss.tree_digest("s", red), "paths": hashlib.sha256(ss.canonical(paths)).hexdigest()}
     base = {"seq": 1, "timestamp": 1.0, "event_type": "t", "agent_name": "a", "app_id": None, "project": None}
     header = ss._header(seal, 1, None, "a", None, "t", 1.0)
-    tree = json.dumps({"summary": "s", "data": {"c": "a SECRET b"}}, separators=(",", ":")).encode()
+    # the tree carries the placeholder too, so a span applied on top of it would still "fit"
+    tree = json.dumps({"summary": "s", "data": {"c": "a [R] b"}}, separators=(",", ":")).encode()
     aead = AESGCM(dek)
     import base64
 
@@ -788,3 +789,19 @@ def test_the_reveal_index_parses_each_line_once_not_per_lookup(kw, monkeypatch, 
     for i in range(20):
         assert r.get_dek(f"d{i}") == _dek(i)
     assert calls["n"] <= 60, calls["n"]  # about 2 per entry; a rescan per lookup would be ~400
+
+
+@pytest.mark.asyncio
+async def test_entries_cannot_be_pointed_at_another_leaf_of_the_same_shape(kw, tmp_path):
+    other = "sk-ant-api03-" + "B" * 40  # same kind and length as TOKEN: only p tells the entries apart
+    store = _store(tmp_path)
+    await store.init()
+    try:
+        await store.record("conversation", {"a": "x " + TOKEN, "b": "x " + other}, summary="s")
+        rec = last_record(tmp_path / "archive")
+        assert [e["p"] for e in rec["enc_spans"]] == [0, 1]
+        rec["enc_spans"][0]["p"], rec["enc_spans"][1]["p"] = 1, 0
+        with pytest.raises(Exception):
+            await store.reveal(rec)
+    finally:
+        await store.close()
