@@ -181,10 +181,19 @@ Line shape (`secret_schema: 2`):
   the canonical input, or there are more than `CAP_SPANS` (256) spans, the record
   seals ONE `tree` entry instead (`p: -1`, no path table, `enc_paths: []`): the
   original `{summary, data}` tree as compact JSON, zlib-compressed (`z: 1`) when that
-  is smaller, at most 256 MB when inflated. Reveal restores summary and data whole,
-  key order included. A line is therefore at most the redacted record, plus growth
-  under twice the input, plus a fixed overhead (at most 256 entries and the header),
-  whatever the shape (long keys, long lists, many leaves, bus messages).
+  is smaller, at most 256 MB when inflated (a larger tree is not sealed: that record is
+  redacted with `"sealing": "unavailable"`, because reveal could not open it).
+  Reveal restores summary and data whole, key order included.
+- The honest bound: a line is the redacted record (what master writes) plus the
+  sealed copy, and the sealed copy is at most 1.4x the input plus 80 KB (a tree entry
+  is the compressed input in base64, at most 1.34x; measured 0.5x to 1.1x). So for
+  text with ordinary long secrets the whole line stays under 2x the input (tokens,
+  keys, bus messages: 0.5x to 0.9x measured). It is NOT under 2x for short secrets
+  with long placeholders: `pwd:` plus 8 random characters (12 characters) becomes
+  `[REDACTED:password]` (19), so the redacted record alone is 1.5x the input, as on
+  master, and with the sealed copy the line measures 2.33x. That is flat, not
+  amplifying; the tests assert `growth over the redacted record <= 1.4x input + 80 KB`
+  for these shapes and `line <= 2x input + 80 KB` for the others.
 
 AAD of entry `i` (AES-256-GCM, fresh 12-byte nonce each):
 
@@ -252,8 +261,14 @@ for keys and the hybrid log, `keys/.spool.lock` for the spool, always taken in t
 order) with a bounded wait (2 s): past it the wrap falls to the spool; a spool lock
 that stays busy is tried three times in all (a line is never written before its wrap
 is durable, so the key is not queued in memory) and only then is the secret
-redacted, counted in `counts.lock_redacted` and reported as `lock_timeout`. A
-forked child resets all lock state (`os.register_at_fork`).
+redacted, counted in `counts.lock_redacted` and reported as `lock_timeout`. Cost: a
+secret record can wait about 8 s (2 s for the hybrid lock, three 2 s spool waits) and
+is then permanently redacted. The wrap happens before the archive write lock, off the
+event loop, so plain records and the loop are not delayed (measured: plain records
+42 ms worst while a secret record waited 8.0 s). Seq order is the order records reach
+the write lock, so a secret record that waits can get a later seq than a plain record
+that started after it. A forked child resets all lock state (`os.register_at_fork`:
+key locks, index locks, sealer locks).
 
 ### Sealing state
 
@@ -271,18 +286,32 @@ collection). Reason, counts and fix text are in
 
 ### Re-wrap
 
-When the hybrid wrap is ready, `rewrap_spool()` (run at init, and callable) runs off
-the event loop in bounded batches (200 entries); the archive write lock is held per
-batch only, so records interleave and keep their order and seq. It closes the active
-spool file (clears `spool/current`); for each closed spool file opens every entry,
-hybrid-wraps it (skipped when a verified hybrid wrap already exists: hybrid wins),
-opens the new wrap and compares, appends and fsyncs once per batch; reads the hybrid
-log back and checks every DEK opens; only then unlinks the whole spool file and then
-its key. An entry that does not open, a line that does not parse, or an unfinished
-final line keeps the file and key and is reported. A directory that cannot be listed
-aborts the pass. A spool key that no log names is never deleted: it is left alone and
-counted as `orphan_spool_keys` in `sealing_status()`. Every step is crash safe: each
-`dek_id` opens after a crash at any point and a re-run finishes the job.
+When the hybrid wrap is ready, `rewrap_spool()` runs off the event loop in bounded
+batches (200 entries) and takes NO archive lock: it only touches key files, under the
+keywrap file locks (and one step at a time per Sealer), so records are not stalled by
+it and a task left behind on a finished event loop cannot strand a lock. It closes
+the active spool file (clears `spool/current`); for each closed spool file opens every
+entry, hybrid-wraps it (skipped when a verified hybrid wrap already exists: hybrid
+wins), opens the new wrap and compares, appends and fsyncs once per batch; verifies
+from what is on disk, in batches and without the spool lock; and only then unlinks the
+whole spool file and its key. Before each batch, and again under the spool lock before
+any unlink, the install key file is re-read: if it was deleted or replaced since the
+pass verified against it, nothing is deleted and `counts.rewrap_aborted` is
+incremented. An entry that does not open, a line that does not parse, an entry that
+names another spool key, an empty or missing log, or an unfinished final line keeps the
+file and key. A directory that cannot be listed aborts the pass. A spool key that no log
+names is never deleted: it is counted as `orphan_spool_keys` in `sealing_status()`.
+The hybrid log is read through the offset index, so peak memory does not grow with the
+log (measured: 54 MB log with 30,000 wraps, 600 spooled keys: RSS 46 MB to 57 MB;
+before, 57 MB to 309 MB). Every step is crash safe: each `dek_id` opens after a crash
+at any point and a re-run finishes the job.
+
+When it runs: `init()` runs a pass bounded to `INIT_DRAIN_SECONDS` (1 s) so a process
+that opens the store, records and exits still makes progress, and leaves any rest to a
+background task; `close()` cancels that task and drains for at most
+`CLOSE_DRAIN_SECONDS` (5 s). Whatever is not drained stays on disk and is drained at
+the next open; nothing is lost. `close()` also waits for records in flight. The write
+lock is per event loop, so a store opened on one loop works from another.
 
 ### Reveal and operations
 
@@ -305,21 +334,22 @@ Not wired: the reason, counts and fix text are in `ArchiveStore.sealing_status()
 the probe output and dashboard are not changed in this card (they need a design
 decision about what an unauthenticated or shared surface may show).
 
-Key identity: a failed round trip is sticky for that key file (until it changes), and
-hybrid logs that name a different key than the private key derives mean
-`roundtrip_failed`, never a silent new identity; a damaged private key never mints.
-A spool key is deleted only by the re-wrap of its own closed file, after this pass
-verified at least one entry naming it, with the log unchanged since it was read.
-The reveal index keeps `dek_id -> (offset, length)` and reads an entry on demand.
-Init does not re-wrap: it starts a background task (`close()` waits for it, and it
-stops between batches); `wait_background()` joins it. Directories: sealing is refused
-(`keys_dir_in_archive`) when either the archive or the keys directory contains the
-other, and scans skip only files under `<keys_dir>/wraps` and `<keys_dir>/spool`,
-compared by prefix. Hybrid is retried after `keys_dir_unwritable`. Reveal copies
-only the containers on the path of each restored leaf (iterative), so depth is limited
-by JSON, not by recursion.
+Key identity: a failed round trip is sticky for that key file (until it changes), the
+self-test runs once per key identity whoever loads the key first (a reveal included),
+and hybrid logs that name a different key than the private key derives mean
+`roundtrip_failed`, never a silent new identity; a damaged private key never mints,
+and a public file is written only from a key that passed its round trip and agrees
+with the existing logs. A spool key is deleted only by the re-wrap of its own closed
+file, after this pass verified at least one entry naming it, with the log unchanged
+since it was read. The reveal index keeps `dek_id -> (offset, length)` and reads an
+entry on demand; a log that vanishes between stat and open reads as empty and the
+lookup rescans. Directories: sealing is refused (`keys_dir_in_archive`) when either
+the archive or the keys directory contains the other, and scans skip only files named
+like wrap logs (`<64 hex>.jsonl`, `spool-<16 hex>.jsonl`) under `<keys_dir>/wraps`,
+compared by prefix; any other file there is archive data. Hybrid is retried after
+`keys_dir_unwritable`. Reveal copies only the containers on the path of each restored
+leaf (iterative), so depth is limited by JSON, not by recursion.
 
 Known limits: the secret detectors are quadratic on some inputs (unchanged from
-master); a bulk `tree` entry of incompressible text is about 1.34x the input in
-ciphertext on top of the redacted record; a lone surrogate or an integer beyond 64
+master); the size bound above; a lone surrogate or an integer beyond 64
 bits in an unscanned field breaks `rebuild()` exactly as on master (separate card).

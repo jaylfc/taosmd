@@ -162,9 +162,11 @@ def reveal_leaf(redacted: str, enc: list[dict], *, ts, event_type, provider) -> 
 # size of the canonical input, or there are more than CAP_SPANS spans, the record
 # seals ONE "tree" entry instead: p = -1, no path table, the canonical original
 # {"summary", "data"} tree (zlib-compressed, z = 1, when that is smaller). Reveal
-# then restores summary and data whole. So a line is at most the redacted record,
-# plus growth under twice that of the input, plus a fixed overhead (at most
-# CAP_SPANS entries and the header), for every input shape.
+# then restores summary and data whole. A line is the redacted record (what master
+# writes) plus the sealed copy, which is at most 1.4x the input plus a fixed overhead
+# (at most CAP_SPANS entries and the header); a tree larger than MAX_PLAIN is not
+# sealed. For ordinary long secrets the whole line stays under 2x the input; for short
+# secrets with long placeholders the redacted record alone is already 1.5x.
 #
 # Every entry is AES-256-GCM under the record's data key with this AAD, so a
 # missing, extra, reordered or altered entry, or an edited line, fails to open:
