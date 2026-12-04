@@ -1047,7 +1047,7 @@ class Sealer:
             "spooled_entries": spooled,
             "orphan_spool_keys": self._orphan_spool_keys(),
             "public_key_file": self._keys.public_file if self._keys else None,
-            "reveal": bool(self._keys and self._keys.private is not None),
+            "reveal": bool(self._keys and self._keys.private is not None and not self._keys.bad),
         }
 
     # ---------------------------------------------------------------- hybrid
