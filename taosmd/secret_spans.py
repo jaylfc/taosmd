@@ -11,6 +11,8 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from .keywrap import ALG_SPAN, V, UnsupportedFormat
+
 
 class FileKeyProvider:
     def __init__(self, key_dir: str | Path):
@@ -63,8 +65,9 @@ class FileKeyProvider:
         return key
 
 
-def _aad(ts, event_type, path, start, end, kind, kid) -> bytes:
-    return json.dumps([ts, event_type, path, start, end, kind, kid], separators=(",", ":")).encode()
+def _aad(ts, event_type, path, start, end, kind, kid, v=V, alg=ALG_SPAN) -> bytes:
+    """Associated data for one span. The format version and algorithm id are in it."""
+    return json.dumps([ts, event_type, path, start, end, kind, kid, v, alg], separators=(",", ":")).encode()
 
 
 def encode_leaf(text: str, spans, *, ts: float, event_type: str, path: list, provider) -> tuple[str, list[dict]]:
@@ -79,10 +82,12 @@ def encode_leaf(text: str, spans, *, ts: float, event_type: str, path: list, pro
         ct = AESGCM(key).encrypt(
             nonce,
             plaintext.encode("utf-8"),
-            _aad(ts, event_type, path, span.start, span.end, span.kind, kid),
+            _aad(ts, event_type, path, span.start, span.end, span.kind, kid, V, ALG_SPAN),
         )
         enc.append(
             {
+                "v": V,
+                "alg": ALG_SPAN,
                 "path": path,
                 "start": span.start,
                 "end": span.end,
@@ -106,6 +111,12 @@ def reveal_leaf(redacted: str, enc: list[dict], *, ts, event_type, provider) -> 
     for entry in sorted(enc, key=lambda e: e["start"]):
         start = entry["start"]
         end = entry["end"]
+        v = entry.get("v")
+        alg = entry.get("alg")
+        if isinstance(v, bool) or v != V:
+            raise UnsupportedFormat(f"unsupported sealed-span version {v!r}; this build reads version {V}")
+        if alg != ALG_SPAN:
+            raise UnsupportedFormat(f"unsupported sealed-span algorithm {alg!r}")
         kind = entry["kind"]
         kid = entry["kid"]
         replacement = entry["replacement"]
@@ -118,7 +129,7 @@ def reveal_leaf(redacted: str, enc: list[dict], *, ts, event_type, provider) -> 
         plaintext_bytes = AESGCM(provider.get(kid)).decrypt(
             nonce,
             ct,
-            _aad(ts, event_type, path, start, end, kind, kid),
+            _aad(ts, event_type, path, start, end, kind, kid, v, alg),
         )
         plaintext = plaintext_bytes.decode("utf-8")
         if len(plaintext) != end - start:

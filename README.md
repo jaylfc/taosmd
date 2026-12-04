@@ -728,6 +728,18 @@ This is the author's primary deployment and the exact stack the 97.0% benchmark 
 
 The default Manual Install path. Ollama serves the LLM, ONNX Runtime serves embeddings on the CPU. No platform-specific steps beyond the standard install.
 
+**Secret sealing needs cryptography 48 or newer.** Secrets found in archived text are
+encrypted into the raw archive line, and the key that opens them is wrapped with a
+hybrid X25519 + ML-KEM-768 key (needs cryptography 48+ built against OpenSSL 3.5+;
+the PyPI wheels are). If that is not available on a machine, taOSmd still runs: new
+secrets are sealed under a local spool key and moved to the hybrid wrap when it works,
+and `/health` reports `sealing` as `spooled`. If the crypto library is missing
+altogether, secrets are redacted (removed) instead, and `sealing` is `unavailable`.
+musl armv7 (for example Alpine on 32-bit ARM) is **unsupported**: PyPI has no
+cryptography wheel for it. Back up the `keys/` folder next to `archive-index.db` with
+the rest of your data: sealed secrets open only with it, and anything that copies the
+data directory must treat it like a private key.
+
 ### RK3588 NPU (Orange Pi / Rock 5 / Radxa)
 
 ```bash

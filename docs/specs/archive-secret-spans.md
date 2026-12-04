@@ -154,3 +154,89 @@ CLI `taosmd archive export --reveal` built on it). It is NOT exposed by
 - **D2 (standalone key):** a 0600 key file under `~/.taosmd/keys/` when taOS is
   absent (recommended), versus requiring taOS Secrets and so no encrypted spans
   in standalone.
+
+## 10. Per-record data keys, hybrid wrap and spool (tsk-q6yxdv, rebuilt)
+
+This section replaces the X25519-only wrap first proposed for tsk-q6yxdv. Plan:
+the 2026-12-03 hybrid wrap plan (algorithm ids, failure surface, spool option C).
+
+Each record with at least one secret span gets a fresh random 32-byte data key
+(DEK) with a 16-hex `dek_id`. The DEK encrypts the spans through the codec in
+`taosmd/secret_spans.py` (AES-256-GCM); the stored leaf holds the redacted form.
+The line gains `enc_spans` and `"secret_schema": 2`. Every `enc_spans` entry
+carries `v: 1` and `alg: "A256GCM"`, both inside the AAD together with the
+timestamp, event type, path, offsets, kind and `kid` (the `dek_id`). The DEK is
+never written to the archive line. Scope is every string leaf of `data` plus
+`summary`, found once on the original text; the index and FTS copies are the same
+redacted tree, so every readable view shows what the line shows.
+
+### Wrap, in this order
+
+1. **Hybrid** (normal). HPKE from the `cryptography` package: KEM `MLKEM768_X25519`
+   (X-Wing), HKDF-SHA256, AES-256-GCM. Nothing is hand made. HPKE `encrypt` takes
+   `info`, not AAD, so `v`, `alg`, `line_key`, `dek_id` and `recipient_kid` are bound
+   through `info`: it feeds the key schedule, so a changed value fails to open.
+   Entry in `keys/wraps/<recipient_kid>.jsonl`:
+   `{v, alg: "HPKE-MLKEM768X25519-HKDFSHA256-A256GCM", line_key, dek_id,
+   recipient_kid, wrapped_dek}`. About 1.6 KB per sealed record (base64); only
+   records with secrets are sealed.
+2. **Spool** (the hybrid wrap cannot run on this install, or its key fails the
+   round trip). One 32-byte key per spool file, `keys/spool/<kid>.key` (0600, dir
+   0700, created exclusively, fsynced, read back before first use). Entry in
+   `keys/wraps/spool-<kid>.jsonl`:
+   `{v, alg: "A256GCM-SPOOL", line_key, dek_id, kid, nonce, wrapped_dek}`, fresh
+   random 96-bit nonce, `v`, `alg`, `line_key`, `dek_id`, `kid` in the AAD. After
+   2^20 wraps the next wrap starts a new spool key.
+3. **Redaction** (neither works): the secret is replaced by its placeholder and the
+   line carries `"sealing": "unavailable"`. This is permanent for that line.
+   A secret is never written in the clear and never wrapped with a classical-only key.
+
+The wrap entry is fsynced before the archive line is written, so a crash can leave
+an orphan wrap but never a sealed line whose DEK cannot be opened. The archive line
+is never rewritten: whether a DEK is spooled or hybrid is read from the wrap logs,
+not from the line.
+
+### Keys
+
+`keys/install_key.json` (0600): `{v, alg: "MLKEM768+X25519", x25519_private,
+mlkem768_seed}`. `keys/install_public.json`: both public keys and `kid`, the SHA-256
+of `[v, alg, x25519_public, mlkem768_public]`. Created atomically (temp file,
+fsync, hard link, never replacing) and only when the first secret needs sealing, so
+opening a store, or recording text without secrets, writes no key. An existing key
+that cannot be read is never replaced: the state becomes `spooled` and the log says
+to restore `keys/` from backup. Unknown `v` or `alg` is refused with a clear error,
+there is no classical fallback. keywrap has its own cross-process lock
+(`keys/.keywrap.lock`).
+
+### Sealing state
+
+Sealing has its own state: `ready`, `spooled` (with a reason code) or
+`unavailable`. Archive init never raises for it, and a failure to seal never loses
+a turn. Hybrid is `ready` only when a wrap to the public key opens with the private
+key at init; an intact public key beside a damaged private key is `spooled`. The
+log carries one ERROR per start with the plain-language cause and fix; `/health`
+shows the state enum only (`"sealing": "ready" | "spooled" | "unavailable" |
+"unknown"`) and `status` stays `ok`. Reason, counts and fix text are in
+`ArchiveStore.sealing_status()` and never go on an unauthenticated route.
+
+### Re-wrap
+
+When the hybrid wrap is ready, `rewrap_spool()` (run at init, and callable) under
+the archive and keywrap locks: closes the active spool file (clears
+`spool/current`); for each closed spool file opens every entry, hybrid-wraps it
+(skipped when a verified hybrid wrap already exists: hybrid wins), opens the new
+wrap and compares, appends and fsyncs; reads the hybrid log back and checks every
+DEK opens; only then unlinks the whole spool file and then its key. Any entry that
+fails to open keeps its file and key and is reported. Every step is crash safe: each
+`dek_id` opens after a crash at any point and a re-run finishes the job.
+
+### Reveal and operations
+
+`ArchiveStore.reveal(event)` returns the caller's original input byte for byte. Python
+API only: no HTTP, MCP or bus route. Lines without `enc_spans` (written before
+sealing, or redacted) are unchanged and stay as they are. Rebuild keeps sealed lines
+and ids (it re-derives the index from the already redacted leaves). Dependency:
+`cryptography>=48` (OpenSSL 3.5+ for ML-KEM); musl armv7 is unsupported. Anything that
+copies the data directory (backup, sync, export of the folder) must treat `keys/` like
+the install private key. Deleting a spool key is not a secure erase on SSDs,
+copy-on-write file systems or backups.

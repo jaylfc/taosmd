@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sqlite3
 import time
 import asyncio
@@ -26,7 +27,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import _db, migrations
+from . import _db, keywrap, migrations
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +49,43 @@ def _redact_leaves(value: Any) -> Any:
         return {k: _redact_leaves(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_redact_leaves(v) for v in value]
+    return value
+
+
+def _splice(text: str, spans) -> str:
+    """Replace each span of ``text`` with its placeholder (spans are disjoint, sorted)."""
+    parts: list[str] = []
+    prev = 0
+    for span in spans:
+        parts.append(text[prev:span.start])
+        parts.append(span.replacement)
+        prev = span.end
+    parts.append(text[prev:])
+    return "".join(parts)
+
+
+def _scan_tree(value: Any, path: list, hits: list) -> Any:
+    """Redact every string leaf of a JSON-plain structure, once.
+
+    Returns a NEW structure whose secret spans are replaced by their
+    placeholders and appends ``(path, original_text, spans)`` to ``hits`` for
+    each leaf that had any. ``path`` addresses the leaf the way the sealed
+    ``enc_spans`` entries do (dict keys and list indexes).
+    """
+    from .secret_filter import find_secret_spans
+
+    if isinstance(value, str):
+        if not value:
+            return value
+        spans = find_secret_spans(value)
+        if not spans:
+            return value
+        hits.append((path, value, spans))
+        return _splice(value, spans)
+    if isinstance(value, dict):
+        return {k: _scan_tree(v, path + [k], hits) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scan_tree(v, path + [i], hits) for i, v in enumerate(value)]
     return value
 
 
@@ -184,9 +222,14 @@ class ArchiveStore:
         self,
         archive_dir: str | Path = "data/archive",
         index_path: str | Path = "data/archive-index.db",
+        keys_dir: str | Path | None = None,
     ):
         self._archive_dir = Path(archive_dir)
         self._index_path = str(index_path)
+        # Sealing key material: never under the archive dir. Treat it like the
+        # install private key when copying or backing up the data directory.
+        self._keys_dir = Path(keys_dir) if keys_dir is not None else Path(self._index_path).parent / "keys"
+        self._sealer: keywrap.Sealer | None = None
         self._conn: sqlite3.Connection | None = None
         self._current_file: Any = None
         self._current_date: str = ""
@@ -249,8 +292,18 @@ class ArchiveStore:
             # Read-only directory: rebuild() retries and raises if it still
             # cannot write the map.
             logger.warning("could not extend the legacy id map on open", exc_info=True)
+        # Sealing has its own state and never makes init fail: Sealer.open()
+        # does not raise, and a failed re-wrap only leaves the spool in place.
+        self._sealer = keywrap.Sealer(self._keys_dir)
+        self._sealer.open()
+        try:
+            await self.rewrap_spool()
+        except Exception:
+            logger.warning("could not re-wrap spooled secret keys on open", exc_info=True)
 
     async def close(self) -> None:
+        if self._sealer is not None:
+            self._sealer.close()
         if self._current_file:
             self._current_file.close()
             self._current_file = None
@@ -366,6 +419,64 @@ class ArchiveStore:
             self._current_date = date_str
         return self._current_file, str(path)
 
+    def _protect_secrets(self, event_type: str, ts: float, summary: str, data: dict):
+        """Seal (or, as a last resort, redact) every secret span of one record.
+
+        Returns ``(summary, data, derived, extra)``: the redacted summary and
+        data that go on the raw line, the redacted copy for the index and FTS
+        (the same tree, so every derived view shows exactly what the line shows),
+        and the extra top-level line keys. No secret: the inputs come back
+        unchanged and ``extra`` is empty.
+
+        With a secret, one fresh data key seals every span of the record
+        (``enc_spans`` + ``secret_schema``). The wrap of that key is on disk
+        (fsynced) before this returns, so before the line is written. The wrap
+        is hybrid when ready, else spooled; only when neither can be made is the
+        secret redacted, and then the line says ``"sealing": "unavailable"``.
+        A secret is never written in the clear.
+        """
+        from .secret_filter import find_secret_spans
+
+        # A JSON-plain snapshot: paths and string leaves are exactly what the
+        # line will hold (tuples become lists, non-JSON leaves become str()).
+        plain = json.loads(json.dumps(data, default=str))
+        hits: list = []
+        red_data = _scan_tree(plain, ["data"], hits)
+        red_summary = summary
+        if isinstance(summary, str) and summary:
+            spans = find_secret_spans(summary)
+            if spans:
+                hits.append((["summary"], summary, spans))
+                red_summary = _splice(summary, spans)
+        if not hits:
+            return summary, data, plain, {}
+
+        sealer = self._sealer
+        extra: dict = {"sealing": "unavailable"}
+        if sealer is not None:
+            try:
+                from .secret_spans import encode_leaf
+
+                dek = os.urandom(32)
+                dek_id = secrets.token_hex(8)
+                sealer.wrap(dek, dek_id)
+                provider = keywrap.RecordProvider(dek_id, dek)
+                entries: list[dict] = []
+                for path, text, spans in hits:
+                    _, enc = encode_leaf(
+                        text, spans, ts=ts, event_type=event_type, path=path, provider=provider
+                    )
+                    entries.extend(enc)
+                extra = {"enc_spans": entries, "secret_schema": 2}
+            except keywrap.SealingUnavailable:
+                pass  # state and reason are already set and logged once
+            except Exception as exc:
+                # Type only: never a message that could carry text from the record.
+                logger.error("sealing a record failed (%s); its secrets are redacted", type(exc).__name__)
+        if "sealing" in extra and sealer is not None:
+            sealer.counts["redacted"] += 1
+        return red_summary, red_data, red_data, extra
+
     async def record(
         self,
         event_type: str,
@@ -406,14 +517,11 @@ class ArchiveStore:
         except Exception:
             data = json.loads(json.dumps(data, default=str))
 
-        # Redact secrets before storage (for JSONL write - same keys as before)
-        from .secret_filter import redact_secrets
-        summary, _ = redact_secrets(summary)
-        for key in ("content", "text", "msg", "query", "body"):
-            if key in data and isinstance(data[key], str):
-                data[key], _ = redact_secrets(data[key])
-
         ts = time.time()
+        # Find secrets on the ORIGINAL text of every string leaf (summary and
+        # all of data), then seal or redact them. ``derived`` is the redacted
+        # copy used for the index and FTS.
+        summary, data, derived, extra = self._protect_secrets(event_type, ts, summary, data)
 
         async with self._write_lock:
             if self._conn is None:
@@ -438,6 +546,7 @@ class ArchiveStore:
                     "summary": summary,
                     "data": data,
                 }
+                event.update(extra)
 
                 # Write to JSONL
                 f, file_path = self._ensure_file(ts)
@@ -468,15 +577,6 @@ class ArchiveStore:
                 else:
                     self._line_counts[file_path] += 1
                 line_count = self._line_counts[file_path]
-
-                # Fully redacted copy for index and FTS (all string leaves).
-                # Build the derived copy from a JSON-plain snapshot so every leaf that
-                # becomes a string (including str() of a non-JSON leaf) is scanned by
-                # _redact_leaves. A bare _redact_leaves(data) left non-str, non-container
-                # leaves unchanged, and the index INSERT serialised them with
-                # json.dumps(derived, default=str), so str(obj) landed in
-                # archive_index.data_json UNSCANNED.
-                derived = _redact_leaves(json.loads(json.dumps(data, default=str)))
 
                 # Index for fast lookup with the assigned id, never lastrowid.
                 self._conn.execute(
@@ -521,6 +621,71 @@ class ArchiveStore:
             if move_watermark and seq > self._legacy_map_watermark:
                 self._legacy_map_watermark = seq
         return seq
+
+    # ------------------------------------------------------------------
+    # Sealed secrets
+    # ------------------------------------------------------------------
+
+    def sealing_status(self) -> dict:
+        """Sealing state for logs, probes and authenticated routes.
+
+        ``{"state", "reason", "message", "fix", "counts", "spooled_entries",
+        "reveal"}``. The unauthenticated /health route shows the ``state`` enum
+        only; reason, counts and texts stay here.
+        """
+        if self._sealer is None:
+            text, fix = keywrap.describe("sealing_error")
+            return {"state": "unavailable", "reason": "sealing_error", "message": text, "fix": fix,
+                    "counts": {"hybrid": 0, "spooled": 0, "redacted": 0}, "spooled_entries": 0,
+                    "reveal": False}
+        return self._sealer.status()
+
+    async def rewrap_spool(self) -> dict:
+        """Move spooled data keys to hybrid wraps once those work (see keywrap.Sealer)."""
+        if self._sealer is None:
+            return {"rewrapped": 0, "kept": 0, "failed": 0, "files_removed": 0}
+        async with self._write_lock:
+            return self._sealer.rewrap_spool()
+
+    async def reveal(self, event: dict) -> dict:
+        """Return ``event`` with every sealed secret span decrypted.
+
+        Python API only: no HTTP, MCP or bus route. Every readable or derived
+        view (JSONL, archive_index.data_json, archive_fts, exports) keeps the
+        redacted form; this is the only path that opens a key. Lines without
+        ``enc_spans`` (written before sealing, or redacted because sealing was
+        unavailable) come back unchanged: their redaction is permanent. The
+        caller's dict is never mutated. Raises when a span or wrap does not
+        open (wrong key, altered data) or names a format this build does not
+        know; it never returns a partly decrypted event.
+        """
+        if not event.get("enc_spans"):
+            return copy.deepcopy(event)
+        if self._sealer is None:
+            raise RuntimeError("ArchiveStore is not initialised")
+        schema = event.get("secret_schema")
+        if schema != 2:
+            raise keywrap.UnsupportedFormat(f"unsupported secret_schema {schema!r}; this build reads 2")
+        from .secret_spans import reveal_leaf
+
+        event = copy.deepcopy(event)
+        ts, event_type = event.get("timestamp"), event.get("event_type")
+        provider = keywrap.RevealProvider(self._sealer)
+        by_path: dict[tuple, list[dict]] = {}
+        for entry in event["enc_spans"]:
+            by_path.setdefault(tuple(entry["path"]), []).append(entry)
+        for path, entries in by_path.items():
+            target = event
+            for part in path[:-1]:
+                target = target[part]
+            leaf = target[path[-1]]
+            if isinstance(leaf, str):
+                target[path[-1]] = reveal_leaf(
+                    leaf, entries, ts=ts, event_type=event_type, provider=provider
+                )
+        event.pop("enc_spans", None)
+        event.pop("secret_schema", None)
+        return event
 
     # ------------------------------------------------------------------
     # Record sequence: stable ids across index rebuilds
