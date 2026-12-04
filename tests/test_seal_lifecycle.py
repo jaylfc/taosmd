@@ -411,3 +411,52 @@ async def test_line_growth_over_the_redacted_record_is_at_most_1_4x_the_input(kw
             assert (await store.reveal(rec))["data"] == data
         finally:
             await store.close()
+
+
+# ------------------------------------------------------------------ more guards
+
+
+def test_a_background_rewrap_left_on_a_dead_loop_holds_nothing(kw, monkeypatch, tmp_path):
+    _spool_some(kw, monkeypatch, tmp_path / "keys", n=3)
+    monkeypatch.setattr(ArchiveStore, "INIT_DRAIN_SECONDS", 0.0)  # leave the whole job to the task
+    store = _store(tmp_path)
+    l1 = asyncio.new_event_loop()
+    try:
+        l1.run_until_complete(store.init())
+        assert store._rewrap_task is not None
+        assert asyncio.run(asyncio.wait_for(store.record("conversation", {"text": "plain"}, summary="s"), 10)) == 1
+        asyncio.run(asyncio.wait_for(store.close(), 20))
+    finally:
+        l1.close()
+
+
+def test_a_swapped_install_key_with_the_same_stat_is_still_caught(kw, monkeypatch, tmp_path):
+    keys = tmp_path / "keys"
+    h = _spool_some(kw, monkeypatch, keys, n=5)
+    it = h.rewrap_iter(batch=2)
+    next(it)
+    other = kw.Sealer(keys.parent / "other")
+    other.open()
+    other.wrap(_dek(9), "x")
+    priv = keys / kw.PRIVATE_KEY_FILE
+    st = os.stat(priv)
+    new = (keys.parent / "other" / kw.PRIVATE_KEY_FILE).read_bytes()
+    assert len(new) == st.st_size  # same size, same inode, same mtime: only the content differs
+    priv.write_bytes(new)
+    os.utime(priv, ns=(st.st_atime_ns, st.st_mtime_ns))
+    # the public file still names the old key; the private one no longer matches it
+    for _ in it:
+        pass
+    assert list((keys / "spool").glob("*.key")) and _spool_logs(keys)
+
+
+def test_a_key_that_fails_its_self_test_never_publishes_a_public_file(kw, monkeypatch, tmp_path):
+    keys = tmp_path / "keys"
+    s = kw.Sealer(keys)
+    s.open()
+    s.wrap(_dek(1), "d1")
+    (keys / kw.PUBLIC_KEY_FILE).unlink()
+    (keys / "wraps" / f"{s.kid}.jsonl").unlink()  # no log names the key: only the self-test can object
+    monkeypatch.setattr(kw, "_roundtrip", lambda k: False)
+    kw._load_keys(keys, mint=False, repair=True)
+    assert not (keys / kw.PUBLIC_KEY_FILE).exists()
