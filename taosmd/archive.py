@@ -242,9 +242,20 @@ class ArchiveStore:
         # Sealing key material: never under the archive dir. Treat it like the
         # install private key when copying or backing up the data directory.
         self._keys_dir = Path(keys_dir) if keys_dir is not None else Path(self._index_path).parent / "keys"
-        # Keys inside the archive dir would be scanned, compressed and counted as
-        # archive data: refuse to seal there (the archive itself keeps working).
-        self._keys_refuse = "keys_dir_in_archive" if _inside(self._keys_dir, self._archive_dir) else None
+        # Either directory containing the other would make the archive scans and
+        # compression touch key material, or the keys code touch archive files:
+        # refuse to seal there (the archive itself keeps working).
+        nested = _inside(self._keys_dir, self._archive_dir) or _inside(self._archive_dir, self._keys_dir)
+        self._keys_refuse = "keys_dir_in_archive" if nested else None
+        # Scans skip only the wrap logs and spool keys, resolved once (a prefix
+        # compare per file, no filesystem calls).
+        skip = set()
+        for sub in (keywrap.WRAPS_DIR, keywrap.SPOOL_DIR):
+            for base in (os.path.abspath(self._keys_dir), os.path.realpath(self._keys_dir)):
+                skip.add(os.path.join(base, sub) + os.sep)
+        self._keys_skip = tuple(skip)
+        self._rewrap_task: asyncio.Task | None = None
+        self._closing = False
         self._sealer: keywrap.Sealer | None = None
         self._conn: sqlite3.Connection | None = None
         self._current_file: Any = None
@@ -312,12 +323,34 @@ class ArchiveStore:
         # does not raise, and a failed re-wrap only leaves the spool in place.
         self._sealer = keywrap.Sealer(self._keys_dir, refuse=self._keys_refuse)
         self._sealer.open()
+        # Re-wrapping spooled keys can take long on a big spool: it runs after
+        # init returns, as a task close() waits for.
+        self._closing = False
+        self._rewrap_task = asyncio.ensure_future(self._background_rewrap())
+
+    async def wait_background(self) -> None:
+        """Wait for the re-wrap that init started (it ends on its own)."""
+        task = self._rewrap_task
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _background_rewrap(self) -> None:
         try:
             await self.rewrap_spool()
         except Exception:
             logger.warning("could not re-wrap spooled secret keys on open", exc_info=True)
 
     async def close(self) -> None:
+        self._closing = True
+        task, self._rewrap_task = self._rewrap_task, None
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        # A record in flight (its off-loop wrap, its transaction) holds the write
+        # lock: closing waits for it instead of pulling the connection away.
+        async with self._write_lock:
+            self._close_resources()
+
+    def _close_resources(self) -> None:
         if self._sealer is not None:
             self._sealer.close()
         if self._current_file:
@@ -493,7 +526,7 @@ class ArchiveStore:
             return None
         return dek, dek_id, line_key
 
-    def _seal_finish(self, prep, hits, red_summary, red_data, *, seq, event_type, agent_name,
+    def _seal_finish(self, prep, hits, red_summary, red_data, orig_summary, orig_data, *, seq, event_type, agent_name,
                      app_id, project, ts) -> dict:
         """The extra line keys for a record with secrets, once its seq is known.
 
@@ -508,7 +541,8 @@ class ArchiveStore:
 
                 dek, dek_id, line_key = prep
                 return seal_record(
-                    hits=hits, summary=red_summary, data=red_data, dek=dek, dek_id=dek_id,
+                    hits=hits, summary=red_summary, data=red_data, original_summary=orig_summary,
+                    original_data=orig_data, dek=dek, dek_id=dek_id,
                     line_key=line_key, seq=seq, app_id=app_id, agent_name=agent_name,
                     project=project, event_type=event_type, ts=ts,
                 )
@@ -564,6 +598,7 @@ class ArchiveStore:
         ts = time.time()
         # Find secrets on the ORIGINAL text of every string leaf (summary and
         # all of data). ``derived`` is the redacted copy used for the index and FTS.
+        orig_summary = summary
         plain, red_summary, red_data, hits = self._scan_secrets(summary, data)
         if hits:
             summary, line_data, derived = red_summary, red_data, red_data
@@ -573,17 +608,26 @@ class ArchiveStore:
         async with self._write_lock:
             if self._conn is None:
                 raise RuntimeError("ArchiveStore is not initialised")
-            if self._conn.in_transaction:
-                # Master's record() committed whatever was pending; keep that
-                # rather than failing BEGIN with "within a transaction".
-                self._conn.commit()
             prep = None
             if hits:
                 # The wrap (locks, fsync) happens off the event loop, with the
                 # write lock held so record order is unchanged, and before any
                 # transaction is open. The seq is not known yet; the spans are
                 # encrypted after it is, because the seq is bound into them.
-                prep = await asyncio.to_thread(self._seal_prepare, hits)
+                try:
+                    prep = await asyncio.to_thread(self._seal_prepare, hits)
+                except RuntimeError:
+                    # The executor is shut down (interpreter exit, loop teardown):
+                    # wrap inline rather than lose the turn; if that fails too the
+                    # secret is redacted (_seal_prepare never raises).
+                    prep = self._seal_prepare(hits)
+            if self._conn is None:
+                raise RuntimeError("ArchiveStore is not initialised")
+            if self._conn.in_transaction:
+                # Master's record() committed whatever was pending; keep that
+                # rather than failing BEGIN with "within a transaction". Checked
+                # after the await: another coroutine may have opened one meanwhile.
+                self._conn.commit()
             self._conn.execute("BEGIN IMMEDIATE")
             seq = 0
             raw_written = False
@@ -592,7 +636,7 @@ class ArchiveStore:
                 extra = {}
                 if hits:
                     extra = self._seal_finish(
-                        prep, hits, red_summary, red_data, seq=seq, event_type=event_type,
+                        prep, hits, red_summary, red_data, orig_summary, plain, seq=seq, event_type=event_type,
                         agent_name=agent_name, app_id=app_id, project=project, ts=ts,
                     )
 
@@ -700,7 +744,7 @@ class ArchiveStore:
         if self._sealer is None:
             text, fix = keywrap.describe("sealing_error")
             return {"state": "unavailable", "reason": "sealing_error", "message": text, "fix": fix,
-                    "counts": {"hybrid": 0, "spooled": 0, "redacted": 0}, "spooled_entries": 0,
+                    "counts": {"hybrid": 0, "spooled": 0, "redacted": 0, "lock_waits": 0, "lock_redacted": 0}, "spooled_entries": 0,
                     "reveal": False}
         return self._sealer.status()
 
@@ -715,13 +759,14 @@ class ArchiveStore:
             return report
         it = self._sealer.rewrap_iter()
         done = object()
-        while True:
+        while not self._closing:
             async with self._write_lock:
                 step = await asyncio.to_thread(next, it, done)
             if step is done:
                 return report
             for k in report:
                 report[k] += step.get(k, 0)
+        return report
 
     async def reveal(self, event: dict) -> dict:
         """Return ``event`` with every sealed secret span decrypted.
@@ -916,17 +961,8 @@ class ArchiveStore:
         return max_seq
 
     def _is_keys_path(self, path: Path) -> bool:
-        """True for anything under a sealing keys directory (never archive data)."""
-        if _inside(path, self._keys_dir):
-            return True
-        try:
-            rel = path.relative_to(self._archive_dir).parts[:-1]
-        except ValueError:
-            return False
-        for i, part in enumerate(rel):
-            if part == "keys" and (self._archive_dir.joinpath(*rel[: i + 1]) / keywrap.PRIVATE_KEY_FILE).exists():
-                return True
-        return False
+        """True for a wrap log or spool key (never archive data); nothing else is skipped."""
+        return os.path.abspath(path).startswith(self._keys_skip)
 
     def _rglob(self, pattern: str):
         """rglob over the archive dir, skipping any keys directory."""

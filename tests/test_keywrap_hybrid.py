@@ -792,8 +792,13 @@ def test_failed_self_test_round_trip_means_spooled_not_ready(kw, hybrid_ok, tmp_
     s2.open()
     assert s2.state == "spooled" and s2.reason == "roundtrip_failed"
     monkeypatch.undo()
-    # state follows the last real outcome, and hybrid is retried once it works again
-    assert s2.wrap(_dek(2), "d2") == "hybrid" and s2.state == "ready"
+    # a failed round trip is sticky for this key identity: hybrid is not used again
+    assert s2.wrap(_dek(2), "d2") == "spool" and s2.reason == "roundtrip_failed"
+    # until the key file changes (restored from backup): then it is checked afresh
+    priv = keys / kw.PRIVATE_KEY_FILE
+    priv.write_bytes(priv.read_bytes() + b"\n")
+    s2._hybrid_retry_at = 0.0  # (the 5 s retry gate)
+    assert s2.wrap(_dek(3), "d3") == "hybrid" and s2.state == "ready"
 
 
 def test_rewrap_keeps_the_spool_when_the_hybrid_append_is_lost(kw, hybrid_ok, monkeypatch, tmp_path):

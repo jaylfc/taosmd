@@ -383,13 +383,14 @@ class CatalogPipeline:
         """
         archive_files = sorted(self._archive_dir.glob("**/*.jsonl"))
         archive_files += sorted(self._archive_dir.glob("**/*.jsonl.gz"))
-        # Sealing key material is never archive data.
+        # Sealing wrap logs are never archive data. Only files directly under a
+        # keys directory's wraps/ are skipped (a keys directory is one that holds
+        # an install key file), never a subtree by name.
         def _in_keys(f) -> bool:
-            for parent in f.relative_to(self._archive_dir).parents:
-                d = self._archive_dir / parent
-                if parent.name == "keys" and (d / "install_key.json").exists():
-                    return True
-            return False
+            wraps = f.parent
+            return wraps.name == "wraps" and any(
+                (wraps.parent / n).exists() for n in ("install_key.json", "install_public.json")
+            )
 
         archive_files = [f for f in archive_files if not _in_keys(f)]
 

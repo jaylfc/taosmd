@@ -477,8 +477,10 @@ async def test_spool_when_mlkem_unavailable_then_rewrapped_when_it_returns(tmp_p
     # ML-KEM is back: the next init re-wraps and the spool goes away
     store2 = _store(tmp_path)
     await store2.init()
+    await store2.wait_background()
     try:
         assert store2.sealing_status()["state"] == "ready"
+        assert not list((tmp_path / "keys" / "spool").glob("*.key"))
         rec = json.loads(jsonl_lines(tmp_path / "archive")[0])
         revealed = await store2.reveal(rec)
         assert revealed["data"]["content"] == SENSITIVE["content"]

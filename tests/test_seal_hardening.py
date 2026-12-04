@@ -314,7 +314,8 @@ def test_sealing_work_is_linear_in_spans(kw):
     secret_spans.AESGCM, orig = C, secret_spans.AESGCM
     try:
         out = secret_spans.seal_record(
-            hits=[(["data", "c"], text, spans)], summary="s", data={"c": "r"}, dek=_dek(1), dek_id="d",
+            hits=[(["data", "c"], text, spans)], summary="s", data={"c": "r"}, original_summary="s",
+            original_data={"c": text}, dek=_dek(1), dek_id="d",
             line_key="l", seq=1, app_id=None, agent_name="a", project=None, event_type="t", ts=1.0,
         )
     finally:
@@ -434,7 +435,8 @@ def test_a_span_that_cannot_be_encoded_is_dropped_alone(kw):
             return str(out)
 
     out = secret_spans.seal_record(
-        hits=[(["data", "c"], Bad(text), spans)], summary="s", data={"c": "r"}, dek=_dek(1), dek_id="d",
+        hits=[(["data", "c"], Bad(text), spans)], summary="s", data={"c": "r"}, original_summary="s",
+        original_data={"c": text}, dek=_dek(1), dek_id="d",
         line_key="l", seq=1, app_id=None, agent_name="a", project=None, event_type="t", ts=1.0,
     )
     assert out["seal"]["lost"] == 1 and len(out["enc_spans"]) == 1
@@ -703,22 +705,20 @@ async def test_default_keys_dir_beside_the_index_when_the_index_is_outside(kw, t
 
 
 @pytest.mark.asyncio
-async def test_scans_skip_any_keys_directory(kw, tmp_path):
-    store = _store(tmp_path)
+async def test_scans_skip_only_wrap_logs_and_spool_files(kw, tmp_path):
+    store = ArchiveStore(
+        archive_dir=tmp_path / "archive", index_path=tmp_path / "archive-index.db",
+        keys_dir=tmp_path / "archive" / "keys",
+    )
     await store.init()
     try:
         await store.record("conversation", {"c": "plain"}, summary="s")
         stray = tmp_path / "archive" / "keys"
         (stray / "wraps").mkdir(parents=True)
-        (stray / kw.PRIVATE_KEY_FILE).write_text("{}")
         (stray / "wraps" / "abc.jsonl").write_text('{"seq": 99999}\n')
-        old = time.time() - 40 * 86400
-        os.utime(stray / "wraps" / "abc.jsonl", (old, old))
+        (stray / "other.jsonl").write_text("")
         names = [p.name for p in store._iter_archive_files()]
-        assert "abc.jsonl" not in names
-        assert (await store.stats())["archive_files"] == len(names) if "archive_files" in await store.stats() else True
-        store.compress_old_files(days_old=1) if not asyncio.iscoroutinefunction(store.compress_old_files) else await store.compress_old_files(days_old=1)
-        assert (stray / "wraps" / "abc.jsonl").exists()
+        assert "abc.jsonl" not in names and "other.jsonl" in names  # a name is not a reason to skip
     finally:
         await store.close()
 
@@ -769,7 +769,8 @@ def test_surrogates_inside_a_sealed_span_round_trip(kw):
     args = dict(seq=1, app_id=None, agent_name="a", project=None, event_type="t", ts=1.0)
     red = "pre [R] post"
     out = secret_spans.seal_record(
-        hits=[(["data", "c"], text, [sp])], summary="s", data={"c": red}, dek=_dek(1), dek_id="d", line_key="l", **args
+        hits=[(["data", "c"], text, [sp])], summary="s", data={"c": red}, original_summary="s",
+        original_data={"c": text}, dek=_dek(1), dek_id="d", line_key="l", **args
     )
     assert out["seal"]["lost"] == 0 and len(out["enc_spans"]) == 1
     event = {"seq": 1, "timestamp": 1.0, "event_type": "t", "agent_name": "a", "app_id": None, "project": None,

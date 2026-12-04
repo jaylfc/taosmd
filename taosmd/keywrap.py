@@ -76,6 +76,9 @@ SPOOL_ROTATE_AT = 1 << 20
 # How long a record waits for another process's keywrap lock before it falls to
 # the next wrap (hybrid, then spool, then redaction). Never an unbounded wait.
 LOCK_TIMEOUT = 2.0
+# A spool wrap that times out on its lock is tried this many times in all before
+# the secret is redacted (each try waits LOCK_TIMEOUT).
+SPOOL_LOCK_TRIES = 3
 # After a hybrid failure, hybrid is tried again no sooner than this many seconds.
 HYBRID_RETRY_SECONDS = 5.0
 # Spool entries moved per lock hold during a re-wrap.
@@ -513,6 +516,31 @@ _LOCKS: dict[tuple[str, str], _LockState] = {}
 _LOCKS_GUARD = threading.Lock()
 
 
+def _after_fork_in_child() -> None:
+    """A forked child starts with every keywrap lock free.
+
+    A thread that held a lock at fork time does not exist in the child, so its
+    thread lock would stay held forever and every wrap in the child would time out.
+    The inherited flock descriptors are closed here (closing a duplicate does not
+    release the parent's lock; the parent's thread does, when it finishes).
+    """
+    global _LOCKS_GUARD, _PROC_LOCK
+    old = list(_LOCKS.values())
+    _LOCKS.clear()
+    _LOCKS_GUARD = threading.Lock()
+    _PROC_LOCK = threading.Lock()
+    for st in old:
+        if st.fd is not None:
+            try:
+                os.close(st.fd)
+            except OSError:
+                pass
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
+
+
 class _KeysLock:
     """Thread lock plus an flock on ``keys_dir/<lock file>``; re-entrant per thread.
 
@@ -621,6 +649,7 @@ class _Keys:
         self.private = private
         self.ident = ident  # (dev, ino, mtime_ns, size) of the private key file when loaded
         self.public_file = public_file  # "ok", "missing", "mismatch" or "damaged"
+        self.bad: str | None = None  # sticky failure reason for THIS key identity
 
 
 def _ident(path: Path):
@@ -748,12 +777,22 @@ def _load_keys(keys_dir: Path, *, mint: bool, repair: bool = False) -> tuple[_Ke
                                 pub_state = "ok"
                     except OSError:
                         pass  # a read-only keys dir can still use the key in memory
+            if pub_state != "mismatch":
+                # Hybrid logs that exist but name another key mean this private
+                # key is not the one earlier wraps were made to (a damaged seed
+                # still derives *a* key). Never accept a silent new identity.
+                logs = {n[:-len(".jsonl")] for n in _scan(keys_dir / WRAPS_DIR)
+                        if n.endswith(".jsonl") and not n.startswith("spool-")}
+                if logs and doc["kid"] not in logs:
+                    pub_state = "mismatch"
             if pub_state == "mismatch":
                 # Earlier wraps name the public key's id and would not open.
                 # Never seal to the new identity; keep the key for reveal only.
                 hpke = _load_hpke()
                 hp = hpke.MLKEM768X25519PrivateKey(m_priv, x_priv)
-                return _Keys(doc["kid"], hp.public_key(), hp, ident, pub_state), "roundtrip_failed"
+                bad = _Keys(doc["kid"], hp.public_key(), hp, ident, pub_state)
+                bad.bad = "roundtrip_failed"
+                return bad, "roundtrip_failed"
             hpke = _load_hpke()
             hybrid_priv = hpke.MLKEM768X25519PrivateKey(m_priv, x_priv)
             return _Keys(doc["kid"], hybrid_priv.public_key(), hybrid_priv, ident, pub_state), None
@@ -824,15 +863,24 @@ def _probe_writable(keys_dir: Path) -> bool:
 
 
 class _LogIndex:
-    """Incremental dek_id index of append-only wrap logs, so reveal does not rescan them."""
+    """Incremental ``dek_id -> (offset, length)`` index of append-only wrap logs.
+
+    Holds two small ints per entry, never the entry: the entry is read from the
+    file on demand, so memory grows by a few dozen bytes per wrap, not by the
+    size of the wrap (about 1.6 KB).
+    """
 
     def __init__(self) -> None:
-        self._files: dict[str, list] = {}  # path -> [ino, offset, {dek_id: [entry, ...]}]
+        self._files: dict[str, list] = {}  # path -> [ino, scanned_to, {dek_id: [(offset, length), ...]}]
         self._lock = threading.Lock()
 
     def clear(self) -> None:
         with self._lock:
             self._files.clear()
+
+    def entries_held(self) -> int:
+        with self._lock:
+            return sum(len(v) for rec in self._files.values() for v in rec[2].values())
 
     def lookup(self, path: Path, dek_id: str) -> list[dict]:
         key = str(path)
@@ -846,17 +894,32 @@ class _LogIndex:
             if rec is None or rec[0] != st.st_ino or st.st_size < rec[1]:
                 rec = [st.st_ino, 0, {}]
                 self._files[key] = rec
-            if st.st_size > rec[1]:
-                with open(path, "rb") as f:
+            with open(path, "rb") as f:
+                if st.st_size > rec[1]:
                     f.seek(rec[1])
-                    raw = f.read(st.st_size - rec[1])
-                end = raw.rfind(b"\n") + 1  # only whole lines; a torn tail waits
-                for e in _parse_lines(raw[:end])[0]:
-                    d = e.get("dek_id")
-                    if isinstance(d, str):
-                        rec[2].setdefault(d, []).append(e)
-                rec[1] += end
-            return list(rec[2].get(dek_id, ()))
+                    pos = rec[1]
+                    for line in f:  # buffered, one line at a time
+                        if not line.endswith(b"\n"):
+                            break  # a torn tail waits for its newline
+                        try:
+                            obj = json.loads(line)
+                        except (ValueError, UnicodeDecodeError):
+                            obj = None
+                        d = obj.get("dek_id") if isinstance(obj, dict) else None
+                        if isinstance(d, str):
+                            rec[2].setdefault(d, []).append((pos, len(line)))
+                        pos += len(line)
+                    rec[1] = pos
+                out: list[dict] = []
+                for off, length in rec[2].get(dek_id, ()):
+                    f.seek(off)
+                    try:
+                        obj = json.loads(f.read(length))
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                    if isinstance(obj, dict):
+                        out.append(obj)
+                return out
 
 
 class Sealer:
@@ -886,7 +949,7 @@ class Sealer:
         self._aes_ok = False
         self._open_reason: str | None = "sealing_error"
         self._hybrid_retry_at = 0.0
-        self.counts = {"hybrid": 0, "spooled": 0, "redacted": 0}
+        self.counts = {"hybrid": 0, "spooled": 0, "redacted": 0, "lock_waits": 0, "lock_redacted": 0}
         self._spool_counts: dict[str, int] = {}
         self._index = _LogIndex()
         self._token = next(_TOKENS)
@@ -924,12 +987,6 @@ class Sealer:
             self._open_reason = "crypto_missing"
             self._set("unavailable", "crypto_missing")
             return
-        if not _probe_writable(self.keys_dir):
-            # Sealing is not possible, but opening for reading and reveal still is.
-            self._open_reason = "keys_dir_unwritable"
-            self._aes_ok = False
-            self._set("unavailable", "keys_dir_unwritable")
-            return
         try:
             _load_hpke()
         except ImportError:
@@ -940,15 +997,24 @@ class Sealer:
             self._open_reason = "mlkem_unsupported"
             self._set("spooled", "mlkem_unsupported")
             return
-        self._capable = True
+        self._capable = True  # hybrid can work here; a fixed directory is picked up on retry
+        if not _probe_writable(self.keys_dir):
+            # Sealing is not possible yet, but opening for reading and reveal still
+            # is, and every wrap retries (a directory fixed later works again).
+            self._open_reason = "keys_dir_unwritable"
+            self._set("unavailable", "keys_dir_unwritable")
+            return
         keys, reason = _load_keys(self.keys_dir, mint=False)
         if keys is not None:
             self._keys, self.kid, self._had_key = keys, keys.kid, True
         if reason is not None:
+            if keys is not None:
+                keys.bad = reason
             self._open_reason = reason
             self._set("spooled", reason)
             return
         if keys is not None and not _roundtrip(keys):
+            keys.bad = "roundtrip_failed"  # sticky until the key file changes
             self._open_reason = "roundtrip_failed"
             self._set("spooled", "roundtrip_failed")
             return
@@ -1000,14 +1066,16 @@ class Sealer:
             except OSError:
                 same = False
             if same:
-                if keys.public_file == "mismatch":
-                    raise SealingUnavailable("roundtrip_failed")
+                if keys.bad or keys.public_file == "mismatch":
+                    raise SealingUnavailable(keys.bad or "roundtrip_failed")
                 if keys.public_file == "missing":
                     again, _r = _load_keys(self.keys_dir, mint=False, repair=True)
                     if again is not None and again.private is not None and _r is None:
                         self._keys = keys = again
                 return keys
             keys, reason = _load_keys(self.keys_dir, mint=False, repair=True)
+            if keys is not None and keys.private is not None:
+                self._keys = keys  # remember the failure for this identity
             if keys is None or keys.private is None or reason is not None:
                 raise SealingUnavailable(reason or "key_unreadable")
         else:
@@ -1016,9 +1084,10 @@ class Sealer:
                 if keys is None and reason is None:
                     reason = "key_unreadable"
                 raise SealingUnavailable(reason or "wrap_failed")
-        if not _roundtrip(keys):
-            raise SealingUnavailable("roundtrip_failed")
         self._keys, self.kid, self._had_key = keys, keys.kid, True
+        if not _roundtrip(keys):
+            keys.bad = "roundtrip_failed"
+            raise SealingUnavailable("roundtrip_failed")
         return keys
 
     def _hybrid_log(self, kid: str) -> Path:
@@ -1159,8 +1228,19 @@ class Sealer:
         elif self._capable:
             why = self._open_reason or "wrap_failed"
         try:
-            self._spool_wrap(dek, dek_id, line_key)
+            for attempt in range(SPOOL_LOCK_TRIES):
+                try:
+                    self._spool_wrap(dek, dek_id, line_key)
+                    break
+                except LockTimeout:
+                    # A line must not be written before its wrap is durable, so
+                    # the record waits (bounded) rather than queueing the key in
+                    # memory; only after every try is the secret redacted.
+                    self.counts["lock_waits"] += 1
+                    if attempt == SPOOL_LOCK_TRIES - 1:
+                        raise
         except LockTimeout:
+            self.counts["lock_redacted"] += 1
             self._set("unavailable", "lock_timeout")
             raise SealingUnavailable("lock_timeout") from None
         except Exception:
@@ -1327,14 +1407,21 @@ class Sealer:
     def _rewrap_file(self, keys: _Keys, log: Path, batch: int):
         skid = log.name[len("spool-"):-len(".jsonl")]
         try:
-            entries, bad, torn = _read_log(log)
+            raw = log.read_bytes()
+        except FileNotFoundError:
+            yield {"kept": 0}  # nothing to verify: nothing is deleted
+            return
         except OSError:
             yield {"failed": 1}
             return
+        size0 = len(raw)
+        entries, bad, torn = _parse_lines(raw)
         opened: list[tuple[str, bytes, dict]] = []
         failed = bad
         for e in entries:
             try:
+                if e.get("kid") != skid:
+                    raise WrapError("entry names another spool key")
                 opened.append((e["dek_id"], self._open_spool(e), e))
             except (WrapError, KeyError):
                 failed += 1
@@ -1359,32 +1446,43 @@ class Sealer:
                         for _ in fresh:
                             _crash("rewrap_hybrid_appended")
             except LockTimeout:
-                yield {"failed": 0, "kept": len(entries)}
+                yield {"kept": len(entries)}
                 return
             yield {}
-        try:
-            with _KeysLock(self.keys_dir), _KeysLock(self.keys_dir, "spool"):
-                # Read the log back from disk: every DEK must open from what was written.
-                idx = self._hybrid_index(keys)
-                verified = all(self._opens_to(idx, i, d) for i, d, _ in opened)
-                keep = bool(failed or not verified or torn)
-                if not keep:
-                    _crash("rewrap_before_unlink_file")
-                    try:
+        # Verify from what is on disk, in batches and WITHOUT the spool lock: the
+        # hybrid log is append-only and a closed spool file takes no new entries,
+        # so a long verify must not make other processes time out and redact.
+        idx = self._hybrid_index(keys)
+        verified = True
+        for i in range(0, len(opened), batch):
+            if not all(self._opens_to(idx, d_id, d) for d_id, d, _ in opened[i:i + batch]):
+                verified = False
+                break
+            yield {}
+        keep = bool(failed or not verified or torn or not opened)
+        if not keep:
+            try:
+                with _KeysLock(self.keys_dir, "spool"):
+                    # Only a file that is exactly what was verified is removed.
+                    if log.stat().st_size != size0:
+                        keep = True
+                    else:
+                        _crash("rewrap_before_unlink_file")
                         log.unlink()
-                    except FileNotFoundError:
-                        pass
-                    _fsync_dir(log.parent)
-                    _crash("rewrap_after_unlink_file")
-                    try:
-                        self._spool_key_path(skid).unlink()
-                    except FileNotFoundError:
-                        pass
-                    _fsync_dir(self.keys_dir / SPOOL_DIR)
-                    _crash("rewrap_after_unlink_key")
-        except LockTimeout:
-            yield {"kept": len(entries)}
-            return
+                        _fsync_dir(log.parent)
+                        _crash("rewrap_after_unlink_file")
+                        try:
+                            self._spool_key_path(skid).unlink()
+                        except FileNotFoundError:
+                            pass
+                        _fsync_dir(self.keys_dir / SPOOL_DIR)
+                        _crash("rewrap_after_unlink_key")
+            except LockTimeout:
+                yield {"kept": len(entries)}
+                return
+            except FileNotFoundError:
+                yield {"kept": len(entries)}
+                return
         if keep:
             yield {"failed": failed + (0 if verified else 1), "kept": len(entries) + bad}
             return
