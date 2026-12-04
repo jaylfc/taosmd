@@ -721,3 +721,162 @@ async def test_scans_skip_any_keys_directory(kw, tmp_path):
         assert (stray / "wraps" / "abc.jsonl").exists()
     finally:
         await store.close()
+
+
+# ---------------------------------------------------------------- guards added after mutation runs
+
+
+def test_binary_open_flag_comes_from_os_at_import():
+    import subprocess
+    import sys
+
+    code = (
+        "import os; os.O_BINARY = os.O_CLOEXEC\n"
+        "from taosmd import keywrap\n"
+        "print(keywrap._BIN == os.O_CLOEXEC)"
+    )
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    out = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True,
+                         env={**os.environ, "PYTHONPATH": root})
+    assert out.stdout.strip() == "True", out.stderr
+
+
+@pytest.mark.asyncio
+async def test_text_and_path_table_checks_fail_before_any_key_is_used(kw, tmp_path):
+    store = _store(tmp_path)
+    await store.init()
+    try:
+        await store.record("conversation", {"c": TOKEN}, summary="s")
+        rec = last_record(tmp_path / "archive")
+        for mutate in (
+            lambda r: r.__setitem__("summary", "changed"),
+            lambda r: r["enc_paths"].append(["data", "c"]),
+        ):
+            r = copy.deepcopy(rec)
+            mutate(r)
+            with pytest.raises(kw.WrapError):
+                await store.reveal(r)
+    finally:
+        await store.close()
+
+
+def test_surrogates_inside_a_sealed_span_round_trip(kw):
+    from taosmd import secret_spans
+    from taosmd.secret_filter import SecretSpan
+
+    text = "pre \ud800sec\udfffret post"
+    sp = SecretSpan(start=4, end=len("pre \ud800sec\udfffret"), kind="k", replacement="[R]")
+    args = dict(seq=1, app_id=None, agent_name="a", project=None, event_type="t", ts=1.0)
+    red = "pre [R] post"
+    out = secret_spans.seal_record(
+        hits=[(["data", "c"], text, [sp])], summary="s", data={"c": red}, dek=_dek(1), dek_id="d", line_key="l", **args
+    )
+    assert out["seal"]["lost"] == 0 and len(out["enc_spans"]) == 1
+    event = {"seq": 1, "timestamp": 1.0, "event_type": "t", "agent_name": "a", "app_id": None, "project": None,
+             "summary": "s", "data": {"c": red}, **out}
+    back = secret_spans.open_record(event, lambda dek_id, line_key: _dek(1))
+    assert back["data"]["c"] == text
+
+
+def test_lock_wait_is_bounded_against_another_process(kw, monkeypatch, tmp_path):
+    from ._seal_support import run_py
+
+    keys = tmp_path / "keys"
+    s = kw.Sealer(keys)
+    s.open()
+    s.wrap(_dek(0), "d0")
+    hold = (
+        "import sys, time\n"
+        "from taosmd import keywrap\n"
+        "with keywrap._KeysLock(sys.argv[1]):\n"
+        "    print('held', flush=True)\n"
+        "    time.sleep(3)\n"
+    )
+    monkeypatch.setattr(kw, "LOCK_TIMEOUT", 0.3)
+    p = run_py(hold, str(keys), home=tmp_path / "home2")
+    try:
+        assert p.stdout.readline().strip() == "held"
+        assert s.wrap(_dek(1), "d1") == "spool"
+        assert s.reason == "lock_timeout"
+    finally:
+        p.communicate(timeout=60)
+
+
+@pytest.mark.asyncio
+async def test_key_work_runs_off_the_event_loop_deterministically(kw, monkeypatch, tmp_path):
+    store = _store(tmp_path)
+    await store.init()
+    real = kw.Sealer.wrap
+    ticked = threading.Event()
+    seen = {}
+
+    def waits_for_the_loop(self, *a, **k):
+        seen["loop_alive"] = ticked.wait(5)  # only true if the loop keeps running while we work
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(kw.Sealer, "wrap", waits_for_the_loop)
+
+    async def ticker():
+        await asyncio.sleep(0.01)
+        ticked.set()
+
+    try:
+        await asyncio.gather(store.record("conversation", {"c": TOKEN}, summary="s"), ticker())
+        assert seen["loop_alive"] is True
+    finally:
+        await store.close()
+
+
+def test_rewrap_appends_at_most_one_batch_per_lock_hold(kw, monkeypatch, tmp_path):
+    keys = tmp_path / "keys"
+    h = _spool_some(kw, monkeypatch, keys, n=7)
+    sizes = []
+    real = kw._append_lines
+
+    def spy(path, entries):
+        if not path.name.startswith("spool-"):
+            sizes.append(len(entries))
+        return real(path, entries)
+
+    monkeypatch.setattr(kw, "_append_lines", spy)
+    h.rewrap_spool(batch=2)
+    assert sizes and max(sizes) <= 2 and sum(sizes) == 7
+
+
+def test_reveal_index_parses_each_log_once_not_per_call(kw, monkeypatch, tmp_path):
+    keys = tmp_path / "keys"
+    s = kw.Sealer(keys)
+    s.open()
+    for i in range(20):
+        s.wrap(_dek(i), f"d{i}")
+    reader = kw.Sealer(keys)
+    reader.open()
+    parsed = {"n": 0}
+    real = kw._parse_lines
+
+    def counting(raw):
+        parsed["n"] += 1
+        return real(raw)
+
+    monkeypatch.setattr(kw, "_parse_lines", counting)
+    for i in range(20):
+        assert reader.get_dek(f"d{i}") == _dek(i)
+    assert parsed["n"] <= 2
+
+
+def test_a_stale_index_is_rebuilt_once_on_a_miss(kw, tmp_path):
+    keys = tmp_path / "keys"
+    s = kw.Sealer(keys)
+    s.open()
+    s.wrap(_dek(1), "d1")
+    reader = kw.Sealer(keys)
+    reader.open()
+    real = reader._index.lookup
+    calls = {"n": 0}
+
+    def stale_once(path, dek_id):
+        calls["n"] += 1
+        return [] if calls["n"] == 1 else real(path, dek_id)
+
+    reader._index.lookup = stale_once
+    assert reader.get_dek("d1") == _dek(1)
