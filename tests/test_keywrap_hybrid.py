@@ -254,7 +254,7 @@ def test_tampered_bound_field_fails_to_open(kw, hybrid_ok, tmp_path, field):
         s.get_dek(e["dek_id"] if field == "dek_id" else original)
 
 
-@pytest.mark.parametrize("field,value", [("v", 2), ("v", 0), ("alg", "HPKE-X25519-HKDFSHA256-A256GCM"), ("alg", "none")])
+@pytest.mark.parametrize("field,value", [("v", 2), ("v", 0), ("v", True), ("alg", "HPKE-X25519-HKDFSHA256-A256GCM"), ("alg", "none")])
 def test_unknown_version_or_alg_refused_with_clear_error(kw, hybrid_ok, tmp_path, field, value):
     keys, s, log, e = _entry(kw, tmp_path)
     e[field] = value
@@ -759,3 +759,104 @@ def test_describe_texts_carry_no_paths_or_openssl_strings(kw):
         blob = text + " " + fix
         assert "/" not in blob.replace("keys/", "") and "OpenSSL error" not in blob
         assert text.startswith("Secret sealing is") or text.startswith("Secret sealing")
+
+
+# ------------------------------------------------------ guards added in review
+
+
+def test_failed_self_test_round_trip_means_spooled_not_ready(kw, hybrid_ok, tmp_path, monkeypatch):
+    """Binding 1: ready is a round trip, not 'a public key exists'. Files all look fine here."""
+    keys = tmp_path / "keys"
+    s = kw.Sealer(keys)
+    s.open()
+    s.wrap(_dek(1), "d1")
+
+    class Broken:
+        def encrypt(self, *a, **k):
+            return b"x" * 1168
+
+        def decrypt(self, *a, **k):
+            return b"not the key"
+
+    monkeypatch.setattr(kw, "_suite", lambda: Broken())
+    s2 = kw.Sealer(keys)
+    s2.open()
+    assert s2.state == "spooled" and s2.reason == "roundtrip_failed"
+    monkeypatch.undo()
+    assert s2.wrap(_dek(2), "d2") == "spool"
+
+
+def test_rewrap_keeps_the_spool_when_the_hybrid_append_is_lost(kw, hybrid_ok, monkeypatch, tmp_path):
+    keys = tmp_path / "keys"
+    h = _spool_some(kw, monkeypatch, keys, n=3, rotate_at=10)
+    real = kw._append_line
+
+    def lossy(path, entry):
+        if not path.name.startswith("spool-"):
+            return  # the hybrid append silently went nowhere
+        return real(path, entry)
+
+    monkeypatch.setattr(kw, "_append_line", lossy)
+    rep = h.rewrap_spool()
+    assert rep["failed"] >= 1 and rep["rewrapped"] == 0
+    assert _spool_logs(keys) and list((keys / "spool").glob("*.key"))
+    monkeypatch.undo()
+    for i in range(3):
+        assert kw.Sealer(keys).get_dek(f"d{i}") == _dek(i)
+
+
+def test_rewrap_keeps_the_spool_when_the_new_wrap_does_not_open(kw, hybrid_ok, monkeypatch, tmp_path):
+    keys = tmp_path / "keys"
+    h = _spool_some(kw, monkeypatch, keys, n=2, rotate_at=10)
+    monkeypatch.setattr(h, "_open_raw", lambda wrapped, info: b"\x00" * 32)
+    rep = h.rewrap_spool()
+    assert rep["failed"] >= 2 and rep["rewrapped"] == 0
+    assert _spool_logs(keys) and list((keys / "spool").glob("*.key"))
+
+
+def test_crash_after_private_key_written_before_public(kw, hybrid_ok, monkeypatch, tmp_path):
+    keys = tmp_path / "keys"
+    s = kw.Sealer(keys)
+    s.open()
+    crash_at(monkeypatch, kw, "key_created")
+    with pytest.raises(Crash):
+        s.wrap(_dek(1), "d1")
+    monkeypatch.setattr(kw, "_crash_hook", lambda name: None)
+    assert (keys / kw.PRIVATE_KEY_FILE).exists() and not (keys / kw.PUBLIC_KEY_FILE).exists()
+    priv = (keys / kw.PRIVATE_KEY_FILE).read_bytes()
+    s2 = kw.Sealer(keys)
+    s2.open()
+    assert s2.state == "ready"
+    assert s2.wrap(_dek(2), "d2") == "hybrid"
+    assert (keys / kw.PRIVATE_KEY_FILE).read_bytes() == priv  # same key, public rebuilt
+    assert s2.get_dek("d2") == _dek(2)
+
+
+def test_both_key_files_gone_with_wraps_present_is_never_replaced(kw, hybrid_ok, tmp_path):
+    keys = tmp_path / "keys"
+    s = kw.Sealer(keys)
+    s.open()
+    s.wrap(_dek(1), "d1")
+    (keys / kw.PRIVATE_KEY_FILE).unlink()
+    (keys / kw.PUBLIC_KEY_FILE).unlink()
+    s2 = kw.Sealer(keys)
+    s2.open()
+    assert s2.state == "spooled" and s2.reason == "key_unreadable"
+    assert s2.wrap(_dek(2), "d2") == "spool"
+    assert not (keys / kw.PRIVATE_KEY_FILE).exists() and not (keys / kw.PUBLIC_KEY_FILE).exists()
+
+
+def test_rewrap_of_thousands_of_entries_is_not_quadratic(kw, hybrid_ok, monkeypatch, tmp_path):
+    keys = tmp_path / "keys"
+    h = _spool_some(kw, monkeypatch, keys, n=0, rotate_at=10**6)
+    with monkeypatch.context() as m:
+        m.setattr(kw, "_mlkem_supported", lambda: False)
+        s = kw.Sealer(keys)
+        s.open()
+        for i in range(1500):
+            s.wrap(_dek(i), f"d{i}")
+    t0 = time.time()
+    rep = h.rewrap_spool()
+    took = time.time() - t0
+    assert rep["rewrapped"] == 1500 and rep["failed"] == 0
+    assert took < 60  # about a second on a laptop; a per-entry re-read of the log would not finish

@@ -22,6 +22,7 @@ import json
 import logging
 import threading
 import urllib.request
+from pathlib import Path
 
 import pytest
 from cryptography.exceptions import InvalidTag
@@ -769,3 +770,108 @@ def test_health_shows_the_state_enum_only(tmp_path, kw, monkeypatch, which, expe
     assert isinstance(body["sealing"], str)
     blob = json.dumps(body)
     assert str(tmp_path) not in blob and "reason" not in blob and "fix" not in blob
+
+
+# ------------------------------------------------------ guards added in review
+
+
+@pytest.mark.asyncio
+async def test_the_plaintext_scan_has_teeth_and_covers_the_wal(tmp_path, kw):
+    """Scan while the store is OPEN (the sqlite -wal exists), with a positive control."""
+    _needs_mlkem(kw)
+    store = _store(tmp_path)
+    await store.init()
+    try:
+        await store.record("conversation", {"content": "MARKERWORD42 " + TOKEN})
+        found = files_containing(tmp_path, "MARKERWORD42")
+        names = {Path(f).name for f in found}
+        assert any(n.endswith(".jsonl") for n in names)  # the raw line
+        assert any(n.startswith("archive-index.db") for n in names)  # db or its -wal
+        assert files_containing(tmp_path, TOKEN) == []
+        wal = tmp_path / "archive-index.db-wal"
+        assert wal.exists() and wal.stat().st_size > 0  # the scan really read a live WAL
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_every_log_level_is_free_of_the_secret_on_a_failing_path(tmp_path, kw, monkeypatch, caplog):
+    _needs_mlkem(kw)
+    store = _store(tmp_path)
+    caplog.set_level(logging.DEBUG)
+    await store.init()
+    try:
+        def boom(*a, **k):
+            raise RuntimeError("exploded with " + TOKEN)
+
+        monkeypatch.setattr(kw.Sealer, "_hybrid_wrap", boom)
+        monkeypatch.setattr(kw.Sealer, "_spool_wrap", boom)
+        await store.record("conversation", {"content": "x " + TOKEN})
+        rec = last_record(tmp_path / "archive")
+        assert rec["sealing"] == "unavailable"
+    finally:
+        await store.close()
+    for r in caplog.records:
+        assert TOKEN not in r.getMessage() and TOKEN not in str(r.exc_info)
+    _no_plaintext_anywhere(tmp_path, TOKEN)
+
+
+_SUBPROC = r"""
+import asyncio, logging, sys, json
+mode = sys.argv[2]
+if mode == "absent":
+    sys.modules["cryptography"] = None
+elif mode == "old":
+    sys.modules["cryptography.hazmat.primitives.hpke"] = None
+logging.basicConfig(level=logging.ERROR, stream=sys.stderr, format="%(message)s")
+from taosmd.archive import ArchiveStore
+root = sys.argv[1]
+async def main():
+    s = ArchiveStore(archive_dir=root + "/archive", index_path=root + "/archive-index.db", keys_dir=root + "/keys")
+    await s.init()
+    for i in range(3):
+        await s.record("conversation", {"content": "k ghp_" + "Z" * 40})
+    st = s.sealing_status()
+    await s.close()
+    print(json.dumps({"state": st["state"], "reason": st["reason"], "counts": st["counts"]}))
+asyncio.run(main())
+"""
+
+
+@pytest.mark.parametrize("mode,state,reason", [("absent", "unavailable", "crypto_missing"), ("old", "spooled", "crypto_old")])
+def test_really_missing_or_old_cryptography(tmp_path, mode, state, reason):
+    root = tmp_path / "data"
+    root.mkdir()
+    p = run_py(_SUBPROC, str(root), mode, home=tmp_path / "home")
+    out, err = p.communicate(timeout=120)
+    assert p.returncode == 0, err
+    got = json.loads(out.strip().splitlines()[-1])
+    assert got["state"] == state and got["reason"] == reason
+    assert err.count("Secret sealing is") == 1  # once per start, not once per record
+    assert TOKEN2 not in err and TOKEN2 not in out
+    _no_plaintext_anywhere(root, TOKEN2)
+    rec = last_record(root / "archive")
+    if mode == "absent":
+        assert rec["sealing"] == "unavailable" and got["counts"]["redacted"] == 3
+    else:
+        assert "enc_spans" in rec and got["counts"]["spooled"] == 3
+
+
+@pytest.mark.asyncio
+async def test_both_key_files_deleted_is_not_a_fresh_start(tmp_path, kw):
+    _needs_mlkem(kw)
+    s = _store(tmp_path)
+    await s.init()
+    await s.record("conversation", {"content": "one " + TOKEN})
+    await s.close()
+    (tmp_path / "keys" / kw.PRIVATE_KEY_FILE).unlink()
+    (tmp_path / "keys" / kw.PUBLIC_KEY_FILE).unlink()
+    store = _store(tmp_path)
+    await store.init()
+    try:
+        assert store.sealing_status()["state"] == "spooled"
+        await store.record("conversation", {"content": "two " + TOKEN2})
+        assert not (tmp_path / "keys" / kw.PRIVATE_KEY_FILE).exists()
+        assert "enc_spans" in last_record(tmp_path / "archive")
+    finally:
+        await store.close()

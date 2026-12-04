@@ -567,6 +567,13 @@ def _load_keys(keys_dir: Path, *, mint: bool) -> tuple[_Keys | None, str | None]
     except OSError:
         return None, "key_unreadable"
     if not have_priv and not have_pub:
+        # Hybrid wraps on disk but no key at all: the key was lost, not never made.
+        # A fresh key could not open them and would hide the loss, so never mint.
+        try:
+            if any(not p.name.startswith("spool-") for p in (keys_dir / WRAPS_DIR).glob("*.jsonl")):
+                return None, "key_unreadable"
+        except OSError:
+            pass
         if not mint:
             return None, None
         return _mint(keys_dir)
@@ -1024,10 +1031,16 @@ class Sealer:
             _fsync_dir(sdir)
         return report
 
-    def _verified_hybrid(self, keys: _Keys, dek_id: str, dek: bytes) -> bool:
+    def _hybrid_index(self, keys: _Keys) -> dict[str, list[dict]]:
+        idx: dict[str, list[dict]] = {}
         for e in _read_entries(self._hybrid_log(keys.kid)):
-            if e.get("dek_id") != dek_id:
-                continue
+            d = e.get("dek_id")
+            if isinstance(d, str):
+                idx.setdefault(d, []).append(e)
+        return idx
+
+    def _opens_to(self, idx: dict, dek_id: str, dek: bytes) -> bool:
+        for e in idx.get(dek_id, ()):
             try:
                 if self._open_hybrid(e) == dek:
                     return True
@@ -1046,8 +1059,9 @@ class Sealer:
             except (WrapError, KeyError):
                 failed += 1
         _ensure_dir(self.keys_dir / WRAPS_DIR)
+        idx = self._hybrid_index(keys)  # once per file, not once per DEK
         for dek_id, dek, e in opened:
-            if self._verified_hybrid(keys, dek_id, dek):
+            if self._opens_to(idx, dek_id, dek):
                 continue
             entry = self._hybrid_entry(keys, dek, dek_id, e["line_key"])
             wrapped = _b64d(entry["wrapped_dek"])
@@ -1057,7 +1071,9 @@ class Sealer:
                 continue
             _append_line(self._hybrid_log(keys.kid), entry)
             _crash("rewrap_hybrid_appended")
-        verified = all(self._verified_hybrid(keys, i, d) for i, d, _ in opened)
+        # Read the log back from disk: every DEK must open from what was written.
+        idx = self._hybrid_index(keys)
+        verified = all(self._opens_to(idx, i, d) for i, d, _ in opened)
         if failed or not verified:
             report["failed"] += failed + (0 if verified else 1)
             report["kept"] += len(entries)

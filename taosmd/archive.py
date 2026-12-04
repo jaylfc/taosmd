@@ -455,11 +455,13 @@ class ArchiveStore:
         extra: dict = {"sealing": "unavailable"}
         if sealer is not None:
             try:
-                from .secret_spans import encode_leaf
-
                 dek = os.urandom(32)
                 dek_id = secrets.token_hex(8)
                 sealer.wrap(dek, dek_id)
+                # After the wrap: a missing library is the Sealer's state (one
+                # log line per start), not an error per record.
+                from .secret_spans import encode_leaf
+
                 provider = keywrap.RecordProvider(dek_id, dek)
                 entries: list[dict] = []
                 for path, text, spans in hits:
@@ -577,6 +579,10 @@ class ArchiveStore:
                 else:
                     self._line_counts[file_path] += 1
                 line_count = self._line_counts[file_path]
+
+                # The index and FTS copy is scanned once more on its way in:
+                # whatever the sealing step did, no secret can reach a derived view.
+                derived = _redact_leaves(derived)
 
                 # Index for fast lookup with the assigned id, never lastrowid.
                 self._conn.execute(
