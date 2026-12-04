@@ -614,7 +614,7 @@ async def test_a_tree_entry_that_inflates_past_the_bound_is_refused(kw, monkeypa
         await store.record("conversation", {"k" * 40_000: ["t " + TOKEN] * 600}, summary="s")
         rec = last_record(tmp_path / "archive")
         monkeypatch.setattr(secret_spans, "MAX_PLAIN", 1000)
-        with pytest.raises(kw.WrapError):
+        with pytest.raises(kw.WrapError, match="too large"):
             await store.reveal(rec)
     finally:
         await store.close()
@@ -633,3 +633,158 @@ async def test_a_record_can_only_carry_one_entry_kind(kw, tmp_path):
             await store.reveal(rec)
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_mixed_span_and_tree_entries_are_refused_even_when_authentic(kw):
+    import hashlib
+
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    from taosmd import secret_spans as ss
+
+    dek = _dek(7)
+    red = {"c": "a [R] b"}
+    paths = [["data", "c"]]
+    seal = {"v": 1, "alg": "A256GCM", "line_key": "l", "dek_id": "d", "n": 2, "lost": 0,
+            "tree": ss.tree_digest("s", red), "paths": hashlib.sha256(ss.canonical(paths)).hexdigest()}
+    base = {"seq": 1, "timestamp": 1.0, "event_type": "t", "agent_name": "a", "app_id": None, "project": None}
+    header = ss._header(seal, 1, None, "a", None, "t", 1.0)
+    tree = json.dumps({"summary": "s", "data": {"c": "a SECRET b"}}, separators=(",", ":")).encode()
+    aead = AESGCM(dek)
+    import base64
+
+    def entry(i, p, start, end, kind, repl, pt):
+        nonce = os.urandom(12)
+        ct = aead.encrypt(nonce, pt, ss._entry_aad(header, i, p, start, end, kind, repl, 0))
+        return {"p": p, "start": start, "end": end, "kind": kind, "replacement": repl, "z": 0,
+                "nonce": base64.b64encode(nonce).decode(), "ct": base64.b64encode(ct).decode()}
+
+    event = {**base, "summary": "s", "data": red, "secret_schema": 2, "seal": seal, "enc_paths": paths,
+             "enc_spans": [entry(0, 0, 2, 8, "k", "[R]", b"SECRET"), entry(1, -1, 0, len(tree), "tree", "", tree)]}
+    with pytest.raises(kw.WrapError):
+        ss.open_record(event, lambda dek_id, line_key: dek)
+    event["enc_spans"] = event["enc_spans"][:1]  # control: the same material without the tree entry opens
+    event["seal"] = dict(seal, n=1)
+    header = ss._header(event["seal"], 1, None, "a", None, "t", 1.0)
+    event["enc_spans"] = [entry(0, 0, 2, 8, "k", "[R]", b"SECRET")]
+    assert ss.open_record(event, lambda dek_id, line_key: dek)["data"]["c"] == "a SECRET b"
+
+
+@pytest.mark.asyncio
+async def test_a_path_table_over_64k_seals_one_tree_even_for_a_large_input(kw, tmp_path):
+    from taosmd import secret_spans
+
+    big = "word " * 20_000
+    data = {"k" * 40_000: {"a": big + TOKEN, "b": big + TOKEN2}}
+    store = _store(tmp_path)
+    await store.init()
+    try:
+        await store.record("conversation", data, summary="s")
+        rec = last_record(tmp_path / "archive")
+        table = len(secret_spans.canonical([["data", "k" * 40_000, "a"], ["data", "k" * 40_000, "b"]]))
+        assert table > secret_spans.PATH_TABLE_CAP and table < len(json.dumps(data)) // 2
+        assert [e["kind"] for e in rec["enc_spans"]] == ["tree"]
+    finally:
+        await store.close()
+
+
+def test_an_entry_that_names_another_spool_key_does_not_verify_its_file(kw, monkeypatch, tmp_path):
+    monkeypatch.setattr(kw, "SPOOL_ROTATE_AT", 1)
+    keys = tmp_path / "keys"
+    h = _spool_some(kw, monkeypatch, keys, n=2)
+    a, b = _spool_logs(keys)
+    a.write_bytes(b.read_bytes())  # file A now holds only an entry made under key B
+    h.rewrap_spool()
+    assert a.exists()
+    kids = {p.stem for p in (keys / "spool").glob("*.key")}
+    assert a.name[len("spool-"):-len(".jsonl")] in kids  # key A is kept
+
+
+def test_a_failed_round_trip_after_a_key_change_is_remembered(kw, monkeypatch, tmp_path):
+    keys = tmp_path / "keys"
+    s = kw.Sealer(keys)
+    s.open()
+    s.wrap(_dek(1), "d1")
+    priv = keys / kw.PRIVATE_KEY_FILE
+    priv.write_bytes(priv.read_bytes() + b"\n")  # the key file changed under a running process
+
+    class Broken:
+        def encrypt(self, *a, **k):
+            return b"x" * 1168
+
+        def decrypt(self, *a, **k):
+            return b"nope"
+
+    with monkeypatch.context() as m:
+        m.setattr(kw, "_suite", lambda: Broken())
+        s._hybrid_retry_at = 0.0
+        assert s.wrap(_dek(2), "d2") == "spool"
+    s._hybrid_retry_at = 0.0
+    assert s.wrap(_dek(3), "d3") == "spool" and s.reason == "roundtrip_failed"
+
+
+def test_a_log_that_grows_after_verification_is_not_deleted(kw, monkeypatch, tmp_path):
+    keys = tmp_path / "keys"
+    h = _spool_some(kw, monkeypatch, keys, n=2)
+    (log,) = _spool_logs(keys)
+    real = h._opens_to
+    state = {"n": 0}
+
+    def growing(idx, dek_id, dek):
+        state["n"] += 1
+        if state["n"] == 1:  # during the verify of the first pass
+            pass
+        if state["n"] == 2:
+            with open(log, "ab") as f:
+                f.write(b"\n")  # something appended to the closed file after it was read
+        return real(idx, dek_id, dek)
+
+    # count only the verify-phase calls: the append phase also calls _opens_to
+    monkeypatch.setattr(h, "_opens_to", growing)
+    h.rewrap_spool(batch=100)
+    assert log.exists() and list((keys / "spool").glob("*.key"))
+
+
+@pytest.mark.asyncio
+async def test_close_waits_for_the_background_rewrap_task(kw, monkeypatch, tmp_path):
+    store = _store(tmp_path)
+    release = asyncio.Event()
+
+    async def slow_rewrap():
+        await release.wait()
+        return {}
+
+    await store.init()
+    monkeypatch.setattr(store, "rewrap_spool", slow_rewrap)
+    store._rewrap_task = asyncio.ensure_future(store._background_rewrap())
+    closer = asyncio.ensure_future(store.close())
+    await asyncio.sleep(0.1)
+    assert not closer.done()
+    release.set()
+    await closer
+
+
+def test_the_reveal_index_parses_each_line_once_not_per_lookup(kw, monkeypatch, tmp_path):
+    keys = tmp_path / "keys"
+    s = kw.Sealer(keys)
+    s.open()
+    for i in range(20):
+        s.wrap(_dek(i), f"d{i}")
+    r = kw.Sealer(keys)
+    r.open()
+    calls = {"n": 0}
+    real = json.loads
+
+    class J:
+        dumps = staticmethod(json.dumps)
+
+        @staticmethod
+        def loads(*a, **k):
+            calls["n"] += 1
+            return real(*a, **k)
+
+    monkeypatch.setattr(kw, "json", J)
+    for i in range(20):
+        assert r.get_dek(f"d{i}") == _dek(i)
+    assert calls["n"] <= 60, calls["n"]  # about 2 per entry; a rescan per lookup would be ~400
