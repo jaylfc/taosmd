@@ -344,3 +344,95 @@ def test_a_crafted_verified_note_cannot_skip_the_verify(kw, monkeypatch, tmp_pat
     assert log.exists(), "a note skipped the verify and the file was deleted"
     assert report["files_removed"] == 0
     _drain_again(kw, s, log, keys, 41)
+
+
+# ------------------------------------------------------------------ a verify may resume only on the same hybrid log
+
+
+def _mid_verify(s, skid, size):
+    it = s.rewrap_iter(10)
+    while True:
+        assert s.rewrap_step(it) is not None
+        try:
+            doc = json.loads(s._progress_path(skid).read_text())
+        except (OSError, ValueError):
+            continue
+        if doc["phase"] == "verify" and 0 < doc["offset"] < size:
+            it.close()
+            return doc
+
+
+def _verify_starts(kw, monkeypatch, keys):
+    starts = []
+    real = kw.Sealer._spool_chunks
+
+    def spy(log, start, batch):
+        starts.append(start)
+        return real(log, start, batch)
+
+    monkeypatch.setattr(kw.Sealer, "_spool_chunks", staticmethod(spy))
+    s = kw.Sealer(keys)
+    s.open()
+    s.rewrap_spool()
+    return starts
+
+
+def _tamper(what, hybrid, doc):
+    h = doc["h"]
+    if what == "other-inode":
+        data = hybrid.read_bytes()
+        copy = hybrid.with_name("copy.tmp")
+        copy.write_bytes(data)
+        os.replace(copy, hybrid)  # the same bytes in a new file
+    elif what == "shorter":
+        with open(hybrid, "r+b") as f:
+            f.truncate(h["size"] - 1)
+    elif what == "tail-changed":
+        data = bytearray(hybrid.read_bytes())
+        i = h["size"] - 10
+        data[i] = ord("A") if data[i] != ord("A") else ord("B")
+        hybrid.write_bytes(bytes(data))
+    elif what == "last-entry-changed":
+        data = hybrid.read_bytes()
+        needle = f'"dek_id":"{h["last_id"]}"'.encode()
+        at = data.index(needle)
+        at = data.index(b'"wrapped_dek":"', at) + len(b'"wrapped_dek":"') + 3
+        mutated = bytearray(data)
+        mutated[at] = ord("A") if mutated[at] != ord("A") else ord("B")
+        hybrid.write_bytes(bytes(mutated))
+        assert at < h["size"] - 4096
+
+
+@pytest.mark.parametrize("what", ["intact", "other-inode", "shorter", "tail-changed", "last-entry-changed"])
+def test_a_verify_resumes_only_on_the_same_hybrid_log(kw, monkeypatch, tmp_path, what):
+    keys, log, s, skid, ko = _small(kw, monkeypatch, tmp_path, n=61)
+    doc = _mid_verify(s, skid, log.stat().st_size)
+    hybrid = s._hybrid_log(ko.kid)
+    if what != "intact":
+        _tamper(what, hybrid, doc)
+    starts = _verify_starts(kw, monkeypatch, keys)
+    if what == "intact":
+        assert starts[0] == doc["offset"] > 0, starts  # progress carries over
+        assert not log.exists()
+        _all_open(kw, keys, 61)
+    else:
+        assert starts[0] == 0, starts  # in doubt, the verify starts again from entry 0
+
+
+def test_the_hybrid_log_is_checked_again_right_before_the_unlink(kw, monkeypatch, tmp_path):
+    keys, log, s, skid, ko = _small(kw, monkeypatch, tmp_path, n=41)
+    hybrid = s._hybrid_log(ko.kid)
+    pre = hybrid.stat().st_size
+    real = s._install_key_unchanged
+
+    def check(keys_obj, deep=False):
+        if deep:
+            with open(hybrid, "r+b") as f:
+                f.truncate(pre)  # the wraps vanish after the last verify chunk
+        return real(keys_obj, deep)
+
+    s._install_key_unchanged = check
+    s.rewrap_spool()
+    assert log.exists(), "the file was deleted although the hybrid log changed after the verify"
+    s._install_key_unchanged = real
+    _drain_again(kw, s, log, keys, 41)

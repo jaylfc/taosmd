@@ -83,6 +83,7 @@ SPOOL_LOCK_TRIES = 3
 HYBRID_RETRY_SECONDS = 5.0
 # Spool entries moved per lock hold during a re-wrap.
 REWRAP_BATCH = 200
+HYBRID_TAIL_BYTES = 4096  # the part of the hybrid log a resumed verify must find unchanged
 
 _BIN = getattr(os, "O_BINARY", 0)  # Windows: no newline translation of raw key bytes
 _os_write = os.write  # a seam: tests make writes short or failing
@@ -1478,14 +1479,17 @@ class Sealer:
         """The hybrid log as an on-demand view (offsets in memory, entries read when asked)."""
         return _HybridView(self._index, self._hybrid_log(keys.kid))
 
-    def _opens_to(self, idx: dict, dek_id: str, dek: bytes) -> bool:
+    def _matching_entry(self, idx: dict, dek_id: str, dek: bytes) -> dict | None:
         for e in idx.get(dek_id, ()):
             try:
                 if self._open_hybrid(e) == dek:
-                    return True
+                    return e
             except WrapError:
                 continue
-        return False
+        return None
+
+    def _opens_to(self, idx: dict, dek_id: str, dek: bytes) -> bool:
+        return self._matching_entry(idx, dek_id, dek) is not None
 
     def _install_key_unchanged(self, keys: _Keys, deep: bool = False) -> bool:
         """The key this pass verified against is still the one on disk."""
@@ -1533,6 +1537,11 @@ class Sealer:
                 return None
         if doc["offset"] > size:
             return None
+        h = doc.get("h")
+        if not (isinstance(h, dict) and isinstance(h.get("dev"), int) and isinstance(h.get("ino"), int)
+                and isinstance(h.get("size"), int) and isinstance(h.get("tail"), str)
+                and isinstance(h.get("last_id"), str) and isinstance(h.get("last"), str)):
+            doc["h"] = None
         return doc
 
     @staticmethod
@@ -1567,6 +1576,52 @@ class Sealer:
             self._progress_path(skid).unlink()
         except OSError:
             pass
+
+    # -- what a verify rests on ------------------------------------------------
+    #
+    # Only the wrap phase may be skipped from a note. A spool file and its key are
+    # deleted only after a verify that read every spool entry, from entry 0, against
+    # the hybrid log as it is on disk. A verify too long for one drain may be resumed
+    # in a later pass, but only if the hybrid log is demonstrably the same file it
+    # was read from: same device and inode, not shorter, the same last 4 KiB before
+    # the noted size, and the hybrid entry that matched the last verified spool entry
+    # unchanged. In any doubt the verify starts again from entry 0.
+
+    @staticmethod
+    def _canon_hash(entry: dict) -> str:
+        return hashlib.sha256(json.dumps(entry, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def _hybrid_binding(self, keys: _Keys, last: tuple[str, dict] | None) -> dict | None:
+        path = self._hybrid_log(keys.kid)
+        try:
+            st = os.stat(path)
+            n = min(st.st_size, HYBRID_TAIL_BYTES)
+            with open(path, "rb") as f:
+                f.seek(st.st_size - n)
+                tail = f.read(n)
+        except OSError:
+            return None
+        if last is None or len(tail) != n:
+            return None
+        return {"dev": st.st_dev, "ino": st.st_ino, "size": st.st_size,
+                "tail": hashlib.sha256(tail).hexdigest(), "last_id": last[0], "last": self._canon_hash(last[1])}
+
+    def _binding_holds(self, keys: _Keys, h: dict | None) -> bool:
+        if not h:
+            return False
+        path = self._hybrid_log(keys.kid)
+        try:
+            st = os.stat(path)
+            if st.st_dev != h["dev"] or st.st_ino != h["ino"] or st.st_size < h["size"]:
+                return False
+            n = min(h["size"], HYBRID_TAIL_BYTES)
+            with open(path, "rb") as f:
+                f.seek(h["size"] - n)
+                if hashlib.sha256(f.read(n)).hexdigest() != h["tail"]:
+                    return False
+        except OSError:
+            return False
+        return any(self._canon_hash(e) == h["last"] for e in self._index.lookup(path, h["last_id"]))
 
     @staticmethod
     def _spool_chunks(log: Path, start: int, batch: int):
@@ -1614,6 +1669,17 @@ class Sealer:
             prog = None
         if prog is None:
             prog = {"phase": "wrap", "offset": 0, "entries": 0, "opened": 0, "failed": 0, "bad": 0, "torn": False}
+        if prog["phase"] == "verify" and prog["offset"] > 0:
+            if self._binding_holds(keys, prog.get("h")):
+                binding = prog["h"]
+            else:
+                # The note cannot show that the hybrid log is the one it was verified
+                # against: the verify starts again from entry 0 (the wrap is not redone).
+                prog["offset"] = 0
+                self._drop_progress(skid)
+                binding = None
+        else:
+            binding = None
         failed, bad, torn = prog["failed"], prog["bad"], prog["torn"]
         n_entries, n_opened = prog["entries"], prog["opened"]
         try:
@@ -1678,17 +1744,21 @@ class Sealer:
                     yield self._abort_rewrap(n_entries)
                     return
                 idx = self._hybrid_index(keys)
+                last = None
                 try:
-                    good = all(self._opens_to(idx, e["dek_id"], self._open_spool(e)) for e in ents)
+                    for e in ents:
+                        m = self._matching_entry(idx, e["dek_id"], self._open_spool(e))
+                        if m is None:
+                            raise WrapError("a spool entry has no verified hybrid wrap")
+                        last = (e["dek_id"], m)
                 except (WrapError, KeyError):
-                    good = False
-                if not good:
                     self._drop_progress(skid)
                     yield {"failed": 1, "kept": n_entries + bad}
                     return
+                binding = self._hybrid_binding(keys, last) or binding
                 self._save_progress(skid, keys, size0, {
                     "phase": "verify", "offset": end, "entries": n_entries, "opened": n_opened,
-                    "failed": 0, "bad": 0, "torn": False})
+                    "failed": 0, "bad": 0, "torn": False, "h": binding})
                 yield {}
         except FileNotFoundError:
             yield {"kept": n_entries}  # re-wrapped away by another process
@@ -1706,6 +1776,8 @@ class Sealer:
                     aborted = True
                 elif log.stat().st_size != size0:
                     keep = True
+                elif binding is not None and not self._binding_holds(keys, binding):
+                    keep = True  # the hybrid log is not what the verify read: verify again
                 else:
                     _crash("rewrap_before_unlink_file")
                     log.unlink()
