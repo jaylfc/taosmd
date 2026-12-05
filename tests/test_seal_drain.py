@@ -451,3 +451,38 @@ def test_a_restarted_verify_saves_its_own_progress_over_the_stale_note(kw, monke
     note = s2._read_progress(skid, ko.kid, log.stat().st_size)
     assert note["phase"] == "verify" and 0 < note["offset"] < doc["offset"], (note, doc)
     assert s2._binding_holds(ko, note["h"])
+
+
+# ------------------------------------------------------------------ the delete gate hashes the whole hybrid log
+
+
+def _zero_early_wraps(hybrid, lines_to_zero):
+    """Zero some wraps in the verified part of the log, keeping its size, inode and tail."""
+    data = bytearray(hybrid.read_bytes())
+    lines = bytes(data).split(b"\n")
+    pos = 0
+    for i, ln in enumerate(lines):
+        if i in lines_to_zero:
+            data[pos:pos + len(ln)] = b"\0" * len(ln)
+        pos += len(ln) + 1
+    inode = hybrid.stat().st_ino
+    with open(hybrid, "r+b") as f:  # in place: the same inode
+        f.write(bytes(data))
+    assert hybrid.stat().st_ino == inode
+
+
+def test_zeroed_wraps_in_the_verified_part_stop_the_delete(kw, monkeypatch, tmp_path):
+    keys, log, s, skid, ko = _small(kw, monkeypatch, tmp_path, n=61)
+    doc = _mid_verify(s, skid, log.stat().st_size, at_least=1000)
+    hybrid = s._hybrid_log(ko.kid)
+    size = hybrid.stat().st_size
+    _zero_early_wraps(hybrid, {2, 3, 4, 5, 6})
+    assert hybrid.stat().st_size == size
+    fresh = kw.Sealer(keys)
+    fresh.open()
+    report = fresh.rewrap_spool()
+    assert log.exists() and (keys / "spool" / f"{skid}.key").exists(), \
+        "the spool was deleted although verified wraps were zeroed afterwards"
+    assert report["files_removed"] == 0
+    _drain_again(kw, fresh, log, keys, 61)
+    assert doc["offset"] > 0
