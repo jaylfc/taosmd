@@ -349,7 +349,7 @@ def test_a_crafted_verified_note_cannot_skip_the_verify(kw, monkeypatch, tmp_pat
 # ------------------------------------------------------------------ a verify may resume only on the same hybrid log
 
 
-def _mid_verify(s, skid, size):
+def _mid_verify(s, skid, size, at_least=0):
     it = s.rewrap_iter(10)
     while True:
         assert s.rewrap_step(it) is not None
@@ -357,7 +357,7 @@ def _mid_verify(s, skid, size):
             doc = json.loads(s._progress_path(skid).read_text())
         except (OSError, ValueError):
             continue
-        if doc["phase"] == "verify" and 0 < doc["offset"] < size:
+        if doc["phase"] == "verify" and max(0, at_least) < doc["offset"] < size:
             it.close()
             return doc
 
@@ -436,3 +436,18 @@ def test_the_hybrid_log_is_checked_again_right_before_the_unlink(kw, monkeypatch
     assert log.exists(), "the file was deleted although the hybrid log changed after the verify"
     s._install_key_unchanged = real
     _drain_again(kw, s, log, keys, 41)
+
+
+def test_a_restarted_verify_saves_its_own_progress_over_the_stale_note(kw, monkeypatch, tmp_path):
+    keys, log, s, skid, ko = _small(kw, monkeypatch, tmp_path, n=61)
+    doc = _mid_verify(s, skid, log.stat().st_size, at_least=4000)
+    _tamper("other-inode", s._hybrid_log(ko.kid), doc)
+    s2 = kw.Sealer(keys)
+    s2.open()
+    it = s2.rewrap_iter(10)
+    for _ in range(1):
+        assert s2.rewrap_step(it) is not None
+    it.close()
+    note = s2._read_progress(skid, ko.kid, log.stat().st_size)
+    assert note["phase"] == "verify" and 0 < note["offset"] < doc["offset"], (note, doc)
+    assert s2._binding_holds(ko, note["h"])
