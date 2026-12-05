@@ -278,3 +278,69 @@ def test_a_file_that_failed_is_looked_at_again_once_the_cause_is_gone(kw, monkey
     s.rewrap_spool()
     assert not log.exists()
     _all_open(kw, keys, 401)
+
+
+# ------------------------------------------------------------------ a verify note never permits a delete by itself
+
+
+def _run_until_verified(s, skid, size, batch=10):
+    """Step a pass until its note says the whole file was verified, and stop before the unlink."""
+    it = s.rewrap_iter(batch)
+    while True:
+        assert s.rewrap_step(it) is not None
+        try:
+            doc = json.loads(s._progress_path(skid).read_text())
+        except (OSError, ValueError):
+            continue
+        if doc["phase"] == "verify" and doc["offset"] == size:
+            return it, doc
+
+
+def _drain_again(kw, s, log, keys, n):
+    for _ in range(4):
+        s.rewrap_spool()
+        if not log.exists():
+            break
+    assert not log.exists()
+    _all_open(kw, keys, n)
+
+
+def test_a_verified_note_does_not_delete_after_the_hybrid_log_lost_entries(kw, monkeypatch, tmp_path):
+    keys, log, s, skid, ko = _small(kw, monkeypatch, tmp_path, n=41)
+    hybrid = s._hybrid_log(ko.kid)
+    pre = hybrid.stat().st_size  # the log before this pass added anything
+    it, _doc = _run_until_verified(s, skid, log.stat().st_size)
+    it.close()
+    assert hybrid.stat().st_size > pre
+    with open(hybrid, "r+b") as f:
+        f.truncate(pre)  # the wraps are gone (lost fsync, a partial restore)
+    key_file = keys / "spool" / f"{skid}.key"
+    report = s.rewrap_spool()
+    assert log.exists() and key_file.exists(), "the spool was deleted with no hybrid wraps behind it"
+    assert report["files_removed"] == 0 and report["failed"] >= 1
+    _drain_again(kw, s, log, keys, 41)
+
+
+@pytest.mark.parametrize("what", ["no-binding", "bad-binding", "binding-of-the-short-log"])
+def test_a_crafted_verified_note_cannot_skip_the_verify(kw, monkeypatch, tmp_path, what):
+    keys, log, s, skid, ko = _small(kw, monkeypatch, tmp_path, n=41)
+    hybrid = s._hybrid_log(ko.kid)
+    pre = hybrid.stat().st_size
+    size = log.stat().st_size
+    if what == "no-binding":
+        _note(s, skid, ko, size, entries=40, opened=40)
+    elif what == "bad-binding":
+        _note(s, skid, ko, size, entries=40, opened=40,
+              h={"dev": 1, "ino": 2, "size": 3, "tail": "0" * 64, "last_id": "0" * 16, "last": "0" * 64})
+    else:  # a binding computed from the log as it is now, naming an entry that is not there
+        st = hybrid.stat()
+        import hashlib
+        tail = hashlib.sha256(hybrid.read_bytes()[-4096:]).hexdigest()
+        _note(s, skid, ko, size, entries=40, opened=40,
+              h={"dev": st.st_dev, "ino": st.st_ino, "size": st.st_size, "tail": tail,
+                 "last_id": f"{40:016x}", "last": "0" * 64})
+    report = s.rewrap_spool()
+    assert hybrid.stat().st_size >= pre
+    assert log.exists(), "a note skipped the verify and the file was deleted"
+    assert report["files_removed"] == 0
+    _drain_again(kw, s, log, keys, 41)
