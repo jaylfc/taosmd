@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import threading
@@ -334,11 +335,11 @@ def test_a_crafted_verified_note_cannot_skip_the_verify(kw, monkeypatch, tmp_pat
               h={"dev": 1, "ino": 2, "size": 3, "tail": "0" * 64, "last_id": "0" * 16, "last": "0" * 64})
     else:  # a binding computed from the log as it is now, naming an entry that is not there
         st = hybrid.stat()
-        import hashlib
         tail = hashlib.sha256(hybrid.read_bytes()[-4096:]).hexdigest()
         _note(s, skid, ko, size, entries=40, opened=40,
               h={"dev": st.st_dev, "ino": st.st_ino, "size": st.st_size, "tail": tail,
-                 "last_id": f"{40:016x}", "last": "0" * 64})
+                 "last_id": f"{40:016x}", "last": "0" * 64,
+                 "segs": [[st.st_size, hashlib.sha256(hybrid.read_bytes()).hexdigest()]]})
     report = s.rewrap_spool()
     assert hybrid.stat().st_size >= pre
     assert log.exists(), "a note skipped the verify and the file was deleted"
@@ -471,12 +472,15 @@ def _zero_early_wraps(hybrid, lines_to_zero):
     assert hybrid.stat().st_ino == inode
 
 
-def test_zeroed_wraps_in_the_verified_part_stop_the_delete(kw, monkeypatch, tmp_path):
+@pytest.mark.parametrize("zeroed", [{0}, {2, 3, 4, 5, 6}, {9}], ids=["first-line", "early-wraps", "a-middle-wrap"])
+@pytest.mark.parametrize("segment", [1 << 20, 1500], ids=["one-segment", "many-segments"])
+def test_zeroed_wraps_in_the_verified_part_stop_the_delete(kw, monkeypatch, tmp_path, zeroed, segment):
+    monkeypatch.setattr(kw, "HYBRID_SEGMENT_BYTES", segment)
     keys, log, s, skid, ko = _small(kw, monkeypatch, tmp_path, n=61)
     doc = _mid_verify(s, skid, log.stat().st_size, at_least=1000)
     hybrid = s._hybrid_log(ko.kid)
     size = hybrid.stat().st_size
-    _zero_early_wraps(hybrid, {2, 3, 4, 5, 6})
+    _zero_early_wraps(hybrid, zeroed)
     assert hybrid.stat().st_size == size
     fresh = kw.Sealer(keys)
     fresh.open()
@@ -486,3 +490,22 @@ def test_zeroed_wraps_in_the_verified_part_stop_the_delete(kw, monkeypatch, tmp_
     assert report["files_removed"] == 0
     _drain_again(kw, fresh, log, keys, 61)
     assert doc["offset"] > 0
+
+
+def test_a_big_hybrid_log_is_hashed_in_small_steps(kw, monkeypatch, tmp_path):
+    monkeypatch.setattr(kw, "HYBRID_SEGMENT_BYTES", 1500)
+    keys, log, s, skid, ko = _small(kw, monkeypatch, tmp_path, n=41)
+    it = s.rewrap_iter(10)
+    steps = 0
+    while True:
+        assert s.rewrap_step(it) is not None
+        steps += 1
+        try:
+            doc = json.loads(s._progress_path(skid).read_text())
+        except (OSError, ValueError):
+            continue
+        if doc["phase"] == "verify" and doc["offset"] > 0:
+            break
+    it.close()
+    # The wrap takes 5 steps; hashing the log it made takes one step per 1500 bytes.
+    assert steps >= s._hybrid_log(ko.kid).stat().st_size // 1500, steps

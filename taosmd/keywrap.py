@@ -84,6 +84,7 @@ HYBRID_RETRY_SECONDS = 5.0
 # Spool entries moved per lock hold during a re-wrap.
 REWRAP_BATCH = 200
 HYBRID_TAIL_BYTES = 4096  # the part of the hybrid log a resumed verify must find unchanged
+HYBRID_SEGMENT_BYTES = 8 << 20  # one hashed segment of the hybrid log: the size of a hashing step
 
 _BIN = getattr(os, "O_BINARY", 0)  # Windows: no newline translation of raw key bytes
 _os_write = os.write  # a seam: tests make writes short or failing
@@ -493,6 +494,37 @@ def _read_log(path: Path) -> tuple[list[dict], int, bool]:
 
 def _read_entries(path: Path) -> list[dict]:
     return _read_log(path)[0]
+
+
+def _segments_valid(segs, size) -> bool:
+    """``[[end, sha256-hex], ...]`` with strictly rising ends, the last equal to ``size``."""
+    if not isinstance(segs, list):
+        return False
+    prev = 0
+    for seg in segs:
+        if not (isinstance(seg, list) and len(seg) == 2 and isinstance(seg[0], int) and not isinstance(seg[0], bool)
+                and isinstance(seg[1], str) and len(seg[1]) == 64 and seg[0] > prev):
+            return False
+        prev = seg[0]
+    return prev == size
+
+
+def _hash_range(path: Path, start: int, end: int) -> str | None:
+    """sha256 of ``path[start:end]``, or None if the file is shorter or unreadable."""
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            f.seek(start)
+            left = end - start
+            while left > 0:
+                block = f.read(min(1 << 20, left))
+                if not block:
+                    return None
+                h.update(block)
+                left -= len(block)
+    except OSError:
+        return None
+    return h.hexdigest()
 
 
 def _count_entries(path: Path) -> int:
@@ -1540,7 +1572,8 @@ class Sealer:
         h = doc.get("h")
         if not (isinstance(h, dict) and isinstance(h.get("dev"), int) and isinstance(h.get("ino"), int)
                 and isinstance(h.get("size"), int) and isinstance(h.get("tail"), str)
-                and isinstance(h.get("last_id"), str) and isinstance(h.get("last"), str)):
+                and isinstance(h.get("last_id"), str) and isinstance(h.get("last"), str)
+                and _segments_valid(h.get("segs"), h.get("size"))):
             doc["h"] = None
         return doc
 
@@ -1591,22 +1624,29 @@ class Sealer:
     def _canon_hash(entry: dict) -> str:
         return hashlib.sha256(json.dumps(entry, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
-    def _hybrid_binding(self, keys: _Keys, last: tuple[str, dict] | None) -> dict | None:
+    def _hybrid_binding(self, keys: _Keys, segs: list, last: tuple[str, str]) -> dict | None:
+        """What a resumed verify may trust: the hashed segments of the hybrid log and where it was read."""
         path = self._hybrid_log(keys.kid)
+        size = segs[-1][0] if segs else 0
         try:
             st = os.stat(path)
-            n = min(st.st_size, HYBRID_TAIL_BYTES)
+            n = min(size, HYBRID_TAIL_BYTES)
             with open(path, "rb") as f:
-                f.seek(st.st_size - n)
+                f.seek(size - n)
                 tail = f.read(n)
         except OSError:
             return None
-        if last is None or len(tail) != n:
+        if len(tail) != n:
             return None
-        return {"dev": st.st_dev, "ino": st.st_ino, "size": st.st_size,
-                "tail": hashlib.sha256(tail).hexdigest(), "last_id": last[0], "last": self._canon_hash(last[1])}
+        return {"dev": st.st_dev, "ino": st.st_ino, "size": size, "tail": hashlib.sha256(tail).hexdigest(),
+                "last_id": last[0], "last": last[1], "segs": [list(x) for x in segs]}
 
     def _binding_holds(self, keys: _Keys, h: dict | None) -> bool:
+        """Cheap check for a resume: the same file, not shorter, the same tail and last entry.
+
+        The segments before it are trusted here without being hashed again; the delete
+        gate (``_segments_hold``) hashes every one of them.
+        """
         if not h:
             return False
         path = self._hybrid_log(keys.kid)
@@ -1621,7 +1661,21 @@ class Sealer:
                     return False
         except OSError:
             return False
+        if not h["last_id"]:
+            return True
         return any(self._canon_hash(e) == h["last"] for e in self._index.lookup(path, h["last_id"]))
+
+    def _segments_hold(self, keys: _Keys, segs: list) -> bool:
+        """The delete gate: hash the hybrid log again, from 0, segment by segment, and compare."""
+        if not segs:
+            return False
+        path = self._hybrid_log(keys.kid)
+        prev = 0
+        for end, digest in segs:
+            if _hash_range(path, prev, end) != digest:
+                return False
+            prev = end
+        return True
 
     @staticmethod
     def _spool_chunks(log: Path, start: int, batch: int):
@@ -1669,7 +1723,7 @@ class Sealer:
             prog = None
         if prog is None:
             prog = {"phase": "wrap", "offset": 0, "entries": 0, "opened": 0, "failed": 0, "bad": 0, "torn": False}
-        if prog["phase"] == "verify" and prog["offset"] > 0:
+        if prog["phase"] == "verify" and (prog["offset"] > 0 or prog.get("h")):
             if self._binding_holds(keys, prog.get("h")):
                 binding = prog["h"]
             else:
@@ -1739,26 +1793,80 @@ class Sealer:
             # Verify from what is on disk, in batches and WITHOUT the spool lock: the
             # hybrid log is append-only and a closed spool file takes no new entries,
             # so a long verify must not make other processes time out and redact.
-            for ents, _nbad, _ctorn, end in self._spool_chunks(log, prog["offset"], batch):
+            hpath = self._hybrid_log(keys.kid)
+            segs = [list(x) for x in binding["segs"]] if binding else []
+            last = (binding["last_id"], binding["last"]) if binding else ("", "")
+            offset = prog["offset"] if binding else 0
+            chunks = self._spool_chunks(log, offset, batch)
+            note = {"phase": "verify", "entries": n_entries, "opened": n_opened,
+                    "failed": 0, "bad": 0, "torn": False}
+
+            def hash_to(limit_bytes):
+                """Hash the unhashed part of the hybrid log, at most ``limit_bytes``; True when it is all hashed."""
+                try:
+                    now = os.stat(hpath).st_size
+                except OSError:
+                    return None
+                done = segs[-1][0] if segs else 0
+                while done < now and limit_bytes > 0:
+                    stop = min(now, done + min(limit_bytes, HYBRID_SEGMENT_BYTES))
+                    digest = _hash_range(hpath, done, stop)
+                    if digest is None:
+                        return None
+                    segs.append([stop, digest])
+                    limit_bytes -= stop - done
+                    done = stop
+                return done >= now
+
+            while True:
                 if not self._install_key_unchanged(keys):
                     yield self._abort_rewrap(n_entries)
                     return
+                # Every byte of the hybrid log a chunk may read is hashed before it is read.
+                # One segment per step, so a big log is hashed in small steps.
+                pending = hash_to(HYBRID_SEGMENT_BYTES)
+                if pending is None:
+                    self._drop_progress(skid)
+                    yield {"failed": 1, "kept": n_entries + bad}
+                    return
+                if not pending:
+                    binding = self._hybrid_binding(keys, segs, last)
+                    if binding is None:
+                        self._drop_progress(skid)
+                        yield {"failed": 1, "kept": n_entries + bad}
+                        return
+                    self._save_progress(skid, keys, size0, {**note, "offset": offset, "h": binding})
+                    yield {}
+                    continue
+                nxt = next(chunks, None)
+                if nxt is None:
+                    break
+                ents, _nbad, _ctorn, end = nxt
                 idx = self._hybrid_index(keys)
-                last = None
+                last_entry = None
                 try:
                     for e in ents:
                         m = self._matching_entry(idx, e["dek_id"], self._open_spool(e))
                         if m is None:
                             raise WrapError("a spool entry has no verified hybrid wrap")
-                        last = (e["dek_id"], m)
+                        last_entry = (e["dek_id"], m)
                 except (WrapError, KeyError):
                     self._drop_progress(skid)
                     yield {"failed": 1, "kept": n_entries + bad}
                     return
-                binding = self._hybrid_binding(keys, last) or binding
-                self._save_progress(skid, keys, size0, {
-                    "phase": "verify", "offset": end, "entries": n_entries, "opened": n_opened,
-                    "failed": 0, "bad": 0, "torn": False, "h": binding})
+                if last_entry is not None:
+                    last = (last_entry[0], self._canon_hash(last_entry[1]))
+                if hash_to(1 << 62) is None:  # what other writers appended meanwhile
+                    self._drop_progress(skid)
+                    yield {"failed": 1, "kept": n_entries + bad}
+                    return
+                offset = end
+                binding = self._hybrid_binding(keys, segs, last)
+                if binding is None:
+                    self._drop_progress(skid)
+                    yield {"failed": 1, "kept": n_entries + bad}
+                    return
+                self._save_progress(skid, keys, size0, {**note, "offset": offset, "h": binding})
                 yield {}
         except FileNotFoundError:
             yield {"kept": n_entries}  # re-wrapped away by another process
@@ -1776,8 +1884,11 @@ class Sealer:
                     aborted = True
                 elif log.stat().st_size != size0:
                     keep = True
-                elif binding is not None and not self._binding_holds(keys, binding):
-                    keep = True  # the hybrid log is not what the verify read: verify again
+                elif (binding is None or not self._binding_holds(keys, binding)
+                      or not self._segments_hold(keys, binding["segs"])):
+                    # The hybrid log is not what the verify read (hashed again, from 0, every
+                    # segment): nothing is deleted and the next pass verifies again.
+                    keep = True
                 else:
                     _crash("rewrap_before_unlink_file")
                     log.unlink()

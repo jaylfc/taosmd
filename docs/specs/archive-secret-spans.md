@@ -310,17 +310,24 @@ there, so every bounded drain moves entries out of the spool and a file of any s
 finishes over several opens. `sealing_status()["spooled_entries"]` counts the entries
 not yet moved to the hybrid log. A progress note may skip WRAP work and nothing
 else: a spool file and its key are deleted only after a verify that read every spool
-entry, from entry 0, against the hybrid log as it is on disk, and that is re-checked
-under the spool lock just before the unlink. A verify too long for one drain may be
-resumed in a later pass, but only when its note names the same hybrid log (device,
-inode, size not smaller, a hash of the last 4 KiB before the noted size, and a hash
-of the hybrid entry that matched the last verified spool entry). Any mismatch, or a
-note without that binding, restarts the verify from entry 0 without redoing the wrap.
-What a resumed verify cannot see is a change confined to bytes of the already
-verified region that is neither in the last 4 KiB nor in that last entry, made without
-changing the file's inode or making it shorter (a disk that returns zeroed or old
-blocks in the middle of an fsynced log); a verify that runs from entry 0 in one pass
-sees it. A defective file (an entry that does not open, an
+entry, from entry 0, against the hybrid log, and after a delete gate that hashes the
+whole hybrid log again. While it verifies, a pass hashes the hybrid log in segments
+of at most 8 MiB (one segment per step, so a big log is hashed in small steps, and
+every byte a batch may read is hashed before it is read) and the note keeps the list
+of segment hashes. A verify too long for one drain may be resumed in a later pass,
+which trusts the earlier segments without hashing them again, but only when the note
+names the same hybrid log (device, inode, size not smaller, a hash of the last 4 KiB,
+and a hash of the hybrid entry that matched the last verified spool entry); any
+mismatch, or a note without that binding, restarts the verify from entry 0 without
+redoing the wrap. The gate runs under the spool lock just before the unlink: it
+hashes every segment again, from 0 up to the noted size, and compares. On any
+mismatch (wraps zeroed or changed in the verified part of the log, same size and
+inode) nothing is deleted, the note is dropped and the next pass wraps what is
+missing and verifies again from 0. The gate is the one step that may run past the
+drain budget, once per spool file; hashing costs about 4.6 ms per MB, so the other
+processes' spool lock (2 s wait) is held for that long: a hybrid log beyond roughly
+400 MB would hold it longer than they wait.
+A defective file (an entry that does not open, an
 unparseable line, an unfinished last line) is kept with its key, and its progress
 note is dropped when its pass ends, so the next pass looks at the whole file again
 (a restored spool key, say, then lets it finish).
