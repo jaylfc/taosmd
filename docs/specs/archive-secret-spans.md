@@ -357,6 +357,25 @@ longer runs can never finish, so past that `close()` logs a warning and closes a
 (an unreferenced wrap is harmless, and that record's caller never got an id). The write
 lock is per event loop, so a store opened on one loop works from another.
 
+Measured on an Orange Pi 5 Plus (aarch64, 8 cores, 16 GB, Python 3.12.7,
+cryptography 51.0.1, warm cache, load about 1; one short run, not a benchmark):
+
+| Step | Result |
+|---|---|
+| first wrap (mints the key, self-test) | 8 ms; later wraps 1.1 ms |
+| `record()` plain, 200 records | p50 0.7 ms, p95 1.2 ms |
+| `record()` with a secret, 200 records | p50 3.0 ms, p95 3.3 ms |
+| `reveal()`, 200 sealed lines | p50 0.6 ms, p95 0.6 ms |
+| 10,000-entry spool, init (1 s budget) | cycle 1 1.04 s, cycle 2 1.09 s |
+| 10,000-entry spool, close (5 s budget) | cycle 1 5.14 s, cycle 2 4.31 s |
+| 10,000-entry spool, entries left | 1,600 after cycle 1, 0 after cycle 2 |
+| delete gate hash rate (50 MB) | about 1,210 MB/s: 2 s at about 2.4 GB of hybrid log, 6 s at about 7.3 GB |
+| peak RSS of the run | 80 MB |
+
+The gate stays under the 2 s spool lock wait up to about 2.4 GB of hybrid log on this
+board, so the 400 MB figure above is conservative here (it comes from the slower
+development box). Not measured: real power loss, other ARM boards, Windows, macOS.
+
 ### Reveal and operations
 
 `ArchiveStore.reveal(event)` returns the caller's original input byte for byte. Python
