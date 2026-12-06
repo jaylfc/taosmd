@@ -42,6 +42,12 @@ server with no registry verifier configured, gets ``401`` and nothing is
 written. A presented token that fails verification, or whose ``sub`` differs
 from any envelope's ``from``, gets ``403``.
 
+Thread membership writes (``POST /a2a/threads`` and the member add/remove
+routes) require a verified registry token in every mode. The acting principal
+is the token ``sub``; a body ``agent`` is optional and must equal it. No token
+or no verifier is ``401``; a bad token, an ``agent`` mismatch or a missing
+grant is ``403``.
+
 Data endpoints (ingest, search, tasks) additionally support *optional* token
 binding: when a Bearer token is present and the registry verifier is
 configured, the token is verified and any ``project_id`` claim in it overrides
@@ -132,10 +138,10 @@ Endpoints
 ``GET  /a2a/stream``       ``?thread=&since=``             -> SSE stream (text/event-stream); ``since`` is an epoch timestamp in seconds, not a message id; values below 1e9 return 400
 ``GET  /a2a/threads``      ``?principal=``                  -> ``{"threads": [...]}`` thread list for the principal, ordered by latest activity desc; each entry has ``thread``, ``kind``, ``participants``, ``last_message: {id, ts, from, body_preview}`` (see notes below)
 ``GET  /a2a/threads/{thread}/messages`` ``?before=&after=&limit=`` -> ``{"thread", "messages": [...]}`` cursor-paginated message envelope, oldest-first
-``POST /a2a/threads``                 ``{"thread", "participants", "agent"}`` -> ``{"thread", "created", "active_members"}`` create a thread with initial participants (caller becomes owner)
+``POST /a2a/threads``                 ``{"thread", "participants", "agent"?}`` -> ``{"thread", "created", "active_members"}`` create a thread with initial participants (the verified token sub becomes owner; a verified token is required, 401 without one)
 ``GET  /a2a/threads/{thread}/members``           -> ``{"members": [...]}`` active members of a thread (owners + members); empty for open/legacy threads
-``POST /a2a/threads/{thread}/members`` ``{"principal_id", "agent"}`` -> ``{"thread", "principal_id", "added"}`` add a member (caller must be owner)
-``DELETE /a2a/threads/{thread}/members/{principal}`` ``{"agent"}`` -> ``{"thread", "principal_id", "removed"}`` remove a member (caller must be owner; last owner cannot be removed)
+``POST /a2a/threads/{thread}/members`` ``{"principal_id", "agent"?}`` -> ``{"thread", "principal_id", "added"}`` add a member (token sub must be an owner; verified token required)
+``DELETE /a2a/threads/{thread}/members/{principal}`` ``{"agent"?}`` -> ``{"thread", "principal_id", "removed"}`` remove a member (token sub must be an owner; verified token required; last owner cannot be removed)
 ``GET  /a2a/channels``                                     -> ``{"channels": [...]}``
 ``GET  /a2a/members``      ``?channel=<name>``             -> ``{"members": [...]}``
 ``POST /tasks``            ``{"title", "body"?, "project"?, "assignee"?, "priority"?, "depends_on"?: [...], "created_by"}`` -> task object
@@ -286,6 +292,7 @@ _A2A_MAX_REFS = 8
 _A2A_MAX_MESSAGE_BYTES = 64 * 1024  # 64 KB total (body+refs+blocks)
 _A2A_MAX_IMPORT_BATCH = 100
 _A2A_IMPORT_TOKEN_REQUIRED = "a2a import requires a verified token"
+_A2A_MEMBERSHIP_TOKEN_REQUIRED = "a2a thread membership requires a verified token"
 _A2A_KINDS = frozenset({"chat", "alarm", "ack", "digest", "receipt", "review", "system"})
 
 # Cursor pagination limits for /a2a/threads/{thread}/messages.
@@ -2663,18 +2670,60 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             )
             self._send_json(200, result)
 
+        def _membership_actor(self, body: dict) -> str | None:
+            """Return the verified actor for a membership write, or None after
+            writing the refusal.
+
+            Membership writes need a verified registry token in every auth mode
+            (warn included): no token, or no verifier, is 401; a token that
+            fails verification or a missing grant is 403. The actor is the
+            token ``sub``. A body ``agent`` is optional and, when present, must
+            equal ``sub``; it is never used for authorization.
+            """
+            auth = self.headers.get("Authorization", "")
+            token = auth[len("Bearer "):].strip() if auth.startswith("Bearer ") else ""
+            if not token or _registry_verifier is None:
+                self._send_json(401, {"error": _A2A_MEMBERSHIP_TOKEN_REQUIRED})
+                return None
+            from . import registry_auth  # noqa: PLC0415
+            try:
+                import jwt as _jwt  # noqa: PLC0415
+                claimed = _jwt.decode(token, options={"verify_signature": False}).get("sub", "") or ""
+                claims = _registry_verifier.authorize(token, claimed)
+            except Exception as exc:  # noqa: BLE001 - any verification failure is a 403
+                logger.warning("a2a membership: token rejected: %s", exc)
+                self._send_json(403, {"error": f"registry auth: {exc}"})
+                return None
+            sub = claims.get("sub", "") or ""
+            if not sub:
+                self._send_json(403, {"error": "registry auth: token has no sub"})
+                return None
+            claimed_agent = body.get("agent")
+            if claimed_agent is not None and claimed_agent != sub:
+                self._send_json(403, {"error": "agent does not match token"})
+                return None
+            if _grants_verifier is not None and not _registry_verifier.is_human(sub):
+                try:
+                    if not _grants_verifier.has_grant(sub):
+                        self._send_json(403, {"error": f"registry auth: no active grant for {sub!r}"})
+                        return None
+                except registry_auth.AuthError as exc:
+                    self._send_json(403, {"error": f"registry auth: {exc}"})
+                    return None
+            return sub
+
         def _handle_a2a_create_thread(self) -> None:
             """POST /a2a/threads: create a thread with initial participants."""
             body = self._read_json_body()
             thread = body.get("thread")
             participants = body.get("participants")
-            agent = body.get("agent")
+            agent = self._membership_actor(body)
+            if agent is None:
+                return
             if not isinstance(thread, str) or not thread:
                 raise _BadRequest("'thread' (non-empty string) is required")
             if not isinstance(participants, list) or not participants:
                 raise _BadRequest("'participants' (non-empty list) is required")
-            if not isinstance(agent, str) or not agent:
-                raise _BadRequest("'agent' (non-empty string) is required")
             result = runner.run(
                 service.a2a_create_thread(
                     thread=thread,
@@ -2703,11 +2752,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             thread = unquote(thread)
             body = self._read_json_body()
             principal_id = body.get("principal_id")
-            agent = body.get("agent")
+            agent = self._membership_actor(body)
+            if agent is None:
+                return
             if not isinstance(principal_id, str) or not principal_id:
                 raise _BadRequest("'principal_id' (non-empty string) is required")
-            if not isinstance(agent, str) or not agent:
-                raise _BadRequest("'agent' (non-empty string) is required")
             result = runner.run(
                 service.a2a_add_member(
                     thread=thread,
@@ -2722,9 +2771,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             """DELETE /a2a/threads/{thread}/members/{principal}: remove a member."""
             thread = unquote(thread)
             body = self._read_json_body()
-            agent = body.get("agent")
-            if not isinstance(agent, str) or not agent:
-                raise _BadRequest("'agent' (non-empty string) is required")
+            agent = self._membership_actor(body)
+            if agent is None:
+                return
             result = runner.run(
                 service.a2a_remove_member(
                     thread=thread,

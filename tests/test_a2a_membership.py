@@ -15,8 +15,16 @@ import urllib.request
 
 import pytest
 
+pytest.importorskip("jwt")
+pytest.importorskip("cryptography")
+
+import jwt as pyjwt
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
 from taosmd import api as taosmd_api
-from taosmd import http_server, service
+from taosmd import http_server, registry_auth, service
+from taosmd.registry_auth import REGISTRY_ISS
 from taosmd.a2a_membership import MembershipStore
 from taosmd.archive import ArchiveStore, EVENT_A2A
 
@@ -34,6 +42,28 @@ def _patch_embedder(stores: dict) -> None:
         return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
 
     vmem.embed = _fake_embed  # type: ignore[assignment]
+
+
+_PRIV = Ed25519PrivateKey.generate()
+_PRIV_PEM = _PRIV.private_bytes(
+    encoding=serialization.Encoding.PEM,
+    format=serialization.PrivateFormat.PKCS8,
+    encryption_algorithm=serialization.NoEncryption(),
+).decode()
+_PUB_PEM = _PRIV.public_key().public_bytes(
+    encoding=serialization.Encoding.PEM,
+    format=serialization.PublicFormat.SubjectPublicKeyInfo,
+).decode()
+
+
+def _token(sub: str) -> str:
+    return pyjwt.encode({"sub": sub, "iss": REGISTRY_ISS}, _PRIV_PEM, algorithm="EdDSA")
+
+
+def _registry_opener(url, token=None):
+    if url.endswith("pubkey"):
+        return json.dumps({"pubkey": _PUB_PEM})
+    return json.dumps([])
 
 
 @pytest.fixture
@@ -66,7 +96,12 @@ def live_server(tmp_path, monkeypatch):
     data_dir.mkdir()
     monkeypatch.setattr(taosmd_api, "_stores_cache", {})
 
-    httpd = http_server.make_server("127.0.0.1", 0, data_dir=str(data_dir))
+    verifier = registry_auth.verifier_from_url(
+        "http://reg.test", opener=_registry_opener, expected_iss=REGISTRY_ISS,
+    )
+    httpd = http_server.make_server(
+        "127.0.0.1", 0, data_dir=str(data_dir), verifier=verifier,
+    )
     stores = httpd.service_loop.run(taosmd_api._ensure_stores(str(data_dir)))
     _patch_embedder(stores)
 
@@ -89,10 +124,19 @@ def live_server(tmp_path, monkeypatch):
         httpd.service_loop.close()
 
 
+def _auth_headers(payload: dict | None, default: str | None = None) -> dict:
+    """Membership writes carry a token whose sub is the body ``agent``."""
+    headers = {"Content-Type": "application/json"}
+    sub = (payload or {}).get("agent") or default
+    if isinstance(sub, str) and sub:
+        headers["Authorization"] = f"Bearer {_token(sub)}"
+    return headers
+
+
 def _http_post(url: str, payload: dict) -> tuple[int, dict]:
     data = json.dumps(payload).encode()
     req = urllib.request.Request(
-        url, data=data, headers={"Content-Type": "application/json"}, method="POST",
+        url, data=data, headers=_auth_headers(payload), method="POST",
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
@@ -104,7 +148,7 @@ def _http_post(url: str, payload: dict) -> tuple[int, dict]:
 def _http_delete(url: str, payload: dict) -> tuple[int, dict]:
     data = json.dumps(payload).encode()
     req = urllib.request.Request(
-        url, data=data, headers={"Content-Type": "application/json"}, method="DELETE",
+        url, data=data, headers=_auth_headers(payload), method="DELETE",
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
@@ -114,7 +158,8 @@ def _http_delete(url: str, payload: dict) -> tuple[int, dict]:
 
 
 def _get(url: str) -> tuple[int, dict]:
-    req = urllib.request.Request(url, method="GET")
+    # Member threads are readable by members only; "carol" owns them here.
+    req = urllib.request.Request(url, headers=_auth_headers(None, "carol"), method="GET")
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.status, json.loads(resp.read().decode())
@@ -919,7 +964,7 @@ def test_remote_membership_percent_encoded_thread(live_server):
     three routes plus the list path that returns empty without the fix.
     """
     from taosmd.remote import RemoteClient
-    rc = RemoteClient(live_server)
+    rc = RemoteClient(live_server, token=_token("carol"))
     thread = "proj x"
 
     # Create the thread via RemoteClient (thread name goes in JSON body).

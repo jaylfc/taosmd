@@ -476,14 +476,17 @@ is touched, so no driver error or schema detail reaches the caller. Listing the
 same principal twice yields one membership row and one `membership_created`
 archive event, never a second write over the first row's `created_at`.
 
-**Ownership is self-asserted** -- the owner check compares the request body's
-`agent` field against the membership store, not the caller's verified token.
-The sibling A2A read path (`/a2a/mentions`) binds the `reader` query parameter
-to the token's `sub` claim and returns 403 on mismatch; the membership write
-path does not yet do this. Additionally, `a2a_create_thread` only checks for
-existing membership rows, not for an existing conversation archive, so a
-principal who has never posted can claim ownership of a live channel name.
-These are tracked as open design questions (see `docs/a2a-membership-auth-assessment.md`).
+**Verified token required.** The three write routes (create, add, remove)
+require a verified registry token in every mode, warn included. The acting
+principal is the token's `sub`. Without a token, or with no registry verifier
+configured, they return `401` (`a2a thread membership requires a verified
+token`). A token that fails verification, or lacks an active `a2a_send` grant
+when grants are configured, returns `403`. The body `agent` field is optional;
+when present it must equal the token `sub` (`403 agent does not match token`)
+and it is never used for authorization. Separately, `a2a_create_thread` only
+checks for existing membership rows, not for an existing conversation archive,
+so a principal who has never posted can claim ownership of a live channel name
+(see `docs/a2a-membership-auth-assessment.md`).
 
 **No read path is gated by membership yet** -- the four endpoints above (create,
 list, add, remove) are the only code paths that read or write the membership

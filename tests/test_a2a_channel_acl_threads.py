@@ -193,6 +193,7 @@ def _seed(srv):
         status, raw = _call(
             "POST", f"{srv.base}/a2a/threads",
             {"thread": thread, "participants": [member], "agent": ALICE},
+            _token(ALICE),
         )
         assert status == 200, raw
     # Receipts: alice recorded delivered + seen for both messages (needs a token).
