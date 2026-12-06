@@ -296,8 +296,9 @@ def test_unauthenticated_post_to_restricted_channel_is_403(srv):
     assert status == 403
     assert CANARY not in raw
     assert CANARY not in srv.archive_dump()
+    # Import refuses any token-less request up front (401), before the ACL.
     status, raw = srv.imp("alice", "secret", body=CANARY)
-    assert status == 403
+    assert status == 401
     assert CANARY not in srv.archive_dump()
 
 
