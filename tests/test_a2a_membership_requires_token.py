@@ -286,3 +286,33 @@ def test_token_without_grant_is_403_like_send(grant_srv):
     assert s == 403 and "grant" in body.get("error", ""), body
     assert _state(data_dir) == before
     assert _create(base, token=_token(OWNER))[0] == 200
+
+
+def test_owner_without_body_agent_can_create_add_and_remove(warn_srv):
+    base, data_dir = warn_srv
+    tok = _token(OWNER)
+    assert _create(base, agent=None, token=tok)[0] == 200
+    s, b = _add(base, agent=None, token=tok)
+    assert s == 200 and b["added"] is True, b
+    s, b = _remove(base, agent=None, token=tok)
+    assert s == 200 and b["removed"] is True, b
+
+
+def test_owner_cannot_remove_self_and_thread_stays_closed(warn_srv):
+    base, data_dir = warn_srv
+    tok = _token(OWNER)
+    assert _create(base, token=tok)[0] == 200
+    assert _remove(base, token=tok, who=OWNER)[0] != 200
+    assert _remove(base, token=tok, who=MEMBER)[0] == 200
+    s, _b = _call("GET", f"{base}/a2a/threads/thr/members", None, _token(OTHER))
+    assert s in (401, 403, 404)
+
+
+def test_member_cannot_add_or_remove_and_nothing_is_written(warn_srv):
+    base, data_dir = warn_srv
+    assert _create(base, token=_token(OWNER))[0] == 200
+    mt = _token(MEMBER)
+    before = _state(data_dir)
+    assert _add(base, agent=None, token=mt)[0] == 403
+    assert _remove(base, agent=None, token=mt, who=OWNER)[0] == 403
+    assert _state(data_dir) == before
