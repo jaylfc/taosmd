@@ -488,6 +488,13 @@ checks for existing membership rows, not for an existing conversation archive,
 so a principal who has never posted can claim ownership of a live channel name
 (see `docs/a2a-membership-auth-assessment.md`).
 
+**Posting to a thread with membership rows.** `POST /a2a/send` and `POST /a2a/import`
+(per envelope thread; one failing envelope refuses the whole batch) require the
+verified token `sub` to be an active member of such a thread. No verified token is
+`401` (`thread posts require a verified token`) in every mode, warn included; a
+verified non-member or removed member is `403` (`not a member of this thread`).
+Threads with no membership rows are open and behave as before.
+
 **No read path is gated by membership yet** -- the four endpoints above (create,
 list, add, remove) are the only code paths that read or write the membership
 store. The A2A read API (`/a2a/messages`, `/a2a/threads`, `/a2a/stream`,

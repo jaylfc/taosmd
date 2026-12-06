@@ -42,6 +42,11 @@ server with no registry verifier configured, gets ``401`` and nothing is
 written. A presented token that fails verification, or whose ``sub`` differs
 from any envelope's ``from``, gets ``403``.
 
+Posts to a thread that has membership rows (``POST /a2a/send`` and
+``POST /a2a/import``, per envelope thread) need an active member as the
+verified token ``sub``: no verified token is ``401`` in every mode, a
+non-member is ``403``. Threads without membership rows are unchanged.
+
 Thread membership writes (``POST /a2a/threads`` and the member add/remove
 routes) require a verified registry token in every mode. The acting principal
 is the token ``sub``; a body ``agent`` is optional and must equal it. No token
@@ -292,6 +297,7 @@ _A2A_MAX_REFS = 8
 _A2A_MAX_MESSAGE_BYTES = 64 * 1024  # 64 KB total (body+refs+blocks)
 _A2A_MAX_IMPORT_BATCH = 100
 _A2A_IMPORT_TOKEN_REQUIRED = "a2a import requires a verified token"
+_A2A_THREAD_POST_TOKEN_REQUIRED = "thread posts require a verified token"
 _A2A_MEMBERSHIP_TOKEN_REQUIRED = "a2a thread membership requires a verified token"
 _A2A_KINDS = frozenset({"chat", "alarm", "ack", "digest", "receipt", "review", "system"})
 
@@ -1104,6 +1110,31 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if caller is None:
                 return False
             return caller in members_set
+
+        def _enforce_thread_post_membership(self, threads) -> bool:
+            """Gate posts to threads that have membership rows.
+
+            Run after token verification and before any write. A thread with
+            no membership rows is open and passes through unchanged. For a
+            thread with rows, only an active member (the verified token
+            ``sub``) may post: no verified identity is 401 in every auth mode,
+            a verified non-member is 403. Returns True when allowed; on False
+            the refusal has been written and the caller must return at once.
+            Shared by send and import (every distinct thread in a batch).
+            """
+            membership_map: dict = {}
+            for thread in dict.fromkeys(t for t in threads if isinstance(t, str)):
+                has_membership, members = self._resolve_thread_membership(thread, membership_map)
+                if not has_membership:
+                    continue
+                caller = self._get_authenticated_agent_id()
+                if caller is None:
+                    self._send_json(401, {"error": _A2A_THREAD_POST_TOKEN_REQUIRED})
+                    return False
+                if caller not in members:
+                    self._send_json(403, {"error": "not a member of this thread"})
+                    return False
+            return True
 
         def _enforce_thread_membership_read(self, thread: str, membership_map: dict | None = None) -> bool:
             """Enforce thread membership read gate.
@@ -2150,6 +2181,8 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                         "a2a verify-and-warn: accepting unverified post from %r: %s",
                         from_, warn_reason,
                     )
+            if not self._enforce_thread_post_membership([thread]):
+                return
             result = runner.run(
                 service.a2a_send(
                     sender=from_, body=body_text,
@@ -2309,6 +2342,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                         "a2a verify-and-warn: accepting unverified post from %r: %s",
                         token_sub, warn_reason,
                     )
+            if not self._enforce_thread_post_membership(
+                [env.get("thread", "general") or "general" for env in envelopes]
+            ):
+                return
             result = runner.run(
                 service.a2a_import(envelopes, data_dir=data_dir)
             )
