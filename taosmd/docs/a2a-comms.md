@@ -499,7 +499,7 @@ gating read endpoints on membership are tracked separately.
 | Method | Path | Parameters | Response |
 |--------|------|------------|----------|
 | `POST` | `/a2a/send` | body JSON `{"from", "body", "thread"?, "reply_to"?}` | `{"id", "from", "thread", "reply_to"}` |
-| `POST` | `/a2a/import` | body JSON `{"envelopes": [{"from", "body", "thread"?, "kind"?, "reply_to"?}]}` | `{"imported", "deduped", "total"}`; idempotent batch import with dedup; each envelope's `from` must match the verified registry token `sub`; grant check mirrors `/a2a/send` |
+| `POST` | `/a2a/import` | body JSON `{"envelopes": [{"from", "body", "thread"?, "kind"?, "reply_to"?}]}` | `{"imported", "deduped", "total"}`; idempotent batch import with dedup; each envelope's `from` must match the verified registry token `sub`; grant check mirrors `/a2a/send`; a verified token is required in every mode (no token, or no registry verifier configured, returns `401`) |
 | `GET`  | `/a2a/messages` | `?thread=&since=&limit=&fields=&format=` | `{"messages": [...]}`; `fields=id,sender,body` projects each message down to those keys; `format=ndjson` emits one message per line (`application/x-ndjson`) |
 
 `limit` on `GET /a2a/messages` is bounded below as well as parsed. A negative
@@ -631,6 +631,10 @@ is verify-and-warn: an auth failure is logged as a warning and the message is
 still accepted, so a deployment can observe violations before flipping
 enforcement. In enforce mode a missing token returns `401` and a bad token or
 missing grant returns `403`, and the message is dropped.
+
+`POST /a2a/import` writes history, so it does not follow verify-and-warn: it
+requires a verified token in both modes and when no verifier is configured,
+and returns `401` otherwise.
 
 Registry auth requires the `pyjwt` and `cryptography` packages, which are not
 installed by default. If you set `registry_url`, install the `[registry]` extra:

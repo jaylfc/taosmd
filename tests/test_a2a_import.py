@@ -1,9 +1,9 @@
-"""Tests for POST /a2a/import: sender binding, grant parity, warn-mode parity, idempotency, and batch cap.
+"""Tests for POST /a2a/import: sender binding, grant parity, token requirement, idempotency, and batch cap.
 
 Covers the acceptance criteria from tsk-jmoknn:
 1. Sender binding: a token for agentA cannot import an envelope from agentB.
 2. Grant check: import enforces grants the same way send does.
-3. Warn-mode parity: import matches send when a2a_auth_enforce is off.
+3. Warn mode: a token-less import is refused (401), unlike send.
 4. Idempotency: re-importing the same batch yields no duplicates.
 5. Batch cap: the number of envelopes per batch is bounded.
 """
@@ -472,23 +472,12 @@ def test_http_a2a_import_no_grant_refused_like_send(authed_server_with_grants):
     assert _count_a2a_events_via_http(base, "t1") == 0
 
 
-def test_http_a2a_import_parity_warn_mode_missing_token(warn_server, caplog):
-    """Diverging branch: missing token in warn mode.
-
-    /a2a/send accepts a missing token with a warning when a2a_auth_enforce is
-    off. /a2a/import must match that behaviour (warn-and-accept, 200).
-    """
-    import logging
-
+def test_http_a2a_import_warn_mode_missing_token_refused(warn_server):
+    """Import requires a verified token even when a2a_auth_enforce is off."""
     base, data_dir = warn_server
-    with caplog.at_level(logging.WARNING, logger="taosmd.http_server"):
-        s, body = _post(f"{base}/a2a/import", {"envelopes": [
-            {"from": "agentA", "body": "warned", "thread": "t1"},
-        ]})
-    assert s == 200, body
-    assert body["imported"] == 1
-    assert any(
-        "verify-and-warn" in r.message and "missing Bearer token" in r.message
-        for r in caplog.records
-    )
-    assert _count_a2a_events_via_http(base, "t1") == 1
+    s, body = _post(f"{base}/a2a/import", {"envelopes": [
+        {"from": "agentA", "body": "refused", "thread": "t1"},
+    ]})
+    assert s == 401, body
+    assert body["error"] == "a2a import requires a verified token"
+    assert _count_a2a_events_via_http(base, "t1") == 0

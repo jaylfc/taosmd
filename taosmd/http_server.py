@@ -36,6 +36,12 @@ two modes controlled by the ``a2a_auth_enforce`` config key:
 In both modes the token's ``sub`` claim is matched against the ``from`` field
 to prevent impersonation, and an active grant in the grants feed is required.
 
+``POST /a2a/import`` writes history, so it is stricter than send: it requires
+a verified registry token in every mode. A request with no Bearer token, or a
+server with no registry verifier configured, gets ``401`` and nothing is
+written. A presented token that fails verification, or whose ``sub`` differs
+from any envelope's ``from``, gets ``403``.
+
 Data endpoints (ingest, search, tasks) additionally support *optional* token
 binding: when a Bearer token is present and the registry verifier is
 configured, the token is verified and any ``project_id`` claim in it overrides
@@ -279,6 +285,7 @@ _A2A_REF_KINDS = frozenset({"doc", "report", "spec", "log"})
 _A2A_MAX_REFS = 8
 _A2A_MAX_MESSAGE_BYTES = 64 * 1024  # 64 KB total (body+refs+blocks)
 _A2A_MAX_IMPORT_BATCH = 100
+_A2A_IMPORT_TOKEN_REQUIRED = "a2a import requires a verified token"
 _A2A_KINDS = frozenset({"chat", "alarm", "ack", "digest", "receipt", "review", "system"})
 
 # Cursor pagination limits for /a2a/threads/{thread}/messages.
@@ -2204,6 +2211,18 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 )
                 if len(serialized.encode("utf-8")) > _A2A_MAX_MESSAGE_BYTES:
                     raise _BadRequest("envelope exceeds 64KB limit")
+            # Import writes history, so it needs a verified principal in every
+            # auth mode: no Bearer token, or no verifier to check one against,
+            # is refused before any other check or write.
+            _import_auth = self.headers.get("Authorization", "")
+            _import_token = (
+                _import_auth[len("Bearer "):].strip()
+                if _import_auth.startswith("Bearer ") else ""
+            )
+            if not _import_token or _registry_verifier is None:
+                logger.warning("a2a import refused: no verified token")
+                self._send_json(401, {"error": _A2A_IMPORT_TOKEN_REQUIRED})
+                return
             # Channel ACL (R-ID, R-ONCE): resolve each distinct channel once and
             # deny the whole batch if any envelope targets a channel the verified
             # caller may not post to. Runs before registry auth and any write.
@@ -2225,11 +2244,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 _reject_msg: str = ""
                 token_sub = ""
 
-                if not token:
-                    warn_reason = "missing Bearer token"
-                    _reject_status = 401
-                    _reject_msg = "registry auth: Bearer token required"
-                else:
+                if token:
                     try:
                         _first_from = envelopes[0].get("from", "") if envelopes else ""
                         claims = _registry_verifier.authorize(token, _first_from)
