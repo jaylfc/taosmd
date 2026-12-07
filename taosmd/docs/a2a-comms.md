@@ -495,10 +495,13 @@ verified token `sub` to be an active member of such a thread. No verified token 
 verified non-member or removed member is `403` (`not a member of this thread`).
 Threads with no membership rows are open and behave as before. The check follows
 renames: a post is also gated by the thread's canonical name and every alias that
-resolves to it, a non-string or empty `thread` on send is `400`, and renaming a
-members-only thread moves its members to the new name, so each group of linked names has
-one member set (add, remove, list and the post check all resolve to it). Renaming back to
-a name that points at the thread drops that alias instead of making a cycle. The check and the write run
+resolves to it, a non-string or empty `thread` on send is `400`, and a rename that
+involves a members-only thread (any name in the source or target group has membership rows) is
+refused with `409` (`members-only threads cannot be renamed`); membership rows never move on
+rename. Aliases already on disk resolve to one canonical name per group of linked names, and
+add, remove, list, the post check and the read gate all use that group's single member set.
+Renaming an open thread back to a name that points at it drops that alias instead of making
+a cycle. The check and the write run
 under one lock, so a member removed mid-request cannot land a post.
 
 `POST /a2a/threads` on a thread that already has messages or membership rows returns

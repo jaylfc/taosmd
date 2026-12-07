@@ -294,11 +294,9 @@ def test_renamed_member_thread_new_name_is_not_open(srv):
     assert s == 200, body
 
 
-def test_rename_carries_membership_to_new_name(srv):
+def test_legacy_alias_shares_the_member_set(srv):
     base, data_dir, httpd, _ = srv
-    httpd.service_loop.run(service.admin_a2a_rename_channel(
-        MEMBER_THREAD, "carried-name", data_dir=str(data_dir),
-    ))
+    A2AAdminState(str(data_dir)).add_alias(MEMBER_THREAD, "carried-name")
     members = httpd.service_loop.run(
         service.a2a_list_members(thread="carried-name", data_dir=str(data_dir))
     )
@@ -441,21 +439,20 @@ def _get(url, token=None):
         return exc.code, json.loads(exc.read().decode() or "{}")
 
 
-def test_rename_then_rename_back_leaves_no_cycle_and_one_member_set(srv):
+def test_open_rename_then_rename_back_leaves_no_cycle(srv):
     base, data_dir, httpd, _ = srv
-    _rename(httpd, data_dir, MEMBER_THREAD, "renamed")
-    _rename(httpd, data_dir, "renamed", MEMBER_THREAD)
-    assert A2AAdminState(str(data_dir)).channel_aliases() == {"renamed": MEMBER_THREAD}
-    members = httpd.service_loop.run(
-        service.a2a_list_members(thread=MEMBER_THREAD, data_dir=str(data_dir))
-    )
-    assert {m["principal_id"] for m in members} == {OWNER, MEMBER}
+    _rename(httpd, data_dir, "open-a", "open-b")
+    _rename(httpd, data_dir, "open-b", "open-a")
+    assert A2AAdminState(str(data_dir)).channel_aliases() == {"open-b": "open-a"}
+    assert _send(base, OUTSIDER, "open-a", _token(OUTSIDER))[0] == 200
+    assert _send(base, OUTSIDER, "open-b", _token(OUTSIDER))[0] == 200
 
 
-def test_removed_member_cannot_post_to_either_name_after_rename_and_back(srv):
+def test_removed_member_cannot_post_to_either_name_of_a_legacy_cycle(srv):
     base, data_dir, httpd, _ = srv
-    _rename(httpd, data_dir, MEMBER_THREAD, "renamed")
-    _rename(httpd, data_dir, "renamed", MEMBER_THREAD)
+    state = A2AAdminState(str(data_dir))
+    state.add_alias(MEMBER_THREAD, "renamed")
+    state.add_alias("renamed", MEMBER_THREAD)  # a cycle left on disk
     _remove(httpd, data_dir, MEMBER_THREAD, MEMBER)
     before = _state(data_dir)
     for name in (MEMBER_THREAD, "renamed"):
@@ -470,7 +467,7 @@ def test_removed_member_cannot_post_to_either_name_after_rename_and_back(srv):
 
 def test_member_added_after_rename_can_post_to_both_names(srv):
     base, data_dir, httpd, _ = srv
-    _rename(httpd, data_dir, MEMBER_THREAD, "new-name")
+    A2AAdminState(str(data_dir)).add_alias(MEMBER_THREAD, "new-name")
     s, body = _post(f"{base}/a2a/threads/new-name/members", {"principal_id": NEWBIE}, _token(OWNER))
     assert s == 200 and body["added"] is True, body
     for name in ("new-name", MEMBER_THREAD):
@@ -481,7 +478,7 @@ def test_member_added_after_rename_can_post_to_both_names(srv):
 
 def test_member_removed_after_rename_is_refused_on_both_names(srv):
     base, data_dir, httpd, _ = srv
-    _rename(httpd, data_dir, MEMBER_THREAD, "new-name")
+    A2AAdminState(str(data_dir)).add_alias(MEMBER_THREAD, "new-name")
     _remove(httpd, data_dir, "new-name", MEMBER)
     for name in ("new-name", MEMBER_THREAD):
         assert _send(base, MEMBER, name, _token(MEMBER))[0] == 403, name
@@ -490,7 +487,7 @@ def test_member_removed_after_rename_is_refused_on_both_names(srv):
 def test_old_name_read_stays_gated_after_rename(srv):
     base, data_dir, httpd, _ = srv
     assert _send(base, MEMBER, MEMBER_THREAD, _token(MEMBER))[0] == 200
-    _rename(httpd, data_dir, MEMBER_THREAD, "new-name")
+    A2AAdminState(str(data_dir)).add_alias(MEMBER_THREAD, "new-name")
     for name in (MEMBER_THREAD, "new-name"):
         s, _ = _get(f"{base}/a2a/threads/{name}/messages", _token(OUTSIDER))
         assert s == 403, name
@@ -542,12 +539,80 @@ def test_alias_set_is_read_inside_the_lock(srv):
     assert refusal is not None and refusal[0] == 403 and result is None
 
 
-def test_rename_moves_membership_rows_to_the_new_name(srv):
-    base, data_dir, httpd, _ = srv
-    _rename(httpd, data_dir, MEMBER_THREAD, "new-name")
+def _rows_by_thread(data_dir):
     db = sqlite3.connect(str(data_dir / "a2a-membership.db"))
     try:
-        threads = {r[0] for r in db.execute("SELECT thread FROM a2a_membership")}
+        return sorted(db.execute("SELECT thread, principal_id FROM a2a_membership"))
     finally:
         db.close()
-    assert threads == {"new-name"}
+
+
+def _rename_refused(httpd, data_dir, old, new):
+    with pytest.raises(service.MembersOnlyRenameError) as exc:
+        httpd.service_loop.run(
+            service.admin_a2a_rename_channel(old, new, data_dir=str(data_dir))
+        )
+    assert str(exc.value) == "members-only threads cannot be renamed"
+
+
+def test_renaming_a_members_only_thread_is_refused_and_moves_nothing(srv):
+    base, data_dir, httpd, _ = srv
+    rows = _rows_by_thread(data_dir)
+    aliases = A2AAdminState(str(data_dir)).channel_aliases()
+    _rename_refused(httpd, data_dir, MEMBER_THREAD, "new-name")
+    assert _rows_by_thread(data_dir) == rows
+    assert A2AAdminState(str(data_dir)).channel_aliases() == aliases
+    assert _send(base, OUTSIDER, MEMBER_THREAD, _token(OUTSIDER))[0] == 403
+
+
+def test_repointing_an_old_alias_of_a_members_only_thread_is_refused(srv):
+    # R3-1: old -> member-thread left on disk; re-pointing it must not move
+    # the group's members or open the thread.
+    base, data_dir, httpd, _ = srv
+    A2AAdminState(str(data_dir)).add_alias("old", MEMBER_THREAD)
+    rows = _rows_by_thread(data_dir)
+    _rename_refused(httpd, data_dir, "old", "elsewhere")
+    assert _rows_by_thread(data_dir) == rows
+    assert A2AAdminState(str(data_dir)).channel_aliases() == {"old": MEMBER_THREAD}
+    assert _send(base, OUTSIDER, MEMBER_THREAD, _token(OUTSIDER))[0] == 403
+    assert _send(base, OUTSIDER, "old", _token(OUTSIDER))[0] == 403
+    s, _ = _get(f"{base}/a2a/threads/{MEMBER_THREAD}/messages", _token(OUTSIDER))
+    assert s == 403
+
+
+def test_renaming_onto_a_members_only_thread_is_refused(srv):
+    # R3-2: both directions, and through an alias of the target.
+    base, data_dir, httpd, _ = srv
+    _make_thread(httpd, data_dir, "other-members", members=("bmember",))
+    rows = _rows_by_thread(data_dir)
+    _rename_refused(httpd, data_dir, MEMBER_THREAD, "other-members")
+    _rename_refused(httpd, data_dir, "other-members", MEMBER_THREAD)
+    _rename_refused(httpd, data_dir, "open-source", "other-members")
+    A2AAdminState(str(data_dir)).add_alias("alias-of-other", "other-members")
+    _rename_refused(httpd, data_dir, "open-source", "alias-of-other")
+    assert _rows_by_thread(data_dir) == rows
+    assert _send(base, "bmember", MEMBER_THREAD, _token("bmember"))[0] == 403
+    assert _send(base, MEMBER, MEMBER_THREAD, _token(MEMBER))[0] == 200
+
+
+def test_open_to_open_rename_still_works(srv):
+    base, data_dir, httpd, _ = srv
+    _rename(httpd, data_dir, "open-one", "open-two")
+    assert A2AAdminState(str(data_dir)).channel_aliases() == {"open-one": "open-two"}
+    assert _send(base, OUTSIDER, "open-one", _token(OUTSIDER))[0] == 200
+
+
+def test_members_only_rename_over_http_is_409(admin_srv):
+    base, data_dir = admin_srv
+    s, body = _post(f"{base}/a2a/threads", {"thread": "hm-thread", "participants": [MEMBER]}, _token(OWNER))
+    assert s == 200, body
+    s, body = _post(
+        f"{base}/a2a/admin/rename-channel", {"from": "hm-thread", "to": "hm-new"},
+        "admin-secret-token",
+    )
+    assert (s, body.get("error")) == (409, "members-only threads cannot be renamed")
+    s, body = _post(
+        f"{base}/a2a/admin/rename-channel", {"from": "open-x", "to": "open-y"},
+        "admin-secret-token",
+    )
+    assert s == 200, body

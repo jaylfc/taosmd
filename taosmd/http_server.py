@@ -3516,6 +3516,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                         from_channel, to_channel, data_dir=data_dir
                     )
                 )
+            except service.MembersOnlyRenameError as exc:
+                self._send_json(409, {"error": str(exc)})
+                return
             except ValueError as exc:
                 raise _BadRequest(str(exc)) from exc
             self._send_json(200, result)

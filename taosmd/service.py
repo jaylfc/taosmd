@@ -1919,28 +1919,16 @@ async def admin_a2a_rename_channel(
     async with _membership_lock():
         store = MembershipStore(_api._resolve_data_dir(data_dir))
         try:
-            before = await thread_membership_key(store, from_channel, data_dir)
-            result = await a2a_admin_rename_channel(
+            # Membership rows never move on rename: a members-only thread (any
+            # name in the source or target group has rows) is not renamable.
+            for name in (from_channel, to_channel):
+                if await _group_has_membership(store, name, data_dir):
+                    raise MembersOnlyRenameError("members-only threads cannot be renamed")
+            return await a2a_admin_rename_channel(
                 from_channel, to_channel, data_dir=data_dir, stores=stores
             )
-            # One member set per group of linked names: a renamed members-only
-            # thread's rows move to its new canonical name.
-            after = _thread_gate_names(to_channel, data_dir)[0]
-            if (
-                before != after
-                and await store.has_any_membership(before)
-                and not await store.has_any_membership(after)
-            ):
-                ts = time.time()
-                moved = await store.list_active_members(before)
-                await store.move_thread(before, after)
-                for m in moved:
-                    await store.archive_membership_created(
-                        after, m.principal_id, m.role, ts, _api._resolve_data_dir(data_dir),
-                    )
         finally:
             await store.close()
-        return result
 
 
 async def admin_a2a_supersede_message(msg_id: int, *, data_dir=None) -> dict:
@@ -2109,6 +2097,10 @@ async def collections_archive(collection_id: str, *, data_dir=None) -> dict:
 # membership rows are treated as open/legacy and visible to all.
 
 
+class MembersOnlyRenameError(ValueError):
+    """Raised when a rename involves a thread that has membership rows."""
+
+
 class ThreadExistsError(ValueError):
     """Raised when creating a thread that already has history or membership."""
 
@@ -2171,6 +2163,13 @@ async def thread_membership_key(store, thread: str, data_dir) -> str:
         if await store.has_any_membership(name):
             return name
     return group[0]
+
+
+async def _group_has_membership(store, thread: str, data_dir) -> bool:
+    for name in _thread_gate_names(thread, data_dir):
+        if await store.has_any_membership(name):
+            return True
+    return False
 
 
 async def a2a_guarded_post(threads, caller, make_write, *, data_dir=None):
