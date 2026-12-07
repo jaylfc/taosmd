@@ -143,7 +143,8 @@ def test_tokenless_import_to_member_thread_is_401(srv):
     base, data_dir, _, _ = srv
     before = _state(data_dir)
     s, body = _import(base, [_env(MEMBER, MEMBER_THREAD)])
-    assert s == 401, body
+    # The import route refuses any tokenless request first (import hardening).
+    assert (s, body.get("error")) == (401, "a2a import requires a verified token")
     assert _state(data_dir) == before
 
 
