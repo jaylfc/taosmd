@@ -190,12 +190,12 @@ def _seed(srv):
     assert status == 200, raw
     srv.omsg = _j(raw)["id"]
     for thread, member in ((CHAN, MEMBER), (OPEN_THREAD, OPEN_MEMBER)):
-        status, raw = _call(
-            "POST", f"{srv.base}/a2a/threads",
-            {"thread": thread, "participants": [member], "agent": ALICE},
-            _token(ALICE),
-        )
-        assert status == 200, raw
+        # These threads already carry messages; converting them is an
+        # admin-level operation, so seed the membership through the service.
+        srv.httpd.service_loop.run(service.a2a_create_thread(
+            thread=thread, participants=[member], agent=ALICE,
+            data_dir=srv.data_dir, allow_existing=True,
+        ))
     # Receipts: alice recorded delivered + seen for both messages (needs a token).
     for mid in (srv.cmsg, srv.omsg):
         assert _call("POST", f"{srv.base}/a2a/receipts", {"message_id": mid}, _token(ALICE))[0] == 200

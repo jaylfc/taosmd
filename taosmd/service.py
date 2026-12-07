@@ -2429,5 +2429,5 @@ __all__ = ["ingest", "search", "pending_list", "pending_resolve", "reconcile", "
            "collections_index_background", "collections_link",
            "collections_unlink", "collections_grant", "collections_revoke",
            "collections_archive",
-           "a2a_create_thread", "a2a_list_members", "a2a_add_member",
+           "a2a_create_thread", "a2a_guarded_post", "a2a_list_members", "a2a_add_member",
            "a2a_remove_member"]
