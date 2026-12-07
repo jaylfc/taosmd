@@ -493,7 +493,16 @@ so a principal who has never posted can claim ownership of a live channel name
 verified token `sub` to be an active member of such a thread. No verified token is
 `401` (`thread posts require a verified token`) in every mode, warn included; a
 verified non-member or removed member is `403` (`not a member of this thread`).
-Threads with no membership rows are open and behave as before.
+Threads with no membership rows are open and behave as before. The check follows
+renames: a post is also gated by the thread's canonical name and every alias that
+resolves to it, a non-string or empty `thread` on send is `400`, and renaming a
+members-only thread copies its members to the new name. The check and the write run
+under one lock, so a member removed mid-request cannot land a post.
+
+`POST /a2a/threads` on a thread that already has messages or membership rows returns
+`409` (`thread already exists`), so an existing open thread such as `general` cannot be
+claimed. A caller that also sends the configured admin token in `X-Taosmd-Admin-Token`
+(alongside its registry token) may convert an existing thread.
 
 **No read path is gated by membership yet** -- the four endpoints above (create,
 list, add, remove) are the only code paths that read or write the membership

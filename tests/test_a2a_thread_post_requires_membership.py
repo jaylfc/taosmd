@@ -200,3 +200,215 @@ def test_warn_mode_tokenless_send_error_string(srv):
         pytest.skip("enforce mode answers from the registry auth path")
     s, body = _send(base, MEMBER, MEMBER_THREAD)
     assert (s, body.get("error")) == (401, "thread posts require a verified token")
+
+
+# ---------------------------------------------------------------------------
+# Review follow-ups: thread type, renamed channels, claiming, atomicity
+# ---------------------------------------------------------------------------
+
+import asyncio  # noqa: E402
+
+from taosmd.admin import A2AAdminState  # noqa: E402
+
+
+def _rows(data_dir):
+    db = sqlite3.connect(str(data_dir / "archive-index.db"))
+    try:
+        return db.execute(
+            "SELECT app_id, data_json FROM archive_index WHERE event_type='a2a'"
+        ).fetchall()
+    finally:
+        db.close()
+
+
+def _make_thread(httpd, data_dir, name, members=(MEMBER,)):
+    httpd.service_loop.run(service.a2a_create_thread(
+        thread=name, participants=list(members), agent=OWNER, data_dir=str(data_dir),
+    ))
+
+
+def test_non_string_thread_send_is_400_and_writes_nothing(srv):
+    base, data_dir, httpd, _ = srv
+    _make_thread(httpd, data_dir, "123")
+    before = _state(data_dir)
+    for tok in (_token(OUTSIDER), None):
+        for bad in (123, 1.5, True, ["123"], {"a": 1}, ""):
+            s, body = _post(
+                f"{base}/a2a/send",
+                {"from": OUTSIDER, "body": "bypass", "thread": bad}, tok,
+            )
+            assert s in (400, 401), (bad, tok is None, s, body)
+            if tok is not None:
+                assert s == 400, (bad, body)
+    assert _state(data_dir) == before
+
+
+def test_post_gate_refuses_non_string_thread_entries(srv):
+    # The gate itself fails closed on a non-string entry (defence in depth).
+    base, data_dir, httpd, _ = srv
+    _make_thread(httpd, data_dir, "123")
+    refusal, result = httpd.service_loop.run(service.a2a_guarded_post(
+        [123], MEMBER, lambda: asyncio.sleep(0, result={"wrote": True}),
+        data_dir=str(data_dir),
+    ))
+    assert refusal is not None and result is None
+
+
+def test_alias_send_to_member_thread_by_outsider_is_403(srv):
+    base, data_dir, httpd, _ = srv
+    A2AAdminState(str(data_dir)).add_alias("old-name", MEMBER_THREAD)
+    before = _state(data_dir)
+    s, body = _send(base, OUTSIDER, "old-name", _token(OUTSIDER))
+    assert (s, body.get("error")) == (403, "not a member of this thread")
+    assert _state(data_dir) == before
+
+
+def test_alias_import_to_member_thread_by_outsider_is_403(srv):
+    base, data_dir, httpd, _ = srv
+    A2AAdminState(str(data_dir)).add_alias("old-name", MEMBER_THREAD)
+    before = _state(data_dir)
+    s, body = _import(base, [_env(OUTSIDER, "old-name")], _token(OUTSIDER))
+    assert (s, body.get("error")) == (403, "not a member of this thread")
+    assert _state(data_dir) == before
+
+
+def test_member_can_post_through_alias(srv):
+    base, data_dir, httpd, _ = srv
+    A2AAdminState(str(data_dir)).add_alias("old-name", MEMBER_THREAD)
+    s, body = _send(base, MEMBER, "old-name", _token(MEMBER))
+    assert s == 200, body
+    s, body = _import(base, [_env(MEMBER, "old-name", "again")], _token(MEMBER))
+    assert s == 200, body
+
+
+def test_renamed_member_thread_new_name_is_not_open(srv):
+    base, data_dir, httpd, _ = srv
+    A2AAdminState(str(data_dir)).add_alias(MEMBER_THREAD, "new-name")
+    before = _state(data_dir)
+    s, body = _send(base, OUTSIDER, "new-name", _token(OUTSIDER))
+    assert s == 403, body
+    s, body = _import(base, [_env(OUTSIDER, "new-name")], _token(OUTSIDER))
+    assert s == 403, body
+    assert _state(data_dir) == before
+    s, body = _send(base, MEMBER, "new-name", _token(MEMBER))
+    assert s == 200, body
+
+
+def test_rename_carries_membership_to_new_name(srv):
+    base, data_dir, httpd, _ = srv
+    httpd.service_loop.run(service.admin_a2a_rename_channel(
+        MEMBER_THREAD, "carried-name", data_dir=str(data_dir),
+    ))
+    members = httpd.service_loop.run(
+        service.a2a_list_members(thread="carried-name", data_dir=str(data_dir))
+    )
+    assert {m["principal_id"] for m in members} == {OWNER, MEMBER}
+    assert {m["role"] for m in members if m["principal_id"] == OWNER} == {"owner"}
+
+
+def test_claiming_a_thread_with_history_is_409(srv):
+    base, data_dir, httpd, _ = srv
+    s, body = _send(base, MEMBER, "general", _token(MEMBER))
+    assert s == 200, body
+    before = _state(data_dir)
+    s, body = _post(
+        f"{base}/a2a/threads", {"thread": "general", "participants": [OUTSIDER]},
+        _token(OUTSIDER),
+    )
+    assert (s, body.get("error")) == (409, "thread already exists")
+    assert _state(data_dir) == before
+    s, body = _send(base, MEMBER, "general", _token(MEMBER))
+    assert s == 200, body
+
+
+def test_creating_an_existing_member_thread_is_409(srv):
+    base, data_dir, httpd, _ = srv
+    s, body = _post(
+        f"{base}/a2a/threads", {"thread": MEMBER_THREAD, "participants": [OUTSIDER]},
+        _token(OUTSIDER),
+    )
+    assert (s, body.get("error")) == (409, "thread already exists")
+
+
+def test_creating_a_fresh_thread_still_works(srv):
+    base, _, _, _ = srv
+    s, body = _post(
+        f"{base}/a2a/threads", {"thread": "fresh-thread", "participants": [MEMBER]},
+        _token(OWNER),
+    )
+    assert s == 200 and body["created"] is True, body
+
+
+@pytest.fixture
+def admin_srv(tmp_path, monkeypatch):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    monkeypatch.setattr(taosmd_api, "_stores_cache", {})
+    cfg.set_admin_token("admin-secret-token", data_dir=str(data_dir))
+    verifier = registry_auth.verifier_from_url(
+        "http://reg.test", opener=_opener, expected_iss=REGISTRY_ISS,
+    )
+    httpd = http_server.make_server("127.0.0.1", 0, data_dir=str(data_dir), verifier=verifier)
+    httpd.service_loop.run(taosmd_api._ensure_stores(str(data_dir)))
+    host, port = httpd.server_address[:2]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        yield f"http://{host}:{port}", data_dir
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        t.join(timeout=5)
+        httpd.service_loop.close()
+
+
+def _post_h(url, payload, token, extra):
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}", **extra}
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode() or "{}")
+
+
+def test_admin_token_caller_may_convert_an_existing_thread(admin_srv):
+    base, data_dir = admin_srv
+    assert _send(base, MEMBER, "general", _token(MEMBER))[0] == 200
+    payload = {"thread": "general", "participants": [MEMBER]}
+    s, body = _post_h(f"{base}/a2a/threads", payload, _token(OWNER), {"X-Taosmd-Admin-Token": "wrong"})
+    assert s == 409, body
+    s, body = _post_h(
+        f"{base}/a2a/threads", payload, _token(OWNER),
+        {"X-Taosmd-Admin-Token": "admin-secret-token"},
+    )
+    assert s == 200 and body["created"] is True, body
+
+
+def test_membership_check_and_write_are_atomic_against_removal(srv):
+    base, data_dir, httpd, _ = srv
+    dd = str(data_dir)
+
+    async def scenario():
+        order = []
+
+        async def write():
+            order.append("write-start")
+            await asyncio.sleep(0.15)
+            order.append("write-end")
+            return {"ok": True}
+
+        post = asyncio.ensure_future(service.a2a_guarded_post(
+            [MEMBER_THREAD], MEMBER, write, data_dir=dd,
+        ))
+        await asyncio.sleep(0.03)
+        await service.a2a_remove_member(
+            thread=MEMBER_THREAD, principal_id=MEMBER, agent=OWNER, data_dir=dd,
+        )
+        order.append("removed")
+        refusal, result = await post
+        return order, refusal, result
+
+    order, refusal, result = httpd.service_loop.run(scenario())
+    assert refusal is None and result == {"ok": True}
+    assert order == ["write-start", "write-end", "removed"]

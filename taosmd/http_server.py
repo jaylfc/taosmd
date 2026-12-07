@@ -238,6 +238,7 @@ remain the integration surface; the page is just a thin local viewer.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import math
@@ -297,7 +298,6 @@ _A2A_MAX_REFS = 8
 _A2A_MAX_MESSAGE_BYTES = 64 * 1024  # 64 KB total (body+refs+blocks)
 _A2A_MAX_IMPORT_BATCH = 100
 _A2A_IMPORT_TOKEN_REQUIRED = "a2a import requires a verified token"
-_A2A_THREAD_POST_TOKEN_REQUIRED = "thread posts require a verified token"
 _A2A_MEMBERSHIP_TOKEN_REQUIRED = "a2a thread membership requires a verified token"
 _A2A_KINDS = frozenset({"chat", "alarm", "ack", "digest", "receipt", "review", "system"})
 
@@ -1110,31 +1110,6 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if caller is None:
                 return False
             return caller in members_set
-
-        def _enforce_thread_post_membership(self, threads) -> bool:
-            """Gate posts to threads that have membership rows.
-
-            Run after token verification and before any write. A thread with
-            no membership rows is open and passes through unchanged. For a
-            thread with rows, only an active member (the verified token
-            ``sub``) may post: no verified identity is 401 in every auth mode,
-            a verified non-member is 403. Returns True when allowed; on False
-            the refusal has been written and the caller must return at once.
-            Shared by send and import (every distinct thread in a batch).
-            """
-            membership_map: dict = {}
-            for thread in dict.fromkeys(t for t in threads if isinstance(t, str)):
-                has_membership, members = self._resolve_thread_membership(thread, membership_map)
-                if not has_membership:
-                    continue
-                caller = self._get_authenticated_agent_id()
-                if caller is None:
-                    self._send_json(401, {"error": _A2A_THREAD_POST_TOKEN_REQUIRED})
-                    return False
-                if caller not in members:
-                    self._send_json(403, {"error": "not a member of this thread"})
-                    return False
-            return True
 
         def _enforce_thread_membership_read(self, thread: str, membership_map: dict | None = None) -> bool:
             """Enforce thread membership read gate.
@@ -2034,7 +2009,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             body = self._read_json_body()
             from_ = body.get("from")
             body_text = body.get("body")
-            thread = body.get("thread", "general") or "general"
+            thread = body.get("thread")
+            if thread is None:
+                thread = "general"
+            if not isinstance(thread, str) or not thread:
+                raise _BadRequest("'thread' (non-empty string) is required")
             reply_to = body.get("reply_to")
             refs = body.get("refs")
             blocks = body.get("blocks")
@@ -2181,17 +2160,22 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                         "a2a verify-and-warn: accepting unverified post from %r: %s",
                         from_, warn_reason,
                     )
-            if not self._enforce_thread_post_membership([thread]):
-                return
-            result = runner.run(
-                service.a2a_send(
-                    sender=from_, body=body_text,
-                    thread=thread, reply_to=reply_to,
-                    refs=refs, blocks=blocks, kind=kind,
-                    alarm_key=alarm_key, alarm_fingerprint=alarm_fingerprint,
+            refusal, result = runner.run(
+                service.a2a_guarded_post(
+                    [thread], self._get_authenticated_agent_id(),
+                    lambda: service.a2a_send(
+                        sender=from_, body=body_text,
+                        thread=thread, reply_to=reply_to,
+                        refs=refs, blocks=blocks, kind=kind,
+                        alarm_key=alarm_key, alarm_fingerprint=alarm_fingerprint,
+                        data_dir=data_dir,
+                    ),
                     data_dir=data_dir,
                 )
             )
+            if refusal is not None:
+                self._send_json(refusal[0], {"error": refusal[1]})
+                return
             self._send_json(200, result)
 
         def _handle_a2a_import(self) -> None:
@@ -2342,13 +2326,17 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                         "a2a verify-and-warn: accepting unverified post from %r: %s",
                         token_sub, warn_reason,
                     )
-            if not self._enforce_thread_post_membership(
-                [env.get("thread", "general") or "general" for env in envelopes]
-            ):
-                return
-            result = runner.run(
-                service.a2a_import(envelopes, data_dir=data_dir)
+            refusal, result = runner.run(
+                service.a2a_guarded_post(
+                    [env.get("thread", "general") or "general" for env in envelopes],
+                    self._get_authenticated_agent_id(),
+                    lambda: service.a2a_import(envelopes, data_dir=data_dir),
+                    data_dir=data_dir,
+                )
             )
+            if refusal is not None:
+                self._send_json(refusal[0], {"error": refusal[1]})
+                return
             self._send_json(200, result)
 
         def _handle_a2a_messages(self, qs: dict) -> None:
@@ -2707,6 +2695,17 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             )
             self._send_json(200, result)
 
+        def _has_admin_override(self) -> bool:
+            """True when ``X-Taosmd-Admin-Token`` carries the configured admin
+            token. It rides alongside the registry bearer token, which still
+            names the acting principal; it only lifts the existing-thread
+            refusal on thread creation."""
+            expected = _admin_token or _server_token
+            supplied = self.headers.get("X-Taosmd-Admin-Token", "")
+            return bool(expected) and hmac.compare_digest(
+                supplied.encode("utf-8"), expected.encode("utf-8")
+            )
+
         def _membership_actor(self, body: dict) -> str | None:
             """Return the verified actor for a membership write, or None after
             writing the refusal.
@@ -2761,14 +2760,19 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 raise _BadRequest("'thread' (non-empty string) is required")
             if not isinstance(participants, list) or not participants:
                 raise _BadRequest("'participants' (non-empty list) is required")
-            result = runner.run(
-                service.a2a_create_thread(
-                    thread=thread,
-                    participants=participants,
-                    agent=agent,
-                    data_dir=data_dir,
+            try:
+                result = runner.run(
+                    service.a2a_create_thread(
+                        thread=thread,
+                        participants=participants,
+                        agent=agent,
+                        data_dir=data_dir,
+                        allow_existing=self._has_admin_override(),
+                    )
                 )
-            )
+            except service.ThreadExistsError as exc:
+                self._send_json(409, {"error": str(exc)})
+                return
             self._send_json(200, result)
 
         def _handle_a2a_list_members(self, thread: str, qs: dict) -> None:

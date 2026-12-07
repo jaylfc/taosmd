@@ -25,12 +25,15 @@ server, and Python API all go remote transparently.
 
 from __future__ import annotations
 
+import asyncio
+import functools
 import hashlib
 import json
 import logging
 import math
 import re
 import time
+import weakref
 
 from . import api as _api
 from . import config as _config
@@ -1912,9 +1915,24 @@ async def admin_a2a_rename_channel(
     if data_dir is None:
         data_dir = stores["data_dir"]
     from .admin import a2a_admin_rename_channel  # noqa: PLC0415
-    return await a2a_admin_rename_channel(
-        from_channel, to_channel, data_dir=data_dir, stores=stores
-    )
+    from .a2a_membership import MembershipStore  # noqa: PLC0415
+    async with _membership_lock():
+        result = await a2a_admin_rename_channel(
+            from_channel, to_channel, data_dir=data_dir, stores=stores
+        )
+        # A renamed members-only thread keeps its members under the new name.
+        store = MembershipStore(_api._resolve_data_dir(data_dir))
+        try:
+            if await store.has_any_membership(from_channel) and not await store.has_any_membership(to_channel):
+                ts = time.time()
+                for m in await store.list_active_members(from_channel):
+                    await store.add_membership(to_channel, m.principal_id, role=m.role)
+                    await store.archive_membership_created(
+                        to_channel, m.principal_id, m.role, ts, _api._resolve_data_dir(data_dir),
+                    )
+        finally:
+            await store.close()
+        return result
 
 
 async def admin_a2a_supersede_message(msg_id: int, *, data_dir=None) -> dict:
@@ -2083,11 +2101,101 @@ async def collections_archive(collection_id: str, *, data_dir=None) -> dict:
 # membership rows are treated as open/legacy and visible to all.
 
 
+class ThreadExistsError(ValueError):
+    """Raised when creating a thread that already has history or membership."""
+
+
+_MEMBERSHIP_LOCKS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+
+def _membership_lock() -> asyncio.Lock:
+    """The per-event-loop lock serialising membership writes and gated posts."""
+    loop = asyncio.get_running_loop()
+    lock = _MEMBERSHIP_LOCKS.get(loop)
+    if lock is None:
+        lock = _MEMBERSHIP_LOCKS[loop] = asyncio.Lock()
+    return lock
+
+
+def _serialised_membership(fn):
+    """Run a membership write under the lock shared with gated posts."""
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        async with _membership_lock():
+            return await fn(*args, **kwargs)
+    return wrapper
+
+
+def _thread_gate_names(thread: str, data_dir) -> list[str]:
+    """Every name a post to ``thread`` can land under: the name itself, its
+    canonical (post-rename) name, and every alias that resolves to it."""
+    names = [thread]
+    if data_dir is None:
+        return names
+    from .admin import A2AAdminState  # noqa: PLC0415
+    state = A2AAdminState(_api._resolve_data_dir(data_dir))
+    canonical = state.resolve_channel(thread)
+    for name in [canonical, *state.channel_aliases()]:
+        if name not in names and (name == canonical or state.resolve_channel(name) == canonical):
+            names.append(name)
+    return names
+
+
+async def a2a_guarded_post(threads, caller, make_write, *, data_dir=None):
+    """Check thread membership and run the write as one step.
+
+    ``threads`` are the thread names a post targets; each is expanded to its
+    renamed/alias names. A name with membership rows needs ``caller`` (the
+    verified token ``sub``) to be an active member of it. The check and the
+    write run under the lock that membership changes also take, so a member
+    removed meanwhile cannot land a post.
+
+    Returns ``(refusal, result)``: ``refusal`` is ``(status, error)`` and
+    ``result`` is None when refused; otherwise ``refusal`` is None and
+    ``result`` is what ``make_write()`` returned. Nothing is written on a
+    refusal. A non-string thread is refused, never skipped.
+    """
+    from .a2a_membership import MembershipStore  # noqa: PLC0415
+
+    names: list[str] = []
+    for thread in threads:
+        if not isinstance(thread, str) or not thread:
+            return (400, "'thread' (non-empty string) is required"), None
+        for name in _thread_gate_names(thread, data_dir):
+            if name not in names:
+                names.append(name)
+    async with _membership_lock():
+        store = MembershipStore(_api._resolve_data_dir(data_dir))
+        try:
+            for name in names:
+                if not await store.has_any_membership(name):
+                    continue
+                if caller is None:
+                    return (401, "thread posts require a verified token"), None
+                active = {m.principal_id for m in await store.list_active_members(name)}
+                if caller not in active:
+                    return (403, "not a member of this thread"), None
+        finally:
+            await store.close()
+        return None, await make_write()
+
+
+async def _thread_has_history(thread: str, data_dir) -> bool:
+    stores = await _api._ensure_stores(data_dir)
+    archive = stores["archive"]
+    for name in _thread_gate_names(thread, data_dir):
+        if await archive.query(event_type=EVENT_A2A, app_id=name, limit=1):
+            return True
+    return False
+
+
+@_serialised_membership
 async def a2a_create_thread(
     thread: str,
     participants: list[str],
     agent: str,
     data_dir=None,
+    allow_existing: bool = False,
 ) -> dict:
     """Create an A2A thread with initial participants.
 
@@ -2124,7 +2232,9 @@ async def a2a_create_thread(
         participants = deduped
 
         if await store.has_any_membership(thread):
-            raise ValueError(f"thread '{thread}' already exists")
+            raise ThreadExistsError("thread already exists")
+        if not allow_existing and await _thread_has_history(thread, data_dir):
+            raise ThreadExistsError("thread already exists")
 
         await store.add_membership(thread, agent, role="owner")
         for participant in participants:
@@ -2189,6 +2299,7 @@ async def a2a_list_members(
         await store.close()
 
 
+@_serialised_membership
 async def a2a_add_member(
     thread: str,
     principal_id: str,
@@ -2241,6 +2352,7 @@ async def a2a_add_member(
         await store.close()
 
 
+@_serialised_membership
 async def a2a_remove_member(
     thread: str,
     principal_id: str,
