@@ -227,7 +227,7 @@ def test_ack_with_bad_token_is_rejected(authed_server):
 def test_inbox_unhandled_with_bad_token_is_rejected(authed_server):
     bad_token = _make_token("agent-1", priv_pem=OTHER_PRIV_PEM)
     status, _ = _get(f"{authed_server}/a2a/inbox/unhandled", token=bad_token)
-    assert status == 401
+    assert status == 403  # token fails verification at the read gate
 
 
 # ---------------------------------------------------------------------------
@@ -360,7 +360,7 @@ def test_inbox_unhandled_unknown_param_is_rejected(authed_server):
 def test_inbox_with_wrong_issuer_is_rejected(authed_server):
     token = _make_token("agent-1", iss="wrong-issuer")
     status, _ = _get(f"{authed_server}/a2a/inbox", token=token)
-    assert status == 401
+    assert status == 403  # token fails verification at the read gate
 
 
 def test_inbox_advance_with_wrong_issuer_is_rejected(authed_server):
@@ -378,10 +378,10 @@ def test_ack_with_wrong_issuer_is_rejected(authed_server):
 def test_inbox_unhandled_with_wrong_issuer_is_rejected(authed_server):
     token = _make_token("agent-1", iss="wrong-issuer")
     status, _ = _get(f"{authed_server}/a2a/inbox/unhandled", token=token)
-    assert status == 401
+    assert status == 403  # token fails verification at the read gate
 
 
 def test_inbox_with_wrong_issuer_via_production_verifier_is_rejected(production_pinned_server):
     token = _make_token("agent-1", iss="wrong-issuer")
     status, _ = _get(f"{production_pinned_server}/a2a/inbox", token=token)
-    assert status == 401
+    assert status == 403  # token fails verification at the read gate

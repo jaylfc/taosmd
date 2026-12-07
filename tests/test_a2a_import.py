@@ -118,8 +118,16 @@ def _get(url: str, token=None) -> tuple[int, dict]:
         return exc.code, json.loads(exc.read().decode() or "{}")
 
 
+READER_GRANT = {"canonical_id": "count-reader", "scope": "a2a_receive"}
+
+
 def _count_a2a_events_via_http(base: str, thread: str) -> int:
-    status, body = _get(f"{base}/a2a/messages?thread={thread}")
+    # Reads need a verified token in enforce mode; use a dedicated reader
+    # (grants servers must list READER_GRANT before their first fetch).
+    status, body = _get(
+        f"{base}/a2a/messages?thread={thread}",
+        token=_make_token("count-reader", iss=REGISTRY_ISS),
+    )
     if status != 200:
         return -1
     return len(body.get("messages", []))
@@ -416,7 +424,7 @@ def test_http_a2a_import_valid_token_accepts_and_writes(authed_server):
     assert s == 200, body
     assert body["imported"] == 1
     assert body["total"] == 1
-    status, msgs_body = _get(f"{base}/a2a/messages?thread=t1")
+    status, msgs_body = _get(f"{base}/a2a/messages?thread=t1", token=token)
     assert status == 200, msgs_body
     assert any(m["body"] == "hello import" for m in msgs_body.get("messages", []))
 
@@ -463,6 +471,7 @@ def test_http_a2a_import_no_grant_refused_like_send(authed_server_with_grants):
     """A token with no active a2a_send grant must be refused by import
     exactly as send refuses it."""
     base, data_dir, grants = authed_server_with_grants
+    grants.append(READER_GRANT)
     token = _make_token("agent-no-grant", iss=REGISTRY_ISS)
     s_import, body_import = _post(f"{base}/a2a/import", {"envelopes": [
         {"from": "agent-no-grant", "body": "no-grant", "thread": "t1"},

@@ -178,11 +178,11 @@ class TestReceiptReadAuth:
         assert status == 401, body
         assert "error" in body
 
-    def test_forged_token_returns_401(self, authed_server, route, make_url):
-        """A forged (badly signed) token is rejected with 401."""
+    def test_forged_token_returns_403(self, authed_server, route, make_url):
+        """A forged (badly signed) token is rejected with 403."""
         forged = _make_token("alice", priv_pem=FORGED_PRIV_PEM, iss=REGISTRY_ISS)
         status, body = _get(make_url(authed_server), token=forged)
-        assert status == 401, body
+        assert status == 403, body
         assert "error" in body
 
     def test_valid_token_returns_200(self, authed_server, route, make_url):

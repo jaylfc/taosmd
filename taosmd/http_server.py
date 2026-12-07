@@ -946,6 +946,82 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 return None
 
         @staticmethod
+        def _is_a2a_read_path(path: str) -> bool:
+            """True for a GET path the A2A read gate covers.
+
+            Everything under ``/a2a`` except ``/a2a/admin/...`` (which has its
+            own gate). The check runs on the raw path and on its URL-decoded
+            form, so an encoded variant is gated even when the router would
+            not match it; only a raw ``/a2a/admin/`` prefix is exempt.
+            """
+            def _under(p: str) -> bool:
+                return p == "/a2a" or p.startswith("/a2a/")
+
+            if path == "/a2a/admin" or path.startswith("/a2a/admin/"):
+                return False
+            return _under(path) or _under(unquote(path))
+
+        def _require_a2a_reader(self, path: str) -> bool:
+            """Gate for every ``GET /a2a/...`` read route (enforce-mode READ auth).
+
+            Applies only when a registry verifier is configured. Returns True
+            when the request may go on; on False the refusal has been written.
+
+            * no Bearer token: 401;
+            * a token that fails verification (signature, issuer, revoked): 403,
+              except a failed human assertion (expired, wrong aud ...): 401;
+            * a verified agent with no active ``a2a_receive`` grant (when a
+              grants verifier is configured): 403;
+            * a verified human assertion is accepted without a grant.
+
+            In warn mode (``a2a_auth_enforce`` off) a missing token or missing
+            grant is logged as a WARNING and the read goes on; a presented
+            credential that fails verification is still refused. The verified identity is cached for
+            the membership read gate and the per-handler identity checks.
+            """
+            if _registry_verifier is None or not self._is_a2a_read_path(path):
+                return True
+            from . import registry_auth  # noqa: PLC0415
+            auth = self.headers.get("Authorization", "")
+            token = auth[len("Bearer "):].strip() if auth.startswith("Bearer ") else ""
+            status, msg = 403, ""
+            claims = None
+            # A presented credential that fails verification is refused even
+            # in warn mode (as on send); only a missing token or a missing
+            # grant is warn-and-continue.
+            credential_failed = False
+            if not token:
+                status, msg = 401, "a2a read: missing Bearer token"
+            else:
+                try:
+                    import jwt as _jwt  # noqa: PLC0415
+                    claimed = _jwt.decode(token, options={"verify_signature": False}).get("sub", "") or ""
+                    claims = _registry_verifier.authorize(token, claimed)
+                except registry_auth.HumanAssertionError as exc:
+                    status, msg, credential_failed = 401, f"a2a read: {exc}", True
+                except Exception as exc:  # noqa: BLE001 - any verification failure is a 403
+                    status, msg, credential_failed = 403, f"a2a read: token rejected: {exc}", True
+                else:
+                    sub = claims.get("sub", "") or ""
+                    if not sub:
+                        claims = None
+                        status, msg, credential_failed = 403, "a2a read: token has no sub", True
+                    elif _grants_verifier is not None and not registry_auth.claims_are_human(claims):
+                        try:
+                            if not _grants_verifier.has_grant(sub, scope="a2a_receive"):
+                                status, msg = 403, f"a2a read: no active a2a_receive grant for {sub!r}"
+                        except registry_auth.AuthError as exc:
+                            status, msg = 403, f"a2a read: {exc}"
+                    if claims is not None and not msg:
+                        self._cached_agent_id = sub
+                        return True
+            if credential_failed or _config.get_a2a_auth_enforce(data_dir):
+                self._send_json(status, {"error": msg})
+                return False
+            logger.warning("a2a read verify-and-warn: allowing unverified read of %s: %s", path, msg)
+            return True
+
+        @staticmethod
         def _is_admin_route(method: str, path: str) -> bool:
             """Return True for admin write routes (#154).
 
@@ -1319,6 +1395,8 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             # to run an admin op.
             if not self._is_admin_route(method, path) and not self._check_token(path):
                 self._send_json(401, {"error": "Unauthorized"})
+                return
+            if method == "GET" and not self._require_a2a_reader(path):
                 return
             try:
                 if method == "GET" and path in ("/", "/ui"):
