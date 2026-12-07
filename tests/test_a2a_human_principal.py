@@ -310,3 +310,13 @@ def test_agent_posts_are_unchanged(warn_srv):
     assert _send(base, "agent-a")[0] == 200  # tokenless agent post, warn mode
     s, body = _send(base, "agent-c", _agent_token("agent-c"))  # no grant, warn mode
     assert s == 200, body
+
+
+def test_static_list_id_needs_the_human_claim_even_with_exp_iat_aud(srv):
+    base, data_dir, _ = srv
+    for ptype in ("agent", None):
+        tok = _human_token(STATIC_HUMAN, ptype=ptype) if ptype else _human_token(STATIC_HUMAN, omit=("principal_type",))
+        s, body = _send(base, STATIC_HUMAN, tok)
+        assert s in (401, 403), (ptype, body)
+    s, body = _send(base, "human:u1", _human_token("human:u1", omit=("principal_type",)))
+    assert s in (401, 403), body
