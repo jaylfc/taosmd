@@ -42,6 +42,17 @@ server with no registry verifier configured, gets ``401`` and nothing is
 written. A presented token that fails verification, or whose ``sub`` differs
 from any envelope's ``from``, gets ``403``.
 
+Posts to a thread that has membership rows (``POST /a2a/send`` and
+``POST /a2a/import``, per envelope thread) need an active member as the
+verified token ``sub``: no verified token is ``401`` in every mode, a
+non-member is ``403``. Threads without membership rows are unchanged.
+
+Thread membership writes (``POST /a2a/threads`` and the member add/remove
+routes) require a verified registry token in every mode. The acting principal
+is the token ``sub``; a body ``agent`` is optional and must equal it. No token
+or no verifier is ``401``; a bad token, an ``agent`` mismatch or a missing
+grant is ``403``.
+
 Data endpoints (ingest, search, tasks) additionally support *optional* token
 binding: when a Bearer token is present and the registry verifier is
 configured, the token is verified and any ``project_id`` claim in it overrides
@@ -132,10 +143,10 @@ Endpoints
 ``GET  /a2a/stream``       ``?thread=&since=``             -> SSE stream (text/event-stream); ``since`` is an epoch timestamp in seconds, not a message id; values below 1e9 return 400
 ``GET  /a2a/threads``      ``?principal=``                  -> ``{"threads": [...]}`` thread list for the principal, ordered by latest activity desc; each entry has ``thread``, ``kind``, ``participants``, ``last_message: {id, ts, from, body_preview}`` (see notes below)
 ``GET  /a2a/threads/{thread}/messages`` ``?before=&after=&limit=`` -> ``{"thread", "messages": [...]}`` cursor-paginated message envelope, oldest-first
-``POST /a2a/threads``                 ``{"thread", "participants", "agent"}`` -> ``{"thread", "created", "active_members"}`` create a thread with initial participants (caller becomes owner)
+``POST /a2a/threads``                 ``{"thread", "participants", "agent"?}`` -> ``{"thread", "created", "active_members"}`` create a thread with initial participants (the verified token sub becomes owner; a verified token is required, 401 without one)
 ``GET  /a2a/threads/{thread}/members``           -> ``{"members": [...]}`` active members of a thread (owners + members); empty for open/legacy threads
-``POST /a2a/threads/{thread}/members`` ``{"principal_id", "agent"}`` -> ``{"thread", "principal_id", "added"}`` add a member (caller must be owner)
-``DELETE /a2a/threads/{thread}/members/{principal}`` ``{"agent"}`` -> ``{"thread", "principal_id", "removed"}`` remove a member (caller must be owner; last owner cannot be removed)
+``POST /a2a/threads/{thread}/members`` ``{"principal_id", "agent"?}`` -> ``{"thread", "principal_id", "added"}`` add a member (token sub must be an owner; verified token required)
+``DELETE /a2a/threads/{thread}/members/{principal}`` ``{"agent"?}`` -> ``{"thread", "principal_id", "removed"}`` remove a member (token sub must be an owner; verified token required; last owner cannot be removed)
 ``GET  /a2a/channels``                                     -> ``{"channels": [...]}``
 ``GET  /a2a/members``      ``?channel=<name>``             -> ``{"members": [...]}``
 ``POST /tasks``            ``{"title", "body"?, "project"?, "assignee"?, "priority"?, "depends_on"?: [...], "created_by"}`` -> task object
@@ -227,6 +238,7 @@ remain the integration surface; the page is just a thin local viewer.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import math
@@ -286,6 +298,7 @@ _A2A_MAX_REFS = 8
 _A2A_MAX_MESSAGE_BYTES = 64 * 1024  # 64 KB total (body+refs+blocks)
 _A2A_MAX_IMPORT_BATCH = 100
 _A2A_IMPORT_TOKEN_REQUIRED = "a2a import requires a verified token"
+_A2A_MEMBERSHIP_TOKEN_REQUIRED = "a2a thread membership requires a verified token"
 _A2A_KINDS = frozenset({"chat", "alarm", "ack", "digest", "receipt", "review", "system"})
 
 # Cursor pagination limits for /a2a/threads/{thread}/messages.
@@ -786,6 +799,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 expected_iss=registry_auth.REGISTRY_ISS,
                 human_principal_ids=_human_principal_ids,
                 staleness_bound=_staleness_bound,
+                bus_id=_config.get_bus_id(data_dir),
             )
             _grants_verifier = registry_auth.grants_verifier_from_url(
                 _registry_url,
@@ -1064,10 +1078,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 from .a2a_membership import MembershipStore  # noqa: PLC0415
                 store = MembershipStore(data_dir)
                 try:
-                    has_any = await store.has_any_membership(thread)
+                    key = await service.thread_membership_key(store, thread, data_dir)
+                    has_any = await store.has_any_membership(key)
                     if not has_any:
                         return False, set()
-                    members = await store.list_active_members(thread)
+                    members = await store.list_active_members(key)
                     members_set = {m.principal_id for m in members}
                     return True, members_set
                 finally:
@@ -1258,7 +1273,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             # unchanged (no-lockout). Caught by the #744 e2e: the previous
             # gate only fired when the token carried a project_id claim, so
             # a grant-less GLOBAL token could still write.
-            if _grants_verifier is not None:
+            if _grants_verifier is not None and not _ra.claims_are_human(claims):
                 sub = claims.get("sub", "")
                 try:
                     if not _grants_verifier.has_grant(sub, project_id=verified_project):
@@ -1996,7 +2011,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             body = self._read_json_body()
             from_ = body.get("from")
             body_text = body.get("body")
-            thread = body.get("thread", "general") or "general"
+            thread = body.get("thread")
+            if thread is None:
+                thread = "general"
+            if not isinstance(thread, str) or not thread:
+                raise _BadRequest("'thread' (non-empty string) is required")
             reply_to = body.get("reply_to")
             refs = body.get("refs")
             blocks = body.get("blocks")
@@ -2054,6 +2073,8 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     raise _BadRequest(
                         "'body' (non-empty string) is required when 'blocks' is present"
                     )
+            if not self._human_sender_gate(from_):
+                return
             # Channel ACL (R-ID): the verified token sub decides, never ``from``.
             # Runs before registry auth and before any side effect.
             if not self._enforce_channel_acl(thread if isinstance(thread, str) else str(thread), "post"):
@@ -2091,7 +2112,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     _reject_msg = "registry auth: Bearer token required"
                 else:
                     try:
-                        _registry_verifier.authorize(token, from_)
+                        _send_claims = _registry_verifier.authorize(token, from_)
+                    except registry_auth.HumanAssertionError as exc:
+                        logger.warning("human assertion for %r rejected: %s", from_, exc)
+                        self._send_json(401, {"error": f"registry auth: {exc}"})
+                        return
                     except registry_auth.HumanAuthError as exc:
                         logger.warning("human principal %r rejected: %s", from_, exc)
                         self._send_json(403, {"error": f"registry auth: {exc}"})
@@ -2121,7 +2146,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 # Human principals (controller sessions) have no registry grant,
                 # so the grants check is skipped for them.
                 if warn_reason is None and _grants_verifier is not None:
-                    if not _registry_verifier.is_human(from_):
+                    if not registry_auth.claims_are_human(_send_claims):
                         try:
                             if not _grants_verifier.has_grant(from_):
                                 warn_reason = "no a2a_send grant"
@@ -2143,15 +2168,22 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                         "a2a verify-and-warn: accepting unverified post from %r: %s",
                         from_, warn_reason,
                     )
-            result = runner.run(
-                service.a2a_send(
-                    sender=from_, body=body_text,
-                    thread=thread, reply_to=reply_to,
-                    refs=refs, blocks=blocks, kind=kind,
-                    alarm_key=alarm_key, alarm_fingerprint=alarm_fingerprint,
+            refusal, result = runner.run(
+                service.a2a_guarded_post(
+                    [thread], self._get_authenticated_agent_id(),
+                    lambda: service.a2a_send(
+                        sender=from_, body=body_text,
+                        thread=thread, reply_to=reply_to,
+                        refs=refs, blocks=blocks, kind=kind,
+                        alarm_key=alarm_key, alarm_fingerprint=alarm_fingerprint,
+                        data_dir=data_dir,
+                    ),
                     data_dir=data_dir,
                 )
             )
+            if refusal is not None:
+                self._send_json(refusal[0], {"error": refusal[1]})
+                return
             self._send_json(200, result)
 
         def _handle_a2a_import(self) -> None:
@@ -2223,6 +2255,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 logger.warning("a2a import refused: no verified token")
                 self._send_json(401, {"error": _A2A_IMPORT_TOKEN_REQUIRED})
                 return
+            for _env in envelopes:
+                if not self._human_sender_gate(_env.get("from")):
+                    return
             # Channel ACL (R-ID, R-ONCE): resolve each distinct channel once and
             # deny the whole batch if any envelope targets a channel the verified
             # caller may not post to. Runs before registry auth and any write.
@@ -2248,6 +2283,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     try:
                         _first_from = envelopes[0].get("from", "") if envelopes else ""
                         claims = _registry_verifier.authorize(token, _first_from)
+                    except registry_auth.HumanAssertionError as exc:
+                        logger.warning("human assertion rejected: %s", exc)
+                        self._send_json(401, {"error": f"registry auth: {exc}"})
+                        return
                     except registry_auth.HumanAuthError as exc:
                         logger.warning("human principal rejected: %s", exc)
                         self._send_json(403, {"error": f"registry auth: {exc}"})
@@ -2271,6 +2310,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                         self._send_json(403, {"error": msg})
                         return
                     token_sub = claims.get("sub", "") or ""
+                    _import_human = registry_auth.claims_are_human(claims)
                     for env in envelopes:
                         if env.get("from") != token_sub:
                             self._send_json(
@@ -2280,7 +2320,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                             return
 
                 if warn_reason is None and _grants_verifier is not None:
-                    if not _registry_verifier.is_human(token_sub):
+                    if not _import_human:
                         try:
                             if not _grants_verifier.has_grant(token_sub):
                                 warn_reason = "no a2a_send grant"
@@ -2302,9 +2342,17 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                         "a2a verify-and-warn: accepting unverified post from %r: %s",
                         token_sub, warn_reason,
                     )
-            result = runner.run(
-                service.a2a_import(envelopes, data_dir=data_dir)
+            refusal, result = runner.run(
+                service.a2a_guarded_post(
+                    [env.get("thread", "general") or "general" for env in envelopes],
+                    self._get_authenticated_agent_id(),
+                    lambda: service.a2a_import(envelopes, data_dir=data_dir),
+                    data_dir=data_dir,
+                )
             )
+            if refusal is not None:
+                self._send_json(refusal[0], {"error": refusal[1]})
+                return
             self._send_json(200, result)
 
         def _handle_a2a_messages(self, qs: dict) -> None:
@@ -2663,26 +2711,141 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             )
             self._send_json(200, result)
 
+        def _has_admin_override(self) -> bool:
+            """True when ``X-Taosmd-Admin-Token`` carries the configured admin
+            token. It rides alongside the registry bearer token, which still
+            names the acting principal; it only lifts the existing-thread
+            refusal on thread creation."""
+            expected = _admin_token or _server_token
+            supplied = self.headers.get("X-Taosmd-Admin-Token", "")
+            return bool(expected) and hmac.compare_digest(
+                supplied.encode("utf-8"), expected.encode("utf-8")
+            )
+
+        def _is_human_sender(self, sender) -> bool:
+            """``human:``-prefixed, or an id in the verifier's static list."""
+            if not isinstance(sender, str):
+                return False
+            if sender.startswith("human:"):
+                return True
+            check = getattr(_registry_verifier, "is_human", None)
+            return bool(check and check(sender))
+
+        def _human_sender_gate(self, sender) -> bool:
+            """A human sender (``human:`` prefix, or an id in the static list)
+            needs that human's verified assertion in every mode. Without a
+            Bearer token, or with no verifier to check one, it is 401 and
+            nothing is written. Returns True when the request may go on; on
+            False the refusal has been written. The assertion itself is
+            checked by ``authorize`` (sub == sender, lifetime, aud, issuer).
+            """
+            if not isinstance(sender, str):
+                return True
+            from . import registry_auth as _ra  # noqa: PLC0415
+            if _ra.is_human_lookalike(sender):
+                self._send_json(400, {"error": "principal id imitates a human id; use the exact 'human:<id>' spelling"})
+                return False
+            human = self._is_human_sender(sender)
+            if not human:
+                return True
+            auth = self.headers.get("Authorization", "")
+            if _registry_verifier is None or not (
+                auth.startswith("Bearer ") and auth[len("Bearer "):].strip()
+            ):
+                self._send_json(401, {"error": "human principal requires a verified assertion"})
+                return False
+            return True
+
+        def _human_identity_ok(self, claimed: str) -> bool:
+            """For a route that takes a principal name in the body: a human
+            name needs that human's verified assertion (401 without one, 403
+            for another subject). Other names pass through unchanged."""
+            if not self._human_sender_gate(claimed):
+                return False
+            if _registry_verifier is None or not self._is_human_sender(claimed):
+                return True
+            from . import registry_auth  # noqa: PLC0415
+            auth = self.headers.get("Authorization", "")
+            try:
+                _registry_verifier.authorize(auth[len("Bearer "):].strip(), claimed)
+            except registry_auth.HumanAssertionError as exc:
+                self._send_json(401, {"error": f"registry auth: {exc}"})
+                return False
+            except registry_auth.AuthError as exc:
+                self._send_json(403, {"error": f"registry auth: {exc}"})
+                return False
+            return True
+
+        def _membership_actor(self, body: dict) -> str | None:
+            """Return the verified actor for a membership write, or None after
+            writing the refusal.
+
+            Membership writes need a verified registry token in every auth mode
+            (warn included): no token, or no verifier, is 401; a token that
+            fails verification or a missing grant is 403. The actor is the
+            token ``sub``. A body ``agent`` is optional and, when present, must
+            equal ``sub``; it is never used for authorization.
+            """
+            auth = self.headers.get("Authorization", "")
+            token = auth[len("Bearer "):].strip() if auth.startswith("Bearer ") else ""
+            if not token or _registry_verifier is None:
+                self._send_json(401, {"error": _A2A_MEMBERSHIP_TOKEN_REQUIRED})
+                return None
+            from . import registry_auth  # noqa: PLC0415
+            try:
+                import jwt as _jwt  # noqa: PLC0415
+                claimed = _jwt.decode(token, options={"verify_signature": False}).get("sub", "") or ""
+                claims = _registry_verifier.authorize(token, claimed)
+            except Exception as exc:  # noqa: BLE001 - any verification failure is a 403
+                logger.warning("a2a membership: token rejected: %s", exc)
+                self._send_json(
+                    401 if isinstance(exc, registry_auth.HumanAssertionError) else 403,
+                    {"error": f"registry auth: {exc}"},
+                )
+                return None
+            sub = claims.get("sub", "") or ""
+            if not sub:
+                self._send_json(403, {"error": "registry auth: token has no sub"})
+                return None
+            claimed_agent = body.get("agent")
+            if claimed_agent is not None and claimed_agent != sub:
+                self._send_json(403, {"error": "agent does not match token"})
+                return None
+            if _grants_verifier is not None and not registry_auth.claims_are_human(claims):
+                try:
+                    if not _grants_verifier.has_grant(sub):
+                        self._send_json(403, {"error": f"registry auth: no active grant for {sub!r}"})
+                        return None
+                except registry_auth.AuthError as exc:
+                    self._send_json(403, {"error": f"registry auth: {exc}"})
+                    return None
+            return sub
+
         def _handle_a2a_create_thread(self) -> None:
             """POST /a2a/threads: create a thread with initial participants."""
             body = self._read_json_body()
             thread = body.get("thread")
             participants = body.get("participants")
-            agent = body.get("agent")
+            agent = self._membership_actor(body)
+            if agent is None:
+                return
             if not isinstance(thread, str) or not thread:
                 raise _BadRequest("'thread' (non-empty string) is required")
             if not isinstance(participants, list) or not participants:
                 raise _BadRequest("'participants' (non-empty list) is required")
-            if not isinstance(agent, str) or not agent:
-                raise _BadRequest("'agent' (non-empty string) is required")
-            result = runner.run(
-                service.a2a_create_thread(
-                    thread=thread,
-                    participants=participants,
-                    agent=agent,
-                    data_dir=data_dir,
+            try:
+                result = runner.run(
+                    service.a2a_create_thread(
+                        thread=thread,
+                        participants=participants,
+                        agent=agent,
+                        data_dir=data_dir,
+                        allow_existing=self._has_admin_override(),
+                    )
                 )
-            )
+            except service.ThreadExistsError as exc:
+                self._send_json(409, {"error": str(exc)})
+                return
             self._send_json(200, result)
 
         def _handle_a2a_list_members(self, thread: str, qs: dict) -> None:
@@ -2703,11 +2866,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             thread = unquote(thread)
             body = self._read_json_body()
             principal_id = body.get("principal_id")
-            agent = body.get("agent")
+            agent = self._membership_actor(body)
+            if agent is None:
+                return
             if not isinstance(principal_id, str) or not principal_id:
                 raise _BadRequest("'principal_id' (non-empty string) is required")
-            if not isinstance(agent, str) or not agent:
-                raise _BadRequest("'agent' (non-empty string) is required")
             result = runner.run(
                 service.a2a_add_member(
                     thread=thread,
@@ -2722,9 +2885,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             """DELETE /a2a/threads/{thread}/members/{principal}: remove a member."""
             thread = unquote(thread)
             body = self._read_json_body()
-            agent = body.get("agent")
-            if not isinstance(agent, str) or not agent:
-                raise _BadRequest("'agent' (non-empty string) is required")
+            agent = self._membership_actor(body)
+            if agent is None:
+                return
             result = runner.run(
                 service.a2a_remove_member(
                     thread=thread,
@@ -2956,6 +3119,8 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 raise _BadRequest("'title' (non-empty string) is required")
             if not isinstance(created_by, str) or not created_by:
                 raise _BadRequest("'created_by' (non-empty string) is required")
+            if not self._human_identity_ok(created_by):
+                return
             task_body = body.get("body")
             project = body.get("project")
             assignee = body.get("assignee")
@@ -3151,6 +3316,8 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             to_id = body.get("to_id")
             edge_type = body.get("type")
             created_by = body.get("created_by", "unknown")
+            if not self._human_identity_ok(created_by):
+                return
             if not isinstance(to_id, str) or not to_id:
                 raise _BadRequest("'to_id' (non-empty string) is required")
             if not isinstance(edge_type, str) or not edge_type:
@@ -3425,6 +3592,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                         from_channel, to_channel, data_dir=data_dir
                     )
                 )
+            except service.MembersOnlyRenameError as exc:
+                self._send_json(409, {"error": str(exc)})
+                return
             except ValueError as exc:
                 raise _BadRequest(str(exc)) from exc
             self._send_json(200, result)

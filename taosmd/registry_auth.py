@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import unicodedata
 import time
 import urllib.request
 
@@ -39,6 +41,29 @@ class HumanAuthError(AuthError):
     """Raised when a human principal's sub does not match the claimed from."""
 
 
+class HumanAssertionError(AuthError):
+    """Raised when a human assertion is missing, malformed, over-long, for
+    another bus or from an untrusted issuer. The bus answers 401."""
+
+
+# Human assertions skip the grants check and the revocation feed, so the bus
+# bounds how long one can live and which bus it is for.
+HUMAN_ASSERTION_MAX_LIFETIME = 900
+# Allowed clock difference between the minting host and this bus. The bus does
+# the iat/exp/nbf checks itself rather than relying on the JWT library.
+HUMAN_ASSERTION_LEEWAY = 60
+HUMAN_SUB_PREFIX = "human:"
+
+
+def is_human_lookalike(value) -> bool:
+    """True for a value that reads as ``human:...`` after NFKC + casefold but is
+    not spelled exactly with the ``human:`` prefix (``HUMAN:jay``, full-width
+    forms). The bus refuses these instead of treating them as ordinary ids."""
+    if not isinstance(value, str) or value.startswith(HUMAN_SUB_PREFIX):
+        return False
+    return unicodedata.normalize("NFKC", value).casefold().startswith(HUMAN_SUB_PREFIX)
+
+
 def _require_jwt():
     try:
         import jwt  # noqa: PLC0415
@@ -52,50 +77,154 @@ def _require_jwt():
     return jwt
 
 
-def decode_and_verify(token: str, public_key: str) -> dict:
+def decode_and_verify(token: str, public_key: str, *, verify_aud: bool = True,
+                      verify_time: bool = True) -> dict:
     """Verify an EdDSA JWT against an Ed25519 public key and return its claims.
 
     Raises :class:`AuthError` on a bad signature, malformed token, or expiry.
+    ``verify_aud=False`` leaves the audience for the caller to check (human
+    assertions carry the bus id as ``aud``); ``verify_time=False`` likewise
+    leaves ``exp``/``iat``/``nbf`` to the caller (human assertions get an
+    explicit leeway).
     """
     jwt = _require_jwt()
     try:
-        return jwt.decode(token, public_key, algorithms=["EdDSA"])
+        return jwt.decode(
+            token, public_key, algorithms=["EdDSA"],
+            options={
+                "verify_aud": verify_aud,
+                "verify_exp": verify_time,
+                "verify_iat": verify_time,
+                "verify_nbf": verify_time,
+            },
+        )
     except Exception as exc:  # noqa: BLE001 - normalise to AuthError
         raise AuthError(f"token verification failed: {exc}") from exc
 
 
+def _finite_number(value) -> bool:
+    """A real, finite number: not a bool, string, NaN or Infinity."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        # An int too large for a float (e.g. 10**400) is not a usable time.
+        return False
+
+
+def _check_human_assertion(claims: dict, claimed_from: str, *, expected_iss,
+                           human_principal_ids, bus_id, now: float) -> None:
+    """Validate a verified token as a human assertion or raise.
+
+    Everything here is :class:`HumanAssertionError` (401) except a sub/from
+    mismatch, which is :class:`HumanAuthError` (403).
+    """
+    sub = claims.get("sub")
+    if claims.get("principal_type") != "human":
+        raise HumanAssertionError(
+            f"{sub!r} is a human principal id and needs a human assertion"
+        )
+    # The claim only counts from the trusted issuer, whatever the verifier pins.
+    if claims.get("iss") != REGISTRY_ISS or (expected_iss and claims.get("iss") != expected_iss):
+        raise HumanAssertionError("human assertion is not from the trusted issuer")
+    static = human_principal_ids or set()
+    if not (
+        (isinstance(sub, str) and sub.startswith(HUMAN_SUB_PREFIX) and len(sub) > len(HUMAN_SUB_PREFIX))
+        or sub in static
+    ):
+        raise HumanAssertionError(f"human sub must be spelled 'human:<user_id>', got {sub!r}")
+    exp, iat = claims.get("exp"), claims.get("iat")
+    if not (_finite_number(exp) and _finite_number(iat)):
+        raise HumanAssertionError("human assertion requires finite numeric exp and iat")
+    if "aud" not in claims:
+        raise HumanAssertionError("human assertion requires aud")
+    if exp - iat > HUMAN_ASSERTION_MAX_LIFETIME or exp <= iat:
+        raise HumanAssertionError(
+            f"human assertion lifetime must be at most {HUMAN_ASSERTION_MAX_LIFETIME}s"
+        )
+    if iat > now + HUMAN_ASSERTION_LEEWAY:
+        raise HumanAssertionError("human assertion is issued in the future")
+    if exp <= now - HUMAN_ASSERTION_LEEWAY:
+        raise HumanAssertionError("human assertion has expired")
+    nbf = claims.get("nbf")
+    if nbf is not None:
+        if not _finite_number(nbf):
+            raise HumanAssertionError("human assertion nbf must be a finite number")
+        if nbf > now + HUMAN_ASSERTION_LEEWAY:
+            raise HumanAssertionError("human assertion is not valid yet")
+    if not bus_id:
+        raise HumanAssertionError("bus id is not configured; refusing human assertions")
+    aud = claims.get("aud")
+    if aud != bus_id and aud != [bus_id]:
+        raise HumanAssertionError("human assertion audience is not this bus")
+    if sub != claimed_from:
+        logger.warning("human principal %r sub/from mismatch: sub=%r, from=%r",
+                       sub, sub, claimed_from)
+        raise HumanAuthError(
+            f"human token sub {sub!r} does not match from {claimed_from!r}"
+        )
+
+
 def authorize_sender(token: str, claimed_from: str, *, public_key: str,
-                     revoked: set[str], expected_iss: str | None = None,
-                     human_principal_ids: set[str] | None = None) -> dict:
-    """Authorise a bus sender. Returns the verified claims or raises AuthError.
+                     revoked, expected_iss: str | None = None,
+                     human_principal_ids: set[str] | None = None,
+                     bus_id: str | None = None, clock=time.time) -> dict:
+    """Authorise a bus sender. Returns the verified claims or raise AuthError.
 
     Policy (after the EdDSA signature check):
       * the token must carry a ``sub`` (the principal canonical_id);
-      * ``sub`` must equal the message ``from`` (no impersonation);
-      * if the principal is a human (sub in ``human_principal_ids``), a
-        sub/from mismatch raises :class:`HumanAuthError` (always rejected,
-        even in verify-and-warn mode);
-      * for agent principals, ``sub`` must not be in the registry revocation set;
+      * a token with ``principal_type="human"`` from the trusted issuer is a
+        human assertion (see :func:`_check_human_assertion`): ``human:<id>``
+        sub, ``from == sub``, ``exp``/``iat``/``aud`` required, lifetime at most
+        900 s, ``aud`` equal to ``bus_id``. Humans skip the revocation set;
+      * an id in ``human_principal_ids`` is also human and needs the same
+        assertion; a ``human:``-prefixed id never passes as an agent;
+      * for agent principals, ``sub`` must equal ``from`` and not be revoked;
       * when ``expected_iss`` is set, ``iss`` must match it (issuer pinning).
+
+    ``revoked`` is a set or a zero-argument callable returning one; it is read
+    only for agents.
     """
-    claims = decode_and_verify(token, public_key)
-    sub = claims.get("sub")
+    static = human_principal_ids or set()
+    # Signature only here: human assertions are time-checked explicitly (with a
+    # leeway) below, and agent tokens are re-decoded strictly further down.
+    raw = decode_and_verify(token, public_key, verify_aud=False, verify_time=False)
+    sub = raw.get("sub")
     if not sub:
         raise AuthError("token has no 'sub' (canonical_id) claim")
-    if sub != claimed_from:
-        if human_principal_ids and sub in human_principal_ids:
-            logger.warning("human principal %r sub/from mismatch: sub=%r, from=%r",
-                           sub, sub, claimed_from)
-            raise HumanAuthError(
-                f"human token sub {sub!r} does not match from {claimed_from!r}"
+    if is_human_lookalike(sub):
+        raise AuthError(f"token sub {sub!r} imitates a human principal id")
+    claim_human = raw.get("principal_type") == "human"
+    human_from = isinstance(claimed_from, str) and (
+        claimed_from.startswith(HUMAN_SUB_PREFIX) or claimed_from in static
+    )
+    human_sub = isinstance(sub, str) and (sub.startswith(HUMAN_SUB_PREFIX) or sub in static)
+    if claim_human or human_sub or human_from:
+        if claim_human or human_sub:
+            _check_human_assertion(
+                raw, claimed_from, expected_iss=expected_iss,
+                human_principal_ids=static, bus_id=bus_id, now=clock(),
             )
+            return raw
+        # An agent token naming a human as the sender.
+        raise HumanAuthError(
+            f"token sub {sub!r} cannot speak as human principal {claimed_from!r}"
+        )
+    claims = decode_and_verify(token, public_key)
+    if sub != claimed_from:
         raise AuthError(f"token sub {sub!r} does not match from {claimed_from!r}")
-    if not (human_principal_ids and sub in human_principal_ids):
-        if sub in revoked:
-            raise AuthError(f"canonical_id {sub!r} is revoked")
+    revoked_set = revoked() if callable(revoked) else revoked
+    if sub in revoked_set:
+        raise AuthError(f"canonical_id {sub!r} is revoked")
     if expected_iss is not None and claims.get("iss") != expected_iss:
         raise AuthError(f"token iss {claims.get('iss')!r} != expected {expected_iss!r}")
     return claims
+
+
+def claims_are_human(claims: dict) -> bool:
+    """True for claims :func:`authorize_sender` accepted as a human assertion."""
+    return claims.get("principal_type") == "human" and claims.get("iss") == REGISTRY_ISS
 
 
 class RegistryVerifier:
@@ -128,7 +257,9 @@ class RegistryVerifier:
                  refresh_interval: float = 300.0, clock=time.time,
                  expected_iss: str | None = None,
                  human_principal_ids: set[str] | None = None,
-                 staleness_bound: float | None = None):
+                 staleness_bound: float | None = None,
+                 bus_id: str | None = None):
+        self._bus_id = bus_id
         self._pubkey_loader = pubkey_loader
         self._revoked_loader = revoked_loader
         self._refresh_interval = refresh_interval
@@ -182,27 +313,16 @@ class RegistryVerifier:
     def authorize(self, token: str, claimed_from: str) -> dict:
         """Authorise a sender; return verified claims or raise AuthError.
 
-        Human principals skip the revocation feed fetch entirely. This is safe by
-        design: the feed is agent-only (the controller has no human_principal
-        concept), so a registry outage must not lock out controller sessions. The
-        exemption is only as trustworthy as the config that supplies it: any id
-        placed in human_principal_ids is exempt from revocation, and an agent's
-        canonical_id placed there silently disables that agent's revocation check,
-        including the fail-closed refusal that fires when the feed has never loaded.
+        Human assertions never touch the revocation feed (so a registry outage
+        cannot lock out a controller session); the feed is fetched lazily and
+        only for agents, after the claims are verified.
         """
-        try:
-            import jwt  # noqa: PLC0415
-            raw = jwt.decode(token, options={"verify_signature": False})
-        except Exception:  # noqa: BLE001
-            raw = {}
-        sub = raw.get("sub")
-        is_human = bool(sub and sub in self._human_principal_ids)
-        revoked = set() if is_human else self._get_revoked()
         return authorize_sender(
             token, claimed_from,
-            public_key=self._get_pubkey(), revoked=revoked,
+            public_key=self._get_pubkey(), revoked=self._get_revoked,
             expected_iss=self._expected_iss,
             human_principal_ids=self._human_principal_ids,
+            bus_id=self._bus_id, clock=self._clock,
         )
 
 
@@ -400,7 +520,8 @@ def verifier_from_url(base_url: str, *, refresh_interval: float = 300.0,
                       expected_iss: str | None = REGISTRY_ISS,
                       revoked_token: str | None = None,
                       human_principal_ids: set[str] | None = None,
-                      staleness_bound: float | None = None) -> "RegistryVerifier":
+                      staleness_bound: float | None = None,
+                      bus_id: str | None = None) -> "RegistryVerifier":
     """Build a :class:`RegistryVerifier` that fetches from a registry base URL.
 
     The HTTP getter is injectable (``opener``) so callers/tests can supply
@@ -425,5 +546,5 @@ def verifier_from_url(base_url: str, *, refresh_interval: float = 300.0,
             opener(base + REVOKED_PATH, token=revoked_token)),
         refresh_interval=refresh_interval, clock=clock, expected_iss=expected_iss,
         human_principal_ids=human_principal_ids,
-        staleness_bound=staleness_bound,
+        staleness_bound=staleness_bound, bus_id=bus_id,
     )

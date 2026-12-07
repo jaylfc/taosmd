@@ -402,6 +402,26 @@ def set_server_url(url: str, *, clear: bool = False, data_dir=None) -> None:
     _write(data, data_dir)
 
 
+_BUS_ID_KEY = "bus_id"
+
+
+def get_bus_id(data_dir=None) -> str | None:
+    """Return this bus's configured id, or ``None`` when unset.
+
+    Resolution order (first non-empty wins): ``TAOSMD_BUS_ID`` environment
+    variable, then the ``bus_id`` key in ``~/.taosmd/config.json``. Human
+    assertions must carry this value as ``aud``; with it unset the bus refuses
+    every human assertion (fail closed).
+    """
+    env = os.environ.get("TAOSMD_BUS_ID")
+    if env and env.strip():
+        return env.strip()
+    val = _read(data_dir).get(_BUS_ID_KEY)
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Agent registry URL (opt-in A2A bus authentication)
 # ---------------------------------------------------------------------------
@@ -1042,6 +1062,7 @@ __all__ = [
     "set_a2a_auth_enforce",
     "get_registry_staleness_bound",
     "set_registry_staleness_bound",
+    "get_bus_id",
     "get_human_principal_ids",
     "set_human_principal_ids",
     "MANAGED_BY_STANDALONE",
