@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import unicodedata
 import time
 import urllib.request
@@ -101,6 +102,15 @@ def decode_and_verify(token: str, public_key: str, *, verify_aud: bool = True,
         raise AuthError(f"token verification failed: {exc}") from exc
 
 
+def _finite_number(value) -> bool:
+    """A real, finite number: not a bool, string, NaN or Infinity."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
 def _check_human_assertion(claims: dict, claimed_from: str, *, expected_iss,
                            human_principal_ids, bus_id, now: float) -> None:
     """Validate a verified token as a human assertion or raise.
@@ -123,9 +133,8 @@ def _check_human_assertion(claims: dict, claimed_from: str, *, expected_iss,
     ):
         raise HumanAssertionError(f"human sub must be spelled 'human:<user_id>', got {sub!r}")
     exp, iat = claims.get("exp"), claims.get("iat")
-    if not isinstance(exp, (int, float)) or not isinstance(iat, (int, float)) \
-            or isinstance(exp, bool) or isinstance(iat, bool):
-        raise HumanAssertionError("human assertion requires numeric exp and iat")
+    if not (_finite_number(exp) and _finite_number(iat)):
+        raise HumanAssertionError("human assertion requires finite numeric exp and iat")
     if "aud" not in claims:
         raise HumanAssertionError("human assertion requires aud")
     if exp - iat > HUMAN_ASSERTION_MAX_LIFETIME or exp <= iat:
@@ -137,8 +146,11 @@ def _check_human_assertion(claims: dict, claimed_from: str, *, expected_iss,
     if exp <= now - HUMAN_ASSERTION_LEEWAY:
         raise HumanAssertionError("human assertion has expired")
     nbf = claims.get("nbf")
-    if nbf is not None and (not isinstance(nbf, (int, float)) or nbf > now + HUMAN_ASSERTION_LEEWAY):
-        raise HumanAssertionError("human assertion is not valid yet")
+    if nbf is not None:
+        if not _finite_number(nbf):
+            raise HumanAssertionError("human assertion nbf must be a finite number")
+        if nbf > now + HUMAN_ASSERTION_LEEWAY:
+            raise HumanAssertionError("human assertion is not valid yet")
     if not bus_id:
         raise HumanAssertionError("bus id is not configured; refusing human assertions")
     aud = claims.get("aud")

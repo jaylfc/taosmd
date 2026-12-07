@@ -699,10 +699,12 @@ matching assertion with `sub` equal to that id: a static-list id written without
 equal the `from` value.
 
 The bus checks `iat`, `exp` and `nbf` itself with a 60 second clock leeway, so a minting
-host whose clock is slightly ahead or behind still works. An `iat` more than 60 seconds in
-the future, or an `exp` more than 60 seconds in the past, is `401`. A human assertion is
-not single-use: it can be replayed until it expires, at most 900 seconds after it was
-issued, so keep the lifetime short.
+host whose clock is slightly ahead or behind still works. A human assertion is accepted from
+`iat` minus 60 seconds until `exp` plus 60 seconds on the bus clock; an `iat` more than 60
+seconds in the future, or an `exp` more than 60 seconds in the past, is `401`. `iat`, `exp`
+and `nbf` must be finite numbers (not booleans, strings, NaN or Infinity), otherwise `401`.
+An assertion is not single-use: it can be replayed until then, which with the 900 second
+cap is up to about 960 seconds after it was issued, so keep the lifetime short.
 
 An id that reads as `human:` after Unicode NFKC normalisation and case folding but is not
 spelled exactly `human:<id>` (for example `HUMAN:jay` or a full-width form) is refused with

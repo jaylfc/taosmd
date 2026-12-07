@@ -277,7 +277,7 @@ def test_static_list_id_posts_with_a_matching_assertion(srv):
 def test_static_list_id_with_a_plain_agent_token_is_refused(srv):
     base, data_dir, _ = srv
     s, body = _send(base, STATIC_HUMAN, _agent_token(STATIC_HUMAN))
-    assert s in (401, 403), body
+    assert s == 401, body
 
 
 # --- rule 5: the claim counts only from the trusted issuer ----------------
@@ -317,9 +317,9 @@ def test_static_list_id_needs_the_human_claim_even_with_exp_iat_aud(srv):
     for ptype in ("agent", None):
         tok = _human_token(STATIC_HUMAN, ptype=ptype) if ptype else _human_token(STATIC_HUMAN, omit=("principal_type",))
         s, body = _send(base, STATIC_HUMAN, tok)
-        assert s in (401, 403), (ptype, body)
+        assert s == 401, (ptype, body)
     s, body = _send(base, "human:u1", _human_token("human:u1", omit=("principal_type",)))
-    assert s in (401, 403), body
+    assert s == 401, body
 
 
 # --- F1: task edge attribution ----------------------------------------------
@@ -408,3 +408,41 @@ def test_lookalike_human_from_is_400(srv, sender):
 def test_exact_human_prefix_is_not_a_lookalike(warn_srv):
     base, data_dir = warn_srv
     assert _send(base, "human:jay", _human_token("human:jay"))[0] == 200
+
+
+# --- non-finite and non-numeric time claims ---------------------------------
+
+def _raw_token(**overrides):
+    now = int(time.time())
+    claims = {"sub": "human:u1", "iss": REGISTRY_ISS, "principal_type": "human",
+              "iat": now, "exp": now + 300, "aud": BUS}
+    claims.update(overrides)
+    return pyjwt.encode(claims, PRIV_PEM, algorithm="EdDSA")  # NaN/Infinity pass through json
+
+
+_NOW = int(time.time())
+BAD_TIME_CLAIMS = [
+    {"exp": float("nan")},
+    {"iat": float("nan"), "exp": _NOW + 300},
+    {"iat": float("nan"), "exp": _NOW + 10**9},
+    {"nbf": float("nan")},
+    {"exp": float("inf")},
+    {"iat": float("-inf")},
+    {"nbf": float("-inf")},
+    {"exp": True},
+    {"iat": True},
+    {"nbf": True},
+    {"nbf": "0"},
+    {"exp": "9999999999"},
+]
+
+
+@pytest.mark.parametrize("override", BAD_TIME_CLAIMS, ids=lambda o: repr(o))
+def test_non_finite_or_non_numeric_time_claims_are_401(warn_srv, override):
+    base, data_dir = warn_srv
+    before = _rows(data_dir)
+    s, body = _send(base, "human:u1", _raw_token(**override))
+    assert s == 401, (override, body)
+    s, body = _import(base, "human:u1", _raw_token(**override))
+    assert s == 401, (override, body)
+    assert _rows(data_dir) == before
