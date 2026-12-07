@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import unicodedata
 import time
 import urllib.request
 
@@ -47,7 +48,19 @@ class HumanAssertionError(AuthError):
 # Human assertions skip the grants check and the revocation feed, so the bus
 # bounds how long one can live and which bus it is for.
 HUMAN_ASSERTION_MAX_LIFETIME = 900
+# Allowed clock difference between the minting host and this bus. The bus does
+# the iat/exp/nbf checks itself rather than relying on the JWT library.
+HUMAN_ASSERTION_LEEWAY = 60
 HUMAN_SUB_PREFIX = "human:"
+
+
+def is_human_lookalike(value) -> bool:
+    """True for a value that reads as ``human:...`` after NFKC + casefold but is
+    not spelled exactly with the ``human:`` prefix (``HUMAN:jay``, full-width
+    forms). The bus refuses these instead of treating them as ordinary ids."""
+    if not isinstance(value, str) or value.startswith(HUMAN_SUB_PREFIX):
+        return False
+    return unicodedata.normalize("NFKC", value).casefold().startswith(HUMAN_SUB_PREFIX)
 
 
 def _require_jwt():
@@ -63,25 +76,33 @@ def _require_jwt():
     return jwt
 
 
-def decode_and_verify(token: str, public_key: str, *, verify_aud: bool = True) -> dict:
+def decode_and_verify(token: str, public_key: str, *, verify_aud: bool = True,
+                      verify_time: bool = True) -> dict:
     """Verify an EdDSA JWT against an Ed25519 public key and return its claims.
 
     Raises :class:`AuthError` on a bad signature, malformed token, or expiry.
     ``verify_aud=False`` leaves the audience for the caller to check (human
-    assertions carry the bus id as ``aud``).
+    assertions carry the bus id as ``aud``); ``verify_time=False`` likewise
+    leaves ``exp``/``iat``/``nbf`` to the caller (human assertions get an
+    explicit leeway).
     """
     jwt = _require_jwt()
     try:
         return jwt.decode(
             token, public_key, algorithms=["EdDSA"],
-            options={"verify_aud": verify_aud},
+            options={
+                "verify_aud": verify_aud,
+                "verify_exp": verify_time,
+                "verify_iat": verify_time,
+                "verify_nbf": verify_time,
+            },
         )
     except Exception as exc:  # noqa: BLE001 - normalise to AuthError
         raise AuthError(f"token verification failed: {exc}") from exc
 
 
 def _check_human_assertion(claims: dict, claimed_from: str, *, expected_iss,
-                           human_principal_ids, bus_id) -> None:
+                           human_principal_ids, bus_id, now: float) -> None:
     """Validate a verified token as a human assertion or raise.
 
     Everything here is :class:`HumanAssertionError` (401) except a sub/from
@@ -111,6 +132,13 @@ def _check_human_assertion(claims: dict, claimed_from: str, *, expected_iss,
         raise HumanAssertionError(
             f"human assertion lifetime must be at most {HUMAN_ASSERTION_MAX_LIFETIME}s"
         )
+    if iat > now + HUMAN_ASSERTION_LEEWAY:
+        raise HumanAssertionError("human assertion is issued in the future")
+    if exp <= now - HUMAN_ASSERTION_LEEWAY:
+        raise HumanAssertionError("human assertion has expired")
+    nbf = claims.get("nbf")
+    if nbf is not None and (not isinstance(nbf, (int, float)) or nbf > now + HUMAN_ASSERTION_LEEWAY):
+        raise HumanAssertionError("human assertion is not valid yet")
     if not bus_id:
         raise HumanAssertionError("bus id is not configured; refusing human assertions")
     aud = claims.get("aud")
@@ -127,7 +155,7 @@ def _check_human_assertion(claims: dict, claimed_from: str, *, expected_iss,
 def authorize_sender(token: str, claimed_from: str, *, public_key: str,
                      revoked, expected_iss: str | None = None,
                      human_principal_ids: set[str] | None = None,
-                     bus_id: str | None = None) -> dict:
+                     bus_id: str | None = None, clock=time.time) -> dict:
     """Authorise a bus sender. Returns the verified claims or raise AuthError.
 
     Policy (after the EdDSA signature check):
@@ -145,10 +173,14 @@ def authorize_sender(token: str, claimed_from: str, *, public_key: str,
     only for agents.
     """
     static = human_principal_ids or set()
-    raw = decode_and_verify(token, public_key, verify_aud=False)
+    # Signature only here: human assertions are time-checked explicitly (with a
+    # leeway) below, and agent tokens are re-decoded strictly further down.
+    raw = decode_and_verify(token, public_key, verify_aud=False, verify_time=False)
     sub = raw.get("sub")
     if not sub:
         raise AuthError("token has no 'sub' (canonical_id) claim")
+    if is_human_lookalike(sub):
+        raise AuthError(f"token sub {sub!r} imitates a human principal id")
     claim_human = raw.get("principal_type") == "human"
     human_from = isinstance(claimed_from, str) and (
         claimed_from.startswith(HUMAN_SUB_PREFIX) or claimed_from in static
@@ -158,7 +190,7 @@ def authorize_sender(token: str, claimed_from: str, *, public_key: str,
         if claim_human or human_sub:
             _check_human_assertion(
                 raw, claimed_from, expected_iss=expected_iss,
-                human_principal_ids=static, bus_id=bus_id,
+                human_principal_ids=static, bus_id=bus_id, now=clock(),
             )
             return raw
         # An agent token naming a human as the sender.
@@ -276,7 +308,7 @@ class RegistryVerifier:
             public_key=self._get_pubkey(), revoked=self._get_revoked,
             expected_iss=self._expected_iss,
             human_principal_ids=self._human_principal_ids,
-            bus_id=self._bus_id,
+            bus_id=self._bus_id, clock=self._clock,
         )
 
 

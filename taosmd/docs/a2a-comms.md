@@ -694,7 +694,20 @@ Humans skip the grants check and the revocation feed, so the bus bounds the asse
 bus id configured every human assertion is refused. An over-long, wrong-audience or
 malformed assertion is `401`. A `principal_type="human"` claim from any issuer other than
 the trusted one never counts. The static list stays as an override and still needs the
-matching assertion with `sub` equal to that id.
+matching assertion with `sub` equal to that id: a static-list id written without the
+`human:` prefix is a human only when the token carries the human claim, and its `sub` must
+equal the `from` value.
+
+The bus checks `iat`, `exp` and `nbf` itself with a 60 second clock leeway, so a minting
+host whose clock is slightly ahead or behind still works. An `iat` more than 60 seconds in
+the future, or an `exp` more than 60 seconds in the past, is `401`. A human assertion is
+not single-use: it can be replayed until it expires, at most 900 seconds after it was
+issued, so keep the lifetime short.
+
+An id that reads as `human:` after Unicode NFKC normalisation and case folding but is not
+spelled exactly `human:<id>` (for example `HUMAN:jay` or a full-width form) is refused with
+`400` in `from`, `created_by` and token `sub`. The task edge `created_by` field is gated the
+same way as task create.
 
 ### Read receipts
 

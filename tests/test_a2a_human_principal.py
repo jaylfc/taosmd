@@ -49,7 +49,7 @@ def _agent_token(sub, **extra):
 
 
 def _human_token(sub="human:u1", *, lifetime=300, aud=BUS, iss=REGISTRY_ISS,
-                 ptype="human", omit=(), iat_skew=-5):
+                 ptype="human", omit=(), iat_skew=0):
     now = int(time.time())
     iat = now + iat_skew
     claims = {"sub": sub, "iss": iss, "principal_type": ptype,
@@ -320,3 +320,91 @@ def test_static_list_id_needs_the_human_claim_even_with_exp_iat_aud(srv):
         assert s in (401, 403), (ptype, body)
     s, body = _send(base, "human:u1", _human_token("human:u1", omit=("principal_type",)))
     assert s in (401, 403), body
+
+
+# --- F1: task edge attribution ----------------------------------------------
+
+def _new_task(base, title):
+    s, body = _call("POST", f"{base}/tasks", {"title": title, "created_by": "agent-a"})
+    assert s == 200, body
+    return body["id"] if "id" in body else body["task"]["id"]
+
+
+def test_task_edge_created_by_human_needs_the_assertion(srv):
+    base, data_dir, _ = srv
+    a, b = _new_task(base, "a"), _new_task(base, "b")
+    payload = {"to_id": b, "type": "blocks", "created_by": "human:u1"}
+    url = f"{base}/tasks/{a}/edges"
+    s, body = _call("POST", url, payload)
+    assert s == 401, body
+    s, body = _call("POST", url, payload, _agent_token("agent-a"))
+    assert s in (401, 403), body
+    s, body = _call("POST", url, payload, _human_token("human:u2"))
+    assert s == 403, body
+    s, body = _call("GET", f"{base}/tasks/edges?from_id={a}")
+    assert s == 200 and not [e for e in body.get("edges", []) if e.get("created_by") == "human:u1"], body
+    s, body = _call("POST", url, payload, _human_token("human:u1"))
+    assert s == 200, body
+
+
+# --- F2: explicit clock leeway ---------------------------------------------
+
+def test_small_clock_skew_is_tolerated(warn_srv):
+    base, data_dir = warn_srv
+    # Issuer clock 3 s and 30 s ahead of the bus.
+    for skew in (3, 30):
+        s, body = _send(base, "human:u1", _human_token(iat_skew=skew))
+        assert s == 200, (skew, body)
+
+
+def test_iat_far_in_the_future_is_401(warn_srv):
+    base, data_dir = warn_srv
+    before = _rows(data_dir)
+    for skew in (120, 3600):
+        s, body = _send(base, "human:u1", _human_token(iat_skew=skew))
+        assert s == 401, (skew, body)
+    s, body = _import(base, "human:u1", _human_token(iat_skew=120))
+    assert s == 401, body
+    assert _rows(data_dir) == before
+
+
+def test_recently_expired_assertion_is_tolerated_but_old_one_is_401(warn_srv):
+    base, data_dir = warn_srv
+    # lifetime 300 s: minted 330 s ago expired 30 s ago; minted 420 s ago expired 120 s ago.
+    s, body = _send(base, "human:u1", _human_token(iat_skew=-330))
+    assert s == 200, body
+    before = _rows(data_dir)
+    s, body = _send(base, "human:u1", _human_token(iat_skew=-420))
+    assert s == 401, body
+    assert _rows(data_dir) == before
+
+
+def test_lifetime_cap_still_applies_with_leeway(warn_srv):
+    base, data_dir = warn_srv
+    assert _send(base, "human:u1", _human_token(lifetime=901, iat_skew=3))[0] == 401
+
+
+# --- F3: lookalike human ids -------------------------------------------------
+
+LOOKALIKES = ["HUMAN:jay", "Human:jay", "\uff48uman:jay", "human\uff1ajay"]
+
+
+@pytest.mark.parametrize("sender", LOOKALIKES)
+def test_lookalike_human_from_is_400(srv, sender):
+    base, data_dir, _ = srv
+    before = _rows(data_dir)
+    for tok in (None, _agent_token(sender)):
+        s, body = _send(base, sender, tok)
+        assert s == 400, (sender, body)
+    s, body = _import(base, sender)  # tokenless import is refused outright
+    assert s == 401, body
+    s, body = _import(base, sender, _agent_token(sender))
+    assert s == 400, body
+    s, body = _call("POST", f"{base}/tasks", {"title": "t", "created_by": sender})
+    assert s == 400, body
+    assert _rows(data_dir) == before
+
+
+def test_exact_human_prefix_is_not_a_lookalike(warn_srv):
+    base, data_dir = warn_srv
+    assert _send(base, "human:jay", _human_token("human:jay"))[0] == 200

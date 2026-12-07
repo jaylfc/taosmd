@@ -2741,6 +2741,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             """
             if not isinstance(sender, str):
                 return True
+            from . import registry_auth as _ra  # noqa: PLC0415
+            if _ra.is_human_lookalike(sender):
+                self._send_json(400, {"error": "principal id imitates a human id; use the exact 'human:<id>' spelling"})
+                return False
             human = self._is_human_sender(sender)
             if not human:
                 return True
@@ -3312,6 +3316,8 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             to_id = body.get("to_id")
             edge_type = body.get("type")
             created_by = body.get("created_by", "unknown")
+            if not self._human_identity_ok(created_by):
+                return
             if not isinstance(to_id, str) or not to_id:
                 raise _BadRequest("'to_id' (non-empty string) is required")
             if not isinstance(edge_type, str) or not edge_type:
