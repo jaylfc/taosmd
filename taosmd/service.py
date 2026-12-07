@@ -1917,18 +1917,26 @@ async def admin_a2a_rename_channel(
     from .admin import a2a_admin_rename_channel  # noqa: PLC0415
     from .a2a_membership import MembershipStore  # noqa: PLC0415
     async with _membership_lock():
-        result = await a2a_admin_rename_channel(
-            from_channel, to_channel, data_dir=data_dir, stores=stores
-        )
-        # A renamed members-only thread keeps its members under the new name.
         store = MembershipStore(_api._resolve_data_dir(data_dir))
         try:
-            if await store.has_any_membership(from_channel) and not await store.has_any_membership(to_channel):
+            before = await thread_membership_key(store, from_channel, data_dir)
+            result = await a2a_admin_rename_channel(
+                from_channel, to_channel, data_dir=data_dir, stores=stores
+            )
+            # One member set per group of linked names: a renamed members-only
+            # thread's rows move to its new canonical name.
+            after = _thread_gate_names(to_channel, data_dir)[0]
+            if (
+                before != after
+                and await store.has_any_membership(before)
+                and not await store.has_any_membership(after)
+            ):
                 ts = time.time()
-                for m in await store.list_active_members(from_channel):
-                    await store.add_membership(to_channel, m.principal_id, role=m.role)
+                moved = await store.list_active_members(before)
+                await store.move_thread(before, after)
+                for m in moved:
                     await store.archive_membership_created(
-                        to_channel, m.principal_id, m.role, ts, _api._resolve_data_dir(data_dir),
+                        after, m.principal_id, m.role, ts, _api._resolve_data_dir(data_dir),
                     )
         finally:
             await store.close()
@@ -2126,19 +2134,43 @@ def _serialised_membership(fn):
     return wrapper
 
 
+def _alias_canonical(aliases: dict, name: str) -> str:
+    """Final name of ``name`` after following renames. A cycle (left by older
+    versions) resolves to its smallest name so every member agrees."""
+    path: list[str] = []
+    while name in aliases:
+        if name in path:
+            return min(path[path.index(name):])
+        path.append(name)
+        name = aliases[name]
+    return name
+
+
 def _thread_gate_names(thread: str, data_dir) -> list[str]:
-    """Every name a post to ``thread`` can land under: the name itself, its
-    canonical (post-rename) name, and every alias that resolves to it."""
-    names = [thread]
+    """The group of linked names ``thread`` belongs to, canonical name first.
+
+    All names that rename aliases link together share one membership set and
+    one post gate; a post to any of them can land in the same thread.
+    """
     if data_dir is None:
-        return names
+        return [thread]
     from .admin import A2AAdminState  # noqa: PLC0415
-    state = A2AAdminState(_api._resolve_data_dir(data_dir))
-    canonical = state.resolve_channel(thread)
-    for name in [canonical, *state.channel_aliases()]:
-        if name not in names and (name == canonical or state.resolve_channel(name) == canonical):
-            names.append(name)
-    return names
+    aliases = A2AAdminState(_api._resolve_data_dir(data_dir)).channel_aliases()
+    canonical = _alias_canonical(aliases, thread)
+    nodes = {thread, *aliases, *aliases.values()}
+    others = sorted(n for n in nodes if n != canonical and _alias_canonical(aliases, n) == canonical)
+    return [canonical, *others]
+
+
+async def thread_membership_key(store, thread: str, data_dir) -> str:
+    """The name that holds the membership rows for ``thread``'s group: the
+    canonical name, or (rows left under an older name) the first name in the
+    group that has rows. Falls back to the canonical name."""
+    group = _thread_gate_names(thread, data_dir)
+    for name in group:
+        if await store.has_any_membership(name):
+            return name
+    return group[0]
 
 
 async def a2a_guarded_post(threads, caller, make_write, *, data_dir=None):
@@ -2157,22 +2189,23 @@ async def a2a_guarded_post(threads, caller, make_write, *, data_dir=None):
     """
     from .a2a_membership import MembershipStore  # noqa: PLC0415
 
-    names: list[str] = []
     for thread in threads:
         if not isinstance(thread, str) or not thread:
             return (400, "'thread' (non-empty string) is required"), None
-        for name in _thread_gate_names(thread, data_dir):
-            if name not in names:
-                names.append(name)
     async with _membership_lock():
+        # The alias map is read under the lock, so a rename cannot slip between
+        # this check and the write.
         store = MembershipStore(_api._resolve_data_dir(data_dir))
         try:
-            for name in names:
-                if not await store.has_any_membership(name):
+            checked: set[str] = set()
+            for thread in threads:
+                key = await thread_membership_key(store, thread, data_dir)
+                if key in checked or not await store.has_any_membership(key):
                     continue
+                checked.add(key)
                 if caller is None:
                     return (401, "thread posts require a verified token"), None
-                active = {m.principal_id for m in await store.list_active_members(name)}
+                active = {m.principal_id for m in await store.list_active_members(key)}
                 if caller not in active:
                     return (403, "not a member of this thread"), None
         finally:
@@ -2231,10 +2264,12 @@ async def a2a_create_thread(
                 deduped.append(participant)
         participants = deduped
 
-        if await store.has_any_membership(thread):
+        if await store.has_any_membership(await thread_membership_key(store, thread, data_dir)):
             raise ThreadExistsError("thread already exists")
         if not allow_existing and await _thread_has_history(thread, data_dir):
             raise ThreadExistsError("thread already exists")
+        # Rows live under the group's canonical name.
+        thread = _thread_gate_names(thread, data_dir)[0]
 
         await store.add_membership(thread, agent, role="owner")
         for participant in participants:
@@ -2283,6 +2318,7 @@ async def a2a_list_members(
     resolved_dir = _api._resolve_data_dir(data_dir)
     store = MembershipStore(resolved_dir)
     try:
+        thread = await thread_membership_key(store, thread, data_dir)
         if not await store.has_any_membership(thread):
             return []
 
@@ -2322,6 +2358,7 @@ async def a2a_add_member(
     resolved_dir = _api._resolve_data_dir(data_dir)
     store = MembershipStore(resolved_dir)
     try:
+        thread = await thread_membership_key(store, thread, data_dir)
         if not await store.is_principal_owner(thread, agent):
             raise PermissionError(
                 f"caller '{agent}' is not an owner of thread '{thread}'"
@@ -2377,6 +2414,7 @@ async def a2a_remove_member(
     resolved_dir = _api._resolve_data_dir(data_dir)
     store = MembershipStore(resolved_dir)
     try:
+        thread = await thread_membership_key(store, thread, data_dir)
         if not await store.is_principal_owner(thread, agent):
             raise PermissionError(
                 f"caller '{agent}' is not an owner of thread '{thread}'"

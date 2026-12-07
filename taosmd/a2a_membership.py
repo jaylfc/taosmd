@@ -84,6 +84,17 @@ class MembershipStore:
         self._conn.commit()
         return cursor.lastrowid
 
+    async def move_thread(self, old: str, new: str) -> None:
+        """Re-key every membership row of ``old`` to ``new``.
+
+        Used when a thread is renamed so one member set follows the thread.
+        ``new`` must hold no rows (the caller checks).
+        """
+        self._conn.execute(
+            "UPDATE a2a_membership SET thread = ? WHERE thread = ?", (new, old),
+        )
+        self._conn.commit()
+
     async def remove_membership(
         self,
         thread: str,

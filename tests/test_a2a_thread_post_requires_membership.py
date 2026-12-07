@@ -412,3 +412,142 @@ def test_membership_check_and_write_are_atomic_against_removal(srv):
     order, refusal, result = httpd.service_loop.run(scenario())
     assert refusal is None and result == {"ok": True}
     assert order == ["write-start", "write-end", "removed"]
+
+
+# ---------------------------------------------------------------------------
+# Round 2: one membership set per group of linked names
+# ---------------------------------------------------------------------------
+
+NEWBIE = "principal-newbie"
+
+
+def _rename(httpd, data_dir, old, new):
+    httpd.service_loop.run(service.admin_a2a_rename_channel(old, new, data_dir=str(data_dir)))
+
+
+def _remove(httpd, data_dir, thread, who):
+    return httpd.service_loop.run(service.a2a_remove_member(
+        thread=thread, principal_id=who, agent=OWNER, data_dir=str(data_dir),
+    ))
+
+
+def _get(url, token=None):
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode() or "{}")
+
+
+def test_rename_then_rename_back_leaves_no_cycle_and_one_member_set(srv):
+    base, data_dir, httpd, _ = srv
+    _rename(httpd, data_dir, MEMBER_THREAD, "renamed")
+    _rename(httpd, data_dir, "renamed", MEMBER_THREAD)
+    assert A2AAdminState(str(data_dir)).channel_aliases() == {"renamed": MEMBER_THREAD}
+    members = httpd.service_loop.run(
+        service.a2a_list_members(thread=MEMBER_THREAD, data_dir=str(data_dir))
+    )
+    assert {m["principal_id"] for m in members} == {OWNER, MEMBER}
+
+
+def test_removed_member_cannot_post_to_either_name_after_rename_and_back(srv):
+    base, data_dir, httpd, _ = srv
+    _rename(httpd, data_dir, MEMBER_THREAD, "renamed")
+    _rename(httpd, data_dir, "renamed", MEMBER_THREAD)
+    _remove(httpd, data_dir, MEMBER_THREAD, MEMBER)
+    before = _state(data_dir)
+    for name in (MEMBER_THREAD, "renamed"):
+        s, body = _send(base, MEMBER, name, _token(MEMBER))
+        assert (s, body.get("error")) == (403, "not a member of this thread"), name
+        s, body = _import(base, [_env(MEMBER, name)], _token(MEMBER))
+        assert s == 403, (name, body)
+    assert _state(data_dir) == before
+    for name in (MEMBER_THREAD, "renamed"):
+        assert _send(base, OWNER, name, _token(OWNER))[0] == 200
+
+
+def test_member_added_after_rename_can_post_to_both_names(srv):
+    base, data_dir, httpd, _ = srv
+    _rename(httpd, data_dir, MEMBER_THREAD, "new-name")
+    s, body = _post(f"{base}/a2a/threads/new-name/members", {"principal_id": NEWBIE}, _token(OWNER))
+    assert s == 200 and body["added"] is True, body
+    for name in ("new-name", MEMBER_THREAD):
+        s, body = _send(base, NEWBIE, name, _token(NEWBIE))
+        assert s == 200, (name, body)
+    assert _send(base, OUTSIDER, "new-name", _token(OUTSIDER))[0] == 403
+
+
+def test_member_removed_after_rename_is_refused_on_both_names(srv):
+    base, data_dir, httpd, _ = srv
+    _rename(httpd, data_dir, MEMBER_THREAD, "new-name")
+    _remove(httpd, data_dir, "new-name", MEMBER)
+    for name in ("new-name", MEMBER_THREAD):
+        assert _send(base, MEMBER, name, _token(MEMBER))[0] == 403, name
+
+
+def test_old_name_read_stays_gated_after_rename(srv):
+    base, data_dir, httpd, _ = srv
+    assert _send(base, MEMBER, MEMBER_THREAD, _token(MEMBER))[0] == 200
+    _rename(httpd, data_dir, MEMBER_THREAD, "new-name")
+    for name in (MEMBER_THREAD, "new-name"):
+        s, _ = _get(f"{base}/a2a/threads/{name}/messages", _token(OUTSIDER))
+        assert s == 403, name
+        s, _ = _get(f"{base}/a2a/threads/{name}/messages", _token(MEMBER))
+        assert s == 200, name
+
+
+def test_legacy_alias_cycle_is_gated_by_the_one_member_set(srv):
+    base, data_dir, httpd, _ = srv
+    state = A2AAdminState(str(data_dir))
+    # Left over from before this change: a two-way alias, rows under one name only.
+    state.add_alias("aaa-legacy", MEMBER_THREAD)
+    state.add_alias(MEMBER_THREAD, "aaa-legacy")
+    before = _state(data_dir)
+    for name in ("aaa-legacy", MEMBER_THREAD):
+        assert _send(base, OUTSIDER, name, _token(OUTSIDER))[0] == 403, name
+        assert _import(base, [_env(OUTSIDER, name)], _token(OUTSIDER))[0] == 403, name
+    assert _state(data_dir) == before
+    assert _send(base, MEMBER, "aaa-legacy", _token(MEMBER))[0] == 200
+    _remove(httpd, data_dir, MEMBER_THREAD, MEMBER)
+    for name in ("aaa-legacy", MEMBER_THREAD):
+        assert _send(base, MEMBER, name, _token(MEMBER))[0] == 403, name
+
+
+def test_legacy_plain_alias_with_rows_under_the_old_name(srv):
+    base, data_dir, httpd, _ = srv
+    A2AAdminState(str(data_dir)).add_alias(MEMBER_THREAD, "legacy-new")
+    assert _send(base, OUTSIDER, "legacy-new", _token(OUTSIDER))[0] == 403
+    assert _send(base, MEMBER, "legacy-new", _token(MEMBER))[0] == 200
+    _remove(httpd, data_dir, MEMBER_THREAD, MEMBER)
+    assert _send(base, MEMBER, "legacy-new", _token(MEMBER))[0] == 403
+
+
+def test_alias_set_is_read_inside_the_lock(srv):
+    base, data_dir, httpd, _ = srv
+    dd = str(data_dir)
+
+    async def scenario():
+        async with service._membership_lock():
+            post = asyncio.ensure_future(service.a2a_guarded_post(
+                ["late-alias"], OUTSIDER, lambda: asyncio.sleep(0, result={"wrote": True}),
+                data_dir=dd,
+            ))
+            await asyncio.sleep(0.05)  # the post is now waiting on the lock
+            A2AAdminState(dd).add_alias("late-alias", MEMBER_THREAD)
+        return await post
+
+    refusal, result = httpd.service_loop.run(scenario())
+    assert refusal is not None and refusal[0] == 403 and result is None
+
+
+def test_rename_moves_membership_rows_to_the_new_name(srv):
+    base, data_dir, httpd, _ = srv
+    _rename(httpd, data_dir, MEMBER_THREAD, "new-name")
+    db = sqlite3.connect(str(data_dir / "a2a-membership.db"))
+    try:
+        threads = {r[0] for r in db.execute("SELECT thread FROM a2a_membership")}
+    finally:
+        db.close()
+    assert threads == {"new-name"}

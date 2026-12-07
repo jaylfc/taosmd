@@ -496,7 +496,9 @@ verified non-member or removed member is `403` (`not a member of this thread`).
 Threads with no membership rows are open and behave as before. The check follows
 renames: a post is also gated by the thread's canonical name and every alias that
 resolves to it, a non-string or empty `thread` on send is `400`, and renaming a
-members-only thread copies its members to the new name. The check and the write run
+members-only thread moves its members to the new name, so each group of linked names has
+one member set (add, remove, list and the post check all resolve to it). Renaming back to
+a name that points at the thread drops that alias instead of making a cycle. The check and the write run
 under one lock, so a member removed mid-request cannot land a post.
 
 `POST /a2a/threads` on a thread that already has messages or membership rows returns

@@ -1077,10 +1077,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 from .a2a_membership import MembershipStore  # noqa: PLC0415
                 store = MembershipStore(data_dir)
                 try:
-                    has_any = await store.has_any_membership(thread)
+                    key = await service.thread_membership_key(store, thread, data_dir)
+                    has_any = await store.has_any_membership(key)
                     if not has_any:
                         return False, set()
-                    members = await store.list_active_members(thread)
+                    members = await store.list_active_members(key)
                     members_set = {m.principal_id for m in members}
                     return True, members_set
                 finally:
