@@ -446,3 +446,10 @@ def test_non_finite_or_non_numeric_time_claims_are_401(warn_srv, override):
     s, body = _import(base, "human:u1", _raw_token(**override))
     assert s == 401, (override, body)
     assert _rows(data_dir) == before
+
+
+def test_huge_integer_time_claim_is_not_a_finite_number():
+    from taosmd.registry_auth import _finite_number
+    assert _finite_number(10**400) is False
+    assert _finite_number(-(10**400)) is False
+    assert _finite_number(1_700_000_000) is True

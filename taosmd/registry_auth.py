@@ -104,11 +104,13 @@ def decode_and_verify(token: str, public_key: str, *, verify_aud: bool = True,
 
 def _finite_number(value) -> bool:
     """A real, finite number: not a bool, string, NaN or Infinity."""
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        # An int too large for a float (e.g. 10**400) is not a usable time.
+        return False
 
 
 def _check_human_assertion(claims: dict, claimed_from: str, *, expected_iss,
