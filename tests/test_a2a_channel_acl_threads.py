@@ -275,13 +275,21 @@ def test_threads_malformed_acl_entry_denies(srv):
     _assert_no_leak(raw)
 
 
+def _legacy_rename(srv, old, new):
+    """A rename recorded before members-only threads became unrenamable: the
+    route now refuses them (409), so write the alias the way older versions did."""
+    from taosmd.admin import a2a_admin_rename_channel
+
+    async def _go():
+        stores = await taosmd_api._ensure_stores(srv.data_dir)
+        return await a2a_admin_rename_channel(old, new, data_dir=srv.data_dir, stores=stores)
+
+    srv.httpd.service_loop.run(_go())
+
+
 def test_threads_renamed_channel_stays_hidden(srv):
     _seed(srv)
-    status, raw = _call(
-        "POST", f"{srv.base}/a2a/admin/rename-channel",
-        {"from": CHAN, "to": "renamed-thread-chan-77"}, ADMIN,
-    )
-    assert status == 200, raw
+    _legacy_rename(srv, CHAN, "renamed-thread-chan-77")
     for who in WHO:
         status, raw = _get(srv, "/a2a/threads", _tok(who))
         assert status == 200, raw
@@ -336,11 +344,7 @@ def test_thread_messages_malformed_acl_entry_denies(srv):
 
 def test_thread_messages_renamed_old_name_denied(srv):
     _seed(srv)
-    status, raw = _call(
-        "POST", f"{srv.base}/a2a/admin/rename-channel",
-        {"from": CHAN, "to": "renamed-thread-chan-77"}, ADMIN,
-    )
-    assert status == 200, raw
+    _legacy_rename(srv, CHAN, "renamed-thread-chan-77")
     for name in (CHAN, "renamed-thread-chan-77"):
         for who in WHO:
             status, raw = _get(srv, f"/a2a/threads/{name}/messages", _tok(who))
