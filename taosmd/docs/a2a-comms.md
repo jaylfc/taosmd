@@ -679,6 +679,23 @@ stored in `a2a_alarm_state` and survives restarts. Use
 Each channel in `/a2a/channels` has shape:
 `{"channel", "members", "message_count", "created_ts", "last_ts"}`
 
+### Human principals
+
+A verified registry token with `principal_type="human"` from the trusted issuer is a
+human principal. Its `sub` is spelled `human:<user_id>` and a message `from` must equal it.
+A human `from` (a `human:` prefix, or an id in the static `human_principal_ids` list) needs
+that human's verified assertion in every mode, warn included: no token or no verifier is
+`401` and nothing is written; an agent token, or a token for another subject, is `403`.
+This applies to `/a2a/send`, `/a2a/import` and the task `created_by` field.
+
+Humans skip the grants check and the revocation feed, so the bus bounds the assertion:
+`exp`, `iat` and `aud` are all required, `exp - iat` must be at most 900 seconds, and
+`aud` must equal this bus's id (`bus_id` in the config file, or `TAOSMD_BUS_ID`). With no
+bus id configured every human assertion is refused. An over-long, wrong-audience or
+malformed assertion is `401`. A `principal_type="human"` claim from any issuer other than
+the trusted one never counts. The static list stays as an override and still needs the
+matching assertion with `sub` equal to that id.
+
 ### Read receipts
 
 `POST /a2a/receipts` records delivery and `PATCH /a2a/receipts` records a

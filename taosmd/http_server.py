@@ -799,6 +799,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 expected_iss=registry_auth.REGISTRY_ISS,
                 human_principal_ids=_human_principal_ids,
                 staleness_bound=_staleness_bound,
+                bus_id=_config.get_bus_id(data_dir),
             )
             _grants_verifier = registry_auth.grants_verifier_from_url(
                 _registry_url,
@@ -1272,7 +1273,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             # unchanged (no-lockout). Caught by the #744 e2e: the previous
             # gate only fired when the token carried a project_id claim, so
             # a grant-less GLOBAL token could still write.
-            if _grants_verifier is not None:
+            if _grants_verifier is not None and not _ra.claims_are_human(claims):
                 sub = claims.get("sub", "")
                 try:
                     if not _grants_verifier.has_grant(sub, project_id=verified_project):
@@ -2072,6 +2073,8 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     raise _BadRequest(
                         "'body' (non-empty string) is required when 'blocks' is present"
                     )
+            if not self._human_sender_gate(from_):
+                return
             # Channel ACL (R-ID): the verified token sub decides, never ``from``.
             # Runs before registry auth and before any side effect.
             if not self._enforce_channel_acl(thread if isinstance(thread, str) else str(thread), "post"):
@@ -2109,7 +2112,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     _reject_msg = "registry auth: Bearer token required"
                 else:
                     try:
-                        _registry_verifier.authorize(token, from_)
+                        _send_claims = _registry_verifier.authorize(token, from_)
+                    except registry_auth.HumanAssertionError as exc:
+                        logger.warning("human assertion for %r rejected: %s", from_, exc)
+                        self._send_json(401, {"error": f"registry auth: {exc}"})
+                        return
                     except registry_auth.HumanAuthError as exc:
                         logger.warning("human principal %r rejected: %s", from_, exc)
                         self._send_json(403, {"error": f"registry auth: {exc}"})
@@ -2139,7 +2146,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 # Human principals (controller sessions) have no registry grant,
                 # so the grants check is skipped for them.
                 if warn_reason is None and _grants_verifier is not None:
-                    if not _registry_verifier.is_human(from_):
+                    if not registry_auth.claims_are_human(_send_claims):
                         try:
                             if not _grants_verifier.has_grant(from_):
                                 warn_reason = "no a2a_send grant"
@@ -2248,6 +2255,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 logger.warning("a2a import refused: no verified token")
                 self._send_json(401, {"error": _A2A_IMPORT_TOKEN_REQUIRED})
                 return
+            for _env in envelopes:
+                if not self._human_sender_gate(_env.get("from")):
+                    return
             # Channel ACL (R-ID, R-ONCE): resolve each distinct channel once and
             # deny the whole batch if any envelope targets a channel the verified
             # caller may not post to. Runs before registry auth and any write.
@@ -2273,6 +2283,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     try:
                         _first_from = envelopes[0].get("from", "") if envelopes else ""
                         claims = _registry_verifier.authorize(token, _first_from)
+                    except registry_auth.HumanAssertionError as exc:
+                        logger.warning("human assertion rejected: %s", exc)
+                        self._send_json(401, {"error": f"registry auth: {exc}"})
+                        return
                     except registry_auth.HumanAuthError as exc:
                         logger.warning("human principal rejected: %s", exc)
                         self._send_json(403, {"error": f"registry auth: {exc}"})
@@ -2296,6 +2310,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                         self._send_json(403, {"error": msg})
                         return
                     token_sub = claims.get("sub", "") or ""
+                    _import_human = registry_auth.claims_are_human(claims)
                     for env in envelopes:
                         if env.get("from") != token_sub:
                             self._send_json(
@@ -2305,7 +2320,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                             return
 
                 if warn_reason is None and _grants_verifier is not None:
-                    if not _registry_verifier.is_human(token_sub):
+                    if not _import_human:
                         try:
                             if not _grants_verifier.has_grant(token_sub):
                                 warn_reason = "no a2a_send grant"
@@ -2707,6 +2722,56 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 supplied.encode("utf-8"), expected.encode("utf-8")
             )
 
+        def _is_human_sender(self, sender) -> bool:
+            """``human:``-prefixed, or an id in the verifier's static list."""
+            if not isinstance(sender, str):
+                return False
+            if sender.startswith("human:"):
+                return True
+            check = getattr(_registry_verifier, "is_human", None)
+            return bool(check and check(sender))
+
+        def _human_sender_gate(self, sender) -> bool:
+            """A human sender (``human:`` prefix, or an id in the static list)
+            needs that human's verified assertion in every mode. Without a
+            Bearer token, or with no verifier to check one, it is 401 and
+            nothing is written. Returns True when the request may go on; on
+            False the refusal has been written. The assertion itself is
+            checked by ``authorize`` (sub == sender, lifetime, aud, issuer).
+            """
+            if not isinstance(sender, str):
+                return True
+            human = self._is_human_sender(sender)
+            if not human:
+                return True
+            auth = self.headers.get("Authorization", "")
+            if _registry_verifier is None or not (
+                auth.startswith("Bearer ") and auth[len("Bearer "):].strip()
+            ):
+                self._send_json(401, {"error": "human principal requires a verified assertion"})
+                return False
+            return True
+
+        def _human_identity_ok(self, claimed: str) -> bool:
+            """For a route that takes a principal name in the body: a human
+            name needs that human's verified assertion (401 without one, 403
+            for another subject). Other names pass through unchanged."""
+            if not self._human_sender_gate(claimed):
+                return False
+            if _registry_verifier is None or not self._is_human_sender(claimed):
+                return True
+            from . import registry_auth  # noqa: PLC0415
+            auth = self.headers.get("Authorization", "")
+            try:
+                _registry_verifier.authorize(auth[len("Bearer "):].strip(), claimed)
+            except registry_auth.HumanAssertionError as exc:
+                self._send_json(401, {"error": f"registry auth: {exc}"})
+                return False
+            except registry_auth.AuthError as exc:
+                self._send_json(403, {"error": f"registry auth: {exc}"})
+                return False
+            return True
+
         def _membership_actor(self, body: dict) -> str | None:
             """Return the verified actor for a membership write, or None after
             writing the refusal.
@@ -2729,7 +2794,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 claims = _registry_verifier.authorize(token, claimed)
             except Exception as exc:  # noqa: BLE001 - any verification failure is a 403
                 logger.warning("a2a membership: token rejected: %s", exc)
-                self._send_json(403, {"error": f"registry auth: {exc}"})
+                self._send_json(
+                    401 if isinstance(exc, registry_auth.HumanAssertionError) else 403,
+                    {"error": f"registry auth: {exc}"},
+                )
                 return None
             sub = claims.get("sub", "") or ""
             if not sub:
@@ -2739,7 +2807,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if claimed_agent is not None and claimed_agent != sub:
                 self._send_json(403, {"error": "agent does not match token"})
                 return None
-            if _grants_verifier is not None and not _registry_verifier.is_human(sub):
+            if _grants_verifier is not None and not registry_auth.claims_are_human(claims):
                 try:
                     if not _grants_verifier.has_grant(sub):
                         self._send_json(403, {"error": f"registry auth: no active grant for {sub!r}"})
@@ -3047,6 +3115,8 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 raise _BadRequest("'title' (non-empty string) is required")
             if not isinstance(created_by, str) or not created_by:
                 raise _BadRequest("'created_by' (non-empty string) is required")
+            if not self._human_identity_ok(created_by):
+                return
             task_body = body.get("body")
             project = body.get("project")
             assignee = body.get("assignee")

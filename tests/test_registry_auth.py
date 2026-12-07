@@ -524,13 +524,23 @@ def test_http_get_omits_authorization_header_without_token(monkeypatch):
 # --- Human principal support -------------------------------------------------
 
 
+def _human_assertion(priv_pem, sub, **over):
+    """A human assertion: trusted issuer, 5 min lifetime, aud = the test bus."""
+    import time as _t
+    now = int(_t.time())
+    claims = {"sub": sub, "iss": registry_auth.REGISTRY_ISS, "principal_type": "human",
+              "iat": now - 5, "exp": now + 295, "aud": "test-bus"}
+    claims.update(over)
+    return _sign(priv_pem, claims)
+
+
 def test_authorize_sender_accepts_human_with_matching_sub():
     priv_pem, pub_pem = _keypair()
-    token = _sign(priv_pem, {"sub": "human-1"})
+    token = _human_assertion(priv_pem, "human-1")
 
     claims = registry_auth.authorize_sender(
         token, "human-1", public_key=pub_pem, revoked={"agent-revoked"},
-        human_principal_ids={"human-1"},
+        human_principal_ids={"human-1"}, bus_id="test-bus",
     )
 
     assert claims["sub"] == "human-1"
@@ -538,11 +548,11 @@ def test_authorize_sender_accepts_human_with_matching_sub():
 
 def test_authorize_sender_skips_revoked_check_for_human():
     priv_pem, pub_pem = _keypair()
-    token = _sign(priv_pem, {"sub": "human-1"})
+    token = _human_assertion(priv_pem, "human-1")
 
     claims = registry_auth.authorize_sender(
         token, "human-1", public_key=pub_pem, revoked={"human-1"},
-        human_principal_ids={"human-1"},
+        human_principal_ids={"human-1"}, bus_id="test-bus",
     )
 
     assert claims["sub"] == "human-1"
@@ -550,12 +560,12 @@ def test_authorize_sender_skips_revoked_check_for_human():
 
 def test_authorize_sender_rejects_human_sub_mismatch():
     priv_pem, pub_pem = _keypair()
-    token = _sign(priv_pem, {"sub": "human-1"})
+    token = _human_assertion(priv_pem, "human-1")
 
     with pytest.raises(registry_auth.HumanAuthError):
         registry_auth.authorize_sender(
             token, "human-2", public_key=pub_pem, revoked=set(),
-            human_principal_ids={"human-1"},
+            human_principal_ids={"human-1"}, bus_id="test-bus",
         )
 
 
@@ -577,7 +587,7 @@ def test_authorize_sender_agent_sub_mismatch_with_human_from_is_rejected():
     with pytest.raises(registry_auth.AuthError):
         registry_auth.authorize_sender(
             token, "human-1", public_key=pub_pem, revoked=set(),
-            human_principal_ids={"human-1"},
+            human_principal_ids={"human-1"}, bus_id="test-bus",
         )
 
 
@@ -593,9 +603,9 @@ def test_verifier_skips_revoked_fetch_for_human():
         pubkey_loader=lambda: pub_pem,
         revoked_loader=revoked_loader,
         refresh_interval=300,
-        human_principal_ids={"human-1"},
+        human_principal_ids={"human-1"}, bus_id="test-bus",
     )
-    token = _sign(priv_pem, {"sub": "human-1"})
+    token = _human_assertion(priv_pem, "human-1")
     claims = v.authorize(token, "human-1")
     assert claims["sub"] == "human-1"
     assert calls["revoked"] == 0
@@ -606,9 +616,9 @@ def test_verifier_rejects_human_sub_mismatch_even_with_empty_revoked():
     v = registry_auth.RegistryVerifier(
         pubkey_loader=lambda: pub_pem,
         revoked_loader=lambda: set(),
-        human_principal_ids={"human-1"},
+        human_principal_ids={"human-1"}, bus_id="test-bus",
     )
-    token = _sign(priv_pem, {"sub": "human-1"})
+    token = _human_assertion(priv_pem, "human-1")
     with pytest.raises(registry_auth.HumanAuthError):
         v.authorize(token, "human-2")
 
@@ -645,12 +655,12 @@ def test_decode_and_verify_is_single_entry_point_for_human_and_agent():
 
 def test_authorize_sender_logs_human_auth_error(caplog):
     priv_pem, pub_pem = _keypair()
-    token = _sign(priv_pem, {"sub": "human-1"})
+    token = _human_assertion(priv_pem, "human-1")
 
     with pytest.raises(registry_auth.HumanAuthError):
         registry_auth.authorize_sender(
             token, "human-2", public_key=pub_pem, revoked=set(),
-            human_principal_ids={"human-1"},
+            human_principal_ids={"human-1"}, bus_id="test-bus",
         )
     assert any("human principal 'human-1' sub/from mismatch" in r.message
                for r in caplog.records)
