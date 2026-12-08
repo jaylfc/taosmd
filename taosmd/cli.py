@@ -290,6 +290,15 @@ def _format_a2a_line(msg: dict, show_thread: bool = False) -> str:
     return f"[{ts_str}]{thread} <{from_}>{reply} {body}"
 
 
+class A2AAuthRefused(Exception):
+    """The bus refused the stream connection with 401 or 403."""
+
+    def __init__(self, status: int):
+        super().__init__(f"the bus refused the connection (HTTP {status}); "
+                         "a verified registry token is required")
+        self.status = status
+
+
 def _a2a_stream(server_url: str, channel: str | None, exclude: str | None, since: float | None):
     """Yield new A2A messages from the bus SSE endpoint, one at a time.
 
@@ -316,6 +325,7 @@ def _a2a_stream(server_url: str, channel: str | None, exclude: str | None, since
     """
     import json  # noqa: PLC0415
     import time  # noqa: PLC0415
+    import urllib.error  # noqa: PLC0415
     import urllib.parse  # noqa: PLC0415
     import urllib.request  # noqa: PLC0415
 
@@ -362,6 +372,12 @@ def _a2a_stream(server_url: str, channel: str | None, exclude: str | None, since
                     yield msg
         except KeyboardInterrupt:
             return
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                # An auth refusal is permanent: retrying only spins. Stop.
+                raise A2AAuthRefused(exc.code) from exc
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 30.0)
         except Exception:  # noqa: BLE001 - any transport error: reconnect with backoff
             time.sleep(backoff)
             backoff = min(backoff * 2, 30.0)
@@ -418,6 +434,9 @@ def _a2a_watch_cmd(args: argparse.Namespace) -> int:
                 break
     except KeyboardInterrupt:
         return 0
+    except A2AAuthRefused as exc:
+        print(f"a2a-watch: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -494,6 +513,9 @@ def _a2a_bridge_cmd(args: argparse.Namespace) -> int:
                 break
     except KeyboardInterrupt:
         return 0
+    except A2AAuthRefused as exc:
+        print(f"a2a-bridge: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 

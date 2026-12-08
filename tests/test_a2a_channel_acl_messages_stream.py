@@ -234,6 +234,11 @@ def test_messages_restricted_denied(srv, who, thread, fmt):
     _seed(srv)
     token = {"bob": _token("bob"), "anon": None, "forged-alice": _forged_token(ALICE)}[who]
     status, raw = _messages(srv, thread=thread, fmt=fmt, token=token)
+    if who == "forged-alice":
+        # A presented token that fails verification is refused outright.
+        assert status == 403, raw
+        _assert_no_leak(raw)
+        return
     assert status == 200, raw
     _assert_no_leak(raw)
     if thread is None:
@@ -346,6 +351,11 @@ def test_stream_restricted_denied(srv, who, thread):
     _seed(srv)
     token = {"bob": _token("bob"), "anon": None, "forged-alice": _forged_token(ALICE)}[who]
     raw, frames = _stream(srv, since, thread=thread, token=token)
+    if who == "forged-alice":
+        # A presented token that fails verification is refused outright.
+        assert raw.startswith("HTTP/1.") and " 403 " in raw.split("\r\n")[0]
+        _assert_no_leak(raw)
+        return
     assert raw.startswith("HTTP/1.") and " 200 " in raw.split("\r\n")[0]
     _assert_no_leak(raw)
     if thread is None:

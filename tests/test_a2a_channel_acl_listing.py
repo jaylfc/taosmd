@@ -197,6 +197,11 @@ def _get(srv, path, token=None):
 def test_channels_restricted_omitted(srv, who):
     _seed(srv)
     status, raw = _get(srv, "/a2a/channels", _tok(who))
+    if who == "forged-alice":
+        # A presented token that fails verification is refused outright.
+        assert status == 403, raw
+        _assert_no_leak(raw)
+        return
     assert status == 200, raw
     _assert_no_leak(raw)
     names = [c["channel"] for c in _j(raw)["channels"]]
@@ -246,6 +251,11 @@ def _corrupt(srv):
 def test_census_restricted_excluded(srv, who):
     _seed(srv)
     status, raw = _get(srv, "/a2a/census", _tok(who))
+    if who == "forged-alice":
+        # A presented token that fails verification is refused outright.
+        assert status == 403, raw
+        _assert_no_leak(raw)
+        return
     assert status == 200, raw
     _assert_no_leak(raw)
     census = _j(raw)["census"]

@@ -237,6 +237,11 @@ def _corrupt(srv):
 def test_threads_restricted_omitted(srv, who):
     _seed(srv)
     status, raw = _get(srv, "/a2a/threads", _tok(who))
+    if who == "forged-alice":
+        # A presented token that fails verification is refused outright.
+        assert status == 403, raw
+        _assert_no_leak(raw)
+        return
     assert status == 200, raw
     _assert_no_leak(raw)
     names = [t["thread"] for t in _j(raw)["threads"]]
@@ -292,7 +297,10 @@ def test_threads_renamed_channel_stays_hidden(srv):
     _legacy_rename(srv, CHAN, "renamed-thread-chan-77")
     for who in WHO:
         status, raw = _get(srv, "/a2a/threads", _tok(who))
-        assert status == 200, raw
+        if who == "forged-alice":
+            assert status == 403, raw  # a failed token is refused outright
+        else:
+            assert status == 200, raw
         assert CANARY not in raw and "renamed-thread-chan-77" not in raw
     status, raw = _get(srv, "/a2a/threads", _tok("alice"))
     assert "renamed-thread-chan-77" in raw
@@ -416,10 +424,11 @@ def test_message_receipts_restricted_denied_verified(srv):
 
 @pytest.mark.parametrize("who", ["anon", "forged-alice"])
 def test_message_receipts_restricted_unverified_gets_nothing(srv, who):
-    """With a verifier configured the route's own auth gate answers 401 first."""
+    """With a verifier configured the auth gate answers first: 401 with no
+    token, 403 for a token that fails verification."""
     _seed(srv)
     status, raw = _get(srv, f"/a2a/messages/{srv.cmsg}/receipts", _tok(who))
-    assert status == 401, raw
+    assert status == (403 if who == "forged-alice" else 401), raw
     _assert_no_leak(raw)
     assert ALICE not in raw
 
@@ -492,7 +501,7 @@ def test_receipt_restricted_denied_verified(srv):
 def test_receipt_restricted_unverified_gets_nothing(srv, who):
     _seed(srv)
     status, raw = _get(srv, f"/a2a/receipts?message_id={srv.cmsg}&agent={ALICE}", _tok(who))
-    assert status == 401, raw
+    assert status == (403 if who == "forged-alice" else 401), raw
     _assert_no_leak(raw)
     assert ALICE not in raw
 

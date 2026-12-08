@@ -656,6 +656,22 @@ still accepted, so a deployment can observe violations before flipping
 enforcement. In enforce mode a missing token returns `401` and a bad token or
 missing grant returns `403`, and the message is dropped.
 
+Read routes follow the same mode. When a registry verifier is configured and
+`a2a_auth_enforce` is on, every `GET /a2a/...` route (messages, stream,
+threads, receipts, channels, members, census, mentions, inbox) needs a verified
+token, checked once before routing: no Bearer token is `401`
+(`a2a read: missing Bearer token`), a token that fails verification or an agent
+without an active `a2a_receive` grant (when a grants verifier is configured) is
+`403`, and a human assertion that fails its checks is `401`. A verified human
+assertion is accepted without the grant, the same as on send. Trailing-slash and
+URL-encoded variants of these paths are gated too. `/a2a/admin/...` keeps its own
+admin-token gate. In enforce mode agents need an `a2a_receive` grant to read. In verify-and-warn
+mode a missing token (or missing grant) is logged as a warning and the read goes
+on, while a presented token that fails verification is still refused (`403`, or
+`401` for a failed human assertion), as on send. With no verifier (standalone) reads stay open. The
+read-only viewer served at `/ui` sends no token, so it needs verify-and-warn or a
+standalone server. A Bearer equal to the configured `server_token` is not a registry token and counts as a missing one (open with a warning in verify-and-warn mode, `401` in enforce mode). A grant lookup that cannot be completed is refused for a presented token. Refusal bodies are fixed text; the detail goes to the server log. The verified identity feeds the thread membership read gate.
+
 `POST /a2a/import` writes history, so it does not follow verify-and-warn: it
 requires a verified token in both modes and when no verifier is configured,
 and returns `401` otherwise.
