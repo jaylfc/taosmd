@@ -66,7 +66,12 @@ def _human_token(sub=HUMAN, *, lifetime=300, aud=BUS, iat_skew=0):
     return pyjwt.encode(claims, PRIV_PEM, algorithm="EdDSA")
 
 
+GRANTS_DOWN = {"down": False}
+
+
 def _opener(url, token=None):
+    if url.endswith("grants") and GRANTS_DOWN["down"]:
+        raise OSError("grants feed boom-internal-detail")
     if url.endswith("pubkey"):
         return json.dumps({"pubkey": PUB_PEM})
     if url.endswith("revoked"):
@@ -78,6 +83,22 @@ def _opener(url, token=None):
             {"canonical_id": "agent-granted-2", "scope": "a2a_receive"},
         ]})
     return json.dumps([])
+
+
+def _head(url, token=None):
+    """HEAD request; returns (status, headers). Never reads a body."""
+    import http.client
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url)
+    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=10)
+    try:
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        conn.request("HEAD", parts.path + (f"?{parts.query}" if parts.query else ""), headers=headers)
+        resp = conn.getresponse()
+        return resp.status, dict(resp.getheaders())
+    finally:
+        conn.close()
 
 
 def _get(url, token=None):
@@ -105,8 +126,12 @@ def _get(url, token=None):
 @pytest.fixture
 def make_srv(tmp_path, monkeypatch):
     started = []
+    GRANTS_DOWN["down"] = False
 
-    def _make(*, enforce, verifier=True, grants=True):
+    def _make(*, enforce, verifier=True, grants=True, server_token=None, grants_down=False):
+        if server_token:
+            monkeypatch.setenv("TAOSMD_TOKEN", server_token)
+        GRANTS_DOWN["down"] = grants_down
         data_dir = tmp_path / f"data{len(started)}"
         data_dir.mkdir()
         monkeypatch.setattr(taosmd_api, "_stores_cache", {})
@@ -352,3 +377,133 @@ def test_member_token_reads_member_thread(make_srv, tmp_path):
     extra = _agent_token("agent-granted-2")
     status, _ = _get(base + "/a2a/threads/private-t/messages", extra)
     assert status == 403
+
+
+# --- server_token alongside a verifier (F2) --------------------------------
+
+SRV_TOKEN = "srv-secret-token-for-tests"
+
+
+@pytest.mark.parametrize("route", ["/a2a/messages", "/a2a/channels", "/a2a/threads",
+                                   "/a2a/threads/general/messages"])
+def test_warn_server_token_reads_stay_200_and_log(make_srv, route, caplog):
+    base = make_srv(enforce=False, server_token=SRV_TOKEN)
+    with caplog.at_level(logging.WARNING, logger="taosmd.http_server"):
+        status, body = _get(base + route, SRV_TOKEN)
+    assert status == 200, body
+    assert any("a2a read" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("route", ["/a2a/messages", "/a2a/channels", "/a2a/threads", "/a2a/stream"])
+def test_enforce_server_token_is_401(make_srv, route):
+    base = make_srv(enforce=True, server_token=SRV_TOKEN)
+    status, body = _get(base + route, SRV_TOKEN)
+    assert status == 401
+    assert str(body["error"]).startswith("a2a read")
+
+
+@pytest.mark.parametrize("enforce", [False, True])
+def test_forged_token_with_server_token_configured_is_refused(make_srv, enforce):
+    # With a server_token set, the data-plane token gate answers first (401);
+    # either way a forged registry token never reads.
+    base = make_srv(enforce=enforce, server_token=SRV_TOKEN)
+    status, _ = _get(base + "/a2a/messages", _agent_token(GRANTED, key=OTHER_PRIV_PEM))
+    assert status in (401, 403)
+
+
+def test_server_token_compare_is_exact(make_srv):
+    base = make_srv(enforce=True, server_token=SRV_TOKEN)
+    status, _ = _get(base + "/a2a/messages", SRV_TOKEN + "x")
+    assert status == 401
+
+
+# --- fixed error messages (F5) ---------------------------------------------
+
+def test_forged_token_body_has_no_verifier_exception_text(make_srv, caplog):
+    base = make_srv(enforce=True)
+    for tok in (_agent_token(GRANTED, key=OTHER_PRIV_PEM), "not-a-jwt"):
+        with caplog.at_level(logging.WARNING, logger="taosmd.http_server"):
+            status, body = _get(base + "/a2a/messages", tok)
+        assert status == 403
+        text = json.dumps(body)
+        assert "Signature verification failed" not in text
+        assert "Not enough segments" not in text
+        assert "verification failed" not in text
+        assert body == {"error": "a2a read: token rejected"}
+    # the detail is logged server-side instead
+    assert any("Signature verification failed" in r.getMessage() or "segments" in r.getMessage()
+               for r in caplog.records)
+
+
+def test_bad_human_assertion_body_is_fixed_text(make_srv):
+    base = make_srv(enforce=True)
+    status, body = _get(base + "/a2a/messages", _human_token(aud="some-other-bus"))
+    assert status == 401
+    assert body == {"error": "a2a read: human assertion rejected"}
+    assert "audience" not in json.dumps(body)
+
+
+def test_no_grant_body_does_not_echo_detail(make_srv):
+    base = make_srv(enforce=True)
+    status, body = _get(base + "/a2a/messages", _agent_token(UNGRANTED))
+    assert status == 403
+    assert body == {"error": "a2a read: no a2a_receive grant"}
+
+
+# --- test gaps: decoded path, admin boundary, HEAD, grants feed ------------
+
+@pytest.mark.parametrize("route", [
+    "/%61%32%61/messages",
+    "/%61%32%61/channels",
+    "/a2a%2fmessages",
+    "/%61%32%61/threads/general/messages",
+])
+def test_enforce_fully_encoded_prefix_is_401(make_srv, route):
+    base = make_srv(enforce=True)
+    status, body = _get(base + route)
+    assert status == 401, (route, status, body)
+
+
+@pytest.mark.parametrize("route", ["/a2a/adminx", "/a2a/admin-like/channel-acl",
+                                   "/a2a/administrator", "/a2a/adminx/foo"])
+def test_enforce_admin_lookalike_paths_are_gated(make_srv, route):
+    base = make_srv(enforce=True)
+    status, body = _get(base + route)
+    assert status == 401, (route, status, body)
+
+
+@pytest.mark.parametrize("route", ["/a2a/messages", "/a2a/stream", "/a2a/threads",
+                                   "/a2a/channels", "/a2a/messages/"])
+def test_enforce_head_is_gated(make_srv, route):
+    base = make_srv(enforce=True)
+    status, _ = _head(base + route)
+    assert status == 401
+
+
+def test_enforce_head_with_valid_token_passes(make_srv):
+    base = make_srv(enforce=True)
+    status, _ = _head(base + "/a2a/messages", _agent_token(GRANTED))
+    assert status == 200
+
+
+@pytest.mark.parametrize("enforce", [False, True])
+def test_grants_feed_error_with_presented_token_is_403(make_srv, enforce):
+    # Fail closed: a presented token whose grant cannot be checked is refused
+    # even in warn mode.
+    base = make_srv(enforce=enforce, grants_down=True)
+    status, body = _get(base + "/a2a/messages", _agent_token(GRANTED))
+    assert status == 403
+    assert "boom-internal-detail" not in json.dumps(body)
+    assert body == {"error": "a2a read: grants unavailable"}
+
+
+def test_grants_feed_error_without_token_warn_is_200(make_srv):
+    base = make_srv(enforce=False, grants_down=True)
+    status, _ = _get(base + "/a2a/messages")
+    assert status == 200
+
+
+def test_grants_feed_error_human_assertion_unaffected(make_srv):
+    base = make_srv(enforce=True, grants_down=True)
+    status, _ = _get(base + "/a2a/messages", _human_token())
+    assert status == 200

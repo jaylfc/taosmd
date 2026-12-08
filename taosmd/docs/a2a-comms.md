@@ -670,7 +670,7 @@ mode a missing token (or missing grant) is logged as a warning and the read goes
 on, while a presented token that fails verification is still refused (`403`, or
 `401` for a failed human assertion), as on send. With no verifier (standalone) reads stay open. The
 read-only viewer served at `/ui` sends no token, so it needs verify-and-warn or a
-standalone server. The verified identity feeds the thread membership read gate.
+standalone server. A Bearer equal to the configured `server_token` is not a registry token and counts as a missing one (open with a warning in verify-and-warn mode, `401` in enforce mode). A grant lookup that cannot be completed is refused for a presented token. Refusal bodies are fixed text; the detail goes to the server log. The verified identity feeds the thread membership read gate.
 
 `POST /a2a/import` writes history, so it does not follow verify-and-warn: it
 requires a verified token in both modes and when no verifier is configured,

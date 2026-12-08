@@ -974,17 +974,26 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
               grants verifier is configured): 403;
             * a verified human assertion is accepted without a grant.
 
-            In warn mode (``a2a_auth_enforce`` off) a missing token or missing
+            In warn mode (``a2a_auth_enforce`` off) a missing token or a missing
             grant is logged as a WARNING and the read goes on; a presented
-            credential that fails verification is still refused. The verified identity is cached for
-            the membership read gate and the per-handler identity checks.
+            credential that fails verification, or a grant that cannot be
+            checked, is still refused. A Bearer equal to the configured
+            ``server_token`` is not a registry token and counts as missing.
+            Error bodies are fixed text; the detail goes to the log. The
+            verified identity is cached for the membership read gate and the
+            per-handler identity checks.
             """
             if _registry_verifier is None or not self._is_a2a_read_path(path):
                 return True
             from . import registry_auth  # noqa: PLC0415
             auth = self.headers.get("Authorization", "")
             token = auth[len("Bearer "):].strip() if auth.startswith("Bearer ") else ""
-            status, msg = 403, ""
+            if token and _server_token and hmac.compare_digest(
+                token.encode("utf-8"), _server_token.encode("utf-8")
+            ):
+                # The shared data-plane token is not a registry credential.
+                token = ""
+            status, msg, detail = 403, "", ""
             claims = None
             # A presented credential that fails verification is refused even
             # in warn mode (as on send); only a missing token or a missing
@@ -998,9 +1007,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     claimed = _jwt.decode(token, options={"verify_signature": False}).get("sub", "") or ""
                     claims = _registry_verifier.authorize(token, claimed)
                 except registry_auth.HumanAssertionError as exc:
-                    status, msg, credential_failed = 401, f"a2a read: {exc}", True
+                    status, msg, credential_failed = 401, "a2a read: human assertion rejected", True
+                    detail = str(exc)
                 except Exception as exc:  # noqa: BLE001 - any verification failure is a 403
-                    status, msg, credential_failed = 403, f"a2a read: token rejected: {exc}", True
+                    status, msg, credential_failed = 403, "a2a read: token rejected", True
+                    detail = str(exc)
                 else:
                     sub = claims.get("sub", "") or ""
                     if not sub:
@@ -1009,16 +1020,21 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     elif _grants_verifier is not None and not registry_auth.claims_are_human(claims):
                         try:
                             if not _grants_verifier.has_grant(sub, scope="a2a_receive"):
-                                status, msg = 403, f"a2a read: no active a2a_receive grant for {sub!r}"
+                                status, msg = 403, "a2a read: no a2a_receive grant"
+                                detail = f"no active a2a_receive grant for {sub!r}"
                         except registry_auth.AuthError as exc:
-                            status, msg = 403, f"a2a read: {exc}"
+                            # Fail closed: the grant could not be checked.
+                            status, msg, credential_failed = 403, "a2a read: grants unavailable", True
+                            detail = str(exc)
                     if claims is not None and not msg:
                         self._cached_agent_id = sub
                         return True
             if credential_failed or _config.get_a2a_auth_enforce(data_dir):
+                logger.warning("a2a read refused for %s: %s (%s)", path, msg, detail or "-")
                 self._send_json(status, {"error": msg})
                 return False
-            logger.warning("a2a read verify-and-warn: allowing unverified read of %s: %s", path, msg)
+            logger.warning("a2a read verify-and-warn: allowing unverified read of %s: %s (%s)",
+                           path, msg, detail or "-")
             return True
 
         @staticmethod
