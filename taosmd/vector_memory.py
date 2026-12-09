@@ -367,10 +367,12 @@ class VectorMemory:
         binary_quant: bool = False,
         late_interaction: bool = False,
         colbert_model: str = "",
+        data_dir: str | Path | None = None,
     ):
         self._db_path = str(db_path)
         self._qmd_url = qmd_url
         self._onnx_path = onnx_path
+        self._data_dir = str(data_dir) if data_dir is not None else None
         # When a ColBERT model is specified, route through the local (sentence-
         # transformers) embed path and enable late-interaction MaxSim scoring.
         self._colbert_model = colbert_model
@@ -537,9 +539,52 @@ class VectorMemory:
                         f"{model_file} is a Git LFS pointer, not an ONNX model: "
                         "re-download the real file (hf download <repo> onnx/model.onnx, without --include)"
                     )
+                # Resolve embedder provider and GPU memory limit from config
+                from . import generator_profiles as _gp
+                provider = _gp.resolve_model(
+                    "embedder_provider", fallback="CPUExecutionProvider", data_dir=self._data_dir
+                )
+                gpu_mem_mb = _gp.resolve_model(
+                    "embedder_gpu_mem_mb", fallback=None, data_dir=self._data_dir
+                )
+                if gpu_mem_mb is not None:
+                    try:
+                        gpu_mem_mb = int(gpu_mem_mb)
+                    except (TypeError, ValueError):
+                        logger.warning(
+                            "Invalid embedder_gpu_mem_mb value %r, ignoring", gpu_mem_mb
+                        )
+                        gpu_mem_mb = None
+
+                if gpu_mem_mb is not None and gpu_mem_mb <= 0:
+                    logger.warning(
+                        "Invalid embedder_gpu_mem_mb value %r, ignoring", gpu_mem_mb
+                    )
+                    gpu_mem_mb = None
+
+                # Build providers list: if provider is not CPU and is available,
+                # use it with GPU memory limit (if set) and fall back to CPU.
+                # Otherwise use CPU only. Never raise for unavailable provider.
+                if provider != "CPUExecutionProvider":
+                    available = ort.get_available_providers()
+                    if provider in available:
+                        providers = [provider]
+                        if gpu_mem_mb is not None:
+                            providers[0] = (provider, {"gpu_mem_limit": gpu_mem_mb * 1024 * 1024})
+                        providers.append("CPUExecutionProvider")
+                    else:
+                        logger.warning(
+                            "Configured ONNX provider %r not available (available: %s). "
+                            "Falling back to CPUExecutionProvider.",
+                            provider, available,
+                        )
+                        providers = ["CPUExecutionProvider"]
+                else:
+                    providers = ["CPUExecutionProvider"]
+
                 self._onnx_session = ort.InferenceSession(
                     model_file,
-                    providers=["CPUExecutionProvider"],
+                    providers=providers,
                 )
                 self._onnx_tokenizer = AutoTokenizer.from_pretrained(model_dir)
                 # Refuse an export that drops a sentence_transformers Dense
@@ -592,16 +637,55 @@ class VectorMemory:
                 # The store's vectors are tied to the embedder that wrote them, so
                 # falling back to a different embedder than the store was built
                 # with returns meaningless results. Name the dir and the fix.
+                # Retry with CPU only before falling back to QMD
                 logger.warning(
-                    "ONNX embedder failed to load from %s (%s). Falling back to QMD "
-                    "remote embeddings. If a local embedder was expected, its ONNX "
-                    "files are missing or unreadable; run scripts/setup.sh to fetch "
-                    "them. NOTE: a store's vectors are tied to the embedder that "
-                    "wrote them, so serving a different embedder than the store was "
-                    "built with returns meaningless retrieval.",
+                    "ONNX embedder failed to load from %s (%s). "
+                    "Retrying with CPUExecutionProvider only.",
                     model_dir, e,
                 )
-                self._embed_mode = "qmd"
+                # Reset session and tokenizer for retry
+                self._onnx_session = None
+                self._onnx_tokenizer = None
+                # Retry with CPU only
+                cpu_providers = ["CPUExecutionProvider"]
+                try:
+                    self._onnx_session = ort.InferenceSession(
+                        model_file,
+                        providers=cpu_providers,
+                    )
+                    self._onnx_tokenizer = AutoTokenizer.from_pretrained(model_dir)
+                    # Load-time probe: drive the graph once with an empty media
+                    # input.
+                    probe_vec = self._embed_onnx("taosmd embedder probe", "search_document")
+                    if not probe_vec:
+                        probe_inputs = self._onnx_tokenizer(
+                            "taosmd embedder probe",
+                            return_tensors="np",
+                            padding=True,
+                            truncation=True,
+                        )
+                        probe_feed = _onnx_feed(self._onnx_session, probe_inputs)
+                        fed_names = set(probe_feed)
+                        unfed = [
+                            inp.name
+                            for inp in self._onnx_session.get_inputs()
+                            if inp.name not in fed_names
+                        ]
+                        raise RuntimeError(
+                            f"ONNX embedder {model_file} cannot be driven; "
+                            f"unfed graph inputs: {unfed}"
+                        )
+                    logger.info("Loaded ONNX embedding model from %s (CPU only)", model_file)
+                except Exception as e2:
+                    # Even CPU fallback failed; fall back to QMD
+                    logger.warning(
+                        "ONNX embedder failed even with CPU fallback from %s (%s). "
+                        "Falling back to QMD remote embeddings. If a local embedder "
+                        "was expected, its ONNX files are missing or unreadable; "
+                        "run scripts/setup.sh to fetch them.",
+                        model_dir, e2,
+                    )
+                    self._embed_mode = "qmd"
 
     def _store_mode_signature(self) -> str:
         """The storage-format and vector-space mode of this instance.
