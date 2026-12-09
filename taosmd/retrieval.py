@@ -155,8 +155,6 @@ def _adapt_archive(results: list[dict]) -> list[dict]:
                         text_val = data.get("text")
                         if isinstance(text_val, str) and text_val:
                             text = text_val
-                else:
-                    text = str(data)
             except (json.JSONDecodeError, TypeError):
                 pass  # data_json not usable; fall through to summary
 

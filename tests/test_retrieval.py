@@ -846,7 +846,7 @@ def test_retrieve_graph_expansion_on_appends_derived_block_fast():
 # ---------------------------------------------------------------------------
 
 
-def test_adapt_archive_uses_full_content():
+def test_adapt_archive_full_content_wins_over_summary():
     """Archive hit text prefers data_json content over summary (full content wins)."""
     raw = [
         {
@@ -1010,6 +1010,12 @@ def test_adapt_archive_kg_span_survival():
     sources_ids = {(r["source"], r["source_id"]) for r in filtered}
     assert ("kg", "kg-1") in sources_ids
     assert ("archive", "arch-1") in sources_ids
+    # Unrelated vector hit survives
+    assert ("vector", "vec-1") in sources_ids
+
+    # Archive row's adapted text is preserved
+    archive_result = [r for r in filtered if r["source"] == "archive"][0]
+    assert archive_result["text"] == "archive full content about taOS"
 
 
 def test_adapt_archive_integer_span_id():
@@ -1055,7 +1061,7 @@ def test_adapt_archive_integer_span_id():
     sources_ids = {(r["source"], r["source_id"]) for r in filtered}
     assert ("vector", "vec-1") in sources_ids
     assert ("kg", "kg-1") in sources_ids
-    assert ("archive", "123") not in sources_ids
+    assert ("archive", 123) not in sources_ids
 
 
 def test_adapt_archive_real_path_vector_dup_dropped():
@@ -1064,53 +1070,93 @@ def test_adapt_archive_real_path_vector_dup_dropped():
     This exercises the full pipeline: archive hits with full content from data_json,
     vector dedup drops matching archive spans, non-matching archive hits survive.
     """
-    from taosmd.retrieval import _adapt_archive, _deduplicate
+    import asyncio
+    import tempfile
 
-    # Simulate an archive hit with full content and a vector hit that references the same span
-    archive_hit_adapted = _adapt_archive(
-        [{"id": 1, "summary": "", "data_json": json.dumps({"content": "full long content about taOS project"}), "event_type": "conversation", "timestamp": 1.0}]
-    )[0]
-    # Set source_id to simulate archive span id
-    archive_hit_adapted["source_id"] = "arch-1"
+    async def _run():
+        with tempfile.TemporaryDirectory() as tmpdir:
+            from taosmd.api import _ensure_stores, ingest
+            from taosmd.retrieval import retrieve
 
-    vector_hit = {
-        "text": "full vector content about taOS project",
-        "source": "vector",
-        "source_id": "vec-1",
-        "rank": 0,
-        "source_score": 0.95,
-        "metadata": {
-            "id": "vec-1",
-            "text": "full vector content about taOS project",
-            "similarity": 0.95,
-            "archive_span_id": "arch-1",  # vector references same archive span
-        },
-        "rrf_score": 0.02,
-    }
+            # Initialize stores
+            stores = await _ensure_stores(tmpdir)
+            archive = stores['archive']
 
-    # After dedupe, archive hit matching vector's archive_span_id should be dropped
-    results = [vector_hit, archive_hit_adapted]
-    filtered = _deduplicate(results)
+            # Ingest two transcripts that will get consecutive archive span IDs
+            transcript1 = [{'role': 'user', 'content': 'full long content about taOS project'}]
+            await ingest(transcript1, agent='test-agent', data_dir=tmpdir)
 
-    # Only the vector hit should remain (archive matches vector's span)
-    assert len(filtered) == 1
-    assert filtered[0]["source"] == "vector"
-    assert filtered[0]["text"] == "full vector content about taOS project"
+            transcript2 = [{'role': 'user', 'content': 'different full content about taOS memory system'}]
+            await ingest(transcript2, agent='test-agent', data_dir=tmpdir)
 
-    # Now test non-matching archive hit survives alongside vector
-    archive_hit2_adapted = _adapt_archive(
-        [{"id": 2, "summary": "", "data_json": json.dumps({"content": "full different content"}), "event_type": "conversation", "timestamp": 1.0}]
-    )[0]
-    archive_hit2_adapted["source_id"] = "arch-999"  # different span, should survive
+            # Set up vector mock: only archive span_id=1 (matching first archive)
+            from tests.test_retrieval import MockVectorMemory
+            vm = MockVectorMemory()
 
-    results2 = [vector_hit, archive_hit2_adapted]
-    filtered2 = _deduplicate(results2)
+            async def _vector_search(query, limit=5, hybrid=True, fusion='rrf', project=None, search_agents=None):
+                return [
+                    {
+                        'id': 1,
+                        'text': 'full vector content about taOS project',
+                        'similarity': 0.95,
+                        'metadata': {'archive_span_id': 1, 'agent': 'test-agent'},
+                        'created_at': 1744531200.0,
+                    }
+                ]
 
-    # Both should be kept (archive span doesn't match vector's span)
-    assert len(filtered2) == 2
-    sources_ids = {(r["source"], r["source_id"]) for r in filtered2}
-    assert ("vector", "vec-1") in sources_ids
-    assert ("archive", "arch-999") in sources_ids
+            vm.search = _vector_search
+
+            sources = {
+                'vector': vm,
+                'archive': archive,
+            }
+
+            # Call retrieve through the real pipeline
+            results = await retrieve(
+                query='taOS',
+                strategy='thorough',
+                sources=sources,
+                limit=10,
+            )
+
+            # Verify results
+            surviving = [r for r in results if r['source'] != 'vector']
+            # Vector hit should remain
+            vector_hits = [r for r in results if r['source'] == 'vector']
+            assert len(vector_hits) == 1, 'Expected 1 vector hit, got %d' % len(vector_hits)
+            assert vector_hits[0]['text'] == 'full vector content about taOS project'
+
+            # Archive hit matching vector's archive_span_id=1 should be dropped
+            archive_source_ids = {r['source_id'] for r in surviving}
+            assert '1' not in archive_source_ids, (
+                'Archive hit with source_id=1 should be dropped (matches vector archive_span_id)'
+            )
+
+            # Archive hit with source_id=2 should SURVIVE (doesn't match vector's archive_span_id=1)
+            archive_hit_2 = [r for r in surviving if r['source_id'] == '2']
+            assert len(archive_hit_2) == 1, (
+                'Archive hit with source_id=2 should survive (does not match vector archive_span_id)'
+            )
+            survivor = archive_hit_2[0]
+            # Survivor should have full text from data_json
+            assert survivor['text'] == 'different full content about taOS memory system', (
+                'Expected full content, got: %s' % survivor['text']
+            )
+            # Survivor should have source_score None (null confidence contract)
+            assert survivor['source_score'] is None, (
+                'Expected source_score None, got: %s' % survivor['source_score']
+            )
+
+            # Verify source ID combos
+            sources_ids = {(r['source'], r['source_id']) for r in results}
+            assert ('vector', '1') in sources_ids
+            assert ('archive', '2') in sources_ids
+
+            await archive.close()
+
+        asyncio.run(_run())
+
+    _run()
 
 
 def test_deduplicate_drops_archive_matching_vector():
