@@ -1861,6 +1861,20 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 if isinstance(body["now"], bool) or not isinstance(body["now"], (int, float, str)):
                     raise _BadRequest("'now' must be a date string or unix seconds")
                 opts["now"] = body["now"]
+            if "pass_" in body:
+                if isinstance(body["pass_"], bool) or not isinstance(body["pass_"], int) \
+                        or body["pass_"] not in (1, 2):
+                    raise _BadRequest("'pass_' must be 1 or 2")
+                opts["pass_"] = body["pass_"]
+            if "prior" in body:
+                if not isinstance(body["prior"], dict):
+                    raise _BadRequest("'prior' must be an object")
+                opts["prior"] = body["prior"]
+            if body.get("question_date") is not None:
+                if isinstance(body["question_date"], bool) \
+                        or not isinstance(body["question_date"], (int, float, str)):
+                    raise _BadRequest("'question_date' must be a date string or unix seconds")
+                opts["question_date"] = body["question_date"]
             result = runner.run(service.answer_context(
                 query, agent=agent, data_dir=data_dir, budget_tokens=budget, **opts))
             self._send_json(200, result)

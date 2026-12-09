@@ -171,7 +171,7 @@ def test_golden_output(monkeypatch, data_dir):
     assert set(out) == {"context", "guidance", "sessions_included",
                         "sessions_trimmed", "sessions_dropped",
                         "hits_total", "tokens_used", "budget_available", "expanded",
-                        "included", "dropped"}
+                        "included", "dropped", "searched"}
     assert [b["session_id"] for b in out["included"]] == ["s1", "s2", "s3"]
     assert [b["date"] for b in out["included"]] == [
         "2023-05-20 (Sat)", "2023-05-22 (Mon)", "2023-06-01 (Thu)"]
@@ -181,6 +181,24 @@ def test_golden_output(monkeypatch, data_dir):
     assert all(t["vector_id"] is not None and t["archive_id"] is not None
                for b in out["included"] for t in b["turns"])
     assert out["dropped"] == []
+    assert out["searched"] == [
+        {
+            "source": "memory",
+            "candidates": 3,
+            "date_window": None,
+            "sessions_considered": [
+                {"session_id": "s3", "date": "2023-06-01 (Thu)"},
+                {"session_id": "s1", "date": "2023-05-20 (Sat)"},
+                {"session_id": "s2", "date": "2023-05-22 (Mon)"},
+            ],
+            "sessions_included": [
+                {"session_id": "s3", "date": "2023-06-01 (Thu)"},
+                {"session_id": "s1", "date": "2023-05-20 (Sat)"},
+                {"session_id": "s2", "date": "2023-05-22 (Mon)"},
+            ],
+            "sessions_dropped": [],
+        }
+    ]
 
 
 def test_neighbors_zero_gives_hit_alone_in_its_dated_block(monkeypatch, data_dir):

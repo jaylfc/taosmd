@@ -131,6 +131,9 @@ from taosmd import answer_context, default_budget_tokens
 budget = default_budget_tokens(window_tokens=32768, used_tokens=used_by_prompt_and_chat)
 r = await answer_context(question, agent="assistant", budget_tokens=budget)
 # answer from r["context"] following r["guidance"]; r["sessions_dropped"] tells you what did not fit
+# If the reader abstains (taosmd.is_abstention(answer)), call answer_context again with
+# pass_=2 and prior=r inside the same budget; if it still abstains, reply with
+# taosmd.answer_context.not_found_message(r2).
 ```
 
 To get neighbours and session dates for new turns, ingest them with `session_id`, `turn_index` and `session_date` set.

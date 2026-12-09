@@ -230,6 +230,9 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         neighbors: int = 2,
         now: str | None = None,
         include_facts: bool = False,
+        pass_: int = 1,
+        prior: dict | None = None,
+        question_date: str | None = None,
     ) -> dict:
         """Build the context to answer ``query`` from, inside a token budget.
 
@@ -240,8 +243,12 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         budget left over then grows sessions to the whole session, best
         match first. ``budget_tokens`` is the evidence budget for the returned
         string (see ``default_budget_tokens``). A session that does not fit whole
-        is trimmed to the hits that fit, never cut mid-turn. Returns ``{"context", "guidance",
-        "sessions_included", "sessions_trimmed", "sessions_dropped", "hits_total", "tokens_used",
+        is trimmed to the hits that fit, never cut mid-turn. ``pass_=1`` (the
+        default) is this behaviour; ``pass_=2`` re-searches inside the same
+        budget after the reader abstained, with ``prior`` set to the pass-1
+        result, a 4x candidate limit, archive full-text hits and time-window
+        ranking. Returns ``{"context", "guidance", "sessions_included",
+        "sessions_trimmed", "sessions_dropped", "hits_total", "tokens_used",
         "budget_available", "expanded"}``; answer from ``context`` following
         ``guidance``.
         """
@@ -256,6 +263,12 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
             opts["limit"] = limit
         if now is not None:
             opts["now"] = now
+        if pass_ is not None:
+            opts["pass_"] = pass_
+        if prior is not None:
+            opts["prior"] = prior
+        if question_date is not None:
+            opts["question_date"] = question_date
         return await _dispatch(service.answer_context(
             query, agent=agent, data_dir=data_dir, budget_tokens=budget_tokens,
             neighbors=neighbors, include_facts=include_facts, **opts))
