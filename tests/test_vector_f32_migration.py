@@ -14,6 +14,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
+from taosmd.store_convert import convert_dense_store
 from taosmd.vector_memory import StoreModeMismatch, VectorMemory
 
 
@@ -621,3 +622,72 @@ class TestGateEReadPaths:
         for no_numpy in (False, True):
             _, hits = _search(db, 384, no_numpy)
             assert sorted(h["id"] for h in hits) == [1, 2, 4, 5]
+
+
+def test_768_dim_legacy_store_search_before_and_after_conversion(tmp_path):
+    """A clean 768-dim legacy store: all rows visible in search before and
+    after conversion (Card E, #760 regression: dimension must come from the
+    store, never from _token_dim)."""
+    db = str(tmp_path / "s.db")
+    _build_store(db, 768, 30)
+
+    # Before conversion: all 30 rows visible through the product search path.
+    _, hits_before = _search(db, 768, False, k=30)
+    assert sorted(h["id"] for h in hits_before) == list(range(1, 31))
+
+    # Convert via the guarded converter.
+    res = convert_dense_store(db)
+    assert res.exit_code == 0, res.message
+    assert res.dimension == 768
+    assert res.rows_converted == 30
+
+    # After conversion: all 30 rows still visible, same ids.
+    _, hits_after = _search(db, 768, False, k=30)
+    assert sorted(h["id"] for h in hits_after) == list(range(1, 31))
+
+
+def test_384_dim_store_four_bad_rows_search_and_convert(tmp_path):
+    """384-d store with one each of truncated JSON, wrong length,
+    non-numeric element and empty list: search works on both paths, bad rows
+    are skipped and counted, the converter converts the rest and reports the
+    four (Card E + Card G)."""
+    db = str(tmp_path / "s.db")
+    _build_store(db, 384, 500, overrides={
+        5: "[0.1, 0.2",                       # truncated JSON
+        6: json.dumps([0.1] * 400),           # wrong length
+        7: json.dumps([0.1] * 383 + ["abc"]), # non-numeric element
+        8: "[]",                              # empty list
+    })
+
+    before = _all_rows(db)
+
+    # Numpy path: the 496 good rows are found, the 4 bad rows are skipped.
+    vm, hits = _search(db, 384, False, k=30)
+    good_ids = [i for i in range(1, 501) if i not in (5, 6, 7, 8)]
+    assert len(hits) == 30  # limit=30
+    assert all(h["id"] in good_ids for h in hits)
+    assert set(vm.skipped_rows.keys()) == {5, 6, 7, 8}
+
+    # Fallback path: same result.
+    vm2, hits2 = _search(db, 384, True, k=30)
+    assert len(hits2) == 30
+    assert all(h["id"] in good_ids for h in hits2)
+
+    # Search wrote nothing.
+    assert _all_rows(db) == before
+
+    # Convert: the 496 good rows are converted, the 4 bad rows are reported
+    # with id and reason and left byte-identical.
+    res = convert_dense_store(db)
+    assert res.exit_code == 0, res.message
+    assert res.dimension == 384
+    assert res.rows_converted == 496
+    assert sorted(i for i, _ in res.malformed) == [5, 6, 7, 8]
+    after_rows, _marker = _all_rows(db)
+    by_id = {rid: emb for rid, emb in after_rows}
+    before_rows, _marker_b = before
+    before_by_id = {rid: emb for rid, emb in before_rows}
+    for rid in (5, 6, 7, 8):
+        assert by_id[rid] == before_by_id[rid]  # byte-identical
+    for rid in good_ids:
+        assert not by_id[rid].startswith("[")  # converted to f32
