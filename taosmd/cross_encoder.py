@@ -17,39 +17,133 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
-_SESSION_CACHE = {}
-_SESSION_CACHE_LOCK = threading.RLock()
-_RERANKER_CACHE = {}
+_CACHE = {}
+_CACHE_LOCK = threading.Lock()
+_INFLIGHT = {}
 
+# Default batch size for pair scoring. Kept as a module-level setting so a
+# benchmark can compare batched scoring against batch size 1. The module-level
+# name is part of the test surface.
 _BATCH_SIZE = 16
 
 
-def _mtime(path: str) -> float:
-    """Return the mtime of ``path``, or -1.0 when it cannot be stated."""
-    try:
-        return os.path.getmtime(path)
-    except OSError:
-        return -1.0
+def _stat_fingerprint(path: str | Path) -> tuple[str, int, int]:
+    """Return (path, size, mtime_ns) for a file.
 
-
-def _load_cached(model_file: str, onnx_path: str | Path, provider: str, ort):
-    """Return (session, tokenizer) for (model_file, provider, mtime).
-
-    Loaded once per process per key and reused by every reranker resolving to
-    the same model file, provider and mtime.
+    Missing or unreadable files are represented with (-1, -1) so a later
+    appearance of the file changes the fingerprint.
     """
-    key = (str(model_file), provider, _mtime(str(model_file)))
-    with _SESSION_CACHE_LOCK:
-        entry = _SESSION_CACHE.get(key)
-        if entry is None:
+    p = str(path)
+    try:
+        st = os.stat(p)
+        return (p, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return (p, -1, -1)
+
+
+def _model_fingerprint(model_file: str, onnx_path: str | Path) -> tuple:
+    """Fingerprint the files that determine a loaded reranker session.
+
+    Covers the resolved ONNX model file, a sibling ``model.onnx_data`` when
+    present, and tokenizer files under ``onnx_path``. The graph file alone can
+    stay unchanged when weights or tokenizer assets change, so size and
+    mtime_ns for these files are included.
+    """
+    model_path = Path(model_file)
+    files = [model_path, model_path.with_name("model.onnx_data")]
+    root = Path(onnx_path)
+    for name in (
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "vocab.txt",
+        "vocab.json",
+        "merges.txt",
+        "sentencepiece.bpe.model",
+        "spiece.model",
+        "config.json",
+    ):
+        files.append(root / name)
+    seen = set()
+    ordered = []
+    for p in files:
+        sp = str(p)
+        if sp in seen:
+            continue
+        seen.add(sp)
+        ordered.append(sp)
+    return tuple(_stat_fingerprint(p) for p in ordered)
+
+
+class _CacheEntry:
+    def __init__(self, fingerprint, session, tokenizer):
+        self.fingerprint = fingerprint
+        self.session = session
+        self.tokenizer = tokenizer
+        # Tokenisation must be guarded per cache entry: Hugging Face fast
+        # tokenizers can raise "Already borrowed" when used concurrently.
+        # Scoring (session.run) may stay unlocked.
+        self.tokenize_lock = threading.Lock()
+
+
+def _get_or_load(model_file: str, onnx_path: str | Path, provider: str, ort):
+    """Return the cache entry for (model_file, provider), loading if needed.
+
+    The cache keeps one live session per (model file, provider). When the
+    fingerprint changes, the old entry is replaced so the previous session can
+    be released. Loading is single-flight per key; a failed load is not cached,
+    so only that key is affected and other models are not blocked.
+    """
+    key = (str(model_file), provider)
+    while True:
+        fingerprint = _model_fingerprint(model_file, onnx_path)
+        with _CACHE_LOCK:
+            entry = _CACHE.get(key)
+            if entry is not None and entry.fingerprint == fingerprint:
+                return entry
+            inflight = _INFLIGHT.get(key)
+            if inflight is None:
+                inflight = {"event": threading.Event(), "result": None, "error": None,
+                            "fingerprint": fingerprint}
+                _INFLIGHT[key] = inflight
+                leader = True
+            else:
+                leader = False
+
+        if not leader:
+            inflight["event"].wait()
+            if inflight["error"] is not None:
+                raise inflight["error"]
+            if inflight["fingerprint"] == fingerprint and inflight["result"] is not None:
+                return inflight["result"]
+            continue
+
+        try:
             from transformers import AutoTokenizer
 
-            entry = (
-                ort.InferenceSession(model_file, providers=[provider]),
-                AutoTokenizer.from_pretrained(os.fspath(onnx_path)),
-            )
-            _SESSION_CACHE[key] = entry
-        return entry
+            session = ort.InferenceSession(model_file, providers=[provider])
+            tokenizer = AutoTokenizer.from_pretrained(os.fspath(onnx_path))
+            new_entry = _CacheEntry(fingerprint, session, tokenizer)
+        except Exception as e:
+            with _CACHE_LOCK:
+                _INFLIGHT.pop(key, None)
+            inflight["error"] = e
+            inflight["event"].set()
+            raise
+
+        with _CACHE_LOCK:
+            latest_fp = _model_fingerprint(model_file, onnx_path)
+            if fingerprint == latest_fp:
+                _CACHE[key] = new_entry
+                _INFLIGHT.pop(key, None)
+                inflight["result"] = new_entry
+                inflight["event"].set()
+                return new_entry
+            # Model changed while loading; discard stale session and retry.
+            _INFLIGHT.pop(key, None)
+            inflight["result"] = None
+            inflight["event"].set()
+        # loop and reload for the current fingerprint
 
 
 class CrossEncoderReranker:
@@ -72,8 +166,12 @@ class CrossEncoderReranker:
         )
         self._session = None
         self._tokenizer = None
+        self._tokenize_lock = None
         self._model_file = self._find_model_file()
         self.min_confidence = min_confidence
+        # Batch size for pair scoring. Default comes from the module setting so
+        # a benchmark can compare batch size 1 against the default.
+        self.batch_size = _BATCH_SIZE
 
     def _find_model_file(self) -> str | None:
         """Find the ONNX model file (handles different download layouts).
@@ -118,17 +216,19 @@ class CrossEncoderReranker:
         if not self._model_file:
             raise FileNotFoundError(f"No model.onnx found in {self._onnx_path}")
 
-        self._session, self._tokenizer = _load_cached(
-            self._model_file, self._onnx_path, self._provider, ort
-        )
+        entry = _get_or_load(self._model_file, self._onnx_path, self._provider, ort)
+        self._session = entry.session
+        self._tokenizer = entry.tokenizer
+        self._tokenize_lock = entry.tokenize_lock
 
     def _score(self, query: str, results: list[dict]) -> list[float]:
         """Score (query, text) pairs and return a list of cross-encoder scores.
 
         One float per result, in the same order as the input results. Pairs are
-        scored in batches of ``_BATCH_SIZE`` with padding within a batch; scores
-        match the one-at-a-time scores to within 1e-5 and the resulting order is
-        identical.
+        scored in batches (default ``_BATCH_SIZE``, configurable per reranker via
+        ``batch_size``; batch size 1 preserves the one-pair-at-a-time path) with
+        padding within a batch. Batch padding can change floating-point results
+        slightly, so a near-tie score or order may differ from batch size 1.
         """
         if not self.available or not results:
             return []
@@ -148,19 +248,30 @@ class CrossEncoderReranker:
 
         texts = [r.get("text", "")[:512] for r in results]
         scores = [0.0] * len(texts)
-        for start in range(0, len(texts), _BATCH_SIZE):
-            batch = texts[start:start + _BATCH_SIZE]
-            inputs = self._tokenizer(
-                [query] * len(batch), batch, return_tensors="np",
-                padding=True, truncation=True, max_length=512,
-                return_token_type_ids=needs_token_types or None,
-            )
+        batch_size = max(1, int(getattr(self, "batch_size", _BATCH_SIZE) or _BATCH_SIZE))
+        lock = self._tokenize_lock
+        for start in range(0, len(texts), batch_size):
+            batch = texts[start:start + batch_size]
+            if lock is None:
+                inputs = self._tokenizer(
+                    [query] * len(batch), batch, return_tensors="np",
+                    padding=True, truncation=True, max_length=512,
+                    return_token_type_ids=needs_token_types or None,
+                )
+            else:
+                with lock:
+                    inputs = self._tokenizer(
+                        [query] * len(batch), batch, return_tensors="np",
+                        padding=True, truncation=True, max_length=512,
+                        return_token_type_ids=needs_token_types or None,
+                    )
             feed = {name: inputs[name].astype(np.int64)
                     for name in session_input_names
                     if name in inputs}
             if needs_token_types and "token_type_ids" not in feed:
                 feed["token_type_ids"] = np.zeros_like(
                     inputs["input_ids"], dtype=np.int64)
+            # Scoring may proceed without the tokenizer lock.
             output = self._session.run(None, feed)
             batch_scores = output[0]
             # Cross-encoder outputs logits; higher = more relevant
@@ -214,25 +325,18 @@ def get_cached_reranker(
 ) -> CrossEncoderReranker:
     """CrossEncoderReranker backed by the process-wide session cache.
 
-    The first search for a given (model file, provider, mtime) loads the ONNX
-    session; later searches reuse it instead of reloading the model. A load
-    failure returns an unloaded instance so callers keep the degrade-on-missing
-    behaviour.
+    The first search for a given (model file, provider) loads the ONNX
+    session once; later searches reuse it. When the model file, sidecar data,
+    or tokenizer files change, the next search loads a new session and the old
+    entry is replaced. A load failure returns an unloaded instance so callers
+    keep the degrade-on-missing behaviour; the failure is not cached.
     """
     ce = CrossEncoderReranker(onnx_path=onnx_path, provider=provider, data_dir=data_dir)
     if not ce.available:
         return ce
-    model_file = ce._model_file
-    if model_file is None:
-        return ce
-    key = (model_file, ce._provider, _mtime(model_file))
-    with _SESSION_CACHE_LOCK:
-        cached = _RERANKER_CACHE.get(key)
-        if cached is None:
-            try:
-                ce._load()
-            except Exception:
-                return ce
-            _RERANKER_CACHE[key] = ce
-            cached = ce
-        return cached
+    try:
+        ce._load()
+    except Exception:
+        # Return the unloaded instance (degrade). Do not cache the failure.
+        return CrossEncoderReranker(onnx_path=onnx_path, provider=provider, data_dir=data_dir)
+    return ce

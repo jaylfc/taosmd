@@ -522,3 +522,161 @@ def test_rerank_order_identical_with_ties(tmp_path, monkeypatch):
     assert [h["text"] for h in out] == ["beta", "eps", "delta", "alpha", "gamma"]
     assert [h["cross_encoder_score"] for h in out] == [3.0, 3.0, 2.0, 1.0, 1.0]
     assert all(h["rerank_applied"] is True for h in out)
+
+
+class _CEReentrantGuardTokenizer:
+    """Tokenizer that raises when entered concurrently (simulates HF fast tokenizer)."""
+
+    def __init__(self, codes):
+        import threading
+
+        self.codes = codes
+        self._in_use = threading.Lock()
+
+    def __call__(self, query, texts, **kwargs):
+        import time
+
+        if not self._in_use.acquire(blocking=False):
+            raise RuntimeError("Already borrowed")
+        try:
+            time.sleep(0.01)
+            import numpy as np
+            if isinstance(texts, str):
+                texts = [texts]
+            col = np.array([float(self.codes[t]) for t in texts], dtype=np.int64).reshape(-1, 1)
+            return {
+                "input_ids": np.hstack([col, np.zeros((len(texts), 7), dtype=np.int64)]),
+                "attention_mask": np.ones((len(texts), 8), dtype=np.int64),
+            }
+        finally:
+            self._in_use.release()
+
+
+def test_concurrent_tokenize_does_not_raise_already_borrowed(tmp_path, monkeypatch):
+    """Eight threads scoring at once must not hit a tokenizer re-entrancy error."""
+    import threading
+    import transformers
+
+    codes = {"alpha": 1.0, "beta": 3.0, "gamma": 2.0}
+    loaded = _install_fake_onnxruntime(monkeypatch, codes)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained",
+                        lambda *a, **k: _CEReentrantGuardTokenizer(codes))
+
+    model_dir = _ce_model_dir(tmp_path, "tok-lock")
+    results = [{"text": t} for t in ("alpha", "beta", "gamma")]
+    errors = []
+    outs = []
+    lock = threading.Lock()
+
+    def work():
+        try:
+            out = CrossEncoderReranker(onnx_path=str(model_dir)).rerank("q", list(results))
+            with lock:
+                outs.append(len(out))
+        except Exception as e:
+            with lock:
+                errors.append(e)
+
+    threads = [threading.Thread(target=work) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert outs == [3] * 8
+    assert len(loaded) == 1
+
+
+def test_changed_model_data_or_tokenizer_reloads_and_releases_old_session(tmp_path, monkeypatch):
+    """Changed model, sidecar data, or tokenizer file reloads; old session is released."""
+    import gc
+    import os
+    import weakref
+    import transformers
+
+    codes = {"alpha": 1.0, "beta": 2.0}
+    loaded = _install_fake_onnxruntime(monkeypatch, codes)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained",
+                        lambda *a, **k: _CEFakeTokenizer(codes))
+
+    model_dir = _ce_model_dir(tmp_path, "reload")
+    model_file = model_dir / "model.onnx"
+    data_file = model_dir / "model.onnx_data"
+    tok_file = model_dir / "tokenizer.json"
+    data_file.write_bytes(b"weights-v1")
+    tok_file.write_text("tok-v1")
+    os.utime(model_file, (1000000, 1000000))
+
+    r1 = CrossEncoderReranker(onnx_path=str(model_dir))
+    r1.rerank("q", [{"text": "alpha"}])
+    ref1 = weakref.ref(r1._session)
+    assert len(loaded) == 1
+
+    # changed model file (size changes, mtime fixed)
+    model_file.write_bytes(b"placeholder-v2")
+    os.utime(model_file, (1000000, 1000000))
+    r2 = CrossEncoderReranker(onnx_path=str(model_dir))
+    r2.rerank("q", [{"text": "alpha"}])
+    ref2 = weakref.ref(r2._session)
+    assert len(loaded) == 2
+    del r1
+    gc.collect()
+    assert ref1() is None
+
+    # changed sidecar data, model file unchanged
+    data_file.write_bytes(b"weights-v2-bigger")
+    os.utime(model_file, (1000000, 1000000))
+    r3 = CrossEncoderReranker(onnx_path=str(model_dir))
+    r3.rerank("q", [{"text": "alpha"}])
+    ref3 = weakref.ref(r3._session)
+    assert len(loaded) == 3
+    del r2
+    gc.collect()
+    assert ref2() is None
+
+    # changed tokenizer file, model/data unchanged
+    tok_file.write_text("tok-v2-longer")
+    os.utime(model_file, (1000000, 1000000))
+    r4 = CrossEncoderReranker(onnx_path=str(model_dir))
+    r4.rerank("q", [{"text": "beta"}])
+    assert len(loaded) == 4
+    del r3
+    gc.collect()
+    assert ref3() is None
+
+    assert [h["text"] for h in r4.rerank("q", [{"text": "alpha"}, {"text": "beta"}])] == ["beta", "alpha"]
+
+
+def test_batch_size_one_matches_one_pair_at_a_time(tmp_path, monkeypatch):
+    """Batch size 1 matches the one-pair-at-a-time scoring path exactly."""
+    import numpy as np
+    import transformers
+
+    codes = {"alpha": 1.0, "beta": 3.0, "gamma": 2.0}
+    loaded = _install_fake_onnxruntime(monkeypatch, codes)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained",
+                        lambda *a, **k: _CEFakeTokenizer(codes))
+
+    results = [{"text": t} for t in ("alpha", "beta", "gamma", "alpha")]
+
+    # reference: manual one-pair-at-a-time
+    tokenizer = _CEFakeTokenizer(codes)
+    session = _CEFakeSession(codes)
+    expected = []
+    for r in results:
+        inputs = tokenizer("q", [r["text"]], return_tensors="np", padding=True, truncation=True,
+                           max_length=512, return_token_type_ids=None)
+        feed = {name: inputs[name].astype(np.int64)
+                for name in ("input_ids", "attention_mask")}
+        output = session.run(None, feed)
+        expected.append(float(output[0][0][0]))
+    assert session.calls == len(results)
+
+    reranker = CrossEncoderReranker(onnx_path=str(_ce_model_dir(tmp_path, "batch-one")))
+    reranker.batch_size = 1
+    scores = reranker._score("q", results)
+
+    assert len(loaded) == 1
+    assert reranker._session._session.calls == len(results)
+    assert scores == expected
