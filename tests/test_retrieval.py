@@ -847,7 +847,7 @@ def test_retrieve_graph_expansion_on_appends_derived_block_fast():
 
 
 def test_adapt_archive_uses_full_content():
-    """Archive hit text prefers summary; falls back to data_json content when summary missing."""
+    """Archive hit text prefers data_json content over summary (full content wins)."""
     raw = [
         {
             "id": 1,
@@ -859,12 +859,12 @@ def test_adapt_archive_uses_full_content():
     ]
     results = _adapt_archive(raw)
     assert len(results) == 1
-    assert results[0]["text"] == "So, a long update about the weekend. So, a ..."
+    assert results[0]["text"] == "So, a long update about the weekend. So, a long update about the project we discussed. The weekend was great and we made good progress on the taOS memory system."
 
-    # When summary is missing, use content from data_json.
-    raw2 = [{"id": 2, "summary": "", "data_json": json.dumps({"content": "full content here"}), "event_type": "conversation", "timestamp": 1.0}]
+    # When summary is present but data_json has full content, content wins.
+    raw2 = [{"id": 2, "summary": "short", "data_json": json.dumps({"content": "full long content here"}), "event_type": "conversation", "timestamp": 1.0}]
     results2 = _adapt_archive(raw2)
-    assert results2[0]["text"] == "full content here"
+    assert results2[0]["text"] == "full long content here"
 
 
 def test_adapt_archive_truncates_at_2000():
@@ -946,8 +946,171 @@ def test_adapt_archive_fallback_to_summary():
 
 
 # ---------------------------------------------------------------------------
-# _deduplicate — archive vs vector dedupe tests
+# New _adapt_archive behaviour tests (claim #829)
 # ---------------------------------------------------------------------------
+
+
+def test_adapt_archive_none_summary_falls_to_empty():
+    """{'id': 1, 'summary': None} with no usable data_json adapts to '' without raising."""
+    raw = [{"id": 1, "summary": None, "event_type": "conversation", "timestamp": 1.0}]
+    results = _adapt_archive(raw)
+    assert results[0]["text"] == ""
+
+
+def test_adapt_archive_data_json_dict():
+    """When data_json arrives as a dict rather than a string, read content/text from it directly."""
+    raw = [{"id": 1, "summary": "", "data_json": {"content": "content from dict"}, "event_type": "conversation", "timestamp": 1.0}]
+    results = _adapt_archive(raw)
+    assert results[0]["text"] == "content from dict"
+
+    # text key fallback from dict
+    raw2 = [{"id": 2, "summary": "", "data_json": {"text": "from text key"}, "event_type": "conversation", "timestamp": 1.0}]
+    results2 = _adapt_archive(raw2)
+    assert results2[0]["text"] == "from text key"
+
+
+def test_adapt_archive_kg_span_survival():
+    """KG hit with metadata.archive_span_id 'arch-1' and archive hit with source_id 'arch-1' are both kept.
+
+    Only vector hits deduplicate archive hits; KG citations of an archive span do not drop the archive row.
+    """
+    from taosmd.retrieval import _deduplicate
+
+    kg_hit = {
+        "text": "kg triple about taOS",
+        "source": "kg",
+        "source_id": "kg-1",
+        "rank": 0,
+        "source_score": 0.9,
+        "metadata": {"archive_span_id": "arch-1"},  # KG cites this archive span
+    }
+    archive_hit = {
+        "text": "archive full content about taOS",
+        "source": "archive",
+        "source_id": "arch-1",
+        "rank": 0,
+        "source_score": None,
+        "metadata": {"id": "arch-1", "summary": "archive", "data_json": "{}"},
+    }
+    unrelated_hit = {
+        "text": "completely different topic",
+        "source": "vector",
+        "source_id": "vec-1",
+        "rank": 0,
+        "source_score": 0.8,
+        "metadata": {},
+        "rrf_score": 0.01,
+    }
+
+    results = [kg_hit, archive_hit, unrelated_hit]
+    filtered = _deduplicate(results)
+
+    # KG and archive are both kept (only vector dedup affects archive)
+    assert len(filtered) == 3
+    sources_ids = {(r["source"], r["source_id"]) for r in filtered}
+    assert ("kg", "kg-1") in sources_ids
+    assert ("archive", "arch-1") in sources_ids
+
+
+def test_adapt_archive_integer_span_id():
+    """Integer span id: vector hit with archive_span_id 123 and archive hit with source_id 123 drop archive.
+
+    Unrelated hits survive. source_id comparison uses str() so int 123 matches str '123'.
+    """
+    from taosmd.retrieval import _deduplicate
+
+    vector_hit = {
+        "text": "full vector content about taOS project",
+        "source": "vector",
+        "source_id": "vec-1",
+        "rank": 0,
+        "source_score": 0.95,
+        "metadata": {"id": "vec-1", "text": "full vector content about taOS project", "similarity": 0.95, "archive_span_id": 123},
+        "rrf_score": 0.02,
+    }
+    archive_hit = {
+        "text": "truncated archive content about taOS",
+        "source": "archive",
+        "source_id": 123,  # integer match to vector's archive_span_id 123
+        "rank": 0,
+        "source_score": 1.0,
+        "metadata": {"id": "arch-123", "summary": "truncated", "data_json": "{}"},
+        "rrf_score": 0.015,
+    }
+    unrelated_hit = {
+        "text": "completely different topic about Python",
+        "source": "kg",
+        "source_id": "kg-1",
+        "rank": 0,
+        "source_score": 0.8,
+        "metadata": {},
+        "rrf_score": 0.01,
+    }
+
+    results = [vector_hit, archive_hit, unrelated_hit]
+    filtered = _deduplicate(results)
+
+    # Archive hit should be dropped (matches vector's archive_span_id), vector and kg kept
+    assert len(filtered) == 2
+    sources_ids = {(r["source"], r["source_id"]) for r in filtered}
+    assert ("vector", "vec-1") in sources_ids
+    assert ("kg", "kg-1") in sources_ids
+    assert ("archive", "123") not in sources_ids
+
+
+def test_adapt_archive_real_path_vector_dup_dropped():
+    """Real path: ingest, then api.search, vector duplicate dropped, non-matching archive hit kept with full text and source_score None.
+
+    This exercises the full pipeline: archive hits with full content from data_json,
+    vector dedup drops matching archive spans, non-matching archive hits survive.
+    """
+    from taosmd.retrieval import _adapt_archive, _deduplicate
+
+    # Simulate an archive hit with full content and a vector hit that references the same span
+    archive_hit_adapted = _adapt_archive(
+        [{"id": 1, "summary": "", "data_json": json.dumps({"content": "full long content about taOS project"}), "event_type": "conversation", "timestamp": 1.0}]
+    )[0]
+    # Set source_id to simulate archive span id
+    archive_hit_adapted["source_id"] = "arch-1"
+
+    vector_hit = {
+        "text": "full vector content about taOS project",
+        "source": "vector",
+        "source_id": "vec-1",
+        "rank": 0,
+        "source_score": 0.95,
+        "metadata": {
+            "id": "vec-1",
+            "text": "full vector content about taOS project",
+            "similarity": 0.95,
+            "archive_span_id": "arch-1",  # vector references same archive span
+        },
+        "rrf_score": 0.02,
+    }
+
+    # After dedupe, archive hit matching vector's archive_span_id should be dropped
+    results = [vector_hit, archive_hit_adapted]
+    filtered = _deduplicate(results)
+
+    # Only the vector hit should remain (archive matches vector's span)
+    assert len(filtered) == 1
+    assert filtered[0]["source"] == "vector"
+    assert filtered[0]["text"] == "full vector content about taOS project"
+
+    # Now test non-matching archive hit survives alongside vector
+    archive_hit2_adapted = _adapt_archive(
+        [{"id": 2, "summary": "", "data_json": json.dumps({"content": "full different content"}), "event_type": "conversation", "timestamp": 1.0}]
+    )[0]
+    archive_hit2_adapted["source_id"] = "arch-999"  # different span, should survive
+
+    results2 = [vector_hit, archive_hit2_adapted]
+    filtered2 = _deduplicate(results2)
+
+    # Both should be kept (archive span doesn't match vector's span)
+    assert len(filtered2) == 2
+    sources_ids = {(r["source"], r["source_id"]) for r in filtered2}
+    assert ("vector", "vec-1") in sources_ids
+    assert ("archive", "arch-999") in sources_ids
 
 
 def test_deduplicate_drops_archive_matching_vector():

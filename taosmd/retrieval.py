@@ -135,33 +135,36 @@ def _adapt_archive(results: list[dict]) -> list[dict]:
 
     Input fields: id, summary, data_json, event_type, timestamp.
 
-    Text is the summary if present; otherwise falls back to data_json
-    content/text when available. Text is truncated to ARCHIVE_TEXT_MAX_CHARS.
+    Precedence for text: data_json content > data_json text > summary > empty string.
+    Text is truncated to ARCHIVE_TEXT_MAX_CHARS.
     Score-less archive rows keep source_score None (confidence stays null).
+    data_json may be a dict or a JSON string; dicts are read directly.
     """
     adapted = []
     for rank, r in enumerate(results):
-        summary = r.get("summary", "")
-        if summary:
-            text = summary
-        else:
-            text = ""
-            raw = r.get("data_json", "")
-            if raw:
-                try:
-                    data = json.loads(raw)
-                    if isinstance(data, dict):
-                        content = data.get("content")
-                        if isinstance(content, str) and content:
-                            text = content
-                        else:
-                            text_val = data.get("text")
-                            if isinstance(text_val, str) and text_val:
-                                text = text_val
+        text = ""
+        raw = r.get("data_json", "")
+        if raw:
+            try:
+                data = json.loads(raw) if isinstance(raw, str) else raw
+                if isinstance(data, dict):
+                    content = data.get("content")
+                    if isinstance(content, str) and content:
+                        text = content
                     else:
-                        text = str(data)
-                except (json.JSONDecodeError, TypeError):
-                    text = raw
+                        text_val = data.get("text")
+                        if isinstance(text_val, str) and text_val:
+                            text = text_val
+                else:
+                    text = str(data)
+            except (json.JSONDecodeError, TypeError):
+                pass  # data_json not usable; fall through to summary
+
+        if not text:
+            summary = r.get("summary", "")
+            if summary:
+                text = summary
+
         if not isinstance(text, str):
             text = "" if text is None else str(text)
 
