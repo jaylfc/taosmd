@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import shutil
 import sqlite3
+import stat
+import types
 from pathlib import Path
 from unittest import mock
 
@@ -254,8 +257,8 @@ def test_import_silences_legacy_warning(monkeypatch, tmp_path, caplog):
     """After a successful import the gate D warning no longer fires for that SRC."""
     import taosmd.agents as agents_mod
 
-    cli._legacy_data_dir_warned = False
-    agents_mod._legacy_registry_warned = False
+    monkeypatch.setattr(cli, "_legacy_data_dir_warned", False)
+    monkeypatch.setattr(agents_mod, "_legacy_registry_warned", False)
 
     monkeypatch.chdir(tmp_path)
     legacy = _fresh(tmp_path / "data")
@@ -269,13 +272,13 @@ def test_import_silences_legacy_warning(monkeypatch, tmp_path, caplog):
     assert any("import-legacy" in r.getMessage() for r in caplog.records)
 
     # complete the import into DEST
-    cli._legacy_data_dir_warned = False
+    monkeypatch.setattr(cli, "_legacy_data_dir_warned", False)
     rc = cli.main(["migrate", "--import-legacy", str(legacy), "--data-dir", str(real), "--apply"])
     assert rc == 0
     assert (real / "vector-memory.db").exists()
 
     # DEST now holds the store -> warning no longer fires
-    cli._legacy_data_dir_warned = False
+    monkeypatch.setattr(cli, "_legacy_data_dir_warned", False)
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="taosmd.cli"):
         cli.main(["agent", "list"])
@@ -316,13 +319,15 @@ def test_wal_source_stays_byte_identical_no_temps_in_dest(tmp_path):
 
     rc = _run_import(src, dest, apply=True)
 
-    assert rc == 2
-    # source untouched, -wal/-shm present, mtimes included
-    assert _snapshot(src) == before_src
-    # dest holds no -wal, -shm or temp files
-    leftovers = [p for p in dest.iterdir()]
-    assert not leftovers, f"temp or copy left in dest: {leftovers}"
-    conn.close()
+    try:
+        assert rc == 2
+        # source untouched, -wal/-shm present, mtimes included
+        assert _snapshot(src) == before_src
+        # dest holds no -wal, -shm or temp files
+        leftovers = [p for p in dest.iterdir()]
+        assert not leftovers, f"temp or copy left in dest: {leftovers}"
+    finally:
+        conn.close()
 
 
 # ----------------------------------------------------------------------
@@ -330,28 +335,28 @@ def test_wal_source_stays_byte_identical_no_temps_in_dest(tmp_path):
 # ----------------------------------------------------------------------
 
 
-def test_corrupted_agents_json_copy_refused_via_verify_tree(tmp_path):
-    """A mismatched agents.json copy is refused through the real _verify_tree
-    plain-file sha256 branch (not by mocking _verify_database)."""
+def test_corrupted_agents_json_in_dest_refused(tmp_path, capsys):
+    """DEST already holds a corrupted agents.json: the import refuses with
+    rc 2 and the refusal message, and never touches either tree."""
     src = _fresh(tmp_path / "src")
     dest = _fresh(tmp_path / "dest")
-    (src / "agents.json").write_text('{"agents": [{"name": "test"}]}')
+    _make_legacy_source(src)
+    (dest / "agents.json").write_bytes(b"{bad json")
     before_src = _snapshot(src)
     before_dest = _snapshot(dest)
 
-    corrupted = b'{"agents": [{"name": "CORRUPTED"}]}'
-    with mock.patch.object(
-        legacy_import,
-        "_copy_tree_or_file",
-        side_effect=lambda src_path, temp_path: Path(temp_path).write_bytes(corrupted),
-    ):
-        rc = _run_import(src, dest, apply=True)
+    rc = _run_import(src, dest, apply=True)
 
-    assert rc != 0
-    leftovers = [p for p in dest.iterdir()]
-    assert not leftovers, f"temp or copy left in dest: {leftovers}"
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "error:" in err
+    assert "already holds" in err
+    assert "agents.json" in err
+    assert "refusing to overwrite or merge" in err
+    # Neither tree is touched: the corrupted file is never overwritten.
     assert _snapshot(src) == before_src
     assert _snapshot(dest) == before_dest
+    assert (dest / "agents.json").read_bytes() == b"{bad json"
 
 
 # ----------------------------------------------------------------------
@@ -373,7 +378,7 @@ def test_missing_dest_created_on_apply(tmp_path):
     assert (dest / "vector-memory.db").exists()
 
 
-def test_regular_file_dest_refused(tmp_path):
+def test_regular_file_dest_refused(tmp_path, capsys):
     src = _fresh(tmp_path / "src")
     _make_legacy_source(src)
     dest = tmp_path / "dest"
@@ -382,6 +387,8 @@ def test_regular_file_dest_refused(tmp_path):
     rc = _run_import(src, dest, apply=True)
 
     assert rc == 2
+    err = capsys.readouterr().err
+    assert "not a directory" in err
     assert dest.is_file()
     assert dest.read_text() == "not a directory"
 
@@ -403,6 +410,79 @@ def test_dry_run_leaves_missing_dest_missing(tmp_path):
     assert not dest.exists()
 
 
+def test_fifo_dest_refused(tmp_path, capsys):
+    """A FIFO DEST is refused with 'not a directory' and left untouched."""
+    src = _fresh(tmp_path / "src")
+    _make_legacy_source(src)
+    dest = tmp_path / "dest"
+    os.mkfifo(str(dest))
+
+    rc = _run_import(src, dest, apply=True)
+
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "not a directory" in err
+    assert os.path.lexists(dest)
+    assert stat.S_ISFIFO(os.stat(dest).st_mode)
+
+
+def test_socket_dest_refused(tmp_path, capsys):
+    """A socket DEST is refused with 'not a directory' and left untouched."""
+    import socket
+
+    src = _fresh(tmp_path / "src")
+    _make_legacy_source(src)
+    dest = tmp_path / "dest"
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        server.bind(str(dest))
+        rc = _run_import(src, dest, apply=True)
+    finally:
+        server.close()
+
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "not a directory" in err
+    assert stat.S_ISSOCK(os.stat(dest).st_mode)
+
+
+def test_dangling_symlink_dest_refused(tmp_path, capsys):
+    """A dangling symlink DEST is refused with 'not a directory' and left
+    dangling: no empty directory is created in its place."""
+    src = _fresh(tmp_path / "src")
+    _make_legacy_source(src)
+    dest = tmp_path / "dest"
+    os.symlink("does-not-exist", str(dest))
+
+    rc = _run_import(src, dest, apply=True)
+
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "not a directory" in err
+    assert os.path.lexists(dest)
+    assert not os.path.exists(dest)
+
+
+def test_no_space_refused_leaves_no_empty_dest(tmp_path, monkeypatch):
+    """A --apply refusal for lack of space leaves no DEST behind: free space
+    is checked against the nearest existing ancestor before DEST is created."""
+    src = _fresh(tmp_path / "src")
+    _make_legacy_source(src)
+    dest = tmp_path / "deep" / "nested" / "dest"
+
+    monkeypatch.setattr(
+        legacy_import.shutil,
+        "disk_usage",
+        lambda path: types.SimpleNamespace(free=0),
+    )
+
+    rc = _run_import(src, dest, apply=True)
+
+    assert rc == 2
+    assert not dest.exists()
+    assert not (tmp_path / "deep").exists()
+
+
 # ----------------------------------------------------------------------
 # NIT: _warn_if_legacy_data_dir must not fire during migrate --import-legacy
 # ----------------------------------------------------------------------
@@ -410,8 +490,9 @@ def test_dry_run_leaves_missing_dest_missing(tmp_path):
 
 def test_import_legacy_does_not_fire_legacy_warning(tmp_path, caplog, monkeypatch):
     """migrate --import-legacy is itself the migration, so the legacy ./data
-    warning must not fire while it is running."""
-    cli._legacy_data_dir_warned = False
+    warning must not fire while it is running, and rc == 0 must mean the
+    import really ran (DEST/agents.json exists and matches the source)."""
+    monkeypatch.setattr(cli, "_legacy_data_dir_warned", False)
     monkeypatch.chdir(tmp_path)
     legacy = _fresh(tmp_path / "data")
     _make_legacy_source(legacy)
@@ -422,6 +503,11 @@ def test_import_legacy_does_not_fire_legacy_warning(tmp_path, caplog, monkeypatc
         rc = cli.main(["migrate", "--import-legacy", str(legacy), "--apply"])
 
     assert rc == 0
+    # The import is observable: DEST/agents.json exists and is byte-identical
+    # to the source. A stubbed import returning 0 and copying nothing fails
+    # this assertion.
+    assert (real / "agents.json").exists()
+    assert _sha256(legacy / "agents.json") == _sha256(real / "agents.json")
     assert not any(
         "import-legacy" in r.getMessage() for r in caplog.records
     )

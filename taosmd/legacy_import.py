@@ -254,7 +254,8 @@ def _temp_name(dest: Path, store: str) -> Path:
 def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
     """Run the import-legacy command. Returns a process exit code."""
     src = src.resolve()
-    dest = dest.resolve()
+    dest_path = Path(dest)
+    dest = dest_path.resolve()
 
     if src == dest:
         print(
@@ -282,10 +283,10 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
         )
         return 2
 
-    if dest.exists() and not dest.is_dir():
+    if os.path.lexists(dest_path) and not dest_path.is_dir():
         print(
             f"error: --data-dir {dest} exists but is not a directory; "
-            f"refusing to import into a regular file",
+            f"refusing to import",
             file=sys.stderr,
         )
         return 2
@@ -349,21 +350,26 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
         )
         return 0
 
-    # --apply: create the destination (and only now) before checking free space.
+    # --apply: check free space against the nearest existing ancestor of DEST
+    # BEFORE creating it, so a refusal for lack of space leaves no empty DEST
+    # behind. disk_usage needs an existing path; DEST itself may not exist yet.
+    dest_parent = dest
+    while not dest_parent.exists():
+        dest_parent = dest_parent.parent
+    free = shutil.disk_usage(dest_parent).free
+    if free < 2 * total:
+        print(
+            f"error: only {free} bytes free at {dest_parent}; importing {src} "
+            f"needs at least {2 * total} bytes (2x source size {total})",
+            file=sys.stderr,
+        )
+        return 2
+
     try:
         dest.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         print(
             f"error: cannot create destination {dest}: {exc}",
-            file=sys.stderr,
-        )
-        return 2
-
-    free = shutil.disk_usage(dest).free
-    if free < 2 * total:
-        print(
-            f"error: only {free} bytes free at {dest}; importing {src} "
-            f"needs at least {2 * total} bytes (2x source size {total})",
             file=sys.stderr,
         )
         return 2
