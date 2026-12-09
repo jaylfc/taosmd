@@ -1119,6 +1119,51 @@ async def _ingest_conversation_product(conv: dict, data_dir: str) -> tuple[int, 
     return added, time.time() - t0, {"evidence": evidence, "now": last}
 
 
+async def count_prompt_tokens(client, prompt: str, model: str, gen_url: str, timeout: float = 30.0) -> int:
+    """Count tokens in a prompt using Ollama's tokenizer.
+
+    Tries POST /api/tokenize first; if unavailable, falls back to
+    POST /api/generate with num_predict=0 and a fresh keep_alive to bypass
+    any cached prompt prefix. Returns the token count.
+    """
+    # Try /api/tokenize first (Ollama 0.1.34+)
+    try:
+        resp = await client.post(
+            f"{gen_url}/api/tokenize",
+            json={"model": model, "prompt": prompt},
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            tokens = data.get("tokens")
+            if isinstance(tokens, list):
+                return len(tokens)
+    except Exception:
+        pass
+    # Fallback: /api/generate with num_predict=0 and keep_alive=0 to avoid cache
+    try:
+        resp = await client.post(
+            f"{gen_url}/api/generate",
+            json={
+                "model": model,
+                "prompt": prompt,
+                "stream": False,
+                "options": {"num_predict": 0, "temperature": 0},
+                "keep_alive": 0,
+            },
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            count = data.get("prompt_eval_count")
+            if isinstance(count, int) and count > 0:
+                return count
+    except Exception:
+        pass
+    # Last resort: conservative character estimate
+    return math.ceil(len(prompt) / 3.5)
+
+
 async def _process_qa_product(
     qa: dict,
     conv_id: str,
@@ -1675,11 +1720,26 @@ async def run(args: argparse.Namespace) -> int:
     reader_overhead = getattr(args, "reader_overhead_tokens", None)
     if reader_overhead is None:
         reader_overhead = DEFAULT_READER_OVERHEAD
+    reader_num_ctx = getattr(args, "reader_num_ctx", None)
+    if product:
+        if reader_num_ctx is not None:
+            if reader_ctx_tokens + reader_overhead > reader_num_ctx:
+                print(
+                    f"  ERROR: --reader-ctx-tokens ({reader_ctx_tokens}) + "
+                    f"--reader-overhead-tokens ({reader_overhead}) = "
+                    f"{reader_ctx_tokens + reader_overhead} exceeds --reader-num-ctx ({reader_num_ctx})",
+                    file=sys.stderr,
+                )
+                return 2
+            num_ctx = reader_num_ctx
+        else:
+            # Margin grows with budget: max(1536, ceil(0.15 * reader_ctx_tokens))
+            margin = max(1536, math.ceil(0.15 * reader_ctx_tokens))
+            num_ctx = reader_ctx_tokens + margin
+        _check_product_args(args)
     answer_limit = getattr(args, "answer_limit", None)
     answer_neighbors = getattr(args, "answer_neighbors", None)
     product_env = None
-    if product:
-        _check_product_args(args)
 
     if args.category == "all":
         include_cats = {1, 2, 3, 4}
@@ -1776,6 +1836,7 @@ async def run(args: argparse.Namespace) -> int:
             "context_mode": "product",
             "reader_ctx_tokens": reader_ctx_tokens,
             "reader_overhead_tokens": reader_overhead,
+            "reader_num_ctx": num_ctx,
             "answer_limit": answer_limit,
             "answer_neighbors": answer_neighbors,
         })
@@ -2384,6 +2445,11 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Product mode: tokens added to --reader-ctx-tokens for the "
                         "guidance, question, answer and template when sizing num_ctx "
                         "(default 1536).")
+    p.add_argument("--reader-num-ctx", type=int, default=None,
+                   help="Product mode: explicit Ollama num_ctx (the model window, e.g. 32768). "
+                        "When given, the runner refuses to start if --reader-ctx-tokens + "
+                        "--reader-overhead-tokens > N. When absent, the margin is "
+                        "max(1536, ceil(0.15 * reader_ctx_tokens)).")
     p.add_argument("--answer-limit", type=int, default=None,
                    help="Product mode: hits fetched per question (default: the product default).")
     p.add_argument("--answer-neighbors", type=int, default=None,

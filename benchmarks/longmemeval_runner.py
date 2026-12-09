@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import inspect
 import json
+import math
 import os
 import sys
 import tempfile
@@ -585,6 +586,51 @@ class ReaderError(RuntimeError):
     """The reader call failed (timeout, HTTP error). Never scored as an answer."""
 
 
+async def count_prompt_tokens(client, prompt: str, model: str, timeout: float = 30.0) -> int:
+    """Count tokens in a prompt using Ollama's tokenizer.
+
+    Tries POST /api/tokenize first; if unavailable, falls back to
+    POST /api/generate with num_predict=0 and a fresh keep_alive to bypass
+    any cached prompt prefix. Returns the token count.
+    """
+    # Try /api/tokenize first (Ollama 0.1.34+)
+    try:
+        resp = await client.post(
+            f"{REMOTE_LLM_URL}/api/tokenize",
+            json={"model": model, "prompt": prompt},
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            tokens = data.get("tokens")
+            if isinstance(tokens, list):
+                return len(tokens)
+    except Exception:
+        pass
+    # Fallback: /api/generate with num_predict=0 and keep_alive=0 to avoid cache
+    try:
+        resp = await client.post(
+            f"{REMOTE_LLM_URL}/api/generate",
+            json={
+                "model": model,
+                "prompt": prompt,
+                "stream": False,
+                "options": {"num_predict": 0, "temperature": 0},
+                "keep_alive": 0,
+            },
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            count = data.get("prompt_eval_count")
+            if isinstance(count, int) and count > 0:
+                return count
+    except Exception:
+        pass
+    # Last resort: conservative character estimate
+    return math.ceil(len(prompt) / 3.5)
+
+
 async def llm_answer_product(client, context: str, question: str, guidance: str,
                              num_ctx: int, timeout: float = 600.0) -> tuple[str, int | None]:
     """Generate the answer from an answer_context result.
@@ -597,8 +643,13 @@ async def llm_answer_product(client, context: str, question: str, guidance: str,
     so a prompt the server truncated or a token estimate that was too low shows
     in the results. A failed call raises :class:`ReaderError` instead of
     returning an empty answer, so a timeout is never scored as a wrong answer.
+    If the prompt exceeds num_ctx, returns (None, prompt_tokens) to signal overflow.
     """
     prompt = PRODUCT_PROMPT.format(guidance=guidance, context=context, question=question)
+    # Count tokens before sending to avoid silent truncation
+    prompt_tokens = await count_prompt_tokens(client, prompt, REMOTE_LLM_MODEL, timeout=min(30.0, timeout))
+    if prompt_tokens > num_ctx:
+        return None, prompt_tokens
     try:
         resp = await client.post(
             f"{REMOTE_LLM_URL}/api/chat",
@@ -1138,6 +1189,7 @@ async def run_benchmark(
         answer_limit = getattr(args, "answer_limit", None)
         answer_neighbors = getattr(args, "answer_neighbors", None)
         reader_timeout = float(getattr(args, "reader_timeout", None) or 600.0)
+        reader_num_ctx = getattr(args, "reader_num_ctx", None)
 
     # Parse TAOSMD_LME_STREAMS (exits on invalid value)
     streams = _parse_streams_env()
@@ -1147,6 +1199,21 @@ async def run_benchmark(
     self_verify = SELF_VERIFY
     if context_mode == "product":
         _check_product_mode(args, reader_ctx_tokens, date_frame)
+        # Compute reader_num_ctx and margin
+        if reader_num_ctx is not None:
+            if reader_ctx_tokens + reader_overhead > reader_num_ctx:
+                print(
+                    f"  ERROR: --reader-ctx-tokens ({reader_ctx_tokens}) + "
+                    f"--reader-overhead-tokens ({reader_overhead}) = "
+                    f"{reader_ctx_tokens + reader_overhead} exceeds --reader-num-ctx ({reader_num_ctx})",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            num_ctx = reader_num_ctx
+        else:
+            # Margin grows with budget: max(1536, ceil(0.15 * reader_ctx_tokens))
+            margin = max(1536, math.ceil(0.15 * reader_ctx_tokens))
+            num_ctx = reader_ctx_tokens + margin
         if self_verify:
             print("  NOTE: TAOSMD_SELF_VERIFY is ignored in product mode (production has no verify pass).")
             self_verify = False
@@ -1160,6 +1227,7 @@ async def run_benchmark(
     )
     if context_mode == "product":
         print(f"  context=product  reader_ctx_tokens={reader_ctx_tokens}  "
+              f"reader_overhead_tokens={reader_overhead}  reader_num_ctx={num_ctx}  "
               f"answer_limit={answer_limit or 'default'}  neighbors={answer_neighbors if answer_neighbors is not None else 'default'}")
 
     # Refuse rather than silently run two identical arms. Exits non-zero on
@@ -1214,6 +1282,8 @@ async def run_benchmark(
     total_turns = 0
     abstention_correct = 0
     abstention_total = 0
+    overflow_count = 0
+    max_prompt_tokens = 0
 
     # Create LLM client if needed
     llm_client = None
@@ -1424,12 +1494,27 @@ async def run_benchmark(
                 try:
                     answer, prompt_tokens = await llm_answer_product(
                         llm_client, full_context, question, prod["guidance"],
-                        reader_ctx_tokens + reader_overhead, timeout=reader_timeout)
-                    product_meta["prompt_eval_count"] = prompt_tokens
-                    if prompt_tokens is not None and prompt_tokens >= reader_ctx_tokens + reader_overhead:
-                        product_meta["prompt_truncated"] = True
-                        print(f"    [PROMPT TRUNCATED] q={i}: server read {prompt_tokens} tokens, "
-                              f"window {reader_ctx_tokens + reader_overhead}", file=sys.stderr)
+                        num_ctx, timeout=reader_timeout)
+                    if answer is None:
+                        # Overflow: prompt exceeds num_ctx
+                        product_meta["prompt_tokens"] = prompt_tokens
+                        product_meta["overflow"] = True
+                        product_meta["num_ctx"] = num_ctx
+                        overflow_count += 1
+                        max_prompt_tokens = max(max_prompt_tokens, prompt_tokens)
+                        print(f"    [OVERFLOW] q={i}: prompt {prompt_tokens} tokens > num_ctx {num_ctx}", file=sys.stderr)
+                        answer = ""
+                        answer_error = f"prompt overflow: {prompt_tokens} > {num_ctx}"
+                        product_meta["answer_error"] = answer_error
+                        answer_failures += 1
+                    else:
+                        product_meta["prompt_eval_count"] = prompt_tokens
+                        if prompt_tokens is not None and prompt_tokens >= num_ctx:
+                            product_meta["prompt_truncated"] = True
+                            print(f"    [PROMPT TRUNCATED] q={i}: server read {prompt_tokens} tokens, "
+                                  f"window {num_ctx}", file=sys.stderr)
+                        if prompt_tokens is not None:
+                            max_prompt_tokens = max(max_prompt_tokens, prompt_tokens)
                 except ReaderError as exc:
                     answer, answer_error = "", str(exc)
                     product_meta["answer_error"] = answer_error
@@ -1528,6 +1613,10 @@ async def run_benchmark(
     print(f"    taOSmd (Pi NPU, no cloud):    {overall:.1f}%")
     print(f"{'='*70}")
 
+    # Product mode overflow summary
+    if context_mode == "product":
+        print(f"\n  Product mode: overflows={overflow_count}  max_prompt_tokens={max_prompt_tokens}  num_ctx={num_ctx}")
+
     if llm_client:
         await llm_client.aclose()
 
@@ -1559,12 +1648,14 @@ async def run_benchmark(
             "context_mode": context_mode,
             "reader_ctx_tokens": reader_ctx_tokens,
             "reader_overhead_tokens": reader_overhead,
-            "reader_num_ctx": (reader_ctx_tokens or 0) + reader_overhead if context_mode == "product" else None,
+            "reader_num_ctx": num_ctx if context_mode == "product" else None,
             "answer_limit": answer_limit,
             "answer_neighbors": answer_neighbors,
             "reader_timeout": reader_timeout,
             "product_environment": product_env,
             "answer_failures": answer_failures,
+            "overflow_count": overflow_count if context_mode == "product" else 0,
+            "max_prompt_tokens": max_prompt_tokens if context_mode == "product" else 0,
             "retrieval_delta": delta_summary,
             "metrics": {
                 "n": total_questions,
@@ -1665,6 +1756,15 @@ def main() -> None:
         default=None,
         help="Product mode: tokens added to --reader-ctx-tokens for the guidance, "
              "question, answer and template when sizing num_ctx (default 1536).",
+    )
+    parser.add_argument(
+        "--reader-num-ctx",
+        type=int,
+        default=None,
+        help="Product mode: explicit Ollama num_ctx (the model window, e.g. 32768). "
+             "When given, the runner refuses to start if --reader-ctx-tokens + "
+             "--reader-overhead-tokens > N. When absent, the margin is "
+             "max(1536, ceil(0.15 * reader_ctx_tokens)).",
     )
     parser.add_argument(
         "--reader-timeout",
