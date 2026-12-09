@@ -41,40 +41,30 @@ class _ORTMock:
 
 
 def _patch_onnxruntime(mock_ort):
-    """Patch onnxruntime module in sys.modules and taosmd.vector_memory."""
-    import taosmd.vector_memory as vm
-    original_ort = sys.modules.get("onnxruntime")
-    sys.modules["onnxruntime"] = mock_ort
-    vm.ort = mock_ort
-    return original_ort
+    """Patch onnxruntime module in sys.modules via patch.dict."""
+    _patcher = patch.dict(sys.modules, {"onnxruntime": mock_ort})
+    _patcher.start()
+    return _patcher
 
 
 def _unpatch_onnxruntime(original_ort):
-    import taosmd.vector_memory as vm
-    if original_ort is not None:
-        sys.modules["onnxruntime"] = original_ort
-    else:
-        sys.modules.pop("onnxruntime", None)
-    if hasattr(vm, "ort"):
-        delattr(vm, "ort")
+    """Stop the patch.dict started by _patch_onnxruntime."""
+    original_ort.stop()
 
 
 def _patch_tokenizer():
-    """Patch transformers.AutoTokenizer in sys.modules."""
+    """Patch transformers.AutoTokenizer in sys.modules via patch.dict."""
     import transformers
-    original = getattr(transformers, "AutoTokenizer", None)
     mock_tokenizer = MagicMock()
     mock_tokenizer.from_pretrained.return_value = MagicMock()
-    transformers.AutoTokenizer = mock_tokenizer
-    return original, mock_tokenizer
+    patcher = patch.dict(transformers.__dict__, {"AutoTokenizer": mock_tokenizer})
+    patcher.start()
+    return patcher, mock_tokenizer
 
 
 def _unpatch_tokenizer(original):
-    import transformers
-    if original is not None:
-        transformers.AutoTokenizer = original
-    else:
-        delattr(transformers, "AutoTokenizer")
+    """Stop the patcher started by _patch_tokenizer."""
+    original.stop()
 
 
 def test_default_is_cpu_without_config(tmp_path):
@@ -94,6 +84,7 @@ def test_default_is_cpu_without_config(tmp_path):
             db_path=str(data_dir / "vm.db"),
             embed_mode="onnx",
             onnx_path="models/minilm-onnx",
+            data_dir=str(data_dir),
         )
         _run(vm.init())
 
@@ -184,9 +175,10 @@ def test_unavailable_provider_falls_back_to_cpu(tmp_path, caplog):
         assert providers_arg is not None, "InferenceSession not called"
         assert providers_arg == ["CPUExecutionProvider"], f"Expected CPU only, got {providers_arg}"
 
-        # Check that exactly one warning was logged
-        warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
-        assert len(warnings) == 1, f"Expected 1 warning, got {len(warnings)}: {[w.message for w in warnings]}"
+        # Check that exactly one warning about provider fallback was logged
+        warnings = [r for r in caplog.records if r.levelno >= logging.WARNING
+                    and "Configured ONNX provider" in r.message]
+        assert len(warnings) == 1, f"Expected 1 warning about provider fallback, got {len(warnings)}: {[w.message for w in warnings]}"
         assert "CUDAExecutionProvider" in warnings[0].message
         assert "CPUExecutionProvider" in warnings[0].message
 
@@ -305,32 +297,31 @@ def test_gpu_mem_limit_json_int(tmp_path, caplog):
 
     # Mock onnxruntime to capture providers
     mock_ort = _ORTMock()
-    with patch("sys.modules", {"onnxruntime": mock_ort}, create=True):
-        original_ort = _patch_onnxruntime(mock_ort)
-        original_tokenizer, _ = _patch_tokenizer()
-        try:
-            vm = VectorMemory(
-                db_path=str(data_dir / "vm.db"),
-                embed_mode="onnx",
-                onnx_path="models/minilm-onnx",
-                data_dir=str(data_dir),
-            )
-            _run(vm.init())
+    original_ort = _patch_onnxruntime(mock_ort)
+    original_tokenizer, _ = _patch_tokenizer()
+    try:
+        vm = VectorMemory(
+            db_path=str(data_dir / "vm.db"),
+            embed_mode="onnx",
+            onnx_path="models/minilm-onnx",
+            data_dir=str(data_dir),
+        )
+        _run(vm.init())
 
-            # Check the provider was set with gpu_mem_limit
-            providers_arg = mock_ort.last_providers
-            assert providers_arg is not None, "InferenceSession not called"
-            # gpu_mem_limit should be 2048 * 1024 * 1024 = 2147483648
-            # Without the fix, get_model_role only accepts str, so JSON int 2048
-            # returns None → no gpu_mem_limit → this assertion FAILS.
-            assert any(
-                isinstance(p, tuple) and p[0] == "CUDAExecutionProvider"
-                and p[1]["gpu_mem_limit"] == 2048 * 1024 * 1024
-                for p in providers_arg
-            ), f"Expected CUDAExecutionProvider with gpu_mem_limit={2048*1024*1024}, got {providers_arg}"
+        # Check the provider was set with gpu_mem_limit
+        providers_arg = mock_ort.last_providers
+        assert providers_arg is not None, "InferenceSession not called"
+        # gpu_mem_limit should be 2048 * 1024 * 1024 = 2147483648
+        # Without the fix, get_model_role only accepts str, so JSON int 2048
+        # returns None → no gpu_mem_limit → this assertion FAILS.
+        assert any(
+            isinstance(p, tuple) and p[0] == "CUDAExecutionProvider"
+            and p[1]["gpu_mem_limit"] == 2048 * 1024 * 1024
+            for p in providers_arg
+        ), f"Expected CUDAExecutionProvider with gpu_mem_limit={2048*1024*1024}, got {providers_arg}"
 
-            _run(vm.close())
-        finally:
+        _run(vm.close())
+    finally:
             _unpatch_onnxruntime(original_ort)
             _unpatch_tokenizer(original_tokenizer)
 
@@ -360,35 +351,34 @@ def test_gpu_mem_limit_rejects_nonpositive(tmp_path, caplog):
         cfg.set_model_role("embedder_provider", "CUDAExecutionProvider", data_dir=str(data_dir))
         cfg.set_model_role("embedder_gpu_mem_mb", str(val) if isinstance(val, int) else val, data_dir=str(data_dir))
 
-        # Mock onnxruntime
+# Mock onnxruntime
         mock_ort = _ORTMock()
-        with patch("sys.modules", {"onnxruntime": mock_ort}, create=True):
-            original_ort = _patch_onnxruntime(mock_ort)
-            original_tokenizer, _ = _patch_tokenizer()
-            try:
-                vm = VectorMemory(
-                    db_path=str(data_dir / "vm.db"),
-                    embed_mode="onnx",
-                    onnx_path="models/minilm-onnx",
-                    data_dir=str(data_dir),
-                )
-                _run(vm.init())
+        original_ort = _patch_onnxruntime(mock_ort)
+        original_tokenizer, _ = _patch_tokenizer()
+        try:
+            vm = VectorMemory(
+                db_path=str(data_dir / "vm.db"),
+                embed_mode="onnx",
+                onnx_path="models/minilm-onnx",
+                data_dir=str(data_dir),
+            )
+            _run(vm.init())
 
-                providers_arg = mock_ort.last_providers
-                assert providers_arg is not None, "InferenceSession not called"
+            providers_arg = mock_ort.last_providers
+            assert providers_arg is not None, "InferenceSession not called"
 
-                # No gpu_mem_limit should be present for non-positive values
-                has_gpu_limit = any(
-                    isinstance(p, tuple) and p[0] == "CUDAExecutionProvider"
-                    and "gpu_mem_limit" in p[1]
-                    for p in providers_arg
-                )
-                assert not has_gpu_limit, (
-                    f"Expected no gpu_mem_limit for val={val!r}, "
-                    f"but got providers: {providers_arg}"
-                )
+            # No gpu_mem_limit should be present for non-positive values
+            has_gpu_limit = any(
+                isinstance(p, tuple) and p[0] == "CUDAExecutionProvider"
+                and "gpu_mem_limit" in p[1]
+                for p in providers_arg
+            )
+            assert not has_gpu_limit, (
+                f"Expected no gpu_mem_limit for val={val!r}, "
+                f"but got providers: {providers_arg}"
+            )
 
-                _run(vm.close())
-            finally:
-                _unpatch_onnxruntime(original_ort)
-                _unpatch_tokenizer(original_tokenizer)
+            _run(vm.close())
+        finally:
+            _unpatch_onnxruntime(original_ort)
+            _unpatch_tokenizer(original_tokenizer)

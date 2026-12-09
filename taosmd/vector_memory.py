@@ -486,16 +486,55 @@ class VectorMemory:
                 # The store's vectors are tied to the embedder that wrote them, so
                 # falling back to a different embedder than the store was built
                 # with returns meaningless results. Name the dir and the fix.
+                # Retry with CPU only before falling back to QMD
                 logger.warning(
-                    "ONNX embedder failed to load from %s (%s). Falling back to QMD "
-                    "remote embeddings. If a local embedder was expected, its ONNX "
-                    "files are missing or unreadable; run scripts/setup.sh to fetch "
-                    "them. NOTE: a store's vectors are tied to the embedder that "
-                    "wrote them, so serving a different embedder than the store was "
-                    "built with returns meaningless retrieval.",
+                    "ONNX embedder failed to load from %s (%s). "
+                    "Retrying with CPUExecutionProvider only.",
                     model_dir, e,
                 )
-                self._embed_mode = "qmd"
+                # Reset session and tokenizer for retry
+                self._onnx_session = None
+                self._onnx_tokenizer = None
+                # Retry with CPU only
+                cpu_providers = ["CPUExecutionProvider"]
+                try:
+                    self._onnx_session = ort.InferenceSession(
+                        model_file,
+                        providers=cpu_providers,
+                    )
+                    self._onnx_tokenizer = AutoTokenizer.from_pretrained(model_dir)
+                    # Load-time probe: drive the graph once with an empty media
+                    # input.
+                    probe_vec = self._embed_onnx("taosmd embedder probe", "search_document")
+                    if not probe_vec:
+                        probe_inputs = self._onnx_tokenizer(
+                            "taosmd embedder probe",
+                            return_tensors="np",
+                            padding=True,
+                            truncation=True,
+                        )
+                        probe_feed = _onnx_feed(self._onnx_session, probe_inputs)
+                        fed_names = set(probe_feed)
+                        unfed = [
+                            inp.name
+                            for inp in self._onnx_session.get_inputs()
+                            if inp.name not in fed_names
+                        ]
+                        raise RuntimeError(
+                            f"ONNX embedder {model_file} cannot be driven; "
+                            f"unfed graph inputs: {unfed}"
+                        )
+                    logger.info("Loaded ONNX embedding model from %s (CPU only)", model_file)
+                except Exception as e2:
+                    # Even CPU fallback failed; fall back to QMD
+                    logger.warning(
+                        "ONNX embedder failed even with CPU fallback from %s (%s). "
+                        "Falling back to QMD remote embeddings. If a local embedder "
+                        "was expected, its ONNX files are missing or unreadable; "
+                        "run scripts/setup.sh to fetch them.",
+                        model_dir, e2,
+                    )
+                    self._embed_mode = "qmd"
 
     def _store_mode_signature(self) -> str:
         """The storage-format and vector-space mode of this instance.
