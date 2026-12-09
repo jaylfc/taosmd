@@ -847,7 +847,7 @@ def test_retrieve_graph_expansion_on_appends_derived_block_fast():
 
 
 def test_adapt_archive_uses_full_content():
-    """Archive hit text comes from data_json['content'], not the 80-char summary."""
+    """Archive hit text prefers summary; falls back to data_json content when summary missing."""
     raw = [
         {
             "id": 1,
@@ -859,7 +859,12 @@ def test_adapt_archive_uses_full_content():
     ]
     results = _adapt_archive(raw)
     assert len(results) == 1
-    assert results[0]["text"] == "So, a long update about the weekend. So, a long update about the project we discussed. The weekend was great and we made good progress on the taOS memory system."
+    assert results[0]["text"] == "So, a long update about the weekend. So, a ..."
+
+    # When summary is missing, use content from data_json.
+    raw2 = [{"id": 2, "summary": "", "data_json": json.dumps({"content": "full content here"}), "event_type": "conversation", "timestamp": 1.0}]
+    results2 = _adapt_archive(raw2)
+    assert results2[0]["text"] == "full content here"
 
 
 def test_adapt_archive_truncates_at_2000():
@@ -869,7 +874,7 @@ def test_adapt_archive_truncates_at_2000():
     raw = [
         {
             "id": 1,
-            "summary": "short summary",
+            "summary": "",
             "data_json": json.dumps({"content": long_content}),
             "event_type": "conversation",
             "timestamp": 1744531200.0,
@@ -881,31 +886,32 @@ def test_adapt_archive_truncates_at_2000():
 
 
 def test_adapt_archive_source_score():
-    """source_score is 1.0 / (1 + rank) for archive hits."""
+    """Score-less archive hits keep source_score None (null confidence contract)."""
     raw = [
         {"id": 1, "summary": "s1", "data_json": json.dumps({"content": "c1"}), "event_type": "conversation", "timestamp": 1.0},
         {"id": 2, "summary": "s2", "data_json": json.dumps({"content": "c2"}), "event_type": "conversation", "timestamp": 2.0},
-        {"id": 3, "summary": "s3", "data_json": json.dumps({"content": "c3"}), "event_type": "conversation", "timestamp": 3.0},
     ]
     results = _adapt_archive(raw)
-    assert results[0]["source_score"] == 1.0  # 1.0 / (1 + 0)
-    assert abs(results[1]["source_score"] - 0.5) < 1e-9  # 1.0 / (1 + 1)
-    assert abs(results[2]["source_score"] - 1.0/3.0) < 1e-9  # 1.0 / (1 + 2)
+    assert results[0]["source_score"] is None
+    assert results[1]["source_score"] is None
+    # A real FTS score is preserved when present.
+    scored = _adapt_archive([{**raw[0], "score": 0.721}])
+    assert scored[0]["source_score"] == 0.721
 
 
 def test_adapt_archive_score_kind():
-    """Each archive hit has score_kind set to 'bm25-rank'."""
+    """Archive hits do not fabricate a rank-derived score kind."""
     raw = [
         {"id": 1, "summary": "s1", "data_json": json.dumps({"content": "c1"}), "event_type": "conversation", "timestamp": 1.0},
     ]
     results = _adapt_archive(raw)
-    assert results[0]["score_kind"] == "bm25-rank"
+    assert "score_kind" not in results[0]
 
 
 def test_adapt_archive_fallback_to_text_key():
-    """When data_json has 'text' key (non-empty str), use that."""
+    """When summary is missing, data_json 'text' key is used."""
     raw = [
-        {"id": 1, "summary": "fallback summary", "data_json": json.dumps({"text": "full content from text key"}), "event_type": "conversation", "timestamp": 1.0},
+        {"id": 1, "summary": "", "data_json": json.dumps({"text": "full content from text key"}), "event_type": "conversation", "timestamp": 1.0},
     ]
     results = _adapt_archive(raw)
     assert results[0]["text"] == "full content from text key"
@@ -952,7 +958,13 @@ def test_deduplicate_drops_archive_matching_vector():
         "source_id": "vec-1",
         "rank": 0,
         "source_score": 0.95,
-        "metadata": {"metadata": {"archive_span_id": "arch-1"}},  # nested vector metadata
+        "metadata": {
+            "id": "vec-1",
+            "text": "full vector content about taOS project",
+            "similarity": 0.95,
+            "metadata": {"archive_span_id": "arch-1"},
+            "created_at": 0.0,
+        },
         "rrf_score": 0.02,
     }
     archive_hit = {

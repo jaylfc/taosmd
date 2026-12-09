@@ -135,41 +135,47 @@ def _adapt_archive(results: list[dict]) -> list[dict]:
 
     Input fields: id, summary, data_json, event_type, timestamp.
 
-    Text is taken from data_json["content"] if present and non-empty,
-    else data_json["text"] if present and non-empty, otherwise falls
-    back to the summary. Text is truncated to ARCHIVE_TEXT_MAX_CHARS.
+    Text is the summary if present; otherwise falls back to data_json
+    content/text when available. Text is truncated to ARCHIVE_TEXT_MAX_CHARS.
+    Score-less archive rows keep source_score None (confidence stays null).
     """
     adapted = []
     for rank, r in enumerate(results):
         summary = r.get("summary", "")
-        text = summary
-        raw = r.get("data_json", "")
-        if raw:
-            try:
-                data = json.loads(raw)
-                if isinstance(data, dict):
-                    content = data.get("content")
-                    if isinstance(content, str) and content:
-                        text = content
+        if summary:
+            text = summary
+        else:
+            text = ""
+            raw = r.get("data_json", "")
+            if raw:
+                try:
+                    data = json.loads(raw)
+                    if isinstance(data, dict):
+                        content = data.get("content")
+                        if isinstance(content, str) and content:
+                            text = content
+                        else:
+                            text_val = data.get("text")
+                            if isinstance(text_val, str) and text_val:
+                                text = text_val
                     else:
-                        text_val = data.get("text")
-                        if isinstance(text_val, str) and text_val:
-                            text = text_val
-            except (json.JSONDecodeError, TypeError):
-                pass
+                        text = str(data)
+                except (json.JSONDecodeError, TypeError):
+                    text = raw
+        if not isinstance(text, str):
+            text = "" if text is None else str(text)
 
         if len(text) > ARCHIVE_TEXT_MAX_CHARS:
             text = text[:ARCHIVE_TEXT_MAX_CHARS]
 
-        source_score = 1.0 / (1 + rank)
+        score = r.get("score")
         adapted.append(
             {
                 "text": text,
                 "source": "archive",
                 "source_id": str(r["id"]),
                 "rank": rank,
-                "source_score": source_score,
-                "score_kind": "bm25-rank",
+                "source_score": float(score) if score is not None else None,
                 "metadata": r,
             }
         )
@@ -265,20 +271,22 @@ def _deduplicate(results: list[dict], threshold: float = 0.8) -> list[dict]:
     Returns:
         Filtered list with near-duplicates removed.
     """
-    # Collect archive_span_ids from non-archive hits
+    # Collect archive_span_ids from vector hits only. KG hits also carry an
+    # archive_span_id for provenance, but the full archive row is still the
+    # primary evidence and must not be dropped just because KG facts cite it.
     archive_span_ids: set[str] = set()
     for hit in results:
-        if hit.get("source") != "archive":
+        if hit.get("source") == "vector":
             um = _user_metadata(hit)
             span_id = um.get("archive_span_id")
-            if isinstance(span_id, str):
-                archive_span_ids.add(span_id)
+            if isinstance(span_id, (str, int)):
+                archive_span_ids.add(str(span_id))
 
     # Drop archive hits that match a vector hit's archive_span_id
     if archive_span_ids:
         results = [
             r for r in results
-            if not (r.get("source") == "archive" and r.get("source_id") in archive_span_ids)
+            if not (r.get("source") == "archive" and str(r.get("source_id")) in archive_span_ids)
         ]
 
     to_remove: set[int] = set()
