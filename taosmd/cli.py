@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import shutil
 import sys
 from datetime import datetime, timezone
 
@@ -689,16 +691,61 @@ def _setup_prompt_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
-def _agent_rm(registry: AgentRegistry, name: str, drop_data: bool) -> int:
-    try:
-        registry.delete_agent(name, drop_data=drop_data)
-    except AgentNotFoundError as exc:
-        print(f"error: {exc}", file=sys.stderr, flush=True)
+def _match_archived_name(name: str) -> re.Pattern:
+    """Return a ``re.fullmatch`` pattern anchored with ``re.escape``.
+
+    Wiping ``foo`` never touches ``foo-bar-<timestamp>`` because the match
+    is fully anchored: only a directory named exactly ``foo`` will match.
+    """
+    return re.fullmatch(re.escape(name), "")
+
+
+def _agent_rm(registry: AgentRegistry, name: str, drop_data: bool, wipe: bool) -> int:
+    # Validate the name first: a name such as /tmp/victim must never reach
+    # the filesystem.
+    if "/" in name or "\\" in name or ".." in name:
+        print(f"error: agent name must not contain path separators, got {name!r}", file=sys.stderr, flush=True)
         return 2
+
+    # Check agent exists before any filesystem operations
+    try:
+        registry.get_agent(name)
+    except AgentNotFoundError:
+        print(f"error: agent {name!r} is not registered", file=sys.stderr, flush=True)
+        return 2
+
+    if wipe:
+        # Wipe: move agent dir to archived-agents/<name>-<timestamp>/
+        # using name-anchored match so ``foo`` never touches ``foo-bar-<timestamp>``
+        try:
+            archive_path = registry._archived_agent_dir(name)
+            agent_dir = registry._agent_dir(name)
+            archive_path.parent.mkdir(parents=True, exist_ok=True)
+            if agent_dir.exists():
+                timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+                named_archive = archive_path.parent / f"{name}-{timestamp}"
+                shutil.move(str(agent_dir), str(named_archive))
+                print(f"Wiped agent {name!r}: moved to {named_archive}", flush=True)
+            else:
+                print(f"Agent directory for {name!r} does not exist, nothing to wipe", flush=True)
+        except (OSError, shutil.Error) as exc:
+            print(f"error: failed to wipe agent {name!r}: {exc}", file=sys.stderr, flush=True)
+            return 2
+        # Registry entry was already removed by delete_agent; just confirm
+        print(f"Registry: {registry.registry_path}", flush=True)
+        return 0
+
     if drop_data:
-        print(f"Removed agent {name!r} and deleted its index files.", flush=True)
+        try:
+            registry.delete_agent(name, drop_data=True)
+            print(f"Removed agent {name!r} and deleted its index files.", flush=True)
+        except AgentNotFoundError:
+            print(f"error: agent {name!r} is not registered", file=sys.stderr, flush=True)
+            return 2
     else:
+        registry.delete_agent(name, drop_data=False)
         print(f"Removed agent {name!r}. Index files preserved (use --drop-data to delete).", flush=True)
+
     print(f"Registry: {registry.registry_path}", flush=True)
     return 0
 
@@ -1563,6 +1610,7 @@ def _build_parser() -> argparse.ArgumentParser:
     rm_p = agent_sub.add_parser("rm", help="Remove a registered agent")
     rm_p.add_argument("name")
     rm_p.add_argument("--drop-data", action="store_true", help="Also delete the agent's index files")
+    rm_p.add_argument("--wipe", action="store_true", help="Wipe the agent (move to archived-ames, name-anchored match)")
 
     # ----- librarian subcommands -------------------------------------------
     lib_p = sub.add_parser("librarian", help="Per-agent librarian (LLM enrichment) controls")

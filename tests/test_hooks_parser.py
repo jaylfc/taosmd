@@ -148,10 +148,10 @@ def test_byte_capping():
     assert len(items) == 1
     item = items[0]
 
-    # Check the text field is <= 8192 bytes
+    # Check the text field is the FULL text (archive stores whole text)
     encoded_text = item["text"].encode("utf-8")
-    assert len(encoded_text) <= 8192, \
-        f"Text field exceeds 8KB: {len(encoded_text)} bytes"
+    assert len(encoded_text) > 8192, \
+        f"Text field should be full length for archive: {len(encoded_text)} bytes"
 
     # Check it decodes cleanly
     decoded = encoded_text.decode("utf-8")
@@ -386,12 +386,14 @@ def test_truncated_flag():
     assert items is not None
     assert len(items) == 1
 
-    # The text field should be capped
-    assert len(items[0]["text"]) < len(long_content)
+    # The text field should be the full length (archive stores whole text)
+    assert len(items[0]["text"]) == len(long_content), \
+        f"Text field should be full length: {len(items[0]['text'])} vs {len(long_content)}"
 
     # Check metadata has truncated flag
     assert "truncated" in items[0]["metadata"]
-
+    assert items[0]["metadata"]["truncated"], \
+        "Truncated should be True for oversized field"
 
 def test_source_metadata():
     """Source metadata is always 'hook:claude-code'."""

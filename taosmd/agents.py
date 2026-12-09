@@ -29,6 +29,7 @@ import json
 import re
 import shutil
 import time
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -366,6 +367,11 @@ class AgentRegistry:
     def _agent_dir(self, name: str) -> Path:
         return self.data_dir / "agent-memory" / name
 
+    def _archived_agent_dir(self, name: str) -> Path:
+        """Path to the archived agent directory: ``<data_dir>/archived-agents/<name>-<UTC timestamp>/``."""
+        ts = str(int(time.time()))
+        return self.data_dir / "archived-agents" / f"{name}-{ts}"
+
     @staticmethod
     def _validate_name(name: str) -> None:
         if not NAME_RE.match(name):
@@ -440,6 +446,16 @@ class AgentRegistry:
         raise AgentNotFoundError(f"agent {name!r} is not registered")
 
     def delete_agent(self, name: str, *, drop_data: bool = False) -> None:
+        # Validate the name first: a name such as /tmp/victim must never
+        # reach the filesystem. The NAME_RE pattern already enforces lowercase,
+        # alnum + - _ only, but we double-check for path-like names.
+        if "/" in name or "\\" in name or ".." in name:
+            raise InvalidAgentNameError(
+                f"agent name must not contain path separators or traversal patterns, got {name!r}"
+            )
+        self._validate_name(name)
+
+        # Check agent exists before any filesystem operations
         data = self._read()
         before = len(data["agents"])
         data["agents"] = [a for a in data["agents"] if a["name"] != name]
@@ -449,8 +465,30 @@ class AgentRegistry:
 
         if drop_data:
             agent_dir = self._agent_dir(name)
-            if agent_dir.exists():
-                shutil.rmtree(agent_dir)
+            archived_dir = self._archived_agent_dir(name)
+            # Ensure the archived-agents directory exists
+            try:
+                archived_dir.parent.mkdir(parents=True, exist_ok=True)
+                # If the agent directory exists, move it to the archived location
+                if agent_dir.exists():
+                    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+                    named_archived = archived_dir.parent / f"{name}-{timestamp}"
+                    shutil.move(str(agent_dir), str(named_archived))
+            except (OSError, shutil.Error) as exc:
+                # A failed move leaves the agent registered and the same command
+                # can retry. Since the registry entry was already removed above,
+                # re-add the agent so it can be retried.
+                # Restore the agent to the registry.
+                data = self._read()
+                data["agents"].append(
+                    {"name": name, "display_name": name, "created_at": int(time.time()), "last_ingest_at": 0, "total_chunks": 0}
+                )
+                self._write(data)
+                raise AgentNotFoundError(f"agent {name!r} is not registered") from exc
+
+    def _archived_agent_dir(self, name: str) -> Path:
+        """Path to the archived agent directory: ``<data_dir>/archived-agents/<name>-<UTC timestamp>/``."""
+        return self.data_dir / "archived-agents" / f"{name}-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
 
     def update_stats(
         self,

@@ -28,6 +28,8 @@ import time
 from collections.abc import Iterable
 from pathlib import Path
 
+from taosmd.hooks.parser import _cap_field
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_DATA_DIR = os.path.expanduser("~/.taosmd")
@@ -283,7 +285,11 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
     archived = 0
     vector_failures = 0
     for item in items:
-        raw_text = str(item.get("content", ""))
+        # Prefer 'text' field (from hook capture via parse_entry), fall back to
+        # 'content' field (from direct ingest). The 'text' field already carries
+        # the truncated flag in its metadata.
+        text_from_item = item.get("text") or item.get("content") or ""
+        raw_text = str(text_from_item)
         span_id = await stores["archive"].record(
             "conversation",
             item,
@@ -312,8 +318,20 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
         # gate can look up the verification status of the claims it backs.
         if isinstance(span_id, int) and span_id >= 0:
             meta["archive_span_id"] = span_id
-        if await stores["vector"].add(text, metadata=meta) == -1:
-            vector_failures += 1
+        # Determine if this item came from the hook capture path by checking
+        # for the truncated flag in metadata. On the hook capture path, cap the
+        # indexed copy to 8 KB and keep the truncated flag; on other ingest
+        # callers (collections, batch, etc.) keep the full indexed text.
+        truncated = item.get("metadata", {}).get("truncated", False)
+        if truncated:
+            # Hook capture path: apply 8 KB cap to the indexed copy only.
+            capped, _ = _cap_field(text)
+            if await stores["vector"].add(capped, metadata=meta) == -1:
+                vector_failures += 1
+        else:
+            # Non-hook path: keep full indexed text.
+            if await stores["vector"].add(text, metadata=meta) == -1:
+                vector_failures += 1
         # Claims layer (additive): extract facts as claims tagged with the same
         # archive span. Stored unverified; the verify-pass checks them async.
         if "claims" in stores and isinstance(span_id, int) and span_id >= 0:
@@ -448,8 +466,21 @@ async def ingest_batch(
         # them back to their archive row.
         if isinstance(span_id, int) and span_id >= 0:
             meta["archive_span_id"] = span_id
-        if await stores["vector"].add(text, metadata=meta) == -1:
-            vector_failures += 1
+        # Determine if this item came from the hook capture path by checking
+        # for the truncated flag in metadata. On the hook capture path, cap the
+        # indexed copy to 8 KB and keep the truncated flag; on other ingest
+        # callers (collections, single ingest without truncated flag, etc.)
+        # keep the full indexed text.
+        truncated = item.get("metadata", {}).get("truncated", False)
+        if truncated:
+            # Hook capture path: apply 8 KB cap to the indexed copy only.
+            capped, _ = _cap_field(text)
+            if await stores["vector"].add(capped, metadata=meta) == -1:
+                vector_failures += 1
+        else:
+            # Non-hook path: keep full indexed text.
+            if await stores["vector"].add(text, metadata=meta) == -1:
+                vector_failures += 1
         # Claims layer, same as single ingest: extract facts tagged with the
         # backing archive span; stored unverified for the async verify-pass.
         if "claims" in stores and isinstance(span_id, int) and span_id >= 0:

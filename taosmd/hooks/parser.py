@@ -23,6 +23,7 @@ _NOISE_TYPES = frozenset(
 
 
 def _cap_field(value: str) -> tuple[str, bool]:
+    value = value.strip()
     encoded = value.encode("utf-8")
     if len(encoded) > _MAX_FIELD_BYTES:
         return encoded[:_MAX_FIELD_BYTES].decode("utf-8", "ignore"), True
@@ -119,11 +120,12 @@ def parse_entry(
                 if text_parts:
                     text = "\n".join(text_parts)
                     if text:
-                        text, truncated = _cap_field(_sanitize_text(text))
+                        sanitized = _sanitize_text(text)
+                        _, truncated = _cap_field(sanitized)
                         items.append(
                             {
                                 "id": base_id,
-                                "text": text,
+                                "text": sanitized,
                                 "metadata": {
                                     "source": "hook:claude-code",
                                     "session_id": session_id_from,
@@ -149,14 +151,15 @@ def parse_entry(
                         tr_text = tr_content
                     else:
                         tr_text = str(tr_content)
-                    tr_text, truncated = _cap_field(_sanitize_text(tr_text))
+                    sanitized_tr = _sanitize_text(tr_text)
+                    _, truncated = _cap_field(sanitized_tr)
                     item_id = f"{base_id}:tool_result:{idx}"
                     # Filter out empty tool_result content
-                    if tr_text:
+                    if sanitized_tr:
                         items.append(
                             {
                                 "id": item_id,
-                                "text": tr_text,
+                                "text": sanitized_tr,
                                 "metadata": {
                                     "source": "hook:claude-code",
                                     "session_id": session_id_from,
@@ -174,11 +177,12 @@ def parse_entry(
             if text_parts:
                 text = "\n".join(text_parts)
                 if text:
-                    text, truncated = _cap_field(_sanitize_text(text))
+                    sanitized = _sanitize_text(text)
+                    _, truncated = _cap_field(sanitized)
                     items.append(
                         {
                             "id": base_id,
-                            "text": text,
+                            "text": sanitized,
                             "metadata": {
                                 "source": "hook:claude-code",
                                 "session_id": session_id_from,
@@ -194,12 +198,13 @@ def parse_entry(
             return None, None
 
         if isinstance(content, str):
-            text, truncated = _cap_field(_sanitize_text(content))
-            if text:
+            sanitized = _sanitize_text(content)
+            _, truncated = _cap_field(sanitized)
+            if sanitized:
                 items.append(
                     {
                         "id": base_id,
-                        "text": text,
+                        "text": sanitized,
                         "metadata": {
                             "source": "hook:claude-code",
                             "session_id": session_id_from,
@@ -244,11 +249,12 @@ def parse_entry(
         if text_parts:
             text = "\n".join(text_parts)
             if text:
-                text, truncated = _cap_field(_sanitize_text(text))
+                sanitized = _sanitize_text(text)
+                _, truncated = _cap_field(sanitized)
                 items.append(
                     {
                         "id": base_id,
-                        "text": text,
+                        "text": sanitized,
                         "metadata": {
                             "source": "hook:claude-code",
                             "session_id": session_id_from,
@@ -267,12 +273,13 @@ def parse_entry(
                 tub_text = json.dumps(tub_input, separators=(",", ":"))
             else:
                 tub_text = str(tub_input)
-            tub_text, truncated = _cap_field(_sanitize_text(tub_text))
+            sanitized_tub = _sanitize_text(tub_text)
+            _, truncated = _cap_field(sanitized_tub)
             item_id = f"{base_id}:tool_use:{idx}"
             items.append(
                 {
                     "id": item_id,
-                    "text": tub_text,
+                    "text": sanitized_tub,
                     "metadata": {
                         "source": "hook:claude-code",
                         "session_id": session_id_from,

@@ -12,8 +12,7 @@ from pathlib import Path
 
 from . import _db
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS browsing_history (
+SCHEMA = """CREATE TABLE IF NOT EXISTS browsing_history (
     url TEXT PRIMARY KEY,
     source_type TEXT NOT NULL,
     title TEXT NOT NULL DEFAULT '',
@@ -24,9 +23,25 @@ CREATE TABLE IF NOT EXISTS browsing_history (
 );
 CREATE INDEX IF NOT EXISTS idx_history_source ON browsing_history(source_type);
 CREATE INDEX IF NOT EXISTS idx_history_viewed ON browsing_history(viewed_at DESC);
+
 """
 
-DEFAULT_RETENTION_DAYS = 30
+SCHEMA_ARCHIVE = """CREATE TABLE IF NOT EXISTS browsing_history_archive (
+    url TEXT PRIMARY KEY,
+    source_type TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    preview TEXT NOT NULL DEFAULT '',
+    extra_json TEXT NOT NULL DEFAULT '{}',
+    viewed_at REAL NOT NULL,
+    moved_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_archive_source ON browsing_history_archive(source_type);
+CREATE INDEX IF NOT EXISTS idx_archive_moved ON browsing_history_archive(moved_at DESC);
+
+"""
+
+DEFAULT_RETENTION_DAYS = 365 * 10  # 10 years: effectively keep-forever
 
 
 class BrowsingHistoryStore:
@@ -39,6 +54,7 @@ class BrowsingHistoryStore:
         self._conn = _db.connect(self._db_path)
         self._conn.row_factory = sqlite3.Row
         _db.run_schema(self._conn, SCHEMA)
+        _db.run_schema(self._conn, SCHEMA_ARCHIVE)
         self._conn.commit()
 
     async def close(self) -> None:
@@ -66,7 +82,8 @@ class BrowsingHistoryStore:
                  preview = excluded.preview,
                  extra_json = excluded.extra_json,
                  viewed_at = excluded.viewed_at""",
-            (url, source_type, title, author, preview[:200], extra_json, now),
+            (url, source_type, title, author, preview[:200] if isinstance(preview, str) else "",
+             extra_json, now),
         )
         self._conn.commit()
 
@@ -100,12 +117,55 @@ class BrowsingHistoryStore:
         self._conn.commit()
         return cursor.rowcount
 
-    async def prune(self, retention_days: int = DEFAULT_RETENTION_DAYS) -> int:
-        """Remove entries older than retention_days. Returns count deleted."""
+    async def prune(self, retention_days: int | None = None) -> int:
+        """Move entries older than retention_days to the archive table.
+
+        If retention_days is None (default, keep-forever), no rows are moved.
+        Returns count of rows moved to archive.
+
+        Runs in one write transaction (BEGIN IMMEDIATE before selecting rows).
+        Each row is moved exactly once.
+        """
+        if retention_days is None:
+            # Default: keep-forever, no rows moved
+            return 0
+
         cutoff = time.time() - (retention_days * 86400)
-        cursor = self._conn.execute(
-            "DELETE FROM browsing_history WHERE viewed_at < ?",
-            (cutoff,),
-        )
-        self._conn.commit()
-        return cursor.rowcount
+        moved = 0
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = self._conn.execute(
+                "SELECT url, source_type, title, author, preview, extra_json, viewed_at "
+                "FROM browsing_history WHERE viewed_at < ?",
+                (cutoff,),
+            ).fetchall()
+            for row in rows:
+                self._conn.execute(
+                    """INSERT INTO browsing_history_archive (url, source_type, title, author, preview, extra_json, viewed_at, moved_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (row[0], row[1], row[2], row[3], row[4][:200] if isinstance(row[4], str) else "",
+                     row[5], row[6], time.time()),
+                )
+                self._conn.execute(
+                    "DELETE FROM browsing_history WHERE url = ?",
+                    (row[0],),
+                )
+                moved += 1
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        return moved
+
+    async def list_archived(self, source_type: str | None = None) -> list[dict]:
+        """List archived browsing history entries."""
+        if source_type:
+            rows = self._conn.execute(
+                "SELECT * FROM browsing_history_archive WHERE source_type = ? ORDER BY moved_at DESC",
+                (source_type,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM browsing_history_archive ORDER BY moved_at DESC",
+            ).fetchall()
+        return [dict(r) for r in rows]
