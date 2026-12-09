@@ -76,6 +76,11 @@ def _table_row_count(conn: sqlite3.Connection, table: str) -> int:
     return int(conn.execute(f"SELECT count(*) FROM {_quoted_ident(table)}").fetchone()[0])
 
 
+def _ro_uri(path: Path) -> str:
+    """Return a read-only immutable URI for ``path``."""
+    return f"file:{path}?mode=ro&immutable=1"
+
+
 def _probe_database(path: Path) -> dict:
     """Read-only probe of one SQLite database. Writes nothing to ``path``."""
     info: dict = {"kind": "db", "size": path.stat().st_size}
@@ -86,7 +91,7 @@ def _probe_database(path: Path) -> dict:
         journal.exists() and journal.stat().st_size > 0
     )
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        conn = sqlite3.connect(_ro_uri(path), uri=True)
     except sqlite3.Error as exc:
         info["error"] = f"cannot open read-only: {exc}"
         return info
@@ -153,11 +158,16 @@ def store_probe(src: Path) -> dict:
 
 
 def _copy_database(src_path: Path, temp_path: Path) -> None:
-    """Online backup of ``src_path`` into ``temp_path`` (read-only source)."""
-    src_conn = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True)
+    """Online backup of ``src_path`` into ``temp_path`` (read-only source).
+
+    The temp database is created with journal_mode=DELETE so no -wal/-shm
+    sidecars are left behind.
+    """
+    src_conn = sqlite3.connect(_ro_uri(src_path), uri=True)
     try:
         dst_conn = sqlite3.connect(str(temp_path))
         try:
+            dst_conn.execute("PRAGMA journal_mode=DELETE")
             with dst_conn:
                 src_conn.backup(dst_conn)
         finally:
@@ -169,8 +179,8 @@ def _copy_database(src_path: Path, temp_path: Path) -> None:
 def _verify_database(src_path: Path, temp_path: Path) -> bool:
     """True when the temp copy passes integrity_check and row-count compare."""
     try:
-        src_conn = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True)
-        dst_conn = sqlite3.connect(f"file:{temp_path}?mode=ro", uri=True)
+        src_conn = sqlite3.connect(_ro_uri(src_path), uri=True)
+        dst_conn = sqlite3.connect(_ro_uri(temp_path), uri=True)
     except sqlite3.Error:
         return False
     try:
@@ -200,7 +210,18 @@ def _copy_tree_or_file(src_path: Path, temp_path: Path) -> None:
 
 
 def _verify_tree(src_path: Path, temp_path: Path) -> bool:
-    """True when every file under src_path is sha256-identical in temp_path."""
+    """True when every file under src_path is sha256-identical in temp_path.
+
+    If ``src_path`` is a plain file, compare its sha256 with ``temp_path``
+    directly. Return False if the temp file is missing.
+    """
+    if src_path.is_file():
+        if not temp_path.is_file():
+            return False
+        try:
+            return _file_sha256(src_path) == _file_sha256(temp_path)
+        except OSError:
+            return False
     try:
         src_files = {
             entry.relative_to(src_path): entry
@@ -260,6 +281,9 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
             file=sys.stderr,
         )
         return 2
+
+    # Ensure destination exists before checking free space (ITEM X)
+    dest.mkdir(parents=True, exist_ok=True)
 
     total = _directory_size(src)
     free = shutil.disk_usage(dest).free
@@ -367,6 +391,17 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
         )
         return 1
 
+    # Clean up any -wal/-shm sidecars left by verification connections
+    # before the final rename.
+    for temp_path, _ in temps:
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(temp_path) + suffix)
+            if sidecar.exists():
+                try:
+                    sidecar.unlink()
+                except OSError:
+                    pass
+
     for temp_path, final_path in temps:
         os.replace(temp_path, final_path)
 
@@ -387,5 +422,10 @@ def _remove_temps(temps: list[tuple[Path, Path]]) -> None:
                 shutil.rmtree(temp_path, ignore_errors=True)
             elif temp_path.exists():
                 temp_path.unlink()
+            # Also remove any -wal/-shm sidecars for database temps
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(str(temp_path) + suffix)
+                if sidecar.exists():
+                    sidecar.unlink()
         except OSError:
             pass
