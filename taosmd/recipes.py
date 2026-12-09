@@ -491,13 +491,18 @@ def _fetch_reranker_onnx(dest: str, on_progress) -> str | None:
     )
 
 
-def ensure_reranker_model(onnx_path: str = "models/cross-encoder-onnx",
-                          on_progress=None, block: bool = False) -> str:
+def ensure_reranker_model(onnx_path: str | None = None,
+                          on_progress=None, block: bool = False,
+                          data_dir=None) -> str:
     """Ensure the bge-v2-m3 ONNX is present; download with visible progress.
 
     Returns "ready" if present, "downloading" if a background fetch is in
     flight (block=False), or "error". Never blocks a caller unless block=True.
     Progress events are dicts {phase, pct, ...} passed to on_progress.
+
+    When ``onnx_path`` is not given it is resolved once via
+    :func:`generator_profiles.resolve_reranker_path`, so setup and the loader
+    share one reranker path under the served data dir.
 
     NOTE: BAAI/bge-reranker-v2-m3 publishes no ONNX file. The internal
     _fetch_reranker_onnx now raises RuntimeError with the export command.
@@ -506,6 +511,8 @@ def ensure_reranker_model(onnx_path: str = "models/cross-encoder-onnx",
     progress event naming the missing path and the export command.
     """
     on_progress = on_progress or (lambda e: None)
+    from . import generator_profiles as _gp
+    onnx_path = onnx_path or _gp.resolve_reranker_path(data_dir=data_dir)
     if _reranker_present(onnx_path):
         return "ready"
     if _RERANKER_DOWNLOADS.get(onnx_path) == "downloading":

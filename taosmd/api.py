@@ -845,13 +845,18 @@ async def search(
     degraded = None
     if rc.get("reranker") == "bge-v2-m3":
         from taosmd.cross_encoder import CrossEncoderReranker  # noqa: PLC0415
-        ce = CrossEncoderReranker(data_dir=stores["data_dir"])
+        from taosmd import generator_profiles as _gp  # noqa: PLC0415
+        # Resolve the reranker path once under the served data dir and pass the
+        # same resolved path to the loader and setup, so they never look in
+        # different directories.
+        ce_path = _gp.resolve_reranker_path(data_dir=stores["data_dir"])
+        ce = CrossEncoderReranker(onnx_path=ce_path, data_dir=stores["data_dir"])
         if ce.available:
             reranker = ce
         else:
             # Kick off a progress-reporting download in the background; this
             # one search runs without the reranker rather than blocking.
-            _recipes.ensure_reranker_model(block=False)
+            _recipes.ensure_reranker_model(onnx_path=ce_path, block=False)
             degraded = "reranker-downloading"
 
     # per-agent fanout (recipe-derived via librarian.fanout) governs retrieval breadth; recipe.retrieval.candidate_top_k sets the pre-rerank pool. retrieval.limit is advisory in SP1.
