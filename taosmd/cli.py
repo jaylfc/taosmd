@@ -2206,7 +2206,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # Warn about legacy ./data stores when using the default data dir.
     # Only warn for default-resolved dirs; explicit --data-dir opts out.
-    if not explicit_data_dir:
+    # migrate --import-legacy IS the migration, so the warning must not fire
+    # while that command itself is running.
+    if not explicit_data_dir and not (
+        args.cmd == "migrate" and getattr(args, "import_legacy", False)
+    ):
         _warn_if_legacy_data_dir(Path(args.data_dir))
 
     if args.cmd == "config":

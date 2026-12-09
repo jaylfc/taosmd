@@ -282,18 +282,15 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
         )
         return 2
 
-    # Ensure destination exists before checking free space (ITEM X)
-    dest.mkdir(parents=True, exist_ok=True)
-
-    total = _directory_size(src)
-    free = shutil.disk_usage(dest).free
-    if free < 2 * total:
+    if dest.exists() and not dest.is_dir():
         print(
-            f"error: only {free} bytes free at {dest}; importing {src} "
-            f"needs at least {2 * total} bytes (2x source size {total})",
+            f"error: --data-dir {dest} exists but is not a directory; "
+            f"refusing to import into a regular file",
             file=sys.stderr,
         )
         return 2
+
+    total = _directory_size(src)
 
     for name in DB_STORES:
         path = src / name
@@ -351,6 +348,25 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
             "before anything is renamed into place"
         )
         return 0
+
+    # --apply: create the destination (and only now) before checking free space.
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(
+            f"error: cannot create destination {dest}: {exc}",
+            file=sys.stderr,
+        )
+        return 2
+
+    free = shutil.disk_usage(dest).free
+    if free < 2 * total:
+        print(
+            f"error: only {free} bytes free at {dest}; importing {src} "
+            f"needs at least {2 * total} bytes (2x source size {total})",
+            file=sys.stderr,
+        )
+        return 2
 
     # --apply: copy everything under temp names, verify, then rename.
     temps: list[tuple[Path, Path]] = []
