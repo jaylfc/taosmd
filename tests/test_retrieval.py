@@ -133,7 +133,7 @@ def test_adapt_kg():
     assert first["source_id"] == "person:alice|works_at|org:acme"
     assert first["rank"] == 0
     assert first["source_score"] == 0.95
-    assert first["metadata"] is raw[0]
+    assert first["metadata"] == {**raw[0], "entity": "person:alice"}
 
     second = results[1]
     assert second["text"] == "Bob knows Alice"

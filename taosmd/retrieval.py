@@ -83,6 +83,10 @@ def _adapt_kg(results: list[dict]) -> list[dict]:
             source_id = f"{r.get('subject_id', '')}|{r.get('predicate', '')}|{r.get('object_id', '')}"
 
         confidence = r.get("confidence")
+        if direction == "outgoing":
+            entity = r.get("subject_id", "")
+        else:
+            entity = r.get("object_id", "")
         adapted.append(
             {
                 "text": text,
@@ -90,7 +94,7 @@ def _adapt_kg(results: list[dict]) -> list[dict]:
                 "source_id": source_id,
                 "rank": rank,
                 "source_score": float(confidence) if confidence is not None else None,
-                "metadata": r,
+                "metadata": {**r, "entity": entity},
             }
         )
     return adapted
