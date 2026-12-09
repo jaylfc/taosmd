@@ -76,12 +76,11 @@ def _adapt_kg(results: list[dict]) -> list[dict]:
 
         predicate = r.get("predicate", "")
         text = f"{subject} {predicate} {obj}"
-        # source_id tracks the anchor entity: the subject for outgoing edges,
-        # the object (anchor that was queried) for incoming edges.
-        if direction == "outgoing":
-            source_id = str(r.get("subject_id", ""))
+        row_id = r.get("id")
+        if row_id is not None:
+            source_id = str(row_id)
         else:
-            source_id = str(r.get("object_id", ""))
+            source_id = f"{r.get('subject_id', '')}|{r.get('predicate', '')}|{r.get('object_id', '')}"
 
         confidence = r.get("confidence")
         adapted.append(
