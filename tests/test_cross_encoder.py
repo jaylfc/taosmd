@@ -304,3 +304,183 @@ def test_cross_encoder_provider_config_respected(tmp_path, monkeypatch):
     providers = recorded_providers["providers"]
     assert providers is not None, "providers is None"
     assert providers[0] == "CUDAExecutionProvider", f"expected CUDAExecutionProvider first, got {providers}"
+
+
+# --- output shape validation (RED tests for the bug) -----------------------------------
+
+def _make_reranker_with_mock_session(tmp_path, output_shape, monkeypatch):
+    """Helper to create a reranker with a mocked session returning output_shape."""
+    import numpy as np
+    from unittest.mock import MagicMock
+
+    onnx_dir = tmp_path / "cross-encoder-onnx"
+    onnx_dir.mkdir()
+    (onnx_dir / "model.onnx").write_bytes(b"placeholder")
+
+    mock_session = MagicMock()
+    mock_session.get_inputs.return_value = [
+        MagicMock(name="input_ids"),
+        MagicMock(name="attention_mask"),
+        MagicMock(name="token_type_ids"),
+    ]
+    mock_session.run.return_value = [np.random.randn(*output_shape).astype(np.float32)]
+
+    def mock_tokenizer(*args, **kwargs):
+        class MockTokenizer:
+            def __call__(self, *args, **kwargs):
+                import numpy as np
+                return {
+                    "input_ids": np.array([[1, 2, 3, 4, 5]]),
+                    "attention_mask": np.array([[1, 1, 1, 1, 1]]),
+                    "token_type_ids": np.array([[0, 0, 0, 0, 0]]),
+                }
+        return MockTokenizer()
+
+    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", mock_tokenizer)
+    monkeypatch.setattr(CrossEncoderReranker, "available", property(lambda self: True))
+    monkeypatch.setattr(CrossEncoderReranker, "_find_model_file", lambda self: str(onnx_dir / "model.onnx"))
+
+    reranker = CrossEncoderReranker(onnx_path=str(onnx_dir))
+    reranker._session = mock_session
+    reranker._tokenizer = mock_tokenizer()
+    return reranker
+
+
+def test_cross_encoder_rejects_3d_output(tmp_path, monkeypatch):
+    """3D output (batch, seq, hidden) like ettin last_hidden_state must raise,
+    not silently return a hidden-state float as score."""
+    reranker = _make_reranker_with_mock_session(tmp_path, (1, 10, 512), monkeypatch)
+    results = [{"text": "test document"}]
+    with pytest.raises(ValueError, match=r"unexpected output shape|expected logits|3-D|last_hidden_state"):
+        reranker._score("test query", results)
+
+
+def test_cross_encoder_rejects_2d_pooled_output(tmp_path, monkeypatch):
+    """2D output (batch, hidden) like pooled hidden states without scoring head
+    must raise, not silently return a hidden-state float as score."""
+    reranker = _make_reranker_with_mock_session(tmp_path, (1, 512), monkeypatch)
+    results = [{"text": "test document"}]
+    with pytest.raises(ValueError, match=r"unexpected output shape|expected logits|2-D|pooled"):
+        reranker._score("test query", results)
+
+
+def test_cross_encoder_accepts_logits_1d(tmp_path, monkeypatch):
+    """Logits shaped (batch,) must be accepted and scored correctly."""
+    reranker = _make_reranker_with_mock_session(tmp_path, (3,), monkeypatch)
+    results = [{"text": "a"}, {"text": "b"}, {"text": "c"}]
+    scores = reranker._score("test query", results)
+    assert len(scores) == 3
+    assert all(isinstance(s, float) for s in scores)
+
+
+def test_cross_encoder_accepts_logits_2d_batch_1(tmp_path, monkeypatch):
+    """Logits shaped (batch, 1) must be accepted and scored correctly."""
+    reranker = _make_reranker_with_mock_session(tmp_path, (3, 1), monkeypatch)
+    results = [{"text": "a"}, {"text": "b"}, {"text": "c"}]
+    scores = reranker._score("test query", results)
+    assert len(scores) == 3
+    assert all(isinstance(s, float) for s in scores)
+
+
+def test_cross_encoder_rejects_empty_output_list(tmp_path, monkeypatch):
+    """An empty output list must raise the guard's clear ValueError, not IndexError."""
+    from unittest.mock import MagicMock
+
+    onnx_dir = tmp_path / "cross-encoder-onnx"
+    onnx_dir.mkdir()
+    (onnx_dir / "model.onnx").write_bytes(b"placeholder")
+
+    mock_session = MagicMock()
+    mock_session.get_inputs.return_value = [
+        MagicMock(name="input_ids"),
+        MagicMock(name="attention_mask"),
+        MagicMock(name="token_type_ids"),
+    ]
+    mock_session.run.return_value = []
+
+    def mock_tokenizer(*args, **kwargs):
+        class MockTokenizer:
+            def __call__(self, *args, **kwargs):
+                import numpy as np
+                return {
+                    "input_ids": np.array([[1, 2, 3, 4, 5]]),
+                    "attention_mask": np.array([[1, 1, 1, 1, 1]]),
+                    "token_type_ids": np.array([[0, 0, 0, 0, 0]]),
+                }
+        return MockTokenizer()
+
+    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", mock_tokenizer)
+    monkeypatch.setattr(CrossEncoderReranker, "available", property(lambda self: True))
+    monkeypatch.setattr(CrossEncoderReranker, "_find_model_file", lambda self: str(onnx_dir / "model.onnx"))
+
+    reranker = CrossEncoderReranker(onnx_path=str(onnx_dir))
+    reranker._session = mock_session
+    reranker._tokenizer = mock_tokenizer()
+    results = [{"text": "test document"}]
+    with pytest.raises(ValueError, match=r"no outputs|expected logits"):
+        reranker._score("test query", results)
+
+
+def test_cross_encoder_rejects_empty_1d_logits(tmp_path, monkeypatch):
+    """Logits shaped (0,) must raise the guard's clear ValueError, not IndexError."""
+    reranker = _make_reranker_with_mock_session(tmp_path, (0,), monkeypatch)
+    results = [{"text": "test document"}]
+    with pytest.raises(ValueError, match=r"empty|expected logits"):
+        reranker._score("test query", results)
+
+
+def test_cross_encoder_rejects_empty_2d_logits(tmp_path, monkeypatch):
+    """Logits shaped (0, 2) must raise the guard's clear ValueError, not IndexError."""
+    reranker = _make_reranker_with_mock_session(tmp_path, (0, 2), monkeypatch)
+    results = [{"text": "test document"}]
+    with pytest.raises(ValueError, match=r"empty|expected logits"):
+        reranker._score("test query", results)
+
+
+def test_cross_encoder_accepts_logits_2d_batch_2_uses_positive_class(tmp_path, monkeypatch):
+    """Logits shaped (batch, 2) must use the positive-class logit (index 1) as score."""
+    import numpy as np
+    from unittest.mock import MagicMock
+
+    onnx_dir = tmp_path / "cross-encoder-onnx"
+    onnx_dir.mkdir()
+    (onnx_dir / "model.onnx").write_bytes(b"placeholder")
+
+    # Fixed logits per call: each call returns (1, 2) for one sample
+    call_logits = [
+        np.array([[-2.0, 1.0]], dtype=np.float32),   # sample 0: positive=1.0
+        np.array([[-1.0, 3.0]], dtype=np.float32),   # sample 1: positive=3.0
+        np.array([[-3.0, 0.5]], dtype=np.float32),   # sample 2: positive=0.5
+    ]
+
+    mock_session = MagicMock()
+    mock_session.get_inputs.return_value = [
+        MagicMock(name="input_ids"),
+        MagicMock(name="attention_mask"),
+        MagicMock(name="token_type_ids"),
+    ]
+    mock_session.run.side_effect = [[logits] for logits in call_logits]
+
+    def mock_tokenizer(*args, **kwargs):
+        class MockTokenizer:
+            def __call__(self, *args, **kwargs):
+                import numpy as np
+                return {
+                    "input_ids": np.array([[1, 2, 3, 4, 5]]),
+                    "attention_mask": np.array([[1, 1, 1, 1, 1]]),
+                    "token_type_ids": np.array([[0, 0, 0, 0, 0]]),
+                }
+        return MockTokenizer()
+
+    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", mock_tokenizer)
+    monkeypatch.setattr(CrossEncoderReranker, "available", property(lambda self: True))
+    monkeypatch.setattr(CrossEncoderReranker, "_find_model_file", lambda self: str(onnx_dir / "model.onnx"))
+
+    reranker = CrossEncoderReranker(onnx_path=str(onnx_dir))
+    reranker._session = mock_session
+    reranker._tokenizer = mock_tokenizer()
+
+    results = [{"text": "a"}, {"text": "b"}, {"text": "c"}]
+    scores = reranker._score("test query", results)
+    # Should use positive class (index 1): [1.0, 3.0, 0.5]
+    assert scores == [1.0, 3.0, 0.5]

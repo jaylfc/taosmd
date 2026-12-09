@@ -12,6 +12,8 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+import numpy as np
+
 logger = logging.getLogger(__name__)
 
 
@@ -89,6 +91,68 @@ class CrossEncoderReranker:
         )
         self._tokenizer = AutoTokenizer.from_pretrained(self._onnx_path)
 
+    def _extract_logits(self, output: list, model_path: str) -> np.ndarray:
+        """Extract and validate logits from ONNX model output.
+
+        Accepts only logits shaped (batch,), (batch, 1), or (batch, 2).
+        For (batch, 2), returns the positive-class logit (index 1).
+        Raises ValueError with a clear message for any other shape, including
+        empty outputs.
+        """
+
+        if not output:
+            raise ValueError(
+                f"Cross-encoder model at {model_path} produced no outputs. "
+                f"Expected logits shaped (batch,), (batch, 1), or (batch, 2) "
+                f"with at least one row."
+            )
+
+        arr = output[0]
+        ndim = arr.ndim
+        shape = arr.shape
+
+        if ndim == 1:
+            # (batch,) - already logits
+            if shape[0] == 0:
+                raise ValueError(
+                    f"Cross-encoder model at {model_path} produced empty logits shape {shape} "
+                    f"(output name: {self._session.get_outputs()[0].name}). "
+                    f"Expected logits shaped (batch,), (batch, 1), or (batch, 2) "
+                    f"with at least one row."
+                )
+            return arr
+        elif ndim == 2:
+            batch, dim = shape
+            if batch == 0:
+                raise ValueError(
+                    f"Cross-encoder model at {model_path} produced empty logits shape {shape} "
+                    f"(output name: {self._session.get_outputs()[0].name}). "
+                    f"Expected logits shaped (batch,), (batch, 1), or (batch, 2) "
+                    f"with at least one row."
+                )
+            if dim == 1:
+                # (batch, 1) - squeeze to (batch,)
+                return arr.reshape(batch)
+            elif dim == 2:
+                # (batch, 2) - binary classification, use positive class (index 1)
+                return arr[:, 1]
+            else:
+                raise ValueError(
+                    f"Cross-encoder model at {model_path} produced output shape {shape} "
+                    f"(output name: {self._session.get_outputs()[0].name}). "
+                    f"Expected logits shaped (batch,), (batch, 1), or (batch, 2). "
+                    f"Got (batch, {dim}) -- this looks like pooled hidden states, not logits. "
+                    f"Ensure the ONNX export includes the scoring head."
+                )
+        else:
+            raise ValueError(
+                f"Cross-encoder model at {model_path} produced {ndim}-D output shape {shape} "
+                f"(output name: {self._session.get_outputs()[0].name}). "
+                f"Expected logits shaped (batch,), (batch, 1), or (batch, 2). "
+                f"This looks like last_hidden_state (batch, seq, hidden) -- "
+                f"the ONNX export is missing the scoring head."
+            )
+
     def _score(self, query: str, results: list[dict]) -> list[float]:
         """Score (query, text) pairs and return a list of cross-encoder scores.
 
@@ -101,8 +165,6 @@ class CrossEncoderReranker:
             self._load()
         except Exception:
             return []
-
-        import numpy as np
 
         session_input_names = [inp.name for inp in self._session.get_inputs()]
         # transformers >= 5 stopped emitting token_type_ids by default; the
@@ -126,7 +188,8 @@ class CrossEncoderReranker:
                     inputs["input_ids"], dtype=np.int64)
             output = self._session.run(None, feed)
             # Cross-encoder outputs logits; higher = more relevant
-            score = float(output[0][0][0]) if output[0].ndim > 1 else float(output[0][0])
+            logits = self._extract_logits(output, self._onnx_path)
+            score = float(logits[0])
             scores.append(score)
 
         return scores
