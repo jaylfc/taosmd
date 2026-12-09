@@ -163,3 +163,59 @@ def resolve_model(role: str, *, fallback: str | None = None, data_dir=None) -> s
     if configured is not None:
         return configured
     return fallback
+
+
+def resolve_reranker_path(data_dir: str | None = None) -> str:
+    """Resolve the reranker ONNX model directory shared by the loader and setup.
+
+    One path is resolved once and reused by both :class:`CrossEncoderReranker`
+    and :func:`recipes.ensure_reranker_model`, so setup and the loader never
+    look in different directories.
+
+    Resolution:
+      * an absolute configured ``cross_encoder_path`` is used as is;
+      * a relative configured value resolves under ``<data_dir>`` and is
+        reported as absent under that resolved location if missing, never
+        silently replaced by the default;
+      * with no config, search ``<data_dir>/models/cross-encoder-onnx``, then
+        ``$TAOSMD_DIR/models/cross-encoder-onnx`` (same order as
+        ``api._resolve_onnx_path`` for the embedder), then the legacy
+        working-directory path ``models/cross-encoder-onnx`` only if it holds
+        a model;
+      * when none holds a model, the download or export target is
+        ``<data_dir>/models/cross-encoder-onnx``.
+    """
+    import os
+    from pathlib import Path
+
+    from . import config as _config
+    from .api import _has_onnx_model
+
+    if data_dir is not None:
+        resolved = os.fspath(data_dir)
+    else:
+        resolved = os.environ.get("TAOSMD_DATA_DIR") or os.path.expanduser("~/.taosmd")
+
+    configured = _config.get_model_role("cross_encoder_path", data_dir=resolved)
+    if configured is not None:
+        p = Path(configured)
+        if p.is_absolute():
+            return str(p)
+        # A relative configured value resolves under the served data dir. It is
+        # reported as absent under that resolved location if missing; never
+        # silently replaced by the default.
+        return str(Path(resolved) / configured)
+
+    # No config: search the install locations in order, then the legacy CWD
+    # path only if it holds a model.
+    taosmd_dir = Path(os.environ.get("TAOSMD_DIR", os.path.expanduser("~/taosmd")))
+    candidates = [
+        Path(resolved) / "models" / "cross-encoder-onnx",
+        taosmd_dir / "models" / "cross-encoder-onnx",
+        Path("models/cross-encoder-onnx"),
+    ]
+    for c in candidates:
+        if _has_onnx_model(c):
+            return str(c)
+    # None holds a model: the download or export target lives under data_dir.
+    return str(Path(resolved) / "models" / "cross-encoder-onnx")

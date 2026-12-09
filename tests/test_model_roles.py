@@ -111,9 +111,12 @@ def test_defaults_unchanged_without_config(tmp_path):
     assert captured_model.get("model") == "qwen3:4b", f"expand_query_llm model: {captured_model.get('model')}"
 
     # Test CrossEncoderReranker defaults
-    # We don't have a model, so available=False, but we can check the constructor defaults
+    # No config and no model under data_dir: target is <data_dir>/models/cross-encoder-onnx
+    # (the default changed on purpose: the loader and setup now share one path
+    # under the served data dir, not the process working directory).
     reranker = CrossEncoderReranker(data_dir=str(data_dir))
-    assert reranker._onnx_path == "models/cross-encoder-onnx", f"reranker path: {reranker._onnx_path}"
+    assert reranker._onnx_path == str(data_dir / "models" / "cross-encoder-onnx"), \
+        f"reranker path: {reranker._onnx_path}"
     assert reranker._provider == "CPUExecutionProvider", f"reranker provider: {reranker._provider}"
 
 
@@ -453,8 +456,34 @@ def test_reranker_uses_served_data_dir_path(tmp_path, monkeypatch):
     ))
 
     # The reranker should have been constructed with the served data dir's model path
-    # The config value is used as-is (relative path)
-    assert captured_path["onnx_path"] == "models/cross-encoder-onnx", \
-        f"Expected onnx_path='models/cross-encoder-onnx', got {captured_path['onnx_path']}"
+    # A relative configured cross_encoder_path resolves under the served data_dir,
+    # never under HOME and never silently replaced by the default.
+    assert captured_path["onnx_path"] == str(served_data_dir / "models" / "cross-encoder-onnx"), \
+        f"Expected onnx_path={served_data_dir / 'models' / 'cross-encoder-onnx'}, got {captured_path['onnx_path']}"
     assert captured_path["data_dir"] == str(served_data_dir), \
         f"Expected data_dir={served_data_dir}, got {captured_path['data_dir']}"
+
+
+def test_legacy_cwd_reranker_still_found(tmp_path, monkeypatch):
+    """(b) No config, no data-dir model: the legacy CWD models/cross-encoder-onnx
+    is still found; nothing under data_dir or $TAOSMD_DIR shadows it."""
+    from taosmd.cross_encoder import CrossEncoderReranker
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    # Keep $TAOSMD_DIR empty so candidate 2 cannot match.
+    monkeypatch.setenv("TAOSMD_DIR", str(tmp_path / "taosmd-dir"))
+
+    # Legacy model lives only in the CWD, not under data_dir.
+    cwd_root = tmp_path / "cwd"
+    cwd_models = cwd_root / "models" / "cross-encoder-onnx"
+    cwd_models.mkdir(parents=True)
+    (cwd_models / "model.onnx").write_bytes(b"legacy-model")
+
+    monkeypatch.chdir(cwd_root)
+
+    reranker = CrossEncoderReranker(data_dir=str(data_dir))
+    # The legacy CWD path is returned as-is (relative to CWD) and loads.
+    assert reranker._onnx_path == "models/cross-encoder-onnx", \
+        f"reranker path: {reranker._onnx_path}"
+    assert reranker.available is True
