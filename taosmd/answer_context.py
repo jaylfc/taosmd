@@ -50,9 +50,46 @@ def _sanitise_field(value: str | None) -> tuple[str | None, bool]:
     return sanitised, sanitised != value
 
 
+def _identifier_malformed(value: str) -> bool:
+    """True when an identifier must be left out instead of stored: it carries
+    control characters or exceeds the field cap.
+
+    Identifiers are never rewritten or shortened at ingest (display may
+    shorten them); a malformed one is simply omitted and the field name is
+    recorded in _sanitised_fields, as other malformed values are.
+    """
+    return len(value) > _FIELD_MAX_LEN or any(
+        ord(c) < 32 or ord(c) == 127 or 128 <= ord(c) <= 159 for c in value)
+
+
+def _render_text(value: str) -> str:
+    """Neutralise control and bidirectional characters in text shown to the
+    reader (role lines and session headings).
+
+    Stored values are untouched; only what is rendered changes. Control
+    characters below 32, 127 and C1 (128-159, which includes U+0085), the
+    line and paragraph separators U+2028/U+2029, and the bidirectional
+    controls U+202A-U+202E and U+2066-U+2069 become spaces, so a stored
+    value can never forge a heading or spoof a role at render time.
+    """
+    return "".join(
+        " "
+        if (ord(c) < 32 or ord(c) == 127 or 128 <= ord(c) <= 159
+            or c in "\u2028\u2029" or "\u202a" <= c <= "\u202e"
+            or "\u2066" <= c <= "\u2069")
+        else c
+        for c in value
+    )
+
+
 def default_limit(budget_tokens: int) -> int:
-    """Candidate hits for a budget: more room, more candidate sessions."""
-    return max(20, budget_tokens // 250)
+    """Candidate hits for a budget: more room, more candidate sessions.
+
+    The default is clamped to MAX_LIMIT so a large budget never yields a
+    default limit the caller would have to reject; an explicit limit the
+    caller gave is still validated against MAX_LIMIT.
+    """
+    return min(max(20, budget_tokens // 250), MAX_LIMIT)
 
 
 _DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -178,17 +215,14 @@ class _Turn:
 
     def __init__(self, role, text, index, explicit_dt, stored_dt,
                  session_id=None, vector_id=None, archive_id=None):
-        role_s, _ = _sanitise_field(role) if isinstance(role, str) else (role, False)
-        sid_s, _ = _sanitise_field(session_id) if isinstance(session_id, str) else (session_id, False)
-        if isinstance(explicit_dt, str):
-            explicit_dt, _ = _sanitise_field(explicit_dt)
-            explicit_dt = _to_datetime(explicit_dt)
-        self.role = role_s or "unknown"
+        self.role = role if isinstance(role, str) and role else "unknown"
         self.text = text
         self.index = index
+        if isinstance(explicit_dt, str):
+            explicit_dt = _to_datetime(explicit_dt)
         self.explicit_dt = explicit_dt  # session_date / timestamp the writer gave
         self.stored_dt = stored_dt  # when the row was stored
-        self.session_id = sid_s
+        self.session_id = session_id if isinstance(session_id, str) else None
         self.vector_id = vector_id  # vector row id, when known
         self.archive_id = archive_id  # archive line id, when known
 
@@ -201,7 +235,7 @@ class _Turn:
         }
 
     def line(self) -> str:
-        return f"{self.role}: {self.text}"
+        return f"{_render_text(self.role)}: {self.text}"
 
 
 class _Block:
@@ -240,7 +274,7 @@ class _Block:
         if self.fixed_text is not None:
             return self.fixed_text
         dt = self.date()
-        head = f"Session {_fmt_date(dt)}" if dt else "Session (date unknown)"
+        head = f"Session {_render_text(_fmt_date(dt))}" if dt else "Session (date unknown)"
         return "\n".join([head] + [t.line() for t in self.turns])
 
 
@@ -319,8 +353,8 @@ async def answer_context(
     sessions were recorded have no turn order, so their hit stands alone.
 
     Selection is coverage before depth. Candidates are the hits (``limit``,
-    default ``max(20, budget_tokens // 250)``), grouped by session and ranked by
-    each session's best hit. Pass 1 adds, for every candidate session in rank
+    default ``max(20, budget_tokens // 250)`` clamped to MAX_LIMIT), grouped by
+    session and ranked by each session's best hit. Pass 1 adds, for every candidate session in rank
     order, its hit turns plus ``neighbors`` turns either side, if that fits.
     Pass 2 then goes through the included sessions again in rank order and
     grows each to the whole session (every turn, original order) when the whole
@@ -336,6 +370,8 @@ async def answer_context(
     returned ``context`` string may take, headers included. Nothing is
     subtracted from it here (the answer and reasoning reserves belong to
     :func:`default_budget_tokens`), so ``budget_available == budget_tokens``.
+    Library calls impose no upper bound on ``budget_tokens``; the HTTP and MCP
+    servers cap it at 1,000,000.
     ``tokenizer`` (``str -> int``) counts when given, else ``ceil(chars / 3.5)``.
     ``tokens_used`` is the count of the returned context and never exceeds
     ``budget_tokens``. When no block fits the context is the empty string.
@@ -367,8 +403,6 @@ async def answer_context(
         raise ValueError("neighbors must be >= 0")
     if isinstance(budget_tokens, bool) or not isinstance(budget_tokens, int) or budget_tokens < 0:
         raise ValueError("budget_tokens must be a non-negative integer")
-    if budget_tokens > MAX_BUDGET_TOKENS:
-        raise ValueError(f"budget_tokens must be <= {MAX_BUDGET_TOKENS}")
     if limit is None:
         limit = default_limit(budget_tokens)
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:

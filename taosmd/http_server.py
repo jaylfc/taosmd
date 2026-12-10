@@ -290,6 +290,10 @@ _A2A_MSG_MAX_LIMIT = 200
 _MEMORY_DEFAULT_LIMIT = 50
 _MEMORY_MAX_LIMIT = 500
 
+# evidence budget cap for /answer-context over HTTP (library calls are
+# unbounded; see answer_context.MAX_BUDGET_TOKENS for the legacy library cap)
+_ANSWER_CONTEXT_MAX_BUDGET = 1_000_000
+
 
 def _qs_param_names(query: str) -> set[str]:
     names: set[str] = set()
@@ -1723,11 +1727,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 body.get("mode"), body.get("collections"), body.get("collection"),
                 body.get("collections_only", False))
             budget = body.get("budget_tokens")
-            from .answer_context import MAX_BUDGET_TOKENS, MAX_LIMIT  # noqa: PLC0415
+            from .answer_context import MAX_LIMIT  # noqa: PLC0415
             if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
                 raise _BadRequest("'budget_tokens' (non-negative integer) is required")
-            if budget > MAX_BUDGET_TOKENS:
-                raise _BadRequest(f"'budget_tokens' must be <= {MAX_BUDGET_TOKENS}")
+            if budget > _ANSWER_CONTEXT_MAX_BUDGET:
+                raise _BadRequest(f"'budget_tokens' must be <= {_ANSWER_CONTEXT_MAX_BUDGET}")
             for name in ("reasoning_reserve", "answer_reserve"):
                 if name in body:
                     raise _BadRequest(

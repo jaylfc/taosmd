@@ -201,19 +201,24 @@ def _session_meta(item: dict) -> dict:
     ``session_date``) as vector metadata; malformed values are left out.
 
     One builder for ingest, reindex and reconcile, so a rebuilt row keeps the
-    session structure the hot path wrote. Control characters in session_id and
-    session_date are replaced with spaces and values are capped at 200 chars;
-    a ``_sanitised_fields`` list is added when any field was changed.
+    session structure the hot path wrote. Control characters in session_date
+    are replaced with spaces and values are capped at 200 chars. A session_id
+    carrying control characters or over 200 characters is left out entirely
+    and never rewritten (display may shorten it); in either case the field
+    name is added to ``_sanitised_fields`` when anything changed.
     """
-    from .answer_context import _sanitise_field  # noqa: PLC0415
+    from .answer_context import _sanitise_field, _identifier_malformed  # noqa: PLC0415
     out: dict = {}
     sanitised: list[str] = []
     sid = item.get("session_id")
     if isinstance(sid, (str, int)) and not isinstance(sid, bool):
-        val, changed = _sanitise_field(str(sid))
-        out["session_id"] = val
-        if changed:
+        sid_str = str(sid)
+        if _identifier_malformed(sid_str):
+            # Left out and never rewritten: control characters or over-long ids
+            # must not merge distinct sessions by sharing a prefix.
             sanitised.append("session_id")
+        else:
+            out["session_id"] = sid_str
     tix = item.get("turn_index")
     if isinstance(tix, int) and not isinstance(tix, bool):
         out["turn_index"] = tix

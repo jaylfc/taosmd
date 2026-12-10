@@ -262,11 +262,12 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
             opts["limit"] = limit
         if now is not None:
             opts["now"] = now
-        from .answer_context import MAX_BUDGET_TOKENS  # noqa: PLC0415
         if isinstance(budget_tokens, bool) or not isinstance(budget_tokens, int) or budget_tokens < 0:
             raise ValueError("budget_tokens must be a non-negative integer")
-        if budget_tokens > MAX_BUDGET_TOKENS:
-            raise ValueError(f"budget_tokens must be <= {MAX_BUDGET_TOKENS}")
+        # Library calls impose no upper bound on budget_tokens; the MCP
+        # server caps it at 1,000,000.
+        if budget_tokens > 1_000_000:
+            raise ValueError("budget_tokens must be <= 1000000")
         return await _dispatch(service.answer_context(
             query, agent=agent, data_dir=data_dir, budget_tokens=budget_tokens,
             neighbors=neighbors, include_facts=include_facts, grow=grow, **opts))
