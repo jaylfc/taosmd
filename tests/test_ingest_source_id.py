@@ -184,6 +184,19 @@ def test_source_id_idempotent_over_http(live_server_ctx):
     assert len(vector_rows) == 1
 
 
+def test_invalid_source_id_returns_400_over_http(live_server_ctx):
+    ctx = live_server_ctx
+    for bad in ("", 7, "x" * 513):
+        status, body = _post(ctx.url, {"text": TEXT, "agent": "alice", "source_id": bad})
+        assert status == 400, (bad, body)
+        assert "source_id" in body.get("error", "")
+    # Nothing was written for the invalid attempts.
+    async def _count():
+        return await ctx.stores["archive"].query(
+            event_type="conversation", agent_name="alice")
+    assert len(ctx.run(_count())) == 0
+
+
 # ---------------------------------------------------------------------------
 # (c) same source_id on two different shelves -> two turns
 # ---------------------------------------------------------------------------
@@ -243,6 +256,40 @@ def test_source_id_validation(isolated):
         {"role": "user", "content": "x", "source_id": "y" * 512},
         agent="alice", data_dir=str(isolated)))
     assert result["archived"] == 1
+
+
+# ---------------------------------------------------------------------------
+# (f) degraded vector store: add returns -1 (empty turn / degraded store),
+#     dedup must still hold via the archive row
+# ---------------------------------------------------------------------------
+
+def test_degraded_vector_add_still_dedups_via_archive(isolated):
+    stores = asyncio.run(taosmd_api._ensure_stores(str(isolated)))
+    _patch_embedder(stores)
+
+    # Force every vector write to fail: no vector row is ever stored, but the
+    # archive row (stamped with source_id) is.
+    async def _fail_embed(text: str, task: str = "search_document") -> list[float]:
+        return []
+
+    stores["vector"].embed = _fail_embed  # type: ignore[assignment]
+
+    first = _ingest(isolated)
+    assert first["archived"] == 1
+    assert "duplicate" not in first
+
+    archive_id = _archive_rows(stores, "alice")[0]["id"]
+    assert len(_vector_rows(stores)) == 0
+
+    # Retry: no vector row exists, so the archive row must be found instead
+    # and reported as a duplicate instead of archiving a second row.
+    second = _ingest(isolated)
+    assert second["duplicate"] is True
+    assert second["archived"] == 0
+    assert second["archive_id"] == archive_id
+
+    assert len(_archive_rows(stores, "alice")) == 1
+    assert len(_vector_rows(stores)) == 0
 
 
 # ---------------------------------------------------------------------------

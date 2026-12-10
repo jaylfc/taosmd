@@ -1567,6 +1567,18 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 raise _BadRequest("'agent' (non-empty string) is required")
             if project is not None and not isinstance(project, str):
                 raise _BadRequest("'project' must be a string when provided")
+            # Validate source_id before any write so an invalid id returns 400
+            # and leaves the archive untouched (same contract as the service
+            # layer, enforced here at the HTTP boundary).
+            source_id = body.get("source_id")
+            if source_id is not None and (
+                not isinstance(source_id, str)
+                or not source_id
+                or len(source_id) > _api._SOURCE_ID_MAX_LEN
+            ):
+                raise _BadRequest(
+                    "source_id must be a non-empty string of at most "
+                    f"{_api._SOURCE_ID_MAX_LEN} characters, got {source_id!r}")
             project, ok = self._apply_token_binding(agent, project)
             if not ok:
                 return

@@ -264,6 +264,39 @@ def _normalize_transcript(transcript) -> list[dict]:
     )
 
 
+def _find_archive_row_by_source_id(archive, agent: str, project: str | None,
+                                   source_id: str) -> dict | None:
+    """Find an archive row carrying ``source_id`` in its stored turn data.
+
+    Dedup fallback for when no vector row exists: an empty turn, or a degraded
+    vector store where ``add()`` returned -1, both write the archive row
+    (stamped with ``source_id`` in the turn data) but no vector row. Without
+    this fallback a retry of that turn would archive it twice. Matches
+    (agent, project, source_id) exactly and returns the existing archive row's
+    id, or None when nothing is archived under that key.
+    """
+    conditions = ["event_type = 'conversation'"]
+    params: list = []
+    if agent:
+        conditions.append("agent_name = ?")
+        params.append(agent)
+    if project is not None:
+        conditions.append("project = ?")
+        params.append(project)
+    where = " AND ".join(conditions)
+    rows = archive._conn.execute(
+        f"SELECT id, data_json FROM archive_index WHERE {where}", params
+    ).fetchall()
+    for row in rows:
+        try:
+            data = json.loads(row["data_json"] or "{}")
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(data, dict) and data.get("source_id") == source_id:
+            return {"id": row["id"], "archive_span_id": row["id"], "vector_id": None}
+    return None
+
+
 async def ingest(transcript, *, agent: str, project: str | None = None, data_dir=None) -> dict:
     """Shelve a transcript into the zero-loss archive and embed it for search.
 
@@ -338,11 +371,24 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
             if source_id is not None:
                 existing = stores["vector"].find_row_by_source_id(
                     source_id, agent=agent, project=project)
+                if existing is None:
+                    # No vector row: an empty turn, or a degraded vector store
+                    # where add() returned -1, writes the archive row (stamped
+                    # with source_id) but no vector row. Fall back to the
+                    # archive so a retry is still reported as a duplicate
+                    # instead of archiving the turn twice.
+                    existing = _find_archive_row_by_source_id(
+                        stores["archive"], agent, project, source_id)
             if existing is not None:
                 duplicate = True
                 if duplicate_archive_id is None:
                     duplicate_archive_id = existing["archive_span_id"]
-                    duplicate_vector_id = existing["id"]
+                    # Vector rows carry their row id under "id"; archive-only
+                    # fallback rows (no vector row) carry "vector_id": None.
+                    if "vector_id" in existing:
+                        duplicate_vector_id = existing["vector_id"]
+                    else:
+                        duplicate_vector_id = existing["id"]
                 continue
 
             span_id = await stores["archive"].record(
