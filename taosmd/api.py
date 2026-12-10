@@ -33,6 +33,13 @@ logger = logging.getLogger(__name__)
 _DEFAULT_DATA_DIR = os.path.expanduser("~/.taosmd")
 _stores_lock = asyncio.Lock()
 _stores_cache: dict[str, dict] = {}
+# One lock per (data_dir, shelf) serialises the ingest check-then-write so two
+# concurrent ingests of the same (agent, source_id) store exactly one row.
+_ingest_locks: dict[str, asyncio.Lock] = {}
+_ingest_locks_guard = asyncio.Lock()
+
+#: A turn's source_id must be a non-empty string of at most this many chars.
+_SOURCE_ID_MAX_LEN = 512
 
 
 def _resolve_data_dir(data_dir) -> str:
@@ -53,6 +60,22 @@ def _load_config(data_dir: str) -> dict:
     except (json.JSONDecodeError, OSError) as exc:
         logger.warning("taosmd: failed to read %s: %s", cfg_path, exc)
         return {}
+
+
+async def _ingest_lock_for(data_dir: str, agent: str) -> asyncio.Lock:
+    """Per-(data_dir, shelf) lock serialising ingest's check-then-write.
+
+    Keyed on the resolved data dir and agent name so the same source_id on two
+    shelves is never mutually blocked, while two concurrent ingests of the same
+    (shelf, source_id) serialize and store exactly one row.
+    """
+    key = f"{data_dir}\x00{agent}"
+    async with _ingest_locks_guard:
+        lock = _ingest_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            _ingest_locks[key] = lock
+        return lock
 
 
 def _is_lfs_pointer(p: Path) -> bool:
@@ -259,6 +282,41 @@ def _normalize_transcript(transcript) -> list[dict]:
     )
 
 
+def _find_archive_row_by_source_id(archive, agent: str, project: str | None,
+                                   source_id: str) -> dict | None:
+    """Find an archive row carrying ``source_id`` in its stored turn data.
+
+    Dedup fallback for when no vector row exists: an empty turn, or a degraded
+    vector store where ``add()`` returned -1, both write the archive row
+    (stamped with ``source_id`` in the turn data) but no vector row. Without
+    this fallback a retry of that turn would archive it twice. Matches
+    (agent, project, source_id) exactly and returns the existing archive row's
+    id, or None when nothing is archived under that key.
+    """
+    conditions = ["event_type = 'conversation'"]
+    params: list = []
+    if agent:
+        conditions.append("agent_name = ?")
+        params.append(agent)
+    if project is None:
+        conditions.append("project IS NULL")
+    else:
+        conditions.append("project = ?")
+        params.append(project)
+    where = " AND ".join(conditions)
+    rows = archive._conn.execute(
+        f"SELECT id, data_json FROM archive_index WHERE {where}", params
+    ).fetchall()
+    for row in rows:
+        try:
+            data = json.loads(row["data_json"] or "{}")
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(data, dict) and data.get("source_id") == source_id:
+            return {"id": row["id"], "archive_span_id": row["id"], "vector_id": None}
+    return None
+
+
 async def ingest(transcript, *, agent: str, project: str | None = None, data_dir=None) -> dict:
     """Shelve a transcript into the zero-loss archive and embed it for search.
 
@@ -279,13 +337,19 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
             different agents working on the same project can find each
             other's memories via ``search(..., also_include=[...])``.
             Use ``taosmd.project.get_project_id()`` for automatic detection.
+            The dedup key for ``source_id`` is (agent, project, source_id):
+            the same source_id on two different shelves or projects is two
+            different turns and both are stored.
         data_dir: Optional taosmd data dir. Defaults to ``$TAOSMD_DATA_DIR``
             or ``~/.taosmd``.
 
     Returns:
-        ``{"archived": int, "agent": str, "project": str|None, "data_dir": str}``, where ``archived``
+        ``{"archived": int, "agent": str, "project": str|None, "data_dir": str}`` where ``archived``
         is the count of turns that were archived (including empty/whitespace
-        turns). When one or more vector writes fail (embedder down),
+        turns). When a turn is a duplicate of an already-stored source_id,
+        nothing is written and the result additionally carries
+        ``"duplicate": True``, ``"archive_id"`` and ``"vector_id"`` of the
+        existing row. When one or more vector writes fail (embedder down),
         ``"vector_failures": int`` and ``"degraded": True`` are added: the
         turns are safe in the archive but not searchable until
         :func:`reconcile` repairs the gap.
@@ -298,69 +362,122 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
     from taosmd.agents import ensure_agent, update_stats
     ensure_agent(agent, data_dir=data_dir)
 
-    archived = 0
-    vector_failures = 0
-    for item in items:
-        raw_text = str(item.get("content", ""))
-        span_id = await stores["archive"].record(
-            "conversation",
-            item,
-            agent_name=agent,
-            summary=raw_text[:80],
-            project=project,
-        )
-        archived += 1
+    lock = await _ingest_lock_for(stores["data_dir"], agent)
+    async with lock:
+        # Validate every source_id before any write, so a 400 never leaves a
+        # half-applied ingest.
+        for item in items:
+            sid = item.get("source_id")
+            if sid is not None and (
+                not isinstance(sid, str) or not sid or len(sid) > _SOURCE_ID_MAX_LEN
+            ):
+                raise ValueError(
+                    "source_id must be a non-empty string of at most "
+                    f"{_SOURCE_ID_MAX_LEN} characters, got {repr(sid)[:80]}")
 
-        text = raw_text.strip()
-        if not text:
-            continue
+        archived = 0
+        vector_failures = 0
+        duplicate = False
+        duplicate_archive_id: int | None = None
+        duplicate_vector_id: int | None = None
+        for item in items:
+            raw_text = str(item.get("content", ""))
+            source_id = item.get("source_id")
 
-        meta: dict = {"agent": agent}
-        if project:
-            meta["project"] = project
-        role = item.get("role")
-        if role is not None:
-            from .answer_context import _sanitise_field  # noqa: PLC0415
-            if isinstance(role, str):
-                role_s, role_changed = _sanitise_field(role)
-                meta["role"] = role_s
-                if role_changed:
-                    meta.setdefault("_sanitised_fields", [])
-                    if "role" not in meta["_sanitised_fields"]:
-                        meta["_sanitised_fields"].append("role")
-            else:
-                meta["role"] = role
-        if "timestamp" in item:
-            meta["timestamp"] = item["timestamp"]
-        # Session structure, so answer_context() can rebuild a turn's
-        # neighbours in order and head each session with its own date. All
-        # three are optional and only ever added to NEW rows.
-        session_meta = _session_meta(item)
-        sanitised = session_meta.pop("_sanitised_fields", [])
-        meta.update(session_meta)
-        if sanitised:
-            meta.setdefault("_sanitised_fields", [])
-            for f in sanitised:
-                if f not in meta["_sanitised_fields"]:
-                    meta["_sanitised_fields"].append(f)
-        # Provenance: tag the vector row with its archive span so the recall
-        # gate can look up the verification status of the claims it backs.
-        if isinstance(span_id, int) and span_id >= 0:
-            meta["archive_span_id"] = span_id
-        if await stores["vector"].add(text, metadata=meta) == -1:
-            vector_failures += 1
-        # Claims layer (additive): extract facts as claims tagged with the same
-        # archive span. Stored unverified; the verify-pass checks them async.
-        if "claims" in stores and isinstance(span_id, int) and span_id >= 0:
-            from taosmd.claims.extract import claims_from_text  # noqa: PLC0415
-            from taosmd.secret_filter import redact_secrets  # noqa: PLC0415
-            redacted_text = redact_secrets(text)[0]
-            for c in claims_from_text(redacted_text, span_id):
-                await stores["claims"].add_claim(
-                    c["text"], c["archive_span_ids"], c["source_extractor"])
+            # Idempotent retry: a row with the same (shelf, source_id) is
+            # already stored. The check runs before the archive write so the
+            # append-only archive never gains a duplicate row.
+            existing = None
+            if source_id is not None:
+                existing = stores["vector"].find_row_by_source_id(
+                    source_id, agent=agent, project=project)
+                if existing is None:
+                    # No vector row: an empty turn, or a degraded vector store
+                    # where add() returned -1, writes the archive row (stamped
+                    # with source_id) but no vector row. Fall back to the
+                    # archive so a retry is still reported as a duplicate
+                    # instead of archiving the turn twice.
+                    existing = _find_archive_row_by_source_id(
+                        stores["archive"], agent, project, source_id)
+            if existing is not None:
+                duplicate = True
+                if duplicate_archive_id is None:
+                    duplicate_archive_id = existing["archive_span_id"]
+                    # Vector rows carry their row id under "id"; archive-only
+                    # fallback rows (no vector row) carry "vector_id": None.
+                    if "vector_id" in existing:
+                        duplicate_vector_id = existing["vector_id"]
+                    else:
+                        duplicate_vector_id = existing["id"]
+                continue
+
+            span_id = await stores["archive"].record(
+                "conversation",
+                item,
+                agent_name=agent,
+                summary=raw_text[:80],
+                project=project,
+            )
+            archived += 1
+
+            text = raw_text.strip()
+            if not text:
+                continue
+
+            meta: dict = {"agent": agent}
+            if project:
+                meta["project"] = project
+            role = item.get("role")
+            if role is not None:
+                from .answer_context import _sanitise_field  # noqa: PLC0415
+                if isinstance(role, str):
+                    role_s, role_changed = _sanitise_field(role)
+                    meta["role"] = role_s
+                    if role_changed:
+                        meta.setdefault("_sanitised_fields", [])
+                        if "role" not in meta["_sanitised_fields"]:
+                            meta["_sanitised_fields"].append("role")
+                else:
+                    meta["role"] = role
+            if "timestamp" in item:
+                meta["timestamp"] = item["timestamp"]
+            # Session structure, so answer_context() can rebuild a turn's
+            # neighbours in order and head each session with its own date. All
+            # three are optional and only ever added to NEW rows.
+            session_meta = _session_meta(item)
+            sanitised = session_meta.pop("_sanitised_fields", [])
+            meta.update(session_meta)
+            if sanitised:
+                meta.setdefault("_sanitised_fields", [])
+                for f in sanitised:
+                    if f not in meta["_sanitised_fields"]:
+                        meta["_sanitised_fields"].append(f)
+            # Idempotency key, same name and storage as ingest_batch:
+            # source_id in the stored user metadata of the vector row.
+            if source_id is not None:
+                meta["source_id"] = source_id
+            # Provenance: tag the vector row with its archive span so the recall
+            # gate can look up the verification status of the claims it backs.
+            if isinstance(span_id, int) and span_id >= 0:
+                meta["archive_span_id"] = span_id
+            if await stores["vector"].add(text, metadata=meta) == -1:
+                vector_failures += 1
+            # Claims layer (additive): extract facts as claims tagged with the same
+            # archive span. Stored unverified; the verify-pass checks them async.
+            if "claims" in stores and isinstance(span_id, int) and span_id >= 0:
+                from taosmd.claims.extract import claims_from_text  # noqa: PLC0415
+                from taosmd.secret_filter import redact_secrets  # noqa: PLC0415
+                redacted_text = redact_secrets(text)[0]
+                for c in claims_from_text(redacted_text, span_id):
+                    await stores["claims"].add_claim(
+                        c["text"], c["archive_span_ids"], c["source_extractor"])
 
     update_stats(agent, last_ingest_at=int(time.time()), data_dir=data_dir)
     result = {"archived": archived, "agent": agent, "project": project, "data_dir": stores["data_dir"]}
+    if duplicate:
+        result["duplicate"] = True
+        result["archive_id"] = duplicate_archive_id
+        result["vector_id"] = duplicate_vector_id
     if vector_failures:
         # Archive-first zero-loss: the archive writes stand and ingest does
         # not raise on embed failure (sqlite/redaction errors still propagate
