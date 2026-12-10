@@ -199,13 +199,16 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         """Search an agent's memory for passages relevant to ``query``.
 
         Returns up to ``limit`` ranked hits, each with
-        ``text``/``source``/``timestamp``/``confidence``/``metadata``. Scoped
-        to ``agent``. Optional ``project`` scopes the search to one project;
-        ``also_include`` (a list of agent names, only honoured with ``project``)
-        adds those agents' memories within the project (cross-agent reads).
-        Optional ``collection`` (an id from ``memory_list_collections``) adds
-        that collection's indexed content when the agent holds a grant for
-        it; collection hits carry ``file_path`` metadata.
+        ``text``/``source``/``timestamp``/``confidence``/``metadata``/``score_kind``.
+        ``score_kind`` is one of ``"graph"`` (KG confidence), ``"cosine"``
+        (vector similarity), ``"bm25-rank"`` (BM25 rank), or ``"none"``
+        (unknown/absent). Scoped to ``agent``. Optional ``project`` scopes the
+        search to one project; ``also_include`` (a list of agent names, only
+        honoured with ``project``) adds those agents' memories within the
+        project (cross-agent reads). Optional ``collection`` (an id from
+        ``memory_list_collections``) adds that collection's indexed content when
+        the agent holds a grant for it; collection hits carry ``file_path``
+        metadata.
         """
         opts: dict = {}
         if project:
