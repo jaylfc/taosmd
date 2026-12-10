@@ -1610,7 +1610,7 @@ def _build_parser() -> argparse.ArgumentParser:
     rm_p = agent_sub.add_parser("rm", help="Remove a registered agent")
     rm_p.add_argument("name")
     rm_p.add_argument("--drop-data", action="store_true", help="Also delete the agent's index files")
-    rm_p.add_argument("--wipe", action="store_true", help="Wipe the agent (move to archived-ames, name-anchored match)")
+    rm_p.add_argument("--wipe", action="store_true", help="Wipe the agent (move to archived-agents, name-anchored match)")
 
     # ----- librarian subcommands -------------------------------------------
     lib_p = sub.add_parser("librarian", help="Per-agent librarian (LLM enrichment) controls")
@@ -2278,7 +2278,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.agent_cmd == "add":
             return _agent_add(registry, args.name, args.display_name, args.clobber)
         if args.agent_cmd == "rm":
-            return _agent_rm(registry, args.name, args.drop_data)
+            return _agent_rm(registry, args.name, args.drop_data, args.wipe)
 
     if args.cmd == "librarian":
         if args.librarian_cmd == "show":

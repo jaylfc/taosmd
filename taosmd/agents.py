@@ -367,10 +367,19 @@ class AgentRegistry:
     def _agent_dir(self, name: str) -> Path:
         return self.data_dir / "agent-memory" / name
 
+    @staticmethod
+    def _archived_agent_dir_name(name: str) -> str:
+        """Return the archived agent directory name: ``<name>-<UTC timestamp>``."""
+        return f"{name}-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
+
+    @staticmethod
+    def _archived_agent_dir_path(data_dir: Path, name: str) -> Path:
+        """Return the full path to the archived agent directory."""
+        return data_dir / "archived-agents" / AgentRegistry._archived_agent_dir_name(name)
+
     def _archived_agent_dir(self, name: str) -> Path:
         """Path to the archived agent directory: ``<data_dir>/archived-agents/<name>-<UTC timestamp>/``."""
-        ts = str(int(time.time()))
-        return self.data_dir / "archived-agents" / f"{name}-{ts}"
+        return self._archived_agent_dir_path(self.data_dir, name)
 
     @staticmethod
     def _validate_name(name: str) -> None:
@@ -445,7 +454,7 @@ class AgentRegistry:
                 return a
         raise AgentNotFoundError(f"agent {name!r} is not registered")
 
-    def delete_agent(self, name: str, *, drop_data: bool = False) -> None:
+    def delete_agent(self, name: str, *, drop_data: bool = False, wipe: bool = False) -> None:
         # Validate the name first: a name such as /tmp/victim must never
         # reach the filesystem. The NAME_RE pattern already enforces lowercase,
         # alnum + - _ only, but we double-check for path-like names.
@@ -457,38 +466,44 @@ class AgentRegistry:
 
         # Check agent exists before any filesystem operations
         data = self._read()
-        before = len(data["agents"])
-        data["agents"] = [a for a in data["agents"] if a["name"] != name]
-        if len(data["agents"]) == before:
+        agent_record = None
+        for a in data["agents"]:
+            if a["name"] == name:
+                agent_record = a
+                break
+        if agent_record is None:
             raise AgentNotFoundError(f"agent {name!r} is not registered")
-        self._write(data)
+
+        agent_dir = self._agent_dir(name)
 
         if drop_data:
-            agent_dir = self._agent_dir(name)
+            # Explicit --drop-data: delete the agent directory and log each path
+            if agent_dir.exists():
+                import logging
+                logger = logging.getLogger(__name__)
+                for path in agent_dir.rglob("*"):
+                    if path.is_file():
+                        logger.info("Deleting %s", path)
+                shutil.rmtree(agent_dir)
+        elif wipe:
+            # Explicit --wipe: move to archived-agents/<name>-<timestamp>/
+            # Only remove registry entry AFTER successful move
             archived_dir = self._archived_agent_dir(name)
-            # Ensure the archived-agents directory exists
             try:
                 archived_dir.parent.mkdir(parents=True, exist_ok=True)
-                # If the agent directory exists, move it to the archived location
                 if agent_dir.exists():
-                    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-                    named_archived = archived_dir.parent / f"{name}-{timestamp}"
-                    shutil.move(str(agent_dir), str(named_archived))
+                    shutil.move(str(agent_dir), str(archived_dir))
             except (OSError, shutil.Error) as exc:
-                # A failed move leaves the agent registered and the same command
-                # can retry. Since the registry entry was already removed above,
-                # re-add the agent so it can be retried.
-                # Restore the agent to the registry.
-                data = self._read()
-                data["agents"].append(
-                    {"name": name, "display_name": name, "created_at": int(time.time()), "last_ingest_at": 0, "total_chunks": 0}
-                )
-                self._write(data)
+                # Failed move: leave agent registered and directory untouched
                 raise AgentNotFoundError(f"agent {name!r} is not registered") from exc
+        else:
+            # Default (no flags): keep data in place, only remove registry entry
+            pass
 
-    def _archived_agent_dir(self, name: str) -> Path:
-        """Path to the archived agent directory: ``<data_dir>/archived-agents/<name>-<UTC timestamp>/``."""
-        return self.data_dir / "archived-agents" / f"{name}-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
+        # Remove registry entry only after successful filesystem operation
+        data = self._read()
+        data["agents"] = [a for a in data["agents"] if a["name"] != name]
+        self._write(data)
 
     def update_stats(
         self,
