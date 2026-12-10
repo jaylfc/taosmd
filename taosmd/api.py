@@ -651,14 +651,29 @@ def _format_hit(hit: dict) -> dict:
     # deliberately stays the pre-rerank cosine similarity that the
     # agent-rules ``< 0.6`` threshold reads in the 0-1 range.
     if confidence is None:
-        confidence_out = None
+        confidence_out = 0.0
     else:
         confidence_out = round(float(confidence), 4)
+    score_kind = hit.get("score_kind")
+    if score_kind is None:
+        if confidence is None:
+            score_kind = "none"
+        else:
+            source = hit.get("source", "unknown")
+            if source == "kg":
+                score_kind = "graph"
+            elif source == "vector":
+                score_kind = "cosine"
+            elif source == "archive":
+                score_kind = "bm25-rank"
+            else:
+                score_kind = "none"
     out = {
         "text": hit.get("text", ""),
         "source": hit.get("source", "unknown"),
         "timestamp": timestamp,
         "confidence": confidence_out,
+        "score_kind": score_kind,
         "metadata": user_md if isinstance(user_md, dict) else {},
     }
     ces = hit.get("cross_encoder_score")
@@ -859,6 +874,7 @@ async def search(
                 "source": "vector",
                 "source_score": h.get("similarity", 0.0),
                 "metadata": md,
+                "score_kind": "bm25-rank",
             }))
         return await _attach_and_gate_claims(hits, stores.get("claims"), prefer_verified)
 

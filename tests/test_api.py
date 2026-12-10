@@ -1220,3 +1220,103 @@ async def _service_stats_reads_served_dir_impl(tmp_path, monkeypatch):
 def test_service_stats_reads_served_dir(tmp_path, monkeypatch):
     """service.stats must read the agent registry from the served data_dir."""
     asyncio.run(_service_stats_reads_served_dir_impl(tmp_path, monkeypatch))
+
+
+# ---------------------------------------------------------------------------
+# New tests for hit confidence and score_kind
+# ---------------------------------------------------------------------------
+
+
+def test_format_hit_archive_no_score(isolated_data_dir):
+    """_format_hit on a hit with source 'archive' and no score gives confidence 0.0 and score_kind 'none'."""
+    hit = {
+        "text": "archive entry",
+        "source": "archive",
+        "source_score": None,
+        "metadata": {},
+    }
+    formatted = taosmd_api._format_hit(hit)
+    assert formatted["confidence"] == 0.0
+    assert formatted["score_kind"] == "none"
+
+
+def test_format_hit_vector_similarity(isolated_data_dir):
+    """a vector hit with metadata similarity 0.7 gives 0.7 and 'cosine'."""
+    hit = {
+        "text": "vector entry",
+        "source": "vector",
+        "metadata": {"similarity": 0.7},
+        "source_score": None,
+    }
+    formatted = taosmd_api._format_hit(hit)
+    assert formatted["confidence"] == 0.7
+    assert formatted["score_kind"] == "cosine"
+
+
+def test_format_hit_kg_source_score(isolated_data_dir):
+    """a kg hit with source_score 1.0 gives 'graph'."""
+    hit = {
+        "text": "kg entry",
+        "source": "kg",
+        "source_score": 1.0,
+        "metadata": {},
+    }
+    formatted = taosmd_api._format_hit(hit)
+    assert formatted["confidence"] == 1.0
+    assert formatted["score_kind"] == "graph"
+
+
+def test_format_hit_explicit_score_kind_wins(isolated_data_dir):
+    """an explicit hit['score_kind'] wins over the source fallback."""
+    hit = {
+        "text": "test",
+        "source": "vector",
+        "source_score": 0.5,
+        "metadata": {},
+        "score_kind": "custom",
+    }
+    formatted = taosmd_api._format_hit(hit)
+    assert formatted["confidence"] == 0.5
+    assert formatted["score_kind"] == "custom"
+
+
+def test_search_mode_bm25_hits_carry_bm25_rank(isolated_data_dir):
+    """bm25 mode hits carry 'bm25-rank' as score_kind."""
+    stores = _setup_stores(isolated_data_dir)  # noqa: F841
+
+    # Ingest a short text so BM25 has something to search
+    asyncio.run(
+        taosmd.ingest("BM25 test phrase for bm25 mode", agent="test-agent", data_dir=str(isolated_data_dir))
+    )
+
+    results = asyncio.run(
+        taosmd.search(
+            "BM25 test phrase",
+            agent="test-agent",
+            mode="bm25",
+            data_dir=str(isolated_data_dir),
+        )
+    )
+    assert len(results) > 0, "Expected BM25 hits"
+    for hit in results:
+        assert hit["score_kind"] == "bm25-rank", (
+            f"Expected bm25-rank, got {hit['score_kind']}"
+        )
+
+
+def test_service_search_every_hit_has_float_confidence(isolated_data_dir):
+    """service.search output has a float confidence on every hit."""
+    from taosmd import service as _service
+
+    asyncio.run(
+        taosmd.ingest("service search confidence test phrase", agent="test-agent", data_dir=str(isolated_data_dir))
+    )
+
+    results = asyncio.run(
+        _service.search("test confidence", agent="test-agent", data_dir=str(isolated_data_dir))
+    )
+    assert len(results) > 0, "Expected search hits"
+    for hit in results:
+        assert isinstance(hit["confidence"], float), (
+            f"Expected float confidence, got {type(hit['confidence'])}: {hit['confidence']!r}"
+        )
