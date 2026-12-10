@@ -230,6 +230,7 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         neighbors: int = 2,
         now: str | None = None,
         include_facts: bool = False,
+        grow: bool = True,
     ) -> dict:
         """Build the context to answer ``query`` from, inside a token budget.
 
@@ -253,12 +254,23 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         if collection:
             opts["collections"] = [collection]
         if limit is not None:
+            from .answer_context import MAX_LIMIT  # noqa: PLC0415
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+                raise ValueError("limit must be a positive integer")
+            if limit > MAX_LIMIT:
+                raise ValueError(f"limit must be <= {MAX_LIMIT}")
             opts["limit"] = limit
         if now is not None:
             opts["now"] = now
+        if isinstance(budget_tokens, bool) or not isinstance(budget_tokens, int) or budget_tokens < 0:
+            raise ValueError("budget_tokens must be a non-negative integer")
+        # Library calls impose no upper bound on budget_tokens; the MCP
+        # server caps it at 1,000,000.
+        if budget_tokens > 1_000_000:
+            raise ValueError("budget_tokens must be <= 1000000")
         return await _dispatch(service.answer_context(
             query, agent=agent, data_dir=data_dir, budget_tokens=budget_tokens,
-            neighbors=neighbors, include_facts=include_facts, **opts))
+            neighbors=neighbors, include_facts=include_facts, grow=grow, **opts))
 
     @mcp.tool()
     async def memory_list_projects() -> list[dict]:

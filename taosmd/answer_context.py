@@ -29,9 +29,67 @@ GUIDANCE = (
     "date). Say you don't know only if a fact you need is missing."
 )
 
+MAX_LIMIT = 500
+MAX_BUDGET_TOKENS = 262144
+_FIELD_MAX_LEN = 200
+
+
+def _sanitise_field(value: str | None) -> tuple[str | None, bool]:
+    """Replace control chars with space and cap at _FIELD_MAX_LEN.
+
+    Returns (sanitised, changed). None/empty passes through unchanged.
+    """
+    if not isinstance(value, str) or not value:
+        return value, False
+    sanitised = "".join(
+        " " if (ord(c) < 32 or ord(c) == 127 or 128 <= ord(c) <= 159) else c
+        for c in value
+    )
+    if len(sanitised) > _FIELD_MAX_LEN:
+        sanitised = sanitised[:_FIELD_MAX_LEN]
+    return sanitised, sanitised != value
+
+
+def _identifier_malformed(value: str) -> bool:
+    """True when an identifier must be left out instead of stored: it carries
+    control characters or exceeds the field cap.
+
+    Identifiers are never rewritten or shortened at ingest (display may
+    shorten them); a malformed one is simply omitted and the field name is
+    recorded in _sanitised_fields, as other malformed values are.
+    """
+    return len(value) > _FIELD_MAX_LEN or any(
+        ord(c) < 32 or ord(c) == 127 or 128 <= ord(c) <= 159 for c in value)
+
+
+def _render_text(value: str) -> str:
+    """Neutralise control and bidirectional characters in text shown to the
+    reader (role lines and session headings).
+
+    Stored values are untouched; only what is rendered changes. Control
+    characters below 32, 127 and C1 (128-159, which includes U+0085), the
+    line and paragraph separators U+2028/U+2029, and the bidirectional
+    controls U+202A-U+202E and U+2066-U+2069 become spaces, so a stored
+    value can never forge a heading or spoof a role at render time.
+    """
+    return "".join(
+        " "
+        if (ord(c) < 32 or ord(c) == 127 or 128 <= ord(c) <= 159
+            or c in "\u2028\u2029" or "\u202a" <= c <= "\u202e"
+            or "\u2066" <= c <= "\u2069")
+        else c
+        for c in value
+    )
+
+
 def default_limit(budget_tokens: int) -> int:
-    """Candidate hits for a budget: more room, more candidate sessions."""
-    return max(20, budget_tokens // 250)
+    """Candidate hits for a budget: more room, more candidate sessions.
+
+    The default is clamped to MAX_LIMIT so a large budget never yields a
+    default limit the caller would have to reject; an explicit limit the
+    caller gave is still validated against MAX_LIMIT.
+    """
+    return min(max(20, budget_tokens // 250), MAX_LIMIT)
 
 
 _DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -157,12 +215,14 @@ class _Turn:
 
     def __init__(self, role, text, index, explicit_dt, stored_dt,
                  session_id=None, vector_id=None, archive_id=None):
-        self.role = role or "unknown"
+        self.role = role if isinstance(role, str) and role else "unknown"
         self.text = text
         self.index = index
+        if isinstance(explicit_dt, str):
+            explicit_dt = _to_datetime(explicit_dt)
         self.explicit_dt = explicit_dt  # session_date / timestamp the writer gave
         self.stored_dt = stored_dt  # when the row was stored
-        self.session_id = session_id
+        self.session_id = session_id if isinstance(session_id, str) else None
         self.vector_id = vector_id  # vector row id, when known
         self.archive_id = archive_id  # archive line id, when known
 
@@ -175,7 +235,7 @@ class _Turn:
         }
 
     def line(self) -> str:
-        return f"{self.role}: {self.text}"
+        return f"{_render_text(self.role)}: {self.text}"
 
 
 class _Block:
@@ -214,12 +274,15 @@ class _Block:
         if self.fixed_text is not None:
             return self.fixed_text
         dt = self.date()
-        head = f"Session {_fmt_date(dt)}" if dt else "Session (date unknown)"
+        head = f"Session {_render_text(_fmt_date(dt))}" if dt else "Session (date unknown)"
         return "\n".join([head] + [t.line() for t in self.turns])
 
 
 def _turn_from_row(role, text, meta: dict, created_at, vector_id=None) -> _Turn:
-    explicit = _to_datetime(meta.get("session_date")) or _to_datetime(meta.get("timestamp"))
+    sdate = meta.get("session_date")
+    if isinstance(sdate, str):
+        sdate, _ = _sanitise_field(sdate)
+    explicit = _to_datetime(sdate) or _to_datetime(meta.get("timestamp"))
     archive_id = meta.get("archive_span_id")
     sid = meta.get("session_id")
     return _Turn(
@@ -290,8 +353,8 @@ async def answer_context(
     sessions were recorded have no turn order, so their hit stands alone.
 
     Selection is coverage before depth. Candidates are the hits (``limit``,
-    default ``max(20, budget_tokens // 250)``), grouped by session and ranked by
-    each session's best hit. Pass 1 adds, for every candidate session in rank
+    default ``max(20, budget_tokens // 250)`` clamped to MAX_LIMIT), grouped by
+    session and ranked by each session's best hit. Pass 1 adds, for every candidate session in rank
     order, its hit turns plus ``neighbors`` turns either side, if that fits.
     Pass 2 then goes through the included sessions again in rank order and
     grows each to the whole session (every turn, original order) when the whole
@@ -307,6 +370,8 @@ async def answer_context(
     returned ``context`` string may take, headers included. Nothing is
     subtracted from it here (the answer and reasoning reserves belong to
     :func:`default_budget_tokens`), so ``budget_available == budget_tokens``.
+    Library calls impose no upper bound on ``budget_tokens``; the HTTP and MCP
+    servers cap it at 1,000,000.
     ``tokenizer`` (``str -> int``) counts when given, else ``ceil(chars / 3.5)``.
     ``tokens_used`` is the count of the returned context and never exceeds
     ``budget_tokens``. When no block fits the context is the empty string.
@@ -340,6 +405,10 @@ async def answer_context(
         raise ValueError("budget_tokens must be a non-negative integer")
     if limit is None:
         limit = default_limit(budget_tokens)
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+    if limit > MAX_LIMIT:
+        raise ValueError(f"limit must be <= {MAX_LIMIT}")
     count = tokenizer if tokenizer is not None else estimate_tokens
 
     if now is None:
@@ -457,10 +526,18 @@ async def answer_context(
         block.turns.sort(key=lambda t: t.index if t.index is not None else 0)
         expanded = expanded or neighbors > 0
 
-    # A standalone hit whose line is already inside another block adds nothing.
+    # A standalone hit whose line is already inside another block is kept for
+    # now: the containing session block may be dropped for budget later (issue 3),
+    # in which case the standalone hit must survive. Dedup happens after selection.
     in_sessions = {t.line() for b in by_session.values() for t in b.turns}
-    blocks = [b for b in blocks
-              if b in by_session.values() or any(t.line() not in in_sessions for t in b.turns)]
+    shadowed_standalone: list[_Block] = []
+    filtered_blocks: list[_Block] = []
+    for b in blocks:
+        if b in by_session.values() or any(t.line() not in in_sessions for t in b.turns):
+            filtered_blocks.append(b)
+        else:
+            shadowed_standalone.append(b)
+    blocks = filtered_blocks
 
     facts_block = None
     if include_facts and fact_hits:
@@ -533,6 +610,20 @@ async def answer_context(
     for block in chosen:
         if block.full is not None and len(block.full) == len(block.turns):
             block.whole = True
+
+    # Restore standalone hits that were shadowed only by session blocks that
+    # ended up dropped for budget (issue 3): keep the hit if its line is not in
+    # the chosen context and it still fits.
+    if shadowed_standalone:
+        shown_now = {t.line() for b in chosen for t in b.turns}
+        for block in shadowed_standalone:
+            if any(t.line() in shown_now for t in block.turns):
+                continue
+            if fits(chosen + [block]):
+                chosen.append(block)
+                shown_now.update(t.line() for t in block.turns)
+            else:
+                dropped.append(block)
 
     # A standalone block whose lines all ended up inside a session block (a
     # session grown in pass 2) is a repeat of text already in the context.

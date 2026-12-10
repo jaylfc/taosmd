@@ -201,17 +201,35 @@ def _session_meta(item: dict) -> dict:
     ``session_date``) as vector metadata; malformed values are left out.
 
     One builder for ingest, reindex and reconcile, so a rebuilt row keeps the
-    session structure the hot path wrote.
+    session structure the hot path wrote. Control characters in session_date
+    are replaced with spaces and values are capped at 200 chars. A session_id
+    carrying control characters or over 200 characters is left out entirely
+    and never rewritten (display may shorten it); in either case the field
+    name is added to ``_sanitised_fields`` when anything changed.
     """
+    from .answer_context import _sanitise_field, _identifier_malformed  # noqa: PLC0415
     out: dict = {}
+    sanitised: list[str] = []
     sid = item.get("session_id")
     if isinstance(sid, (str, int)) and not isinstance(sid, bool):
-        out["session_id"] = str(sid)
+        sid_str = str(sid)
+        if _identifier_malformed(sid_str):
+            # Left out and never rewritten: control characters or over-long ids
+            # must not merge distinct sessions by sharing a prefix.
+            sanitised.append("session_id")
+        else:
+            out["session_id"] = sid_str
     tix = item.get("turn_index")
     if isinstance(tix, int) and not isinstance(tix, bool):
         out["turn_index"] = tix
-    if isinstance(item.get("session_date"), str) and item["session_date"]:
-        out["session_date"] = item["session_date"]
+    sdate = item.get("session_date")
+    if isinstance(sdate, str) and sdate:
+        val, changed = _sanitise_field(sdate)
+        out["session_date"] = val
+        if changed:
+            sanitised.append("session_date")
+    if sanitised:
+        out["_sanitised_fields"] = sanitised
     return out
 
 
@@ -300,14 +318,31 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
         meta: dict = {"agent": agent}
         if project:
             meta["project"] = project
-        if "role" in item:
-            meta["role"] = item["role"]
+        role = item.get("role")
+        if role is not None:
+            from .answer_context import _sanitise_field  # noqa: PLC0415
+            if isinstance(role, str):
+                role_s, role_changed = _sanitise_field(role)
+                meta["role"] = role_s
+                if role_changed:
+                    meta.setdefault("_sanitised_fields", [])
+                    if "role" not in meta["_sanitised_fields"]:
+                        meta["_sanitised_fields"].append("role")
+            else:
+                meta["role"] = role
         if "timestamp" in item:
             meta["timestamp"] = item["timestamp"]
         # Session structure, so answer_context() can rebuild a turn's
         # neighbours in order and head each session with its own date. All
         # three are optional and only ever added to NEW rows.
-        meta.update(_session_meta(item))
+        session_meta = _session_meta(item)
+        sanitised = session_meta.pop("_sanitised_fields", [])
+        meta.update(session_meta)
+        if sanitised:
+            meta.setdefault("_sanitised_fields", [])
+            for f in sanitised:
+                if f not in meta["_sanitised_fields"]:
+                    meta["_sanitised_fields"].append(f)
         # Provenance: tag the vector row with its archive span so the recall
         # gate can look up the verification status of the claims it backs.
         if isinstance(span_id, int) and span_id >= 0:
