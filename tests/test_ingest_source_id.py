@@ -214,6 +214,56 @@ def test_source_id_is_scoped_to_shelf(isolated):
 
 
 # ---------------------------------------------------------------------------
+# (c) same source_id on two different projects -> two turns
+# ---------------------------------------------------------------------------
+
+def test_same_source_id_on_different_projects_stores_twice(isolated):
+    stores = asyncio.run(taosmd_api._ensure_stores(str(isolated)))
+    _patch_embedder(stores)
+
+    first = _ingest(isolated, agent="alice", source_id="proj-x", project="p1")
+    assert first["archived"] == 1
+    assert "duplicate" not in first
+
+    # Same source_id on a different project (None vs "p1") is a distinct turn.
+    second = _ingest(isolated, agent="alice", source_id="proj-x", project=None)
+    assert second["archived"] == 1
+    assert "duplicate" not in second
+
+    # Re-ingesting the "p1" turn is a duplicate; the None turn stands alone.
+    third = _ingest(isolated, agent="alice", source_id="proj-x", project="p1")
+    assert third["archived"] == 0
+    assert third["duplicate"] is True
+
+    assert len(_archive_rows(stores, "alice")) == 2
+    assert len(_vector_rows(stores)) == 2
+
+
+def test_degraded_vector_does_not_cross_projects(isolated):
+    stores = asyncio.run(taosmd_api._ensure_stores(str(isolated)))
+    _patch_embedder(stores)
+
+    async def _fail_embed(text: str, task: str = "search_document") -> list[float]:
+        return []
+
+    stores["vector"].embed = _fail_embed  # type: ignore[assignment]
+
+    # Archive row only (no vector row) under project "p1".
+    first = _ingest(isolated, agent="alice", source_id="proj-y", project="p1")
+    assert first["archived"] == 1
+    assert len(_vector_rows(stores)) == 0
+
+    # No vector row: the archive fallback must not match the "p1" row when the
+    # retry uses project=None.
+    second = _ingest(isolated, agent="alice", source_id="proj-y", project=None)
+    assert second["archived"] == 1
+    assert "duplicate" not in second
+
+    assert len(_archive_rows(stores, "alice")) == 2
+    assert len(_vector_rows(stores)) == 0
+
+
+# ---------------------------------------------------------------------------
 # (d) no source_id -> unchanged behaviour, two calls store two rows
 # ---------------------------------------------------------------------------
 

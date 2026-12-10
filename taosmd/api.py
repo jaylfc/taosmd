@@ -280,7 +280,9 @@ def _find_archive_row_by_source_id(archive, agent: str, project: str | None,
     if agent:
         conditions.append("agent_name = ?")
         params.append(agent)
-    if project is not None:
+    if project is None:
+        conditions.append("project IS NULL")
+    else:
         conditions.append("project = ?")
         params.append(project)
     where = " AND ".join(conditions)
