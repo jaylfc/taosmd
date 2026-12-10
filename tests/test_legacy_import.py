@@ -463,7 +463,7 @@ def test_dangling_symlink_dest_refused(tmp_path, capsys):
     assert not os.path.exists(dest)
 
 
-def test_no_space_refused_leaves_no_empty_dest(tmp_path, monkeypatch):
+def test_no_space_refused_leaves_no_empty_dest(tmp_path, monkeypatch, capsys):
     """A --apply refusal for lack of space leaves no DEST behind: free space
     is checked against the nearest existing ancestor before DEST is created."""
     src = _fresh(tmp_path / "src")
@@ -479,8 +479,31 @@ def test_no_space_refused_leaves_no_empty_dest(tmp_path, monkeypatch):
     rc = _run_import(src, dest, apply=True)
 
     assert rc == 2
+    err = capsys.readouterr().err
+    total = legacy_import._directory_size(src)
+    assert err == (
+        f"error: only 0 bytes free at {tmp_path.resolve()}; importing {src.resolve()} "
+        f"needs at least {2 * total} bytes (2x source size {total})\n"
+    )
     assert not dest.exists()
     assert not (tmp_path / "deep").exists()
+
+
+def test_global_data_dir_is_used_for_import_legacy(tmp_path):
+    """Global --data-dir is honoured for migrate --import-legacy (subparser
+    uses argparse.SUPPRESS so it does not override the global value)."""
+    src = _fresh(tmp_path / "src")
+    _make_legacy_source(src)
+    dest = tmp_path / "real-dest"
+    rc = cli.main([
+        "--data-dir", str(dest),
+        "migrate", "--import-legacy", str(src), "--apply",
+    ])
+    assert rc == 0
+    assert (dest / "agents.json").exists()
+    assert (dest / "vector-memory.db").exists()
+    # The source was not copied anywhere else (e.g. CWD/default data dir).
+    assert not (tmp_path / "data").exists()
 
 
 # ----------------------------------------------------------------------
@@ -510,4 +533,261 @@ def test_import_legacy_does_not_fire_legacy_warning(tmp_path, caplog, monkeypatc
     assert _sha256(legacy / "agents.json") == _sha256(real / "agents.json")
     assert not any(
         "import-legacy" in r.getMessage() for r in caplog.records
+    )
+
+
+# ----------------------------------------------------------------------
+# (1) rename-phase rollback: failure on second rename leaves DEST unchanged
+# ----------------------------------------------------------------------
+
+
+def test_rename_failure_rolls_back_earlier_renames(tmp_path, capsys):
+    """If a rename fails after the first store was renamed into place, the
+    earlier rename is undone so DEST is exactly as it was before the command."""
+    src = _fresh(tmp_path / "src")
+    dest = _fresh(tmp_path / "dest")
+    _make_legacy_source(src)
+    before_src = _snapshot(src)
+    before_dest = _snapshot(dest)
+
+    real_replace = legacy_import.os.replace
+    calls = {"n": 0}
+
+    def flaky_replace(src_path, dst_path):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("injected rename failure")
+        return real_replace(src_path, dst_path)
+
+    with mock.patch.object(legacy_import.os, "replace", side_effect=flaky_replace):
+        rc = _run_import(src, dest, apply=True)
+
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "rolled back earlier renames" in err
+    assert "injected rename failure" in err
+    # DEST is exactly as before the command: no finals, no temps.
+    assert _snapshot(dest) == before_dest
+    assert sorted(dest.iterdir()) == []
+    # source untouched
+    assert _snapshot(src) == before_src
+
+
+# ----------------------------------------------------------------------
+# (2) store probe reuses store_probe.probe_store for DB detection
+# ----------------------------------------------------------------------
+
+
+def test_store_probe_uses_store_probe_module(tmp_path):
+    """legacy_import.store_probe delegates DB discovery to
+    taosmd.store_probe.probe_store so the same detector is used."""
+    src = _fresh(tmp_path / "src")
+    _make_legacy_source(src)
+
+    from taosmd import store_probe as sp
+
+    seen = {}
+    real = sp.probe_store
+
+    def spy(data_dir):
+        seen["data_dir"] = Path(data_dir)
+        return real(data_dir)
+
+    with mock.patch.object(sp, "probe_store", side_effect=spy):
+        report = legacy_import.store_probe(src)
+
+    assert seen["data_dir"] == src
+    # The report still contains the DB stores the real probe recognises.
+    assert "vector-memory.db" in report["stores"]
+    assert "knowledge-graph.db" in report["stores"]
+    assert report["stores"]["vector-memory.db"]["kind"] == "db"
+    # The probe verdict is surfaced from the store_probe module.
+    assert "probe_state" in report["stores"]["vector-memory.db"]
+
+
+def test_store_probe_reports_unknown_db_via_store_probe(tmp_path):
+    """A *.db file not in DB_FILES is reported by store_probe.probe_store;
+    the old detector only looked at DB_STORES and would miss it."""
+    src = _fresh(tmp_path / "src")
+    _make_legacy_source(src)
+    # extra db not in migrations.DB_FILES / DB_STORES
+    conn = sqlite3.connect(str(src / "custom-extra.db"))
+    conn.execute("CREATE TABLE t(x)")
+    conn.execute("INSERT INTO t VALUES (1)")
+    conn.commit()
+    conn.close()
+
+    report = legacy_import.store_probe(src)
+
+    assert "custom-extra.db" in report["stores"]
+    assert report["stores"]["custom-extra.db"]["kind"] == "db"
+
+
+# ----------------------------------------------------------------------
+# (4) --probe/--check combined with --import-legacy is refused (exit 2)
+# ----------------------------------------------------------------------
+
+
+def test_import_legacy_refuses_probe_flag(tmp_path, capsys):
+    src = _fresh(tmp_path / "src")
+    dest = _fresh(tmp_path / "dest")
+    _make_legacy_source(src)
+
+    rc = cli.main([
+        "migrate", "--import-legacy", str(src), "--data-dir", str(dest), "--probe",
+    ])
+
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "error:" in err
+    assert "--probe" in err
+    assert "cannot be combined with --import-legacy" in err
+
+
+def test_import_legacy_refuses_check_flag(tmp_path, capsys):
+    src = _fresh(tmp_path / "src")
+    dest = _fresh(tmp_path / "dest")
+    _make_legacy_source(src)
+
+    rc = cli.main([
+        "migrate", "--import-legacy", str(src), "--data-dir", str(dest), "--check",
+    ])
+
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "error:" in err
+    assert "--check" in err
+    assert "cannot be combined with --import-legacy" in err
+
+
+# ----------------------------------------------------------------------
+# (5) partial-missing guidance: dry run lists present and missing
+# ----------------------------------------------------------------------
+
+
+def test_dry_run_lists_present_and_missing_stores(tmp_path, capsys):
+    src = _fresh(tmp_path / "src")
+    dest = _fresh(tmp_path / "dest")
+    # Only a subset of stores exist.
+    _make_db(
+        src / "vector-memory.db",
+        {"vector_memory": VECTOR_DDL},
+        {"vector_memory": [(1, "turn one", b"\x01\x02")]},
+    )
+    (src / "agents.json").write_text('{"agents": []}')
+
+    rc = _run_import(src, dest, apply=False)
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "stores present:" in out
+    assert "vector-memory.db" in out
+    assert "agents.json" in out
+    assert "stores missing" in out
+    assert "knowledge-graph.db" in out
+    assert "archive" in out
+    assert "will not be imported" in out
+
+
+# ----------------------------------------------------------------------
+# (6) refusal mutants: exact exit code and message
+# ----------------------------------------------------------------------
+
+
+def test_source_equals_dest_refused_message(tmp_path, capsys):
+    src = _fresh(tmp_path / "data")
+    _make_legacy_source(src)
+    rc = cli.main(["migrate", "--import-legacy", str(src), "--data-dir", str(src)])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert err == (
+        f"error: --import-legacy source {src.resolve()} is the same as the data "
+        f"dir {src.resolve()}; refusing to copy a directory onto itself\n"
+    )
+
+
+def test_collision_refused_message(tmp_path, capsys):
+    src = _fresh(tmp_path / "src")
+    dest = _fresh(tmp_path / "dest")
+    _make_legacy_source(src)
+    (dest / "knowledge-graph.db").write_bytes(b"pre-existing")
+    rc = _run_import(src, dest, apply=True)
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert err == (
+        f"error: {dest.resolve()} already holds knowledge-graph.db; "
+        f"refusing to overwrite or merge\n"
+    )
+
+
+def test_non_empty_wal_refused_message(tmp_path, capsys):
+    src = _fresh(tmp_path / "src")
+    dest = _fresh(tmp_path / "dest")
+    _make_legacy_source(src)
+    (src / "vector-memory.db-wal").write_bytes(b"\x01" * 100)
+    rc = _run_import(src, dest, apply=True)
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert err == (
+        "error: vector-memory.db has a non-empty -wal; stop the writer, or "
+        "run `taosmd migrate --checkpoint` if that exists, then retry\n"
+    )
+
+
+def test_hot_journal_refused_message(tmp_path, capsys):
+    src = _fresh(tmp_path / "src")
+    dest = _fresh(tmp_path / "dest")
+    _make_legacy_source(src)
+    (src / "vector-memory.db-journal").write_bytes(b"\x01" * 100)
+    rc = _run_import(src, dest, apply=True)
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert err == (
+        "error: vector-memory.db has a hot journal; stop the writer and let "
+        "it checkpoint, or run `taosmd migrate --checkpoint` if that exists, then retry\n"
+    )
+
+
+def test_no_stores_found_refused_message(tmp_path, capsys):
+    src = _fresh(tmp_path / "src")
+    dest = _fresh(tmp_path / "dest")
+    # empty src
+    rc = _run_import(src, dest, apply=True)
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert err == (
+        f"error: no legacy stores found in {src.resolve()}; nothing to import "
+        f"(expected one of: {', '.join(legacy_import.ALL_STORES)})\n"
+    )
+
+
+def test_regular_file_dest_refused_exact_message(tmp_path, capsys):
+    src = _fresh(tmp_path / "src")
+    _make_legacy_source(src)
+    dest = tmp_path / "dest"
+    dest.write_text("not a directory")
+
+    rc = _run_import(src, dest, apply=True)
+
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert err == (
+        f"error: --data-dir {dest.resolve()} exists but is not a directory; "
+        f"refusing to import\n"
+    )
+
+
+def test_verify_failure_removes_temps_and_leaves_source_message(tmp_path, capsys):
+    src = _fresh(tmp_path / "src")
+    dest = _fresh(tmp_path / "dest")
+    _make_legacy_source(src)
+
+    with mock.patch.object(legacy_import, "_verify_database", return_value=False):
+        rc = _run_import(src, dest, apply=True)
+
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert err == (
+        f"error: import aborted; removed temp copies from {dest.resolve()}; "
+        f"source {src.resolve()} is unchanged\n"
     )
