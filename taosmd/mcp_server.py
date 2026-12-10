@@ -165,6 +165,7 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         agent: str,
         project: str | None = None,
         role: str | None = None,
+        timestamp: float | str | None = None,
         session_id: str | None = None,
         turn_index: int | None = None,
         session_date: str | None = None,
@@ -175,17 +176,26 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         ``memory_search``. ``agent`` scopes the write to one agent's memory.
         Optional ``project`` tags the memory with a project id so agents
         working on the same project can share it (see ``memory_search``).
-        Optional ``role``, ``session_id``, ``turn_index`` and ``session_date``
-        place the turn in its session so ``memory_answer_context`` can show it
-        with its neighbours and date.
+        Optional ``role`` defaults the turn's role when the text is a bare
+        note. Optional ``timestamp`` (epoch seconds or an offset-aware
+        ISO-8601 string; a trailing "Z" is accepted, naive strings are
+        rejected) sets the turn's event time, stored next to the archive's
+        own ingestion time and exposed to later searches. ``session_id``,
+        ``turn_index`` and ``session_date`` place the turn in its session so
+        ``memory_answer_context`` can show it with its neighbours and date.
         Returns ``{"archived", "agent", "project", "data_dir"}``.
         """
         opts = {"project": project} if project else {}
         fields = {k: v for k, v in (("role", role), ("session_id", session_id),
                                     ("turn_index", turn_index), ("session_date", session_date))
                   if v is not None}
+        call_kwargs: dict = {}
+        if timestamp is not None:
+            call_kwargs["timestamp"] = timestamp
+        if role is not None:
+            call_kwargs["role"] = role
         transcript = {"role": "unknown", "content": text, **fields} if fields else text
-        return await _dispatch(service.ingest(transcript, agent=agent, data_dir=data_dir, **opts))
+        return await _dispatch(service.ingest(transcript, agent=agent, data_dir=data_dir, **opts, **call_kwargs))
 
     @mcp.tool()
     async def memory_search(

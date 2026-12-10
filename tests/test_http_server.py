@@ -169,6 +169,15 @@ def test_missing_field_returns_400(live_server):
     assert "agent" in body["error"]
 
 
+def test_ingest_bad_timestamp_type_returns_400(live_server):
+    status, body = _post(
+        f"{live_server}/ingest",
+        {"text": "bad timestamp must be refused", "agent": "http-ts", "timestamp": {"not": "a number"}},
+    )
+    assert status == 400
+    assert "timestamp" in body["error"]
+
+
 def test_unknown_route_serves_spa_or_404(live_server):
     """Unknown GET paths serve the SPA index (for client-side routing) or a fallback.
 
