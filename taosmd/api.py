@@ -33,6 +33,16 @@ logger = logging.getLogger(__name__)
 _DEFAULT_DATA_DIR = os.path.expanduser("~/.taosmd")
 _stores_lock = asyncio.Lock()
 _stores_cache: dict[str, dict] = {}
+# Monotonic clock used for store open/retry timing. Tests patch taosmd.api._now
+# instead of time.time so wall-clock timestamps are unaffected.
+_now = time.monotonic
+# Seconds between re-open attempts for a store that failed to open.
+_RETRY_COOLDOWN = 30.0
+# Last open error per (resolved data dir, store name): "<ExcType>: <message>".
+_store_errors: dict[str, dict[str, str]] = {}
+# Last open attempt (monotonic) per (resolved data dir, store name), so a
+# broken store is retried at most once per _RETRY_COOLDOWN seconds.
+_store_last_attempt: dict[str, dict[str, float]] = {}
 
 
 def _resolve_data_dir(data_dir) -> str:
@@ -115,28 +125,94 @@ def _resolve_onnx_path(data_dir: str, model_name: str = "minilm-onnx") -> str | 
     return None
 
 
+class StoreUnavailableError(RuntimeError):
+    """Raised when an api caller needs a store that failed to open.
+
+    Carries the last recorded open error so callers surface a clear message
+    instead of an AttributeError traceback.
+    """
+
+
+def _recorded_error(resolved: str, name: str) -> str:
+    """Return the last recorded open error for a store, or a default."""
+    return _store_errors.get(resolved, {}).get(name, "unknown error")
+
+
+async def _open_derived_store(name: str, resolved: str, open_fn) -> object | None:
+    """Open one derived store (vector or kg) independently.
+
+    Failures are logged once and recorded in ``_store_errors``; the entry is
+    left as None so the next call retries it, at most once per
+    ``_RETRY_COOLDOWN`` seconds per store. A successful open clears any
+    previously recorded error for that store.
+    """
+    now = _now()
+    last = _store_last_attempt.get(resolved, {}).get(name, 0.0)
+    if now - last < _RETRY_COOLDOWN:
+        # Within the cooldown: do not re-attempt, keep the recorded error.
+        return None
+    try:
+        store = await open_fn()
+    except Exception as exc:
+        logger.error(
+            "taosmd: failed to open %s store at %s: %s: %s",
+            name, resolved, type(exc).__name__, exc,
+        )
+        _store_errors.setdefault(resolved, {})[name] = f"{type(exc).__name__}: {exc}"
+        _store_last_attempt.setdefault(resolved, {})[name] = now
+        return None
+    if resolved in _store_errors and name in _store_errors[resolved]:
+        del _store_errors[resolved][name]
+    return store
+
+
+async def _open_vector(path, embed_mode, onnx_path, vm_cfg):
+    from taosmd.vector_memory import VectorMemory  # noqa: PLC0415
+    vmem = VectorMemory(
+        db_path=str(path / "vector-memory.db"),
+        embed_mode=embed_mode,
+        onnx_path=onnx_path or "",
+        late_interaction=bool(vm_cfg.get("late_interaction", False)),
+        colbert_model=vm_cfg.get("colbert_model", "") or "",
+    )
+    await vmem.init()
+    return vmem
+
+
+async def _open_kg(path):
+    from taosmd.knowledge_graph import TemporalKnowledgeGraph  # noqa: PLC0415
+    kg = TemporalKnowledgeGraph(db_path=str(path / "knowledge-graph.db"))
+    await kg.init()
+    return kg
+
+
 async def _ensure_stores(data_dir=None) -> dict:
     """Lazy-init and cache the {archive, vector, kg} stores for a data dir.
 
+    The archive is opened first and on its own: an archive failure still
+    raises (raw-first law -- no archive means no raw write). The vector store
+    and KG are opened independently, each in its own try/except, so a failure
+    in one derived store leaves its entry as None and cannot take the bus down.
+    A failed store is never cached as dead: the next call retries opening it,
+    at most once per ``_RETRY_COOLDOWN`` seconds per store, so fixing the
+    cause (and the next request) recovers without a restart.
+
     A separate cache entry per resolved data_dir means tests can pass an
-    isolated tmpdir without polluting the production cache.
+    isolated tmpdir without polluting the production cache. Concurrent readers
+    of ``_stores_cache`` only ever read the dict; entries are replaced
+    wholesale, never mutated in place, so the lock-free fast path is safe.
     """
     resolved = _resolve_data_dir(data_dir)
+
     cached = _stores_cache.get(resolved)
     if cached is not None:
-        return cached
+        if cached.get("vector") is not None and cached.get("kg") is not None:
+            return cached
+        # A derived store is None: retry it under the lock (cooldown applies).
 
     async with _stores_lock:
         cached = _stores_cache.get(resolved)
-        if cached is not None:
-            return cached
-
-        from taosmd.archive import ArchiveStore
-        from taosmd.knowledge_graph import TemporalKnowledgeGraph
-        from taosmd.vector_memory import VectorMemory
-
         path = Path(resolved)
-        path.mkdir(parents=True, exist_ok=True)
         config = _load_config(resolved)
         embed_mode = config.get("vector_memory", {}).get("embed_mode", "onnx")
         # The dense embedder is configurable (seeded from the recommended recipe
@@ -150,50 +226,104 @@ async def _ensure_stores(data_dir=None) -> dict:
                 resolved,
             )
             embed_mode = "qmd"
-
-        archive = ArchiveStore(
-            archive_dir=str(path / "archive"),
-            index_path=str(path / "archive-index.db"),
-        )
-        await archive.init()
-        # Storage-format mode is a per-store (per-data-dir) property, not a
-        # per-agent query knob: late-interaction stores per-token matrices and
-        # cannot coexist with pooled vectors in one store. It is read from
-        # config (seeded from the recommended recipe at setup) so the live
-        # store is actually built in the mode the recipe asks for, closing the
-        # gap where the lateint recipe was recommended but silently ignored.
         vm_cfg = config.get("vector_memory", {})
-        vmem = VectorMemory(
-            db_path=str(path / "vector-memory.db"),
-            embed_mode=embed_mode,
-            onnx_path=onnx_path or "",
-            late_interaction=bool(vm_cfg.get("late_interaction", False)),
-            colbert_model=vm_cfg.get("colbert_model", "") or "",
-        )
-        await vmem.init()
-        kg = TemporalKnowledgeGraph(db_path=str(path / "knowledge-graph.db"))
-        await kg.init()
-        from taosmd.claims.store import ClaimStore  # noqa: PLC0415
-        claims = ClaimStore(db_path=str(path / "claims.db"))
-        await claims.init()
-        from taosmd.mentions import MentionStore  # noqa: PLC0415
-        mentions = MentionStore(db_path=str(path / "a2a-mentions.db"))
-        await mentions.init()
-        from taosmd.receipts import ReceiptStore  # noqa: PLC0415
-        receipts = ReceiptStore(db_path=str(path / "a2a-receipts.db"))
-        await receipts.init()
 
-        stores = {
-            "archive": archive,
-            "vector": vmem,
-            "kg": kg,
-            "claims": claims,
-            "mentions": mentions,
-            "receipts": receipts,
-            "data_dir": str(path),
-        }
-        _stores_cache[resolved] = stores
-        return stores
+        if cached is None:
+            # First open for this data dir: archive first (raw-first, raises).
+            path.mkdir(parents=True, exist_ok=True)
+            from taosmd.archive import ArchiveStore  # noqa: PLC0415
+
+            archive = ArchiveStore(
+                archive_dir=str(path / "archive"),
+                index_path=str(path / "archive-index.db"),
+            )
+            await archive.init()  # archive failure still raises
+
+            vmem = await _open_derived_store(
+                "vector", resolved,
+                lambda: _open_vector(path, embed_mode, onnx_path, vm_cfg),
+            )
+            kg = await _open_derived_store(
+                "kg", resolved,
+                lambda: _open_kg(path),
+            )
+            from taosmd.claims.store import ClaimStore  # noqa: PLC0415
+            claims = ClaimStore(db_path=str(path / "claims.db"))
+            await claims.init()
+            from taosmd.mentions import MentionStore  # noqa: PLC0415
+            mentions = MentionStore(db_path=str(path / "a2a-mentions.db"))
+            await mentions.init()
+            from taosmd.receipts import ReceiptStore  # noqa: PLC0415
+            receipts = ReceiptStore(db_path=str(path / "a2a-receipts.db"))
+            await receipts.init()
+
+            cached = {
+                "archive": archive,
+                "vector": vmem,
+                "kg": kg,
+                "claims": claims,
+                "mentions": mentions,
+                "receipts": receipts,
+                "data_dir": str(path),
+            }
+            _stores_cache[resolved] = cached
+            return cached
+
+        # Retry the None derived stores independently (cooldown inside helper).
+        if cached.get("vector") is None:
+            cached["vector"] = await _open_derived_store(
+                "vector", resolved,
+                lambda: _open_vector(path, embed_mode, onnx_path, vm_cfg),
+            )
+        if cached.get("kg") is None:
+            cached["kg"] = await _open_derived_store(
+                "kg", resolved,
+                lambda: _open_kg(path),
+            )
+        _stores_cache[resolved] = cached
+        return cached
+
+
+def store_states(resolved: str) -> dict[str, str]:
+    """Per-store health summary for ``resolved``.
+
+    "ok" = store opened successfully, "error: ..." = last open failed with
+    the recorded error, "not_opened" = never attempted (not an error).
+    """
+    stores = _stores_cache.get(resolved)
+    errors = _store_errors.get(resolved, {})
+    out: dict[str, str] = {}
+    for name in ("archive", "vector", "kg"):
+        entry = None if stores is None else stores.get(name)
+        if entry is not None:
+            out[name] = "ok"
+        elif name in errors:
+            out[name] = f"error: {errors[name]}"
+        else:
+            out[name] = "not_opened"
+    return out
+
+
+async def _archive_source_ids(archive, agent: str) -> set[str]:
+    """source_id values already archived for ``agent`` (fallback dedup when the
+    vector store is unavailable). Mirrors the source ids the vector path uses
+    (metadata.source_id set on each batch row) so a re-POST while degraded
+    does not archive every item twice.
+    """
+    seen: set[str] = set()
+    rows = await archive.query(
+        event_type="conversation", agent_name=agent, limit=1_000_000,
+    )
+    for row in rows:
+        try:
+            data = json.loads(row.get("data_json", "{}"))
+        except (json.JSONDecodeError, TypeError):
+            continue
+        md = data.get("metadata")
+        sid = md.get("source_id") if isinstance(md, dict) else None
+        if sid:
+            seen.add(str(sid))
+    return seen
 
 
 def _session_meta(item: dict) -> dict:
@@ -347,7 +477,10 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
         # gate can look up the verification status of the claims it backs.
         if isinstance(span_id, int) and span_id >= 0:
             meta["archive_span_id"] = span_id
-        if await stores["vector"].add(text, metadata=meta) == -1:
+        if stores["vector"] is None:
+            # Vector store unavailable: the turn is archived but not indexed.
+            vector_failures += 1
+        elif await stores["vector"].add(text, metadata=meta) == -1:
             vector_failures += 1
         # Claims layer (additive): extract facts as claims tagged with the same
         # archive span. Stored unverified; the verify-pass checks them async.
@@ -369,7 +502,9 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
         logger.warning(
             "taosmd ingest: %d/%d vector writes failed (embed backend %s); "
             "turns are archived and recoverable via reconcile",
-            vector_failures, archived, stores["vector"]._embedder_identity(),
+            vector_failures, archived,
+            stores["vector"]._embedder_identity()
+            if stores["vector"] is not None else "unavailable",
         )
         result["vector_failures"] = vector_failures
         result["degraded"] = True
@@ -436,7 +571,13 @@ async def ingest_batch(
     from taosmd.agents import ensure_agent, update_stats
     ensure_agent(agent, data_dir=data_dir)
 
-    seen = stores["vector"].existing_source_ids(agent=agent)
+    if stores["vector"] is None:
+        # Vector store unavailable: fall back to archive-based dedup on the
+        # same source ids the vector path uses so a re-POST while degraded
+        # does not archive every item twice.
+        seen = await _archive_source_ids(stores["archive"], agent)
+    else:
+        seen = stores["vector"].existing_source_ids(agent=agent)
     ingested = 0
     skipped = 0
     vector_failures = 0
@@ -483,7 +624,10 @@ async def ingest_batch(
         # them back to their archive row.
         if isinstance(span_id, int) and span_id >= 0:
             meta["archive_span_id"] = span_id
-        if await stores["vector"].add(text, metadata=meta) == -1:
+        if stores["vector"] is None:
+            # Vector store unavailable: the item is archived but not indexed.
+            vector_failures += 1
+        elif await stores["vector"].add(text, metadata=meta) == -1:
             vector_failures += 1
         # Claims layer, same as single ingest: extract facts tagged with the
         # backing archive span; stored unverified for the async verify-pass.
@@ -514,7 +658,9 @@ async def ingest_batch(
         logger.warning(
             "taosmd ingest_batch: %d/%d vector writes failed (embed backend %s); "
             "items are archived and recoverable via reconcile",
-            vector_failures, ingested, stores["vector"]._embedder_identity(),
+            vector_failures, ingested,
+            stores["vector"]._embedder_identity()
+            if stores["vector"] is not None else "unavailable",
         )
         result["vector_failures"] = vector_failures
         result["degraded"] = True
@@ -831,6 +977,10 @@ async def search(
             "prefer_verified", "prefer_verified")
 
     stores = await _ensure_stores(data_dir)
+    if stores["vector"] is None:
+        raise StoreUnavailableError(
+            f"vector store unavailable: {_recorded_error(stores['data_dir'], 'vector')}"
+        )
 
     from taosmd.retrieval import retrieve as _retrieve
     from taosmd import recipes as _recipes  # noqa: PLC0415
