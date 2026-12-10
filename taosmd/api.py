@@ -28,6 +28,8 @@ import time
 from collections.abc import Iterable
 from pathlib import Path
 
+from taosmd.hooks.parser import _cap_for_index
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_DATA_DIR = os.path.expanduser("~/.taosmd")
@@ -312,7 +314,14 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
         # gate can look up the verification status of the claims it backs.
         if isinstance(span_id, int) and span_id >= 0:
             meta["archive_span_id"] = span_id
-        if await stores["vector"].add(text, metadata=meta) == -1:
+        # Hook capture path only: cap the indexed copy, keep full text in archive.
+        item_meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        is_hook_capture = item_meta.get("source") == "hook:claude-code"
+        index_text = text
+        if is_hook_capture:
+            index_text, truncated = _cap_for_index(text)
+            meta["truncated"] = truncated
+        if await stores["vector"].add(index_text, metadata=meta) == -1:
             vector_failures += 1
         # Claims layer (additive): extract facts as claims tagged with the same
         # archive span. Stored unverified; the verify-pass checks them async.
