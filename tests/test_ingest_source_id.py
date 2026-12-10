@@ -157,6 +157,35 @@ def test_same_source_id_is_stored_once(isolated):
 
 
 # ---------------------------------------------------------------------------
+# (a') retried turn is a duplicate even when only the archive row exists
+# ---------------------------------------------------------------------------
+
+def test_retry_is_duplicate_when_vector_add_fails(isolated):
+    stores = asyncio.run(taosmd_api._ensure_stores(str(isolated)))
+    _patch_embedder(stores)
+
+    async def failing_add(text: str, metadata: dict | None = None) -> int:
+        return -1
+
+    stores["vector"].add = failing_add  # type: ignore[assignment]
+
+    first = _ingest(isolated)
+    assert first["archived"] == 1
+    assert first.get("vector_failures") == 1
+    assert "duplicate" not in first
+
+    second = _ingest(isolated)
+    assert second["duplicate"] is True
+    assert second["archived"] == 0
+    assert second["archive_id"] == _archive_rows(stores, "alice")[0]["id"]
+    assert second["vector_id"] is None
+
+    # The archive holds the turn exactly once and nothing was indexed.
+    assert len(_archive_rows(stores, "alice")) == 1
+    assert len(_vector_rows(stores)) == 0
+
+
+# ---------------------------------------------------------------------------
 # (b) same idempotency over HTTP POST /ingest
 # ---------------------------------------------------------------------------
 
@@ -184,6 +213,26 @@ def test_source_id_idempotent_over_http(live_server_ctx):
     assert len(vector_rows) == 1
 
 
+def test_invalid_source_id_returns_400_over_http(live_server_ctx):
+    ctx = live_server_ctx
+    for sid in ("", 7, "x" * 513):
+        status, body = _post(ctx.url, {"text": "x", "agent": "alice", "source_id": sid})
+        assert status == 400, (sid, status, body)
+        assert "source_id" in body["error"], body
+
+    # Nothing was archived: validation runs before any write.
+    async def _count():
+        return await ctx.stores["archive"].query(
+            event_type="conversation", agent_name="alice")
+    rows = ctx.run(_count())
+    assert rows == []
+
+    # A valid source_id still works after the rejected attempts.
+    status, body = _post(ctx.url, {"text": "x", "agent": "alice", "source_id": SOURCE_ID})
+    assert status == 200, body
+    assert body["archived"] == 1
+
+
 # ---------------------------------------------------------------------------
 # (c) same source_id on two different shelves -> two turns
 # ---------------------------------------------------------------------------
@@ -197,6 +246,20 @@ def test_source_id_is_scoped_to_shelf(isolated):
 
     assert len(_archive_rows(stores, "alice")) == 1
     assert len(_archive_rows(stores, "bob")) == 1
+    assert len(_vector_rows(stores)) == 2
+
+
+def test_same_source_id_different_project_is_new_turn(isolated):
+    stores = asyncio.run(taosmd_api._ensure_stores(str(isolated)))
+    _patch_embedder(stores)
+
+    first = _ingest(isolated, agent="alice", project="p1", source_id=SOURCE_ID)
+    assert first["archived"] == 1 and "duplicate" not in first
+
+    second = _ingest(isolated, agent="alice", project="p2", source_id=SOURCE_ID)
+    assert second["archived"] == 1 and "duplicate" not in second
+
+    assert len(_archive_rows(stores, "alice")) == 2
     assert len(_vector_rows(stores)) == 2
 
 

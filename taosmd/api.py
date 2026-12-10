@@ -219,6 +219,35 @@ async def _ensure_stores(data_dir=None) -> dict:
         return stores
 
 
+async def _find_archive_row_by_source_id(
+    archive, source_id: str, agent: str, project: str | None,
+) -> dict | None:
+    """Find an archive index row whose user metadata carries ``source_id``.
+
+    The archive row is written before the vector row, and is written even when
+    no vector row follows (an empty turn, or a vector add that returned -1 in
+    a degraded store). The dedup check must therefore consult the archive as
+    well: a retried turn whose vector row was never written must surface as a
+    duplicate instead of being archived twice.
+
+    source_id lives in the row's user metadata (data_json); project lives on
+    the index row itself. The dedup key is (agent, project, source_id).
+    Returns a row shaped like ``find_row_by_source_id``'s result (with
+    ``id`` None when no vector row exists), or None.
+    """
+    rows = await archive.query(event_type="conversation", agent_name=agent, limit=10000)
+    for row in rows:
+        if row.get("project") != project:
+            continue
+        try:
+            data = json.loads(row.get("data_json", "{}"))
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(data, dict) and data.get("source_id") == source_id:
+            return {"archive_span_id": row["id"], "id": None}
+    return None
+
+
 def _session_meta(item: dict) -> dict:
     """The session fields of a turn (``session_id``, ``turn_index``,
     ``session_date``) as vector metadata; malformed values are left out.
@@ -338,6 +367,16 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
             if source_id is not None:
                 existing = stores["vector"].find_row_by_source_id(
                     source_id, agent=agent, project=project)
+                if existing is None:
+                    # The archive row is written first and is written even
+                    # when no vector row follows (an empty turn, or the vector
+                    # add returned -1 in a degraded store). Fall back to the
+                    # archive index, where source_id lives in the row's user
+                    # metadata, so a retried turn surfaces as a duplicate
+                    # instead of being archived twice.
+                    existing = await _find_archive_row_by_source_id(
+                        stores["archive"], source_id, agent=agent,
+                        project=project)
             if existing is not None:
                 duplicate = True
                 if duplicate_archive_id is None:
