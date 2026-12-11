@@ -97,9 +97,12 @@ Endpoints
                            serve the dashboard SPA, so a 200 proves nothing.
                            ``commit``/``built_at`` are best-effort and may be ``null``.
                            See :mod:`taosmd.capabilities`.
-``POST /ingest``           ``{"text", "agent", "project"?, "timestamp"?, "role"?}`` -> ingest result
-                           (does not accept per-turn user metadata; use ``/ingest/batch``
-                           for ``forget_after`` and other metadata).
+``POST /ingest``           ``{"text", "agent", "project"?, "timestamp"?, "role"?, "source_id"?}`` -> ingest result
+                           (a turn dict; optional ``role``, ``session_id``,
+                           ``turn_index``, ``session_date`` and ``source_id``
+                           fields are forwarded verbatim; ``source_id`` makes a
+                           retried turn idempotent on (shelf, source_id),
+                           same contract as ``/ingest/batch``).
                            When one or more vector writes fail (embedder down), the result
                            adds ``"vector_failures": int`` and ``"degraded": true``: the
                            turns are archived but not searchable until reconcile repairs
@@ -258,6 +261,7 @@ from . import __version__, api as _api, capabilities, config as _config, service
 # Static webui helpers
 # ---------------------------------------------------------------------------
 
+
 def _webui_dir() -> Path | None:
     """Return the path to the built webui, or None if absent.
 
@@ -289,7 +293,9 @@ _EXTRA_MIME = {
 }
 
 logger = logging.getLogger(__name__)
-_UNRESOLVED = object()  # per-request identity cache: "not resolved yet" (None is a real result)
+_UNRESOLVED = (
+    object()
+)  # per-request identity cache: "not resolved yet" (None is a real result)
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 7900
@@ -301,7 +307,9 @@ _A2A_MAX_MESSAGE_BYTES = 64 * 1024  # 64 KB total (body+refs+blocks)
 _A2A_MAX_IMPORT_BATCH = 100
 _A2A_IMPORT_TOKEN_REQUIRED = "a2a import requires a verified token"
 _A2A_MEMBERSHIP_TOKEN_REQUIRED = "a2a thread membership requires a verified token"
-_A2A_KINDS = frozenset({"chat", "alarm", "ack", "digest", "receipt", "review", "system"})
+_A2A_KINDS = frozenset(
+    {"chat", "alarm", "ack", "digest", "receipt", "review", "system"}
+)
 
 # Cursor pagination limits for /a2a/threads/{thread}/messages.
 _A2A_MSG_DEFAULT_LIMIT = 50
@@ -329,7 +337,9 @@ def _qs_param_names(query: str) -> set[str]:
     return names
 
 
-def _validate_a2a_params(qs: dict, allowed: frozenset[str], raw_query: str = "") -> None:
+def _validate_a2a_params(
+    qs: dict, allowed: frozenset[str], raw_query: str = ""
+) -> None:
     """Reject query parameters not in *allowed* with HTTP 400.
 
     General rule established here and on the authenticated controller proxy
@@ -723,7 +733,9 @@ class _ServiceLoop:
     def __init__(self) -> None:
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(
-            target=self._loop.run_forever, name="taosmd-service-loop", daemon=True,
+            target=self._loop.run_forever,
+            name="taosmd-service-loop",
+            daemon=True,
         )
         self._thread.start()
 
@@ -756,8 +768,7 @@ class _ServiceLoop:
         self._loop.close()
 
 
-def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
-                  grants_verifier=None):
+def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier=None):
     """Build a handler class bound to a fixed ``data_dir``.
 
     ThreadingHTTPServer instantiates the handler per request, so the data dir
@@ -793,6 +804,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
         _registry_url = _config.get_registry_url(data_dir)
         if _registry_url:
             from . import registry_auth  # noqa: PLC0415 - optional path
+
             registry_auth._require_jwt()
             # The revoked and grants feeds are admin-gated (#710/#719): send the
             # configured taOS local token on them; pin the issuer.
@@ -873,7 +885,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if not target.is_file():
                 return False
             suffix = target.suffix.lower()
-            ctype = _EXTRA_MIME.get(suffix) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+            ctype = (
+                _EXTRA_MIME.get(suffix)
+                or mimetypes.guess_type(str(target))[0]
+                or "application/octet-stream"
+            )
             self._send_file(target, ctype)
             return True
 
@@ -904,7 +920,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 return True
             auth = self.headers.get("Authorization", "")
             if auth.startswith("Bearer "):
-                return auth[len("Bearer "):].strip() == _server_token
+                return auth[len("Bearer ") :].strip() == _server_token
             return False
 
         def _get_authenticated_agent_id(self) -> str | None:
@@ -935,12 +951,14 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             auth = self.headers.get("Authorization", "")
             if not auth.startswith("Bearer "):
                 return None
-            token = auth[len("Bearer "):].strip()
+            token = auth[len("Bearer ") :].strip()
             if not token:
                 return None
             from . import registry_auth as _ra  # noqa: PLC0415
+
             try:
                 import jwt as _jwt  # noqa: PLC0415
+
                 unverified = _jwt.decode(token, options={"verify_signature": False})
                 claimed = unverified.get("sub", "") or ""
                 claims = _registry_verifier.authorize(token, claimed)
@@ -960,6 +978,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             form, so an encoded variant is gated even when the router would
             not match it; only a raw ``/a2a/admin/`` prefix is exempt.
             """
+
             def _under(p: str) -> bool:
                 return p == "/a2a" or p.startswith("/a2a/")
 
@@ -992,10 +1011,15 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if _registry_verifier is None or not self._is_a2a_read_path(path):
                 return True
             from . import registry_auth  # noqa: PLC0415
+
             auth = self.headers.get("Authorization", "")
-            token = auth[len("Bearer "):].strip() if auth.startswith("Bearer ") else ""
-            if token and _server_token and hmac.compare_digest(
-                token.encode("utf-8"), _server_token.encode("utf-8")
+            token = auth[len("Bearer ") :].strip() if auth.startswith("Bearer ") else ""
+            if (
+                token
+                and _server_token
+                and hmac.compare_digest(
+                    token.encode("utf-8"), _server_token.encode("utf-8")
+                )
             ):
                 # The shared data-plane token is not a registry credential.
                 token = ""
@@ -1010,37 +1034,68 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             else:
                 try:
                     import jwt as _jwt  # noqa: PLC0415
-                    claimed = _jwt.decode(token, options={"verify_signature": False}).get("sub", "") or ""
+
+                    claimed = (
+                        _jwt.decode(token, options={"verify_signature": False}).get(
+                            "sub", ""
+                        )
+                        or ""
+                    )
                     claims = _registry_verifier.authorize(token, claimed)
                 except registry_auth.HumanAssertionError as exc:
-                    status, msg, credential_failed = 401, "a2a read: human assertion rejected", True
+                    status, msg, credential_failed = (
+                        401,
+                        "a2a read: human assertion rejected",
+                        True,
+                    )
                     detail = str(exc)
                 except Exception as exc:  # noqa: BLE001 - any verification failure is a 403
-                    status, msg, credential_failed = 403, "a2a read: token rejected", True
+                    status, msg, credential_failed = (
+                        403,
+                        "a2a read: token rejected",
+                        True,
+                    )
                     detail = str(exc)
                 else:
                     sub = claims.get("sub", "") or ""
                     if not sub:
                         claims = None
-                        status, msg, credential_failed = 403, "a2a read: token has no sub", True
-                    elif _grants_verifier is not None and not registry_auth.claims_are_human(claims):
+                        status, msg, credential_failed = (
+                            403,
+                            "a2a read: token has no sub",
+                            True,
+                        )
+                    elif (
+                        _grants_verifier is not None
+                        and not registry_auth.claims_are_human(claims)
+                    ):
                         try:
                             if not _grants_verifier.has_grant(sub, scope="a2a_receive"):
                                 status, msg = 403, "a2a read: no a2a_receive grant"
                                 detail = f"no active a2a_receive grant for {sub!r}"
                         except registry_auth.AuthError as exc:
                             # Fail closed: the grant could not be checked.
-                            status, msg, credential_failed = 403, "a2a read: grants unavailable", True
+                            status, msg, credential_failed = (
+                                403,
+                                "a2a read: grants unavailable",
+                                True,
+                            )
                             detail = str(exc)
                     if claims is not None and not msg:
                         self._cached_agent_id = sub
                         return True
             if credential_failed or _config.get_a2a_auth_enforce(data_dir):
-                logger.warning("a2a read refused for %s: %s (%s)", path, msg, detail or "-")
+                logger.warning(
+                    "a2a read refused for %s: %s (%s)", path, msg, detail or "-"
+                )
                 self._send_json(status, {"error": msg})
                 return False
-            logger.warning("a2a read verify-and-warn: allowing unverified read of %s: %s (%s)",
-                           path, msg, detail or "-")
+            logger.warning(
+                "a2a read verify-and-warn: allowing unverified read of %s: %s (%s)",
+                path,
+                msg,
+                detail or "-",
+            )
             return True
 
         @staticmethod
@@ -1057,7 +1112,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 # DELETE /collections/{id} (archive) is admin; the grants
                 # revoke sub-path (DELETE /collections/{id}/grants/{agent})
                 # stays on the data plane.
-                rest = path[len("/collections/"):]
+                rest = path[len("/collections/") :]
                 return bool(rest) and "/" not in rest
             if method == "GET" and path == "/a2a/admin/channel-acl":
                 return True
@@ -1082,9 +1137,12 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if data_dir is None:
                 return {}
             from .admin import A2AAdminState  # noqa: PLC0415
+
             return A2AAdminState(data_dir).channel_aliases()
 
-        def _resolve_channel_acl(self, channel: str, aliases: dict | None = None) -> dict:
+        def _resolve_channel_acl(
+            self, channel: str, aliases: dict | None = None
+        ) -> dict:
             """Resolve the effective ACL for ``channel`` (R-ALIAS, fail closed).
 
             A renamed channel keeps its ACL: the ACL entries of the channel
@@ -1094,6 +1152,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             list; an open ``["*"]`` yields to a restricted one).
             """
             from . import config as _cfg  # noqa: PLC0415
+
             if aliases is None:
                 aliases = self._channel_aliases()
             canonical = channel
@@ -1102,7 +1161,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 seen.add(canonical)
                 canonical = aliases[canonical]
             names = {channel, canonical}
-            names.update(k for k in aliases if self._alias_target(k, aliases) == canonical)
+            names.update(
+                k for k in aliases if self._alias_target(k, aliases) == canonical
+            )
             merged: dict = {}
             for dim in ("read", "post"):
                 allowed: list | None = None  # None == open
@@ -1112,7 +1173,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                         lst = []
                     if lst == ["*"]:
                         continue
-                    allowed = list(lst) if allowed is None else [x for x in allowed if x in lst]
+                    allowed = (
+                        list(lst)
+                        if allowed is None
+                        else [x for x in allowed if x in lst]
+                    )
                 merged[dim] = ["*"] if allowed is None else allowed
             return merged
 
@@ -1151,7 +1216,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     acl = acl_map[channel] = self._resolve_channel_acl(channel)
             return self._acl_allows(acl, "read")
 
-        def _resolve_thread_membership(self, thread: str, membership_map: dict) -> tuple[bool, set[str]]:
+        def _resolve_thread_membership(
+            self, thread: str, membership_map: dict
+        ) -> tuple[bool, set[str]]:
             """Resolve thread membership once per request (R-ONCE).
 
             Returns ``(has_membership, members_set)`` where ``has_membership`` is
@@ -1174,6 +1241,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
 
             async def _resolve():
                 from .a2a_membership import MembershipStore  # noqa: PLC0415
+
                 store = MembershipStore(data_dir)
                 try:
                     key = await service.thread_membership_key(store, thread, data_dir)
@@ -1190,7 +1258,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             membership_map[thread] = (has_membership, members_set)
             return has_membership, members_set
 
-        def _can_read_thread_by_membership(self, thread: str, membership_map: dict) -> bool:
+        def _can_read_thread_by_membership(
+            self, thread: str, membership_map: dict
+        ) -> bool:
             """True when the verified caller may read ``thread`` based on membership.
 
             A thread with no membership rows (has_membership=False) is open to all.
@@ -1203,7 +1273,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             """
             if _registry_verifier is None:
                 return True
-            has_membership, members_set = self._resolve_thread_membership(thread, membership_map)
+            has_membership, members_set = self._resolve_thread_membership(
+                thread, membership_map
+            )
             if not has_membership:
                 return True
             caller = self._get_authenticated_agent_id()
@@ -1211,7 +1283,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 return False
             return caller in members_set
 
-        def _enforce_thread_membership_read(self, thread: str, membership_map: dict | None = None) -> bool:
+        def _enforce_thread_membership_read(
+            self, thread: str, membership_map: dict | None = None
+        ) -> bool:
             """Enforce thread membership read gate.
 
             Returns True when allowed. Returns False AND writes the 403, so
@@ -1226,7 +1300,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 return False
             return True
 
-        def _enforce_channel_acl(self, channel: str, action: str, acl_map: dict | None = None) -> bool:
+        def _enforce_channel_acl(
+            self, channel: str, action: str, acl_map: dict | None = None
+        ) -> bool:
             """Enforce the channel ACL for ``action`` (``read`` or ``post``).
 
             Returns True when allowed. Returns False AND writes the 403, so
@@ -1244,7 +1320,13 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             self._send_json(403, {"error": f"channel ACL: {action} denied"})
             return False
 
-        def _filter_readable(self, msgs: list, acl_map: dict, aliases: dict, membership_map: dict | None = None) -> list:
+        def _filter_readable(
+            self,
+            msgs: list,
+            acl_map: dict,
+            aliases: dict,
+            membership_map: dict | None = None,
+        ) -> list:
             """Keep the rows whose channel the verified caller may read.
 
             ``acl_map``, ``aliases``, and ``membership_map`` are resolved once per
@@ -1264,7 +1346,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     continue
                 if channel not in acl_map:
                     acl_map[channel] = self._resolve_channel_acl(channel, aliases)
-                if self._can_read_channel(channel, acl_map) and self._can_read_thread_by_membership(channel, membership_map):
+                if self._can_read_channel(
+                    channel, acl_map
+                ) and self._can_read_thread_by_membership(channel, membership_map):
                     kept.append(m)
             return kept
 
@@ -1289,16 +1373,23 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if not expected:
                 self._send_json(
                     403,
-                    {"error": "admin surface requires a configured admin or server token"},
+                    {
+                        "error": "admin surface requires a configured admin or server token"
+                    },
                 )
                 return False
             auth = self.headers.get("Authorization", "")
-            if auth.startswith("Bearer ") and auth[len("Bearer "):].strip() == expected:
+            if (
+                auth.startswith("Bearer ")
+                and auth[len("Bearer ") :].strip() == expected
+            ):
                 return True
             self._send_json(401, {"error": "Unauthorized"})
             return False
 
-        def _apply_token_binding(self, identity: str | None, project: str | None) -> tuple[str | None, bool]:
+        def _apply_token_binding(
+            self, identity: str | None, project: str | None
+        ) -> tuple[str | None, bool]:
             """Apply optional registry-token project binding for data endpoints.
 
             When a registry verifier is configured AND the request carries an
@@ -1340,10 +1431,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if not auth.startswith("Bearer "):
                 # No token presented: leave behaviour exactly as before.
                 return project, True
-            token = auth[len("Bearer "):].strip()
+            token = auth[len("Bearer ") :].strip()
             if not token:
                 return project, True
             from . import registry_auth as _ra  # noqa: PLC0415
+
             # Peek at sub without verifying signature (only to satisfy the
             # authorize(token, claimed_from) API when the request has no
             # identity field).  The real signature check happens inside
@@ -1351,6 +1443,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             raw_sub: str = ""
             try:
                 import jwt as _jwt  # noqa: PLC0415
+
                 unverified = _jwt.decode(token, options={"verify_signature": False})
                 raw_sub = unverified.get("sub", "") or ""
             except Exception:  # noqa: BLE001
@@ -1377,9 +1470,15 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     if not _grants_verifier.has_grant(sub, project_id=verified_project):
                         scope_desc = (
                             f"({sub!r}, project {verified_project!r})"
-                            if verified_project is not None else repr(sub)
+                            if verified_project is not None
+                            else repr(sub)
                         )
-                        self._send_json(403, {"error": f"registry auth: no active grant for {scope_desc}"})
+                        self._send_json(
+                            403,
+                            {
+                                "error": f"registry auth: no active grant for {scope_desc}"
+                            },
+                        )
                         return None, False
                 except _ra.AuthError as exc:
                     self._send_json(403, {"error": f"registry auth: {exc}"})
@@ -1425,19 +1524,24 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     if _serve_dashboard:
                         self._serve_spa()
                     else:
-                        self._send_json(404, {"error": "dashboard disabled (managed_by=taos)"})
+                        self._send_json(
+                            404, {"error": "dashboard disabled (managed_by=taos)"}
+                        )
                 elif method == "GET" and path == "/health":
                     # "status" and "version" are the existing contract (taOS and
                     # the dashboard consume both); "commit" and "commit_source"
                     # mirror GET /version; "capabilities" is additive.
                     build = capabilities.build_info()
-                    self._send_json(200, {
-                        "status": "ok",
-                        "version": __version__,
-                        "commit": build["commit"],
-                        "commit_source": build["commit_source"],
-                        "capabilities": capabilities.capabilities(),
-                    })
+                    self._send_json(
+                        200,
+                        {
+                            "status": "ok",
+                            "version": __version__,
+                            "commit": build["commit"],
+                            "commit_source": build["commit_source"],
+                            "capabilities": capabilities.capabilities(),
+                        },
+                    )
                 elif method == "GET" and path == "/version":
                     self._send_json(200, capabilities.version_payload())
                 elif method == "GET" and path == "/controls":
@@ -1506,7 +1610,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 elif method == "GET" and path == "/a2a/threads":
                     self._handle_a2a_threads(query)
                 elif method == "GET" and path.startswith("/a2a/threads/"):
-                    rest = path[len("/a2a/threads/"):]
+                    rest = path[len("/a2a/threads/") :]
                     if rest.endswith("/members"):
                         thread = rest[: -len("/members")]
                         if not thread:
@@ -1523,21 +1627,31 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                         else:
                             thread = unquote(thread)
                             self._handle_a2a_thread_messages(thread, query)
-                elif method == "POST" and path.startswith("/a2a/threads/") and path.endswith("/members"):
-                    rest = path[len("/a2a/threads/"):]
+                elif (
+                    method == "POST"
+                    and path.startswith("/a2a/threads/")
+                    and path.endswith("/members")
+                ):
+                    rest = path[len("/a2a/threads/") :]
                     thread = rest[: -len("/members")]
                     if not thread:
                         self._send_json(404, {"error": "thread name required"})
                     else:
                         self._handle_a2a_add_member(thread)
-                elif method == "DELETE" and path.startswith("/a2a/threads/") and "/members/" in path:
-                    rest = path[len("/a2a/threads/"):]
+                elif (
+                    method == "DELETE"
+                    and path.startswith("/a2a/threads/")
+                    and "/members/" in path
+                ):
+                    rest = path[len("/a2a/threads/") :]
                     sep = "/members/"
                     idx = rest.index(sep)
                     thread = rest[:idx]
-                    principal = unquote(rest[idx + len(sep):])
+                    principal = unquote(rest[idx + len(sep) :])
                     if not thread or not principal:
-                        self._send_json(404, {"error": "thread name and principal required"})
+                        self._send_json(
+                            404, {"error": "thread name and principal required"}
+                        )
                     else:
                         self._handle_a2a_remove_member(thread, principal)
                 # ----- A2A receipt endpoints --------------------------------
@@ -1545,15 +1659,23 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     self._handle_a2a_receipts_delivered()
                 elif method == "PATCH" and path == "/a2a/receipts":
                     self._handle_a2a_receipts_seen()
-                elif method == "GET" and path.startswith("/a2a/messages/") and path.endswith("/receipts"):
-                    msg_id = path[len("/a2a/messages/"):-len("/receipts")]
+                elif (
+                    method == "GET"
+                    and path.startswith("/a2a/messages/")
+                    and path.endswith("/receipts")
+                ):
+                    msg_id = path[len("/a2a/messages/") : -len("/receipts")]
                     self._handle_a2a_message_receipts(msg_id, query)
                 elif method == "GET" and path == "/a2a/receipts":
                     self._handle_a2a_receipts(query)
                 elif method == "POST" and path == "/a2a/admin/prune-receipts":
                     self._handle_admin_a2a_prune_receipts()
-                elif method == "POST" and path.startswith("/a2a/alarms/") and path.endswith("/clear"):
-                    key = path[len("/a2a/alarms/"):-len("/clear")]
+                elif (
+                    method == "POST"
+                    and path.startswith("/a2a/alarms/")
+                    and path.endswith("/clear")
+                ):
+                    key = path[len("/a2a/alarms/") : -len("/clear")]
                     self._handle_a2a_alarms_clear(key)
                 # Task graph endpoints -- prefix matching for /tasks/{id} paths
                 elif method == "POST" and path == "/tasks":
@@ -1568,7 +1690,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     self._handle_task_list_edges(query)
                 elif method == "POST" and path.startswith("/tasks/"):
                     # /tasks/{id}/edges/remove  or  /tasks/{id}/edges  or  /tasks/{id}
-                    rest = path[len("/tasks/"):]
+                    rest = path[len("/tasks/") :]
                     if rest.endswith("/edges/remove"):
                         task_id = rest[: -len("/edges/remove")]
                         if not task_id:
@@ -1591,7 +1713,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 elif method == "POST" and path == "/shelves":
                     self._handle_admin_shelf_create()
                 elif method == "POST" and path.startswith("/shelves/"):
-                    rest = path[len("/shelves/"):]
+                    rest = path[len("/shelves/") :]
                     if rest.endswith("/archive"):
                         shelf_id = rest[: -len("/archive")]
                         if not shelf_id:
@@ -1610,7 +1732,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 elif method == "GET" and path == "/collections":
                     self._handle_collections_list(query)
                 elif method == "GET" and path.startswith("/collections/"):
-                    cid = path[len("/collections/"):]
+                    cid = path[len("/collections/") :]
                     if not cid or "/" in cid:
                         self._send_json(404, {"error": "collection id required"})
                     else:
@@ -1618,32 +1740,42 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 elif method == "POST" and path == "/collections":
                     self._handle_collections_create()
                 elif method == "POST" and path.startswith("/collections/"):
-                    rest = path[len("/collections/"):]
+                    rest = path[len("/collections/") :]
                     if rest.endswith("/index"):
                         self._handle_collections_index(rest[: -len("/index")])
                     elif rest.endswith("/link"):
-                        self._handle_collections_link(rest[: -len("/link")], unlink=False)
+                        self._handle_collections_link(
+                            rest[: -len("/link")], unlink=False
+                        )
                     elif rest.endswith("/unlink"):
-                        self._handle_collections_link(rest[: -len("/unlink")], unlink=True)
+                        self._handle_collections_link(
+                            rest[: -len("/unlink")], unlink=True
+                        )
                     elif rest.endswith("/grants"):
                         self._handle_collections_grant(rest[: -len("/grants")])
                     else:
-                        self._send_json(404, {"error": f"unknown collection action: {rest}"})
+                        self._send_json(
+                            404, {"error": f"unknown collection action: {rest}"}
+                        )
                 elif method == "DELETE" and path.startswith("/collections/"):
-                    rest = path[len("/collections/"):]
+                    rest = path[len("/collections/") :]
                     if "/grants/" in rest:
                         cid, _, agent = rest.partition("/grants/")
                         if not cid or not agent:
                             # not agent is a dead branch: _dispatch strips
                             # trailing slashes, so '/grants/' in rest is false
                             # for an empty agent segment.
-                            self._send_json(404, {"error": "collection id and agent required"})
+                            self._send_json(
+                                404, {"error": "collection id and agent required"}
+                            )
                         else:
                             self._handle_collections_revoke(cid, agent)
                     elif rest and "/" not in rest:
                         self._handle_collections_delete(rest)
                     else:
-                        self._send_json(404, {"error": f"unknown collection action: {rest}"})
+                        self._send_json(
+                            404, {"error": f"unknown collection action: {rest}"}
+                        )
                 # ----- admin surface: A2A channel admin -------------------
                 elif method == "POST" and path == "/a2a/admin/delete-channel":
                     self._handle_admin_a2a_delete_channel()
@@ -1655,7 +1787,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     self._handle_admin_a2a_set_channel_acl()
                 elif method == "GET" and path == "/a2a/admin/channel-acl":
                     self._handle_admin_a2a_get_channel_acl(query)
-                elif method == "GET" and _serve_dashboard and self._try_serve_static(parts.path):
+                elif (
+                    method == "GET"
+                    and _serve_dashboard
+                    and self._try_serve_static(parts.path)
+                ):
                     return  # static asset served
                 elif method == "GET" and _serve_dashboard:
                     # SPA routing: unknown non-API paths return index.html
@@ -1688,27 +1824,64 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 raise _BadRequest("'project' must be a string when provided")
             timestamp = body.get("timestamp")
             if timestamp is not None:
-                if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float, str)):
-                    raise _BadRequest("'timestamp' must be a number or string when provided")
+                if isinstance(timestamp, bool) or not isinstance(
+                    timestamp, (int, float, str)
+                ):
+                    raise _BadRequest(
+                        "'timestamp' must be a number or string when provided"
+                    )
             role = body.get("role")
             if role is not None and not isinstance(role, str):
                 raise _BadRequest("'role' must be a string when provided")
             project, ok = self._apply_token_binding(agent, project)
             if not ok:
                 return
+            # Validate source_id after token binding so an auth error takes
+            # precedence over a malformed source_id (400). Leaves the archive
+            # untouched, same contract as the service layer.
+            source_id = body.get("source_id")
+            if source_id is not None and (
+                not isinstance(source_id, str)
+                or not source_id
+                or len(source_id) > _api._SOURCE_ID_MAX_LEN
+            ):
+                raise _BadRequest(_api._source_id_reject_message(source_id))
             opts = {"project": project} if project else {}
-            # Optional session structure, so /answer-context can rebuild the
-            # turn's neighbours and date the session. Plain text stays plain.
-            turn_fields = {k: body[k] for k in ("role", "session_id", "turn_index", "session_date")
-                           if body.get(k) is not None}
-            transcript = {"role": "unknown", "content": text, **turn_fields} if turn_fields else text
+            # Optional turn fields forwarded verbatim, so /answer-context can
+            # rebuild the turn's neighbours and date the session. Plain text
+            # stays plain. source_id makes a retried turn idempotent on
+            # (shelf, source_id), same contract as /ingest/batch.
+            turn_fields = {
+                k: body[k]
+                for k in (
+                    "role",
+                    "session_id",
+                    "turn_index",
+                    "session_date",
+                    "source_id",
+                )
+                if body.get(k) is not None
+            }
+            transcript = (
+                {"role": "unknown", "content": text, **turn_fields}
+                if turn_fields
+                else text
+            )
             call_kwargs: dict = {}
             if timestamp is not None:
                 call_kwargs["timestamp"] = timestamp
             if role is not None:
                 call_kwargs["role"] = role
             try:
-                result = runner.run(service.ingest(transcript, agent=agent, data_dir=data_dir, **opts, **call_kwargs))
+                result = runner.run(
+                    service.ingest(
+                        transcript,
+                        agent=agent,
+                        data_dir=data_dir,
+                        **opts,
+                        **call_kwargs,
+                    )
+                )
             except ValueError as exc:
                 # Coercion/validation failures (e.g. an uncoercible event
                 # timestamp) are client errors, not server errors.
@@ -1764,8 +1937,17 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             project, ok = self._apply_token_binding(agent, project)
             if not ok:
                 return
-            self._do_search(query, agent, limit, project, also_include, mode,
-                            collections, collection, collections_only)
+            self._do_search(
+                query,
+                agent,
+                limit,
+                project,
+                also_include,
+                mode,
+                collections,
+                collection,
+                collections_only,
+            )
 
         def _handle_search_get(self, qs: dict) -> None:
             query = (qs.get("q") or qs.get("query") or [None])[0]
@@ -1786,12 +1968,30 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             project, ok = self._apply_token_binding(agent, project)
             if not ok:
                 return
-            self._do_search(query, agent, limit, project, also_include, mode,
-                            collections, collection, collections_only)
+            self._do_search(
+                query,
+                agent,
+                limit,
+                project,
+                also_include,
+                mode,
+                collections,
+                collection,
+                collections_only,
+            )
 
-        def _search_scope_opts(self, query, agent, limit, project=None, also_include=None,
-                               mode=None, collections=None, collection=None,
-                               collections_only=False):
+        def _search_scope_opts(
+            self,
+            query,
+            agent,
+            limit,
+            project=None,
+            also_include=None,
+            mode=None,
+            collections=None,
+            collection=None,
+            collections_only=False,
+        ):
             """Validate the fields every search-shaped route shares and build the
             scoping options for ``service``. Returns ``(limit_or_None, opts)``.
 
@@ -1805,9 +2005,12 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if project is not None and not isinstance(project, str):
                 raise _BadRequest("'project' must be a string when provided")
             if also_include is not None and not (
-                isinstance(also_include, list) and all(isinstance(s, str) for s in also_include)
+                isinstance(also_include, list)
+                and all(isinstance(s, str) for s in also_include)
             ):
-                raise _BadRequest("'also_include' must be a list of strings when provided")
+                raise _BadRequest(
+                    "'also_include' must be a list of strings when provided"
+                )
             limit_i = None
             if limit is not None:
                 try:
@@ -1819,9 +2022,12 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if collection is not None and not isinstance(collection, str):
                 raise _BadRequest("'collection' must be a string when provided")
             if collections is not None and not (
-                isinstance(collections, list) and all(isinstance(s, str) for s in collections)
+                isinstance(collections, list)
+                and all(isinstance(s, str) for s in collections)
             ):
-                raise _BadRequest("'collections' must be a list of strings when provided")
+                raise _BadRequest(
+                    "'collections' must be a list of strings when provided"
+                )
             all_collections = list(collections or [])
             if collection and collection not in all_collections:
                 all_collections.append(collection)
@@ -1838,15 +2044,35 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 opts["collections_only"] = True
             return limit_i, opts
 
-        def _do_search(self, query, agent, limit, project=None, also_include=None, mode=None,
-                       collections=None, collection=None, collections_only=False) -> None:
+        def _do_search(
+            self,
+            query,
+            agent,
+            limit,
+            project=None,
+            also_include=None,
+            mode=None,
+            collections=None,
+            collection=None,
+            collections_only=False,
+        ) -> None:
             limit_i, opts = self._search_scope_opts(
-                query, agent, limit, project, also_include, mode,
-                collections, collection, collections_only)
+                query,
+                agent,
+                limit,
+                project,
+                also_include,
+                mode,
+                collections,
+                collection,
+                collections_only,
+            )
             if limit_i is None:
                 raise _BadRequest("'limit' must be an integer")
             hits = runner.run(
-                service.search(query, agent=agent, data_dir=data_dir, limit=limit_i, **opts)
+                service.search(
+                    query, agent=agent, data_dir=data_dir, limit=limit_i, **opts
+                )
             )
             self._send_json(200, {"hits": hits})
 
@@ -1858,23 +2084,37 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if not ok:
                 return
             limit_i, opts = self._search_scope_opts(
-                query, agent, body.get("limit"), project, body.get("also_include"),
-                body.get("mode"), body.get("collections"), body.get("collection"),
-                body.get("collections_only", False))
+                query,
+                agent,
+                body.get("limit"),
+                project,
+                body.get("also_include"),
+                body.get("mode"),
+                body.get("collections"),
+                body.get("collection"),
+                body.get("collections_only", False),
+            )
             budget = body.get("budget_tokens")
             from .answer_context import MAX_LIMIT  # noqa: PLC0415
+
             if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
                 raise _BadRequest("'budget_tokens' (non-negative integer) is required")
             if budget > _ANSWER_CONTEXT_MAX_BUDGET:
-                raise _BadRequest(f"'budget_tokens' must be <= {_ANSWER_CONTEXT_MAX_BUDGET}")
+                raise _BadRequest(
+                    f"'budget_tokens' must be <= {_ANSWER_CONTEXT_MAX_BUDGET}"
+                )
             for name in ("reasoning_reserve", "answer_reserve"):
                 if name in body:
                     raise _BadRequest(
                         f"'{name}' is not a parameter: 'budget_tokens' is the evidence "
-                        "budget, so subtract reserves before calling (default_budget_tokens)")
+                        "budget, so subtract reserves before calling (default_budget_tokens)"
+                    )
             if "neighbors" in body:
-                if isinstance(body["neighbors"], bool) or not isinstance(body["neighbors"], int) \
-                        or body["neighbors"] < 0:
+                if (
+                    isinstance(body["neighbors"], bool)
+                    or not isinstance(body["neighbors"], int)
+                    or body["neighbors"] < 0
+                ):
                     raise _BadRequest("'neighbors' must be a non-negative integer")
                 opts["neighbors"] = body["neighbors"]
             if limit_i is not None:
@@ -1888,15 +2128,20 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     raise _BadRequest("'include_facts' must be a boolean")
                 opts["include_facts"] = body["include_facts"]
             if body.get("now") is not None:
-                if isinstance(body["now"], bool) or not isinstance(body["now"], (int, float, str)):
+                if isinstance(body["now"], bool) or not isinstance(
+                    body["now"], (int, float, str)
+                ):
                     raise _BadRequest("'now' must be a date string or unix seconds")
                 opts["now"] = body["now"]
             if "grow" in body:
                 if not isinstance(body["grow"], bool):
                     raise _BadRequest("'grow' must be a boolean")
                 opts["grow"] = body["grow"]
-            result = runner.run(service.answer_context(
-                query, agent=agent, data_dir=data_dir, budget_tokens=budget, **opts))
+            result = runner.run(
+                service.answer_context(
+                    query, agent=agent, data_dir=data_dir, budget_tokens=budget, **opts
+                )
+            )
             self._send_json(200, result)
 
         def _handle_list_projects(self) -> None:
@@ -1905,13 +2150,18 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
 
         def _handle_controls_get(self) -> None:
             from taosmd import config as _config, controls as _controls  # noqa: PLC0415
-            self._send_json(200, {
-                "settings": _config.get_controls(data_dir=data_dir),
-                "schema": _controls.controls_schema(),
-            })
+
+            self._send_json(
+                200,
+                {
+                    "settings": _config.get_controls(data_dir=data_dir),
+                    "schema": _controls.controls_schema(),
+                },
+            )
 
         def _handle_controls_post(self) -> None:
             from taosmd import config as _config, controls as _controls  # noqa: PLC0415
+
             body = self._read_json_body()
             preset = body.get("preset")
             if preset:
@@ -1924,9 +2174,14 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 vals = body.get("values")
                 updates = vals if isinstance(vals, dict) else body
             if not isinstance(updates, dict) or not updates:
-                self._send_json(400, {
-                    "error": "body must be {control_id: value}, {values: {...}}, or {preset: id}"})
+                self._send_json(
+                    400,
+                    {
+                        "error": "body must be {control_id: value}, {values: {...}}, or {preset: id}"
+                    },
+                )
                 return
+
             # Route the read-modify-write through the single service loop so it
             # serialises with ensure_agent (and every other config writer),
             # closing the lost-update race that direct request-thread mutation
@@ -1941,17 +2196,30 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 return errs, _config.get_controls(data_dir=data_dir)
 
             errors, settings = runner.run(_apply_controls())
-            self._send_json(400 if errors else 200, {
-                "settings": settings,
-                "errors": errors,
-            })
+            self._send_json(
+                400 if errors else 200,
+                {
+                    "settings": settings,
+                    "errors": errors,
+                },
+            )
 
         def _handle_generator_profile_get(self, query) -> None:
-            from taosmd import generator_profiles as _gp, config as _cfg, agents as _agents  # noqa: PLC0415
+            from taosmd import (
+                generator_profiles as _gp,
+                config as _cfg,
+                agents as _agents,
+            )  # noqa: PLC0415
+
             raw = query.get("agent")
             agent = raw[0] if isinstance(raw, list) else raw
             profiles = [
-                {"id": p.id, "label": p.label, "workload": p.workload, "models": p.models}
+                {
+                    "id": p.id,
+                    "label": p.label,
+                    "workload": p.workload,
+                    "models": p.models,
+                }
                 for p in _gp.list_profiles()
             ]
             active, scope = None, "global"
@@ -1963,17 +2231,28 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 if pid:
                     active, scope = pid, agent
             if active is None:
-                active = _cfg.get_generator_profile(data_dir=data_dir) or _gp.default_profile_id()
-            self._send_json(200, {"profiles": profiles, "active": active, "scope": scope})
+                active = (
+                    _cfg.get_generator_profile(data_dir=data_dir)
+                    or _gp.default_profile_id()
+                )
+            self._send_json(
+                200, {"profiles": profiles, "active": active, "scope": scope}
+            )
 
         def _handle_generator_profile_post(self) -> None:
-            from taosmd import generator_profiles as _gp, config as _cfg, agents as _agents  # noqa: PLC0415
+            from taosmd import (
+                generator_profiles as _gp,
+                config as _cfg,
+                agents as _agents,
+            )  # noqa: PLC0415
+
             body = self._read_json_body()
             pid = body.get("profile_id")
             agent = body.get("agent")
             if not pid or _gp.get_profile(pid) is None:
                 self._send_json(400, {"error": f"unknown profile: {pid!r}"})
                 return
+
             # Serialise the write on the service loop so a per-agent profile
             # write and a concurrent ensure_agent (on /ingest) can't lose each
             # other's update (audit M3).
@@ -1989,14 +2268,21 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 self._send_json(400, {"error": str(exc)})
                 return
             profiles = [
-                {"id": p.id, "label": p.label, "workload": p.workload, "models": p.models}
+                {
+                    "id": p.id,
+                    "label": p.label,
+                    "workload": p.workload,
+                    "models": p.models,
+                }
                 for p in _gp.list_profiles()
             ]
             if agent:
                 active, scope = pid, agent
             else:
                 active, scope = pid, "global"
-            self._send_json(200, {"profiles": profiles, "active": active, "scope": scope})
+            self._send_json(
+                200, {"profiles": profiles, "active": active, "scope": scope}
+            )
 
         def _handle_stats(self, qs: dict) -> None:
             scope = (qs.get("scope") or [None])[0]
@@ -2052,9 +2338,13 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 window_f = float(window)
                 limit_i = int(limit)
             except (TypeError, ValueError) as exc:
-                raise _BadRequest("since/window must be numbers and limit an integer") from exc
+                raise _BadRequest(
+                    "since/window must be numbers and limit an integer"
+                ) from exc
             result = runner.run(
-                service.graph_activations(since=since_f, window=window_f, limit=limit_i, data_dir=data_dir)
+                service.graph_activations(
+                    since=since_f, window=window_f, limit=limit_i, data_dir=data_dir
+                )
             )
             self._send_json(200, result)
 
@@ -2062,7 +2352,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             project = (qs.get("project") or [None])[0]
             if not isinstance(project, str) or not project:
                 raise _BadRequest("'project' (non-empty string) is required")
-            shelves = runner.run(service.list_shelves(project=project, data_dir=data_dir))
+            shelves = runner.run(
+                service.list_shelves(project=project, data_dir=data_dir)
+            )
             self._send_json(200, {"shelves": shelves})
 
         def _handle_pending(self, qs: dict) -> None:
@@ -2088,7 +2380,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 raise _BadRequest("'decision' must be one of accept|reject|modify")
             result = runner.run(
                 service.pending_resolve(
-                    decision_id, decision, note=note or "", data_dir=data_dir,
+                    decision_id,
+                    decision,
+                    note=note or "",
+                    data_dir=data_dir,
                 )
             )
             self._send_json(200, result)
@@ -2100,7 +2395,8 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             # may not read are omitted whole (name, members, counts, times).
             acl_map: dict = {}
             channels = [
-                c for c in channels
+                c
+                for c in channels
                 if isinstance(c.get("channel"), str)
                 and c["channel"]
                 and self._can_read_channel(c["channel"], acl_map)
@@ -2117,12 +2413,17 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             visible: dict = {}
             for sender, entry in census.items():
                 per_channel = {
-                    chan: n for chan, n in (entry.get("channels") or {}).items()
-                    if isinstance(chan, str) and chan
+                    chan: n
+                    for chan, n in (entry.get("channels") or {}).items()
+                    if isinstance(chan, str)
+                    and chan
                     and self._can_read_channel(chan, acl_map)
                 }
                 if per_channel:
-                    visible[sender] = {"total": sum(per_channel.values()), "channels": per_channel}
+                    visible[sender] = {
+                        "total": sum(per_channel.values()),
+                        "channels": per_channel,
+                    }
             self._send_json(200, {"census": visible})
 
         def _handle_a2a_members(self, qs: dict) -> None:
@@ -2132,7 +2433,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 raise _BadRequest("'channel' query parameter is required")
             if not self._enforce_channel_acl(channel, "read"):
                 return
-            members = runner.run(service.a2a_members(channel=channel, data_dir=data_dir))
+            members = runner.run(
+                service.a2a_members(channel=channel, data_dir=data_dir)
+            )
             self._send_json(200, {"members": members})
 
         def _handle_a2a_send(self) -> None:
@@ -2156,8 +2459,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 raise _BadRequest("'from' (non-empty string) is required")
             if not isinstance(kind, str) or kind not in _A2A_KINDS:
                 raise _BadRequest(
-                    "'kind' must be one of "
-                    f"{sorted(_A2A_KINDS)}; got {kind!r}"
+                    f"'kind' must be one of {sorted(_A2A_KINDS)}; got {kind!r}"
                 )
             # --- Envelope field validation (taOSmd #211) ---
             # refs: optional list of dicts, <=8 items, kind in the enum.
@@ -2182,13 +2484,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     if not isinstance(block, dict):
                         raise _BadRequest(f"'blocks[{i}]' must be an object")
             # Total serialized message (body+refs+blocks) <= 64KB.
-            serialized = json.dumps(
-                {"body": body_text, "refs": refs, "blocks": blocks}
-            )
+            serialized = json.dumps({"body": body_text, "refs": refs, "blocks": blocks})
             if len(serialized.encode("utf-8")) > _A2A_MAX_MESSAGE_BYTES:
-                raise _BadRequest(
-                    "message (body+refs+blocks) exceeds 64KB limit"
-                )
+                raise _BadRequest("message (body+refs+blocks) exceeds 64KB limit")
             # Body validation: required when blocks is absent (existing behaviour).
             # Invariant: blocks present => body must be non-empty (body is ALWAYS
             # the flattened plain-text rendering; an empty body with blocks would
@@ -2205,7 +2503,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 return
             # Channel ACL (R-ID): the verified token sub decides, never ``from``.
             # Runs before registry auth and before any side effect.
-            if not self._enforce_channel_acl(thread if isinstance(thread, str) else str(thread), "post"):
+            if not self._enforce_channel_acl(
+                thread if isinstance(thread, str) else str(thread), "post"
+            ):
                 return
             # Registry auth (opt-in): when a verifier is configured, run the
             # identity + grant checks. Two failure classes:
@@ -2223,8 +2523,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             # it follows the same warn-or-enforce path as a missing token.
             if _registry_verifier is not None:
                 from . import registry_auth  # noqa: PLC0415 - optional path
+
                 auth = self.headers.get("Authorization", "")
-                token = auth[len("Bearer "):].strip() if auth.startswith("Bearer ") else ""
+                token = (
+                    auth[len("Bearer ") :].strip() if auth.startswith("Bearer ") else ""
+                )
 
                 # Compute warn_reason (None = auth passed) and the status/message
                 # to use in enforce mode. Presented-credential failures return
@@ -2242,7 +2545,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     try:
                         _send_claims = _registry_verifier.authorize(token, from_)
                     except registry_auth.HumanAssertionError as exc:
-                        logger.warning("human assertion for %r rejected: %s", from_, exc)
+                        logger.warning(
+                            "human assertion for %r rejected: %s", from_, exc
+                        )
                         self._send_json(401, {"error": f"registry auth: {exc}"})
                         return
                     except registry_auth.HumanAuthError as exc:
@@ -2254,7 +2559,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                         # even in warn mode -- see the comment block above.
                         _registry_url_cfg = _config.get_registry_url(data_dir)
                         _registry_token_cfg = _config.get_registry_token(data_dir)
-                        if _registry_url_cfg is not None and _registry_token_cfg is None:
+                        if (
+                            _registry_url_cfg is not None
+                            and _registry_token_cfg is None
+                        ):
                             msg = (
                                 "registry auth: registry_token is unset "
                                 "(registry_url is set without registry_token; "
@@ -2265,7 +2573,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                             msg = f"registry auth: {exc}"
                         logger.warning(
                             "a2a auth: rejecting presented-credential failure "
-                            "from %r (regardless of enforce mode): %s", from_, msg,
+                            "from %r (regardless of enforce mode): %s",
+                            from_,
+                            msg,
                         )
                         self._send_json(403, {"error": msg})
                         return
@@ -2279,13 +2589,17 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                             if not _grants_verifier.has_grant(from_):
                                 warn_reason = "no a2a_send grant"
                                 _reject_status = 403
-                                _reject_msg = f"registry auth: no active grant for {from_!r}"
+                                _reject_msg = (
+                                    f"registry auth: no active grant for {from_!r}"
+                                )
                         except registry_auth.AuthError as exc:
                             warn_reason = str(exc)
                             _reject_status = 403
                             _reject_msg = f"registry auth: {exc}"
                     else:
-                        logger.info("grants check skipped for human principal %r", from_)
+                        logger.info(
+                            "grants check skipped for human principal %r", from_
+                        )
 
                 if warn_reason is not None:
                     enforce = _config.get_a2a_auth_enforce(data_dir)
@@ -2294,16 +2608,23 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                         return
                     logger.warning(
                         "a2a verify-and-warn: accepting unverified post from %r: %s",
-                        from_, warn_reason,
+                        from_,
+                        warn_reason,
                     )
             refusal, result = runner.run(
                 service.a2a_guarded_post(
-                    [thread], self._get_authenticated_agent_id(),
+                    [thread],
+                    self._get_authenticated_agent_id(),
                     lambda: service.a2a_send(
-                        sender=from_, body=body_text,
-                        thread=thread, reply_to=reply_to,
-                        refs=refs, blocks=blocks, kind=kind,
-                        alarm_key=alarm_key, alarm_fingerprint=alarm_fingerprint,
+                        sender=from_,
+                        body=body_text,
+                        thread=thread,
+                        reply_to=reply_to,
+                        refs=refs,
+                        blocks=blocks,
+                        kind=kind,
+                        alarm_key=alarm_key,
+                        alarm_fingerprint=alarm_fingerprint,
                         data_dir=data_dir,
                     ),
                     data_dir=data_dir,
@@ -2337,21 +2658,28 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     kind = "chat"
                 recipient = envelope.get("recipient")
                 if not isinstance(from_, str) or not from_:
-                    raise _BadRequest("'from' (non-empty string) is required in each envelope")
+                    raise _BadRequest(
+                        "'from' (non-empty string) is required in each envelope"
+                    )
                 if not isinstance(body_text, str) or not body_text:
-                    raise _BadRequest("'body' (non-empty string) is required in each envelope")
+                    raise _BadRequest(
+                        "'body' (non-empty string) is required in each envelope"
+                    )
                 if not isinstance(thread, str) or not thread:
-                    raise _BadRequest("'thread' (non-empty string) is required in each envelope")
+                    raise _BadRequest(
+                        "'thread' (non-empty string) is required in each envelope"
+                    )
                 if not isinstance(kind, str) or kind not in _A2A_KINDS:
                     raise _BadRequest(
-                        "'kind' must be one of "
-                        f"{sorted(_A2A_KINDS)}; got {kind!r}"
+                        f"'kind' must be one of {sorted(_A2A_KINDS)}; got {kind!r}"
                     )
                 if refs is not None:
                     if not isinstance(refs, list):
                         raise _BadRequest("'refs' must be a list")
                     if len(refs) > _A2A_MAX_REFS:
-                        raise _BadRequest(f"'refs' must have at most {_A2A_MAX_REFS} items")
+                        raise _BadRequest(
+                            f"'refs' must have at most {_A2A_MAX_REFS} items"
+                        )
                     for i, ref in enumerate(refs):
                         if not isinstance(ref, dict):
                             raise _BadRequest(f"'refs[{i}]' must be an object")
@@ -2367,7 +2695,16 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                         if not isinstance(block, dict):
                             raise _BadRequest(f"'blocks[{i}]' must be an object")
                 serialized = json.dumps(
-                    {"from": from_, "body": body_text, "thread": thread, "reply_to": reply_to, "refs": refs, "blocks": blocks, "kind": kind, "recipient": recipient}
+                    {
+                        "from": from_,
+                        "body": body_text,
+                        "thread": thread,
+                        "reply_to": reply_to,
+                        "refs": refs,
+                        "blocks": blocks,
+                        "kind": kind,
+                        "recipient": recipient,
+                    }
                 )
                 if len(serialized.encode("utf-8")) > _A2A_MAX_MESSAGE_BYTES:
                     raise _BadRequest("envelope exceeds 64KB limit")
@@ -2376,8 +2713,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             # is refused before any other check or write.
             _import_auth = self.headers.get("Authorization", "")
             _import_token = (
-                _import_auth[len("Bearer "):].strip()
-                if _import_auth.startswith("Bearer ") else ""
+                _import_auth[len("Bearer ") :].strip()
+                if _import_auth.startswith("Bearer ")
+                else ""
             )
             if not _import_token or _registry_verifier is None:
                 logger.warning("a2a import refused: no verified token")
@@ -2399,8 +2737,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     return
             if _registry_verifier is not None:
                 from . import registry_auth  # noqa: PLC0415
+
                 auth = self.headers.get("Authorization", "")
-                token = auth[len("Bearer "):].strip() if auth.startswith("Bearer ") else ""
+                token = (
+                    auth[len("Bearer ") :].strip() if auth.startswith("Bearer ") else ""
+                )
 
                 warn_reason: str | None = None
                 _reject_status: int = 403
@@ -2422,7 +2763,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     except registry_auth.AuthError as exc:
                         _registry_url_cfg = _config.get_registry_url(data_dir)
                         _registry_token_cfg = _config.get_registry_token(data_dir)
-                        if _registry_url_cfg is not None and _registry_token_cfg is None:
+                        if (
+                            _registry_url_cfg is not None
+                            and _registry_token_cfg is None
+                        ):
                             msg = (
                                 "registry auth: registry_token is unset "
                                 "(registry_url is set without registry_token; "
@@ -2433,7 +2777,8 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                             msg = f"registry auth: {exc}"
                         logger.warning(
                             "a2a auth: rejecting presented-credential failure "
-                            "(regardless of enforce mode): %s", msg,
+                            "(regardless of enforce mode): %s",
+                            msg,
                         )
                         self._send_json(403, {"error": msg})
                         return
@@ -2443,7 +2788,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                         if env.get("from") != token_sub:
                             self._send_json(
                                 403,
-                                {"error": f"registry auth: token sub {token_sub!r} does not match envelope from {env.get('from')!r}"},
+                                {
+                                    "error": f"registry auth: token sub {token_sub!r} does not match envelope from {env.get('from')!r}"
+                                },
                             )
                             return
 
@@ -2453,13 +2800,17 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                             if not _grants_verifier.has_grant(token_sub):
                                 warn_reason = "no a2a_send grant"
                                 _reject_status = 403
-                                _reject_msg = f"registry auth: no active grant for {token_sub!r}"
+                                _reject_msg = (
+                                    f"registry auth: no active grant for {token_sub!r}"
+                                )
                         except registry_auth.AuthError as exc:
                             warn_reason = str(exc)
                             _reject_status = 403
                             _reject_msg = f"registry auth: {exc}"
                     else:
-                        logger.info("grants check skipped for human principal %r", token_sub)
+                        logger.info(
+                            "grants check skipped for human principal %r", token_sub
+                        )
 
                 if warn_reason is not None:
                     enforce = _config.get_a2a_auth_enforce(data_dir)
@@ -2468,7 +2819,8 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                         return
                     logger.warning(
                         "a2a verify-and-warn: accepting unverified post from %r: %s",
-                        token_sub, warn_reason,
+                        token_sub,
+                        warn_reason,
                     )
             refusal, result = runner.run(
                 service.a2a_guarded_post(
@@ -2484,7 +2836,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             self._send_json(200, result)
 
         def _handle_a2a_messages(self, qs: dict) -> None:
-            _validate_a2a_params(qs, frozenset({"thread", "since", "limit", "fields", "format"}), self._raw_qs)
+            _validate_a2a_params(
+                qs,
+                frozenset({"thread", "since", "limit", "fields", "format"}),
+                self._raw_qs,
+            )
             thread = (qs.get("thread") or [None])[0]
             since_raw = (qs.get("since") or [None])[0]
             limit_raw = (qs.get("limit") or [50])[0]
@@ -2510,7 +2866,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 raw_count: list = []
                 rows = runner.run(
                     service.a2a_feed(
-                        thread=thread, since=since, limit=scan, data_dir=data_dir,
+                        thread=thread,
+                        since=since,
+                        limit=scan,
+                        data_dir=data_dir,
                         raw_count=raw_count,
                     )
                 )
@@ -2531,9 +2890,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if fields_raw:
                 wanted = [f.strip() for f in fields_raw.split(",") if f.strip()]
                 if wanted:
-                    messages = [
-                        {k: m[k] for k in wanted if k in m} for m in messages
-                    ]
+                    messages = [{k: m[k] for k in wanted if k in m} for m in messages]
             if fmt == "ndjson":
                 body = "".join(
                     json.dumps(m, ensure_ascii=False) + "\n" for m in messages
@@ -2547,7 +2904,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             self._send_json(200, {"messages": messages})
 
         def _handle_a2a_mentions(self, qs: dict) -> None:
-            _validate_a2a_params(qs, frozenset({"since", "limit", "reader"}), self._raw_qs)
+            _validate_a2a_params(
+                qs, frozenset({"since", "limit", "reader"}), self._raw_qs
+            )
             since_raw = (qs.get("since") or [None])[0]
             limit_raw = (qs.get("limit") or [50])[0]
             try:
@@ -2564,20 +2923,27 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             # ?reader= query parameter is accepted for testing.
             if _registry_verifier is not None:
                 auth = self.headers.get("Authorization", "")
-                token = auth[len("Bearer "):].strip() if auth.startswith("Bearer ") else ""
+                token = (
+                    auth[len("Bearer ") :].strip() if auth.startswith("Bearer ") else ""
+                )
                 if not token:
-                    self._send_json(401, {"error": "registry auth: Bearer token required"})
+                    self._send_json(
+                        401, {"error": "registry auth: Bearer token required"}
+                    )
                     return
                 qp_reader = (qs.get("reader") or [None])[0]
                 try:
                     from . import registry_auth as _ra  # noqa: PLC0415
                     import jwt as _jwt  # noqa: PLC0415
                     from .mentions import _normalise_handle  # noqa: PLC0415
+
                     unverified = _jwt.decode(token, options={"verify_signature": False})
                     raw_sub = unverified.get("sub", "") or ""
                 except Exception:  # noqa: BLE001
                     raw_sub = ""
-                norm_qp_reader = _normalise_handle(qp_reader) if qp_reader is not None else None
+                norm_qp_reader = (
+                    _normalise_handle(qp_reader) if qp_reader is not None else None
+                )
                 claimed = norm_qp_reader or raw_sub
                 try:
                     claims = _registry_verifier.authorize(token, claimed)
@@ -2587,7 +2953,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     return
                 if qp_reader is not None:
                     if _normalise_handle(qp_reader) != _normalise_handle(token_sub):
-                        self._send_json(403, {"error": "registry auth: reader mismatch"})
+                        self._send_json(
+                            403, {"error": "registry auth: reader mismatch"}
+                        )
                         return
                     reader = qp_reader
                 else:
@@ -2599,7 +2967,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                         "'reader' query parameter is required when no registry verifier is configured"
                     )
             messages = runner.run(
-                service.a2a_mentions_feed(reader, since=since, limit=limit_i, data_dir=data_dir)
+                service.a2a_mentions_feed(
+                    reader, since=since, limit=limit_i, data_dir=data_dir
+                )
             )
             messages = self._filter_readable(messages, {}, self._channel_aliases(), {})
             self._send_json(200, {"messages": messages})
@@ -2611,7 +2981,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             when a verifier is configured; otherwise it is required as a
             query parameter.
             """
-            _validate_a2a_params(qs, frozenset({"consumer", "limit", "include_kinds", "exclude_acked_by"}), self._raw_qs)
+            _validate_a2a_params(
+                qs,
+                frozenset({"consumer", "limit", "include_kinds", "exclude_acked_by"}),
+                self._raw_qs,
+            )
             consumer_qp = (qs.get("consumer") or [None])[0]
             limit_raw = (qs.get("limit") or [50])[0]
             include_kinds_raw = (qs.get("include_kinds") or [None])[0]
@@ -2623,12 +2997,22 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if _registry_verifier is not None:
                 token_consumer = self._get_authenticated_agent_id()
                 if token_consumer is None:
-                    self._send_json(401, {"error": "registry auth: Bearer token with sub claim required"})
+                    self._send_json(
+                        401,
+                        {
+                            "error": "registry auth: Bearer token with sub claim required"
+                        },
+                    )
                     return
                 if consumer_qp is not None:
                     from .mentions import _normalise_handle  # noqa: PLC0415
-                    if _normalise_handle(consumer_qp) != _normalise_handle(token_consumer):
-                        self._send_json(403, {"error": "registry auth: consumer mismatch"})
+
+                    if _normalise_handle(consumer_qp) != _normalise_handle(
+                        token_consumer
+                    ):
+                        self._send_json(
+                            403, {"error": "registry auth: consumer mismatch"}
+                        )
                         return
                 consumer = token_consumer
             else:
@@ -2639,10 +3023,18 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                     )
             include_kinds = None
             if include_kinds_raw:
-                include_kinds = [s.strip() for s in include_kinds_raw.split(",") if s.strip()]
+                include_kinds = [
+                    s.strip() for s in include_kinds_raw.split(",") if s.strip()
+                ]
             exclude_acked_by = exclude_acked_by_raw if exclude_acked_by_raw else None
             messages = runner.run(
-                service.a2a_inbox(consumer, limit=limit_i, include_kinds=include_kinds, exclude_acked_by=exclude_acked_by, data_dir=data_dir)
+                service.a2a_inbox(
+                    consumer,
+                    limit=limit_i,
+                    include_kinds=include_kinds,
+                    exclude_acked_by=exclude_acked_by,
+                    data_dir=data_dir,
+                )
             )
             messages = self._filter_readable(messages, {}, self._channel_aliases(), {})
             self._send_json(200, {"messages": messages})
@@ -2663,11 +3055,12 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 raise _BadRequest("'to_id' must be an integer") from exc
             consumer = self._get_authenticated_agent_id()
             if consumer is None:
-                self._send_json(401, {"error": "registry auth: Bearer token with sub claim required"})
+                self._send_json(
+                    401,
+                    {"error": "registry auth: Bearer token with sub claim required"},
+                )
                 return
-            runner.run(
-                service.a2a_inbox_advance(consumer, to_id, data_dir=data_dir)
-            )
+            runner.run(service.a2a_inbox_advance(consumer, to_id, data_dir=data_dir))
             self._send_json(200, {"ok": True})
 
         def _handle_a2a_ack(self) -> None:
@@ -2686,11 +3079,12 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 raise _BadRequest("'message_id' must be an integer") from exc
             by = self._get_authenticated_agent_id()
             if by is None:
-                self._send_json(401, {"error": "registry auth: Bearer token with sub claim required"})
+                self._send_json(
+                    401,
+                    {"error": "registry auth: Bearer token with sub claim required"},
+                )
                 return
-            result = runner.run(
-                service.a2a_ack(message_id, by, data_dir=data_dir)
-            )
+            result = runner.run(service.a2a_ack(message_id, by, data_dir=data_dir))
             self._send_json(200, result)
 
         def _handle_a2a_inbox_unhandled(self, qs: dict) -> None:
@@ -2709,12 +3103,22 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if _registry_verifier is not None:
                 token_consumer = self._get_authenticated_agent_id()
                 if token_consumer is None:
-                    self._send_json(401, {"error": "registry auth: Bearer token with sub claim required"})
+                    self._send_json(
+                        401,
+                        {
+                            "error": "registry auth: Bearer token with sub claim required"
+                        },
+                    )
                     return
                 if consumer_qp is not None:
                     from .mentions import _normalise_handle  # noqa: PLC0415
-                    if _normalise_handle(consumer_qp) != _normalise_handle(token_consumer):
-                        self._send_json(403, {"error": "registry auth: consumer mismatch"})
+
+                    if _normalise_handle(consumer_qp) != _normalise_handle(
+                        token_consumer
+                    ):
+                        self._send_json(
+                            403, {"error": "registry auth: consumer mismatch"}
+                        )
                         return
                 consumer = token_consumer
             else:
@@ -2765,7 +3169,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 while True:
                     msgs = runner.run(
                         service.a2a_feed(
-                            thread=thread, since=last_ts, limit=200, data_dir=data_dir,
+                            thread=thread,
+                            since=last_ts,
+                            limit=200,
+                            data_dir=data_dir,
                         )
                     )
                     # Keep only messages strictly newer than last_ts to avoid
@@ -2777,7 +3184,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                         # next poll. The cursor moves past DENIED rows too, so
                         # they are never re-polled.
                         readable = self._filter_readable(
-                            new_msgs, {}, self._channel_aliases(), {},
+                            new_msgs,
+                            {},
+                            self._channel_aliases(),
+                            {},
                         )
                         last_ts = max(m["ts"] for m in new_msgs)
                         for msg in readable:
@@ -2816,7 +3226,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             self._send_json(200, {"threads": threads})
 
         def _handle_a2a_thread_messages(self, thread: str, qs: dict) -> None:
-            _validate_a2a_params(qs, frozenset({"before", "after", "limit"}), self._raw_qs)
+            _validate_a2a_params(
+                qs, frozenset({"before", "after", "limit"}), self._raw_qs
+            )
             before_raw = (qs.get("before") or [None])[0]
             after_raw = (qs.get("after") or [None])[0]
             limit_raw = (qs.get("limit") or [50])[0]
@@ -2833,8 +3245,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 return
             result = runner.run(
                 service.a2a_thread_messages(
-                    thread=thread, before=before, after=after,
-                    limit=limit_i, data_dir=data_dir,
+                    thread=thread,
+                    before=before,
+                    after=after,
+                    limit=limit_i,
+                    data_dir=data_dir,
                 )
             )
             self._send_json(200, result)
@@ -2870,17 +3285,25 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if not isinstance(sender, str):
                 return True
             from . import registry_auth as _ra  # noqa: PLC0415
+
             if _ra.is_human_lookalike(sender):
-                self._send_json(400, {"error": "principal id imitates a human id; use the exact 'human:<id>' spelling"})
+                self._send_json(
+                    400,
+                    {
+                        "error": "principal id imitates a human id; use the exact 'human:<id>' spelling"
+                    },
+                )
                 return False
             human = self._is_human_sender(sender)
             if not human:
                 return True
             auth = self.headers.get("Authorization", "")
             if _registry_verifier is None or not (
-                auth.startswith("Bearer ") and auth[len("Bearer "):].strip()
+                auth.startswith("Bearer ") and auth[len("Bearer ") :].strip()
             ):
-                self._send_json(401, {"error": "human principal requires a verified assertion"})
+                self._send_json(
+                    401, {"error": "human principal requires a verified assertion"}
+                )
                 return False
             return True
 
@@ -2893,9 +3316,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if _registry_verifier is None or not self._is_human_sender(claimed):
                 return True
             from . import registry_auth  # noqa: PLC0415
+
             auth = self.headers.get("Authorization", "")
             try:
-                _registry_verifier.authorize(auth[len("Bearer "):].strip(), claimed)
+                _registry_verifier.authorize(auth[len("Bearer ") :].strip(), claimed)
             except registry_auth.HumanAssertionError as exc:
                 self._send_json(401, {"error": f"registry auth: {exc}"})
                 return False
@@ -2915,14 +3339,21 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             equal ``sub``; it is never used for authorization.
             """
             auth = self.headers.get("Authorization", "")
-            token = auth[len("Bearer "):].strip() if auth.startswith("Bearer ") else ""
+            token = auth[len("Bearer ") :].strip() if auth.startswith("Bearer ") else ""
             if not token or _registry_verifier is None:
                 self._send_json(401, {"error": _A2A_MEMBERSHIP_TOKEN_REQUIRED})
                 return None
             from . import registry_auth  # noqa: PLC0415
+
             try:
                 import jwt as _jwt  # noqa: PLC0415
-                claimed = _jwt.decode(token, options={"verify_signature": False}).get("sub", "") or ""
+
+                claimed = (
+                    _jwt.decode(token, options={"verify_signature": False}).get(
+                        "sub", ""
+                    )
+                    or ""
+                )
                 claims = _registry_verifier.authorize(token, claimed)
             except Exception as exc:  # noqa: BLE001 - any verification failure is a 403
                 logger.warning("a2a membership: token rejected: %s", exc)
@@ -2939,10 +3370,15 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if claimed_agent is not None and claimed_agent != sub:
                 self._send_json(403, {"error": "agent does not match token"})
                 return None
-            if _grants_verifier is not None and not registry_auth.claims_are_human(claims):
+            if _grants_verifier is not None and not registry_auth.claims_are_human(
+                claims
+            ):
                 try:
                     if not _grants_verifier.has_grant(sub):
-                        self._send_json(403, {"error": f"registry auth: no active grant for {sub!r}"})
+                        self._send_json(
+                            403,
+                            {"error": f"registry auth: no active grant for {sub!r}"},
+                        )
                         return None
                 except registry_auth.AuthError as exc:
                     self._send_json(403, {"error": f"registry auth: {exc}"})
@@ -3049,8 +3485,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 event = await stores["archive"].get_event(message_id)
                 if event is None:
                     return None
-                return (event.get("data", {}).get("thread")
-                        or event.get("app_id") or "general")
+                return (
+                    event.get("data", {}).get("thread")
+                    or event.get("app_id")
+                    or "general"
+                )
 
             return _coro()
 
@@ -3088,7 +3527,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 raise _BadRequest("'message_id' must be an integer") from exc
             agent_id = self._get_authenticated_agent_id()
             if agent_id is None:
-                self._send_json(401, {"error": "registry auth: Bearer token with sub claim required"})
+                self._send_json(
+                    401,
+                    {"error": "registry auth: Bearer token with sub claim required"},
+                )
                 return
             runner.run(
                 service.a2a_record_delivered(message_id, agent_id, data_dir=data_dir)
@@ -3111,11 +3553,12 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 raise _BadRequest("'message_id' must be an integer") from exc
             agent_id = self._get_authenticated_agent_id()
             if agent_id is None:
-                self._send_json(401, {"error": "registry auth: Bearer token with sub claim required"})
+                self._send_json(
+                    401,
+                    {"error": "registry auth: Bearer token with sub claim required"},
+                )
                 return
-            runner.run(
-                service.a2a_record_seen(message_id, agent_id, data_dir=data_dir)
-            )
+            runner.run(service.a2a_record_seen(message_id, agent_id, data_dir=data_dir))
             self._send_json(200, {"ok": True})
 
         def _handle_a2a_message_receipts(self, msg_id_str: str, qs: dict) -> None:
@@ -3136,7 +3579,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             """
             caller_id = self._get_authenticated_agent_id()
             if caller_id is None and _registry_verifier is not None:
-                self._send_json(401, {"error": "registry auth: Bearer token with sub claim required"})
+                self._send_json(
+                    401,
+                    {"error": "registry auth: Bearer token with sub claim required"},
+                )
                 return
             _validate_a2a_params(qs, frozenset(), self._raw_qs)
             try:
@@ -3145,15 +3591,21 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 raise _BadRequest("message id must be an integer") from exc
             if not self._enforce_message_channel_read(message_id):
                 return
-            result = runner.run(
-                service.a2a_get_receipts(message_id, data_dir=data_dir)
-            )
+            result = runner.run(service.a2a_get_receipts(message_id, data_dir=data_dir))
             if _registry_verifier is not None and caller_id is not None:
                 message_sender = runner.run(self._get_message_sender(message_id))
                 if message_sender != caller_id:
                     result = {
-                        "delivered": [r for r in result.get("delivered", []) if r.get("agent_id") == caller_id],
-                        "read": [r for r in result.get("read", []) if r.get("agent_id") == caller_id],
+                        "delivered": [
+                            r
+                            for r in result.get("delivered", [])
+                            if r.get("agent_id") == caller_id
+                        ],
+                        "read": [
+                            r
+                            for r in result.get("read", [])
+                            if r.get("agent_id") == caller_id
+                        ],
                     }
             self._send_json(200, result)
 
@@ -3175,20 +3627,29 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             """
             caller_id = self._get_authenticated_agent_id()
             if caller_id is None and _registry_verifier is not None:
-                self._send_json(401, {"error": "registry auth: Bearer token with sub claim required"})
+                self._send_json(
+                    401,
+                    {"error": "registry auth: Bearer token with sub claim required"},
+                )
                 return
             _validate_a2a_params(qs, frozenset({"message_id", "agent"}), self._raw_qs)
             message_id_raw = (qs.get("message_id") or [None])[0]
             requested_agent = (qs.get("agent") or [None])[0]
             if message_id_raw is None or requested_agent is None:
-                raise _BadRequest("'message_id' and 'agent' query parameters are required")
+                raise _BadRequest(
+                    "'message_id' and 'agent' query parameters are required"
+                )
             try:
                 message_id = int(message_id_raw)
             except (TypeError, ValueError) as exc:
                 raise _BadRequest("'message_id' must be an integer") from exc
             if not self._enforce_message_channel_read(message_id):
                 return
-            if _registry_verifier is not None and caller_id is not None and caller_id != requested_agent:
+            if (
+                _registry_verifier is not None
+                and caller_id is not None
+                and caller_id != requested_agent
+            ):
                 message_sender = runner.run(self._get_message_sender(message_id))
                 if message_sender is None or message_sender != caller_id:
                     self._send_json(403, {"error": "forbidden"})
@@ -3228,13 +3689,12 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
         def _handle_a2a_alarms_clear(self, key: str) -> None:
             """POST /a2a/alarms/{key}/clear -- re-arm the alarm dedup for key."""
             import urllib.parse as _up
+
             key = _up.unquote(key)
             if not key:
                 self._send_json(404, {"error": "alarm key required"})
                 return
-            result = runner.run(
-                service.a2a_alarms_clear(key, data_dir=data_dir)
-            )
+            result = runner.run(service.a2a_alarms_clear(key, data_dir=data_dir))
             self._send_json(200, result)
 
         # ----- task graph handlers ----------------------------------------
@@ -3263,7 +3723,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             except (TypeError, ValueError) as exc:
                 raise _BadRequest("'priority' must be an integer") from exc
             if depends_on is not None and not isinstance(depends_on, list):
-                raise _BadRequest("'depends_on' must be a list of task IDs when provided")
+                raise _BadRequest(
+                    "'depends_on' must be a list of task IDs when provided"
+                )
             # ``depends_on`` becomes a blocks edge (tasks.create_task), so it
             # must obey the same non-enumerating project scope as the /edges
             # endpoints: a token bound to a project may only depend on that
@@ -3276,7 +3738,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             # (``token_project is None``) pass through untouched.
             if token_project is not None and depends_on:
                 for dep_id in depends_on:
-                    if not self._enforce_edge_project_scope(token_project, dep_id, dep_id):
+                    if not self._enforce_edge_project_scope(
+                        token_project, dep_id, dep_id
+                    ):
                         return
             result = runner.run(
                 service.task_create(
@@ -3434,7 +3898,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if found.get(from_id) != project or found.get(to_id) != project:
                 self._send_json(
                     403,
-                    {"error": "registry auth: task not available in the token's project scope"},
+                    {
+                        "error": "registry auth: task not available in the token's project scope"
+                    },
                 )
                 return False
             return True
@@ -3458,7 +3924,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             try:
                 result = runner.run(
                     service.task_add_edge(
-                        from_id, to_id, edge_type, created_by,
+                        from_id,
+                        to_id,
+                        edge_type,
+                        created_by,
                         data_dir=data_dir,
                     )
                 )
@@ -3482,7 +3951,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             try:
                 result = runner.run(
                     service.task_remove_edge(
-                        from_id, to_id, edge_type,
+                        from_id,
+                        to_id,
+                        edge_type,
                         data_dir=data_dir,
                     )
                 )
@@ -3506,6 +3977,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if display_name is not None and not isinstance(display_name, str):
                 raise _BadRequest("'display_name' must be a string when provided")
             from .admin import InvalidAgentNameError  # noqa: PLC0415
+
             try:
                 result = runner.run(
                     service.admin_shelf_create(
@@ -3528,6 +4000,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 expect_empty_raw is not None and expect_empty_raw.lower() == "true"
             )
             from .admin import ShelfNotFoundError, ShelfNotEmptyError  # noqa: PLC0415
+
             try:
                 result = runner.run(
                     service.admin_shelf_archive(
@@ -3548,6 +4021,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if not self._check_admin_token():
                 return
             from .admin import ShelfNotFoundError  # noqa: PLC0415
+
             try:
                 result = runner.run(
                     service.admin_shelf_unarchive(shelf_id, data_dir=data_dir)
@@ -3577,8 +4051,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 raise _BadRequest("'embedder' must be a string when provided")
             result = runner.run(
                 service.collections_create(
-                    name=name, kind=kind, source_path=source_path,
-                    embedder=embedder, data_dir=data_dir,
+                    name=name,
+                    kind=kind,
+                    source_path=source_path,
+                    embedder=embedder,
+                    data_dir=data_dir,
                 )
             )
             self._send_json(200, {"collection": result, "created": True})
@@ -3592,6 +4069,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
 
         def _handle_collections_get(self, collection_id: str) -> None:
             from .collections import CollectionNotFoundError  # noqa: PLC0415
+
             try:
                 col = runner.run(
                     service.collections_get(collection_id, data_dir=data_dir)
@@ -3608,6 +4086,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 CollectionBusyError,
                 CollectionNotFoundError,
             )
+
             try:
                 receipt = runner.run(
                     service.collections_index_start(collection_id, data_dir=data_dir)
@@ -3629,11 +4108,12 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
 
         def _handle_collections_link(self, collection_id: str, *, unlink: bool) -> None:
             from .collections import CollectionNotFoundError  # noqa: PLC0415
+
             body = self._read_json_body()
             link_type = body.get("type")
             ext_id = body.get("id")
             if not isinstance(link_type, str) or not link_type:
-                raise _BadRequest("'type' (\"taos\" or \"git\") is required")
+                raise _BadRequest('\'type\' ("taos" or "git") is required')
             if not isinstance(ext_id, str) or not ext_id:
                 raise _BadRequest("'id' (non-empty string) is required")
             fn = service.collections_unlink if unlink else service.collections_link
@@ -3648,6 +4128,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
 
         def _handle_collections_grant(self, collection_id: str) -> None:
             from .collections import CollectionNotFoundError  # noqa: PLC0415
+
             body = self._read_json_body()
             agent = body.get("agent")
             if not isinstance(agent, str) or not agent.strip():
@@ -3664,6 +4145,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
         def _handle_collections_revoke(self, collection_id: str, agent: str) -> None:
             import urllib.parse as _up  # noqa: PLC0415
             from .collections import CollectionNotFoundError  # noqa: PLC0415
+
             agent = _up.unquote(agent)
             if not agent.strip():
                 raise _BadRequest("'agent' (non-empty string) is required")
@@ -3681,6 +4163,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             if not self._check_admin_token():
                 return
             from .collections import CollectionNotFoundError  # noqa: PLC0415
+
             try:
                 col = runner.run(
                     service.collections_archive(collection_id, data_dir=data_dir)
@@ -3743,6 +4226,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             clear = body.get("clear", False)
             if not isinstance(clear, bool):
                 raise _BadRequest("'clear' must be a boolean")
+
             # Route the read-modify-write through the single service loop so it
             # serialises with every other config.json writer (ensure_agent,
             # set_control), closing the lost-update race that would silently
@@ -3750,8 +4234,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             async def _apply_acl():
                 try:
                     _config.set_acl(
-                        channel, read=body.get("read"), post=body.get("post"),
-                        clear=clear, data_dir=data_dir,
+                        channel,
+                        read=body.get("read"),
+                        post=body.get("post"),
+                        clear=clear,
+                        data_dir=data_dir,
                     )
                 except ValueError as exc:
                     return str(exc), None
@@ -3770,10 +4257,13 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             channel = (qs.get("channel") or [None])[0]
             if not channel:
                 raise _BadRequest("'channel' query parameter is required")
-            self._send_json(200, {
-                "channel": channel,
-                "acl": self._resolve_channel_acl(channel),
-            })
+            self._send_json(
+                200,
+                {
+                    "channel": channel,
+                    "acl": self._resolve_channel_acl(channel),
+                },
+            )
 
         def _handle_admin_a2a_supersede_message(self) -> None:
             if not self._check_admin_token():
@@ -3794,8 +4284,13 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
     return TaosmdHandler
 
 
-def make_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, data_dir=None,
-                verifier=None, grants_verifier=None):
+def make_server(
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    data_dir=None,
+    verifier=None,
+    grants_verifier=None,
+):
     """Create (but do not start) a :class:`ThreadingHTTPServer`.
 
     Useful for tests that need to bind an ephemeral port (``port=0``) and read
@@ -3847,29 +4342,37 @@ def serve(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, data_dir=None) -> 
             "`taosmd config set-registry-token ...` or clear registry_url.",
             file=sys.stderr,
         )
-    where = "localhost only" if bound_host in {"127.0.0.1", "::1"} else "LAN-reachable (no auth)"
+    where = (
+        "localhost only"
+        if bound_host in {"127.0.0.1", "::1"}
+        else "LAN-reachable (no auth)"
+    )
     if _registry_url is not None and _enforce:
         where = where.replace(" (no auth)", "")
     print(f"taosmd HTTP API listening on http://{bound_host}:{bound_port} ({where})")
     print(f"A2A registry auth mode: {mode}")
     print(f"Inspection UI (read-only): http://{bound_host}:{bound_port}/")
-    print("Endpoints: GET /health, GET /version, POST /ingest, POST /ingest/batch, GET|POST /search, POST /answer-context, "
-          "GET /projects, GET /shelves, "
-          "GET /pending, POST /pending/resolve, "
-          "POST /a2a/send, GET /a2a/messages, GET /a2a/mentions, GET /a2a/stream, "
-          "GET /a2a/channels, GET /a2a/members, "
-          "POST /tasks, GET /tasks, GET /tasks/ready, GET /tasks/prime, "
-          "GET /tasks/edges, "
-          "POST /tasks/{id}, POST /tasks/{id}/edges, POST /tasks/{id}/edges/remove, "
-          "GET /collections, GET /collections/{id}, POST /collections/{id}/link, "
-          "POST /collections/{id}/unlink, POST /collections/{id}/grants, "
-          "DELETE /collections/{id}/grants/{agent}")
-    print("Admin (admin token required): POST /collections, POST /collections/{id}/index, "
-          "DELETE /collections/{id}, "
-          "POST /shelves, POST /shelves/{id}/archive, "
-          "POST /shelves/{id}/unarchive, "
-          "POST /a2a/admin/delete-channel, POST /a2a/admin/rename-channel, "
-          "POST /a2a/admin/supersede-message")
+    print(
+        "Endpoints: GET /health, GET /version, POST /ingest, POST /ingest/batch, GET|POST /search, POST /answer-context, "
+        "GET /projects, GET /shelves, "
+        "GET /pending, POST /pending/resolve, "
+        "POST /a2a/send, GET /a2a/messages, GET /a2a/mentions, GET /a2a/stream, "
+        "GET /a2a/channels, GET /a2a/members, "
+        "POST /tasks, GET /tasks, GET /tasks/ready, GET /tasks/prime, "
+        "GET /tasks/edges, "
+        "POST /tasks/{id}, POST /tasks/{id}/edges, POST /tasks/{id}/edges/remove, "
+        "GET /collections, GET /collections/{id}, POST /collections/{id}/link, "
+        "POST /collections/{id}/unlink, POST /collections/{id}/grants, "
+        "DELETE /collections/{id}/grants/{agent}"
+    )
+    print(
+        "Admin (admin token required): POST /collections, POST /collections/{id}/index, "
+        "DELETE /collections/{id}, "
+        "POST /shelves, POST /shelves/{id}/archive, "
+        "POST /shelves/{id}/unarchive, "
+        "POST /a2a/admin/delete-channel, POST /a2a/admin/rename-channel, "
+        "POST /a2a/admin/supersede-message"
+    )
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
