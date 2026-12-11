@@ -427,17 +427,20 @@ async def ingest(
     Returns:
         ``{"archived": int, "agent": str, "project": str|None, "data_dir": str}`` where ``archived``
         is the count of turns that were archived (including empty/whitespace
-        turns).         When a turn is a duplicate of an already-stored source_id,
+        turns). When a turn is a duplicate of an already-stored source_id,
         nothing is written and the result additionally carries
-        ``"duplicate": True`` and ``"archive_id"`` of the existing row.
+        ``"duplicate": True`` and ``"archive_id"`` of the existing row. When
+        several duplicates exist, only the first one found is reported.
         ``"vector_id"`` is reported only when the existing vector row is still
-        visible -- a superseded turn's vector row is hidden, so retrying a
-        superseded turn's source_id carries ``"vector_id": None``. A retried
-        turn reports ``duplicate`` and writes nothing new -- no new archive
-        row, no new vector row -- even when the original turn was superseded:
-        supersede hides a turn but never deletes it (zero-loss), so the
-        retained archive row still carries the id and retrying it does not
-        resurrect the turn. ``source_id`` is validated
+        visible: an expired (TTL-passed) row is still present on disk, so its
+        real vector id is reported, while a superseded row's vector row is
+        hidden and retrying that source_id falls back to the retained archive
+        row whose ``"vector_id"`` key is present with value ``None``. A
+        retried turn reports ``duplicate`` and writes nothing new -- no new
+        archive row, no new vector row -- even when the original turn was
+        superseded: supersede hides a turn but never deletes it (zero-loss),
+        so the retained archive row still carries the id and retrying it does
+        not resurrect the turn. ``source_id`` is validated
         before the agent registry or any store is touched, so an invalid
         ``source_id`` raises before anything is written: no registry entry for
         a new agent and no store files. When one or more vector writes fail
