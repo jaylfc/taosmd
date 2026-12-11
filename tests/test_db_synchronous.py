@@ -14,7 +14,9 @@
 from __future__ import annotations
 
 import errno
+import logging
 import os
+import stat
 
 import pytest
 
@@ -43,21 +45,21 @@ def _fresh_arc(tmp_path):
 async def test_record_calls_fsync_once_per_record(tmp_path, monkeypatch):
     """record() fsyncs the JSONL archive once per record; the first record of a
     day additionally fsyncs the new file's parent directory."""
-    import stat
-
     real_fsync = os.fsync
     file_calls = 0
     dir_calls = 0
+    # An fstat failure is counted as 'unknown', never as a file fsync.
+    unknown_calls = 0
 
     def counting_fsync(fd):
-        nonlocal file_calls, dir_calls
+        nonlocal file_calls, dir_calls, unknown_calls
         try:
             if stat.S_ISDIR(os.fstat(fd).st_mode):
                 dir_calls += 1
             else:
                 file_calls += 1
         except OSError:
-            file_calls += 1
+            unknown_calls += 1
         return real_fsync(fd)
 
     monkeypatch.setattr("taosmd.archive.os.fsync", counting_fsync)
@@ -72,6 +74,7 @@ async def test_record_calls_fsync_once_per_record(tmp_path, monkeypatch):
     )
     assert file_calls == 2, f"expected one archive-file fsync per record, got {file_calls}"
     assert dir_calls == 1, f"expected one directory fsync for the new day, got {dir_calls}"
+    assert unknown_calls == 0, f"expected no fstat failures, got {unknown_calls}"
 
 
 @pytest.mark.asyncio
@@ -103,3 +106,117 @@ async def test_record_raises_enospc_fsync(tmp_path, monkeypatch):
             event_type="conversation", data={"text": "enospc"}, agent_name="a"
         )
     assert exc.value.errno == errno.ENOSPC
+
+
+@pytest.mark.asyncio
+async def test_record_succeeds_without_o_directory(tmp_path, monkeypatch):
+    """os.O_DIRECTORY is Unix-only. Without it (Windows) directory fsync is
+    skipped and record still succeeds."""
+    monkeypatch.delattr(os, "O_DIRECTORY", raising=False)
+
+    arc = _fresh_arc(tmp_path)
+    await arc.init()
+    rid = await arc.record(
+        event_type="conversation", data={"text": "no-o-directory"}, agent_name="a"
+    )
+    assert rid >= 0
+
+
+@pytest.mark.asyncio
+async def test_directory_sync_open_unsupported_errno_skipped_quietly(
+    tmp_path, monkeypatch, caplog
+):
+    """os.open of the directory failing with EINVAL, EBADF or ENOTSUP is
+    skipped quietly: no warning, and record still succeeds."""
+    real_open = os.open
+    unsupported = [
+        exc for exc in (errno.EINVAL, errno.EBADF, getattr(errno, "ENOTSUP", None))
+        if exc is not None
+    ]
+
+    def fake_open(path, flags, mode=0o777):
+        if os.path.isdir(path):
+            raise OSError(unsupported[0], "Invalid argument")
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr("taosmd.archive.os.open", fake_open)
+
+    arc = _fresh_arc(tmp_path)
+    await arc.init()
+    with caplog.at_level(logging.WARNING, logger="taosmd.archive"):
+        rid = await arc.record(
+            event_type="conversation", data={"text": "einval"}, agent_name="a"
+        )
+    assert rid >= 0
+    assert not any(
+        "directory" in rec.getMessage().lower() for rec in caplog.records
+    ), f"expected no directory-sync warning, got: {[rec.getMessage() for rec in caplog.records]}"
+
+
+@pytest.mark.asyncio
+async def test_directory_sync_open_other_errno_warns_and_record_succeeds(
+    tmp_path, monkeypatch, caplog
+):
+    """os.open of the directory failing with any other errno (EACCES) logs a
+    warning naming the directory, but record still succeeds: the line is
+    written and fsynced by the rest of record()."""
+    real_open = os.open
+
+    def fake_open(path, flags, mode=0o777):
+        if os.path.isdir(path):
+            raise OSError(errno.EACCES, "Permission denied")
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr("taosmd.archive.os.open", fake_open)
+
+    arc = _fresh_arc(tmp_path)
+    await arc.init()
+    with caplog.at_level(logging.WARNING, logger="taosmd.archive"):
+        rid = await arc.record(
+            event_type="conversation", data={"text": "eacces"}, agent_name="a"
+        )
+    assert rid >= 0
+    assert any(
+        "directory" in rec.getMessage().lower() and str(arc._archive_dir) in rec.getMessage()
+        for rec in caplog.records
+    ), f"expected a directory-sync warning naming the directory, got: {[rec.getMessage() for rec in caplog.records]}"
+
+
+@pytest.mark.asyncio
+async def test_record_retries_pending_directory_sync_after_eio(tmp_path, monkeypatch):
+    """A failed directory sync (EIO) stays pending and is retried on the next
+    record that writes to the file, instead of being marked done. The record
+    itself still succeeds because the line is written and fsynced regardless."""
+    real_fsync = os.fsync
+    dir_attempts = 0
+
+    def counting_fsync(fd):
+        nonlocal dir_attempts
+        try:
+            is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
+        except OSError:
+            is_dir = False
+        if is_dir:
+            dir_attempts += 1
+            if dir_attempts <= 2:
+                raise OSError(errno.EIO, "input/output error")
+        return real_fsync(fd)
+
+    monkeypatch.setattr("taosmd.archive.os.fsync", counting_fsync)
+
+    arc = _fresh_arc(tmp_path)
+    await arc.init()
+    rid1 = await arc.record(
+        event_type="conversation", data={"text": "one"}, agent_name="a"
+    )
+    assert rid1 >= 0, "first record must succeed even though directory sync failed"
+    assert dir_attempts == 2, (
+        f"expected two failed directory sync attempts after the first record, got {dir_attempts}"
+    )
+    rid2 = await arc.record(
+        event_type="conversation", data={"text": "two"}, agent_name="a"
+    )
+    assert rid2 >= 0, "second record must succeed once the retried directory sync works"
+    assert dir_attempts == 3, (
+        f"expected the retried directory sync to succeed on the third attempt, got {dir_attempts}"
+    )
