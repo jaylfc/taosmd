@@ -102,7 +102,10 @@ Endpoints
                            ``turn_index``, ``session_date`` and ``source_id``
                            fields are forwarded verbatim; ``source_id`` makes a
                            retried turn idempotent on (shelf, source_id),
-                           same contract as ``/ingest/batch``).
+                           same contract as ``/ingest/batch``: the retry reports
+                           ``duplicate`` and writes nothing new, even when the
+                           original turn was superseded -- supersede hides a
+                           turn but never deletes it, so it is not resurrected).
                            When one or more vector writes fail (embedder down), the result
                            adds ``"vector_failures": int`` and ``"degraded": true``: the
                            turns are archived but not searchable until reconcile repairs

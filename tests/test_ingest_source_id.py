@@ -462,6 +462,23 @@ def test_source_id_validation(isolated):
     assert result["archived"] == 1
 
 
+def test_invalid_source_id_creates_no_stores_or_registry_entry(isolated):
+    # Validation runs before the agent registry and any store is touched, so
+    # an invalid source_id for a brand-new agent leaves nothing on disk.
+    assert not list(isolated.iterdir())
+    for bad in ("", 7, "x" * 513):
+        with pytest.raises(ValueError, match="source_id"):
+            asyncio.run(
+                taosmd.ingest(
+                    {"role": "user", "content": "x", "source_id": bad},
+                    agent="brand-new-agent",
+                    data_dir=str(isolated),
+                )
+            )
+    # No registry entry (agents.json) and no store files were created.
+    assert not list(isolated.iterdir())
+
+
 # ---------------------------------------------------------------------------
 # (e) concurrency: 20 simultaneous ingests of the same (shelf, source_id)
 # ---------------------------------------------------------------------------
@@ -597,6 +614,68 @@ def test_event_ts_and_source_id_compose(isolated):
     assert meta["timestamp"] == expected_ts
     assert len(_archive_rows(stores, "alice")) == 1
     assert len(_vector_rows(stores)) == 1
+
+
+# ---------------------------------------------------------------------------
+# (l) a superseded turn stays a duplicate on retry
+# ---------------------------------------------------------------------------
+
+
+def test_superseded_turn_stays_a_duplicate(isolated):
+    """Retrying a superseded turn's source_id reports duplicate and writes nothing.
+
+    Supersede hides the vector row (valid_to set) but never deletes it
+    (zero-loss): the raw row and the archive row stamped with source_id are
+    retained. The dedup fallback finds the archive row, so the retry reports
+    ``duplicate``, archives nothing new, and does not resurrect the turn in
+    vector recall.
+    """
+    stores = asyncio.run(taosmd_api._ensure_stores(str(isolated)))
+    _patch_embedder(stores)
+
+    first = _ingest(isolated, source_id="s1")
+    assert first["archived"] == 1
+    assert "duplicate" not in first
+
+    archive_id = _archive_rows(stores, "alice")[0]["id"]
+
+    # Supersede the turn: soft-hide its vector row, retain everything.
+    asyncio.run(
+        taosmd.service.supersede(
+            TEXT, agent="alice", force=True, data_dir=str(isolated)
+        )
+    )
+    hidden = asyncio.run(
+        taosmd.service.list_hidden(agent="alice", data_dir=str(isolated))
+    )
+    assert len(hidden) == 1
+    assert hidden[0]["text"] == TEXT
+
+    # Hidden from vector recall.
+    found = asyncio.run(
+        stores["vector"].search(TEXT, limit=5, hybrid=False, fusion="none")
+    )
+    assert all(h["text"] != TEXT for h in found)
+
+    # Retry: same source_id on a superseded turn reports a duplicate, writes
+    # nothing new, and does not resurrect the turn.
+    second = _ingest(isolated, source_id="s1")
+    assert second["duplicate"] is True
+    assert second["archived"] == 0
+    assert second["archive_id"] == archive_id
+    assert second.get("vector_id") is None
+
+    # Still exactly one archive row and one (hidden) vector row.
+    assert len(_archive_rows(stores, "alice")) == 1
+    assert len(_vector_rows(stores)) == 1
+    found = asyncio.run(
+        stores["vector"].search(TEXT, limit=5, hybrid=False, fusion="none")
+    )
+    assert all(h["text"] != TEXT for h in found)
+    hidden = asyncio.run(
+        taosmd.service.list_hidden(agent="alice", data_dir=str(isolated))
+    )
+    assert len(hidden) == 1
 
 
 # ---------------------------------------------------------------------------
