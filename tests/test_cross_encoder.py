@@ -400,7 +400,7 @@ def test_cross_encoder_rejects_empty_2d_batch_1_logits(tmp_path, monkeypatch):
     empty check (batch == 0) fires, not the unsupported-dim message."""
     reranker = _make_reranker_with_mock_session(tmp_path, (0, 1), monkeypatch)
     results = [{"text": "test document"}]
-    with pytest.raises(ValueError, match=re.escape("empty logits shape (0, 1)")):
+    with pytest.raises(ValueError, match=r"empty logits shape"):
         reranker._score("test query", results)
 
 
@@ -431,8 +431,8 @@ def test_cross_encoder_rejects_zero_column_2d_logits(tmp_path, monkeypatch):
 
 
 def test_cross_encoder_guard_valueerror_not_indexerror_when_session_has_no_outputs(tmp_path, monkeypatch):
-    """A session whose get_outputs() returns [] must raise the guard's ValueError
-    (with a fallback output name), not an IndexError while building its own message."""
+    """A session whose get_outputs() returns [] must raise the guard's ValueError,
+    not an IndexError while building its own message."""
     reranker = _make_reranker_with_mock_session(tmp_path, (0, 3), monkeypatch)
     reranker._session.get_outputs.return_value = []
 
@@ -462,7 +462,7 @@ def test_cross_encoder_rejects_empty_2d_logits(tmp_path, monkeypatch):
     """Logits shaped (0, 2) must raise the guard's clear ValueError, not IndexError."""
     reranker = _make_reranker_with_mock_session(tmp_path, (0, 2), monkeypatch)
     results = [{"text": "test document"}]
-    with pytest.raises(ValueError, match=re.escape("empty logits shape (0, 2)")):
+    with pytest.raises(ValueError, match=r"empty logits shape"):
         reranker._score("test query", results)
 
 

@@ -148,7 +148,7 @@ class CrossEncoderReranker:
                     f"Cross-encoder model at {model_path} produced zero-column logits output shape {shape} "
                     f"(output name: {self._output_name()}). "
                     f"Expected logits shaped (batch,), (batch, 1), or (batch, 2). "
-                    f"Got (batch, 0) -- expected a scoring head."
+                    f"Got (batch, 0) -- zero-column output, expected a scoring head."
                 )
             # Report an unsupported dim before the empty check so (0, 3) and
             # (0, 5) surface the dim message instead of 'empty logits'.
