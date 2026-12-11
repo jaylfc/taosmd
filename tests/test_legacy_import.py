@@ -935,6 +935,30 @@ def test_remove_temps_reports_kept_sidecar_not_temp(tmp_path):
     assert sidecar.is_dir()
 
 
+def test_remove_temps_sidecars_still_cleaned_when_temp_unlink_fails(tmp_path):
+    """The temp file's unlink fails but its -shm sidecar is still removed:
+    sidecars are always processed and the temp itself is the only kept path."""
+    dest = _fresh(tmp_path / "dest")
+    temp = dest / ".vector-memory.db.taosmd-import-tmp-42"
+    temp.write_bytes(b"temp copy")
+    sidecar = Path(str(temp) + "-shm")
+    sidecar.write_bytes(b"sidecar")
+
+    real_unlink = Path.unlink
+
+    def unlink_raises_for_temp(self, *args, **kwargs):
+        if self == temp:
+            raise PermissionError("temp unlink failed")
+        return real_unlink(self, *args, **kwargs)
+
+    with mock.patch.object(Path, "unlink", unlink_raises_for_temp):
+        failed = legacy_import._remove_temps([(temp, dest / "vector-memory.db")])
+
+    assert failed == [temp]
+    assert temp.exists()
+    assert not sidecar.exists()
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
 def test_rollback_message_lists_cleanup_failures_too(tmp_path, capsys):
     """When rollback fails, the failure message must also list the cleanup

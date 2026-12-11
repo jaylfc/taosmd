@@ -528,7 +528,6 @@ def _remove_temps(temps: list[tuple[Path, Path]]) -> list[Path]:
             except OSError:
                 if temp_path.exists():
                     failed.append(temp_path)
-                continue
         for suffix in ("-wal", "-shm"):
             sidecar = Path(str(temp_path) + suffix)
             if sidecar.exists():
