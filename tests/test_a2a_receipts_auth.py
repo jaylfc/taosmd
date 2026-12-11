@@ -9,6 +9,7 @@ identity, with three-way behaviour:
 """
 
 from __future__ import annotations
+import hashlib
 
 import json
 import threading
@@ -103,7 +104,7 @@ def authed_server(tmp_path, monkeypatch):
     stores = httpd.service_loop.run(taosmd_api._ensure_stores(str(data_dir)))
 
     async def _fake_embed(text, task="search_document"):
-        h = hash(text) & 0xFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big")
         return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
     stores["vector"].embed = _fake_embed  # type: ignore[assignment]
 
@@ -131,7 +132,7 @@ def standalone_server(tmp_path, monkeypatch):
     stores = httpd.service_loop.run(taosmd_api._ensure_stores(str(data_dir)))
 
     async def _fake_embed(text, task="search_document"):
-        h = hash(text) & 0xFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big")
         return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
     stores["vector"].embed = _fake_embed  # type: ignore[assignment]
 

@@ -5,6 +5,7 @@ and that there is zero cross-agent leakage when scoped correctly.
 """
 
 from __future__ import annotations
+import hashlib
 
 import asyncio
 import time
@@ -27,7 +28,7 @@ def _fake_embedder(vmem: VectorMemory) -> None:
         # Combine token hashes with XOR to get a single hash
         combined_hash = 0
         for token in tokens:
-            combined_hash ^= hash(token)
+            combined_hash ^= int.from_bytes(hashlib.sha256(token.encode("utf-8")).digest()[:8], "big")
         # Ensure we have a 64-bit value
         combined_hash &= 0xFFFFFFFFFFFFFFFF
         return [((combined_hash >> (i * 3)) & 0xFF) / 255.0 - 0.5 for i in range(16)]

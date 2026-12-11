@@ -7,6 +7,7 @@ Covers:
   (d) valid matching token -> 200 on all four endpoints
 """
 from __future__ import annotations
+import hashlib
 
 import asyncio
 import io
@@ -250,7 +251,7 @@ def test_inbox_advance_with_valid_matching_token_succeeds(authed_server, tmp_pat
     vmem = stores["vector"]
 
     async def _fake_embed(text, task="search_document"):
-        h = hash(text) & 0xFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big")
         return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
     vmem.embed = _fake_embed  # type: ignore[assignment]
 
@@ -285,7 +286,7 @@ def test_ack_with_valid_matching_token_succeeds(authed_server, tmp_path, monkeyp
     vmem = stores["vector"]
 
     async def _fake_embed(text, task="search_document"):
-        h = hash(text) & 0xFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big")
         return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
     vmem.embed = _fake_embed  # type: ignore[assignment]
 
@@ -317,7 +318,7 @@ def test_inbox_unhandled_with_valid_matching_token_succeeds(authed_server, tmp_p
     vmem = stores["vector"]
 
     async def _fake_embed(text, task="search_document"):
-        h = hash(text) & 0xFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big")
         return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
     vmem.embed = _fake_embed  # type: ignore[assignment]
 
