@@ -348,6 +348,30 @@ class ArchiveStore:
         dt = datetime.fromtimestamp(ts, tz=timezone.utc)
         return self._archive_dir / f"{dt.year}" / f"{dt.month:02d}" / f"{dt.day:02d}.jsonl"
 
+    @staticmethod
+    def _fsync_dir_once(dir_path: Path) -> None:
+        """fsync a directory once so a newly created file's entry survives power loss.
+
+        Skips quietly where directory fsync is unsupported (EINVAL, EBADF, or
+        ENOTSUP when present; ENOTSUP is looked up with getattr because not
+        every platform defines it).
+        """
+        try:
+            dir_fd = os.open(dir_path, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError:
+            return
+        try:
+            os.fsync(dir_fd)
+        except OSError as exc:
+            if exc.errno not in (
+                errno.EINVAL,
+                errno.EBADF,
+                getattr(errno, "ENOTSUP", None),
+            ):
+                raise
+        finally:
+            os.close(dir_fd)
+
     def _ensure_file(self, ts: float) -> tuple[Any, str]:
         """Ensure the daily JSONL file is open for writing.
 
@@ -365,6 +389,7 @@ class ArchiveStore:
             path.parent.mkdir(parents=True, exist_ok=True)
             self._current_file = open(path, "a", encoding="utf-8")
             self._current_date = date_str
+            self._fsync_dir_once(path.parent)
         return self._current_file, str(path)
 
     async def record(
@@ -460,6 +485,7 @@ class ArchiveStore:
                     os.fsync(f.fileno())
                 except OSError as exc:
                     if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+                        self._line_counts.pop(file_path, None)
                         raise
                     logger.warning(
                         "fsync refused on %s (errno %s); archive write not durable",
