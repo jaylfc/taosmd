@@ -423,7 +423,12 @@ def test_cli_probe_does_not_run_status_all(tmp_path, monkeypatch, capsys):
 def test_legacy_json_store_text_says_supported_not_error(tmp_path):
     _make_vector_db(tmp_path / VEC, marker=LEGACY_MARKER, rows=["[0.1]"])
     reason = _vec(_probe(tmp_path)).reason
-    assert "supported as is" in reason and "not an error" in reason
+    assert reason == (
+        "legacy marker without dense_format (JSON vectors); supported as is, "
+        "not an error. To shrink the store about 4x, run: taosmd migrate "
+        "--convert-vectors (makes a verified backup first; older releases "
+        "cannot read the store afterwards)."
+    )
 
 
 @pytest.mark.parametrize("marker", [

@@ -84,8 +84,9 @@ _KNOWN_DENSE_FORMATS = frozenset({"f32", "none"})
 _VECTOR_DB = "vector_memory"
 _WAL_REASON = "live writer or uncheckpointed WAL"
 _JSON_NOTE = (
-    "{what}; supported as is, not an error (an explicit conversion is optional "
-    "and is not run on open)"
+    "{what}; supported as is, not an error. To shrink the store about 4x, "
+    "run: taosmd migrate --convert-vectors (makes a verified backup first; "
+    "older releases cannot read the store afterwards)."
 )
 _NOT_CREATED = "not created yet"
 #: Unparseable marker text is capped at this many characters in reasons and
