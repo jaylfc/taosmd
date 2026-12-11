@@ -1624,3 +1624,31 @@ def test_ingest_service_value_error_returns_500_without_leak(live_server, monkey
     assert status == 500, body
     assert internal not in json.dumps(body), body
     assert "error" in body
+
+
+def test_ingest_naive_iso_timestamp_returns_400(live_server):
+    """A naive ISO-8601 timestamp (no UTC offset) is refused over HTTP.
+
+    Pins the library's naive-string rejection over POST /ingest, as the
+    changelog claims (#870 nits).
+    """
+    status, body = _post(
+        f"{live_server}/ingest",
+        {"text": "naive timestamp must be refused over HTTP", "agent": "http-ts-naive", "timestamp": "2023-05-08T00:00:00"},
+    )
+    assert status == 400, body
+    assert "timestamp" in body["error"].lower(), body
+
+
+def test_ingest_bad_timestamp_400_omits_raw_value(live_server):
+    """The bad-timestamp 400 body names the type only, never the raw value.
+
+    The client value must not be echoed back in the error body.
+    """
+    status, body = _post(
+        f"{live_server}/ingest",
+        {"text": "raw value must not be echoed", "agent": "http-ts-noecho", "timestamp": "2023-05-08T00:00:00"},
+    )
+    assert status == 400, body
+    assert body["error"] == "invalid timestamp: str", body
+    assert "2023-05-08T00:00:00" not in json.dumps(body), body
