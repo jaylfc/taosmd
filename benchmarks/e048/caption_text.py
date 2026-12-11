@@ -38,6 +38,34 @@ def _sha256_str(s: str) -> str:
     return hashlib.sha256(s.encode("utf-8")).hexdigest()
 
 
+def init_minilm_vm(onnx_dir: str):
+    tmpdir = tempfile.mkdtemp()
+    db_path = os.path.join(tmpdir, "vm.db")
+    vm = VectorMemory(db_path=db_path, embed_mode="onnx", onnx_path=onnx_dir)
+    asyncio.run(vm.init())
+    if (
+        getattr(vm, "_embed_mode", None) != "onnx"
+        or getattr(vm, "_onnx_session", None) is None
+    ):
+        raise RuntimeError(f"MiniLM ONNX model did not load from {onnx_dir}")
+    return vm, tmpdir
+
+
+def embed_texts(vm, texts: list[str], task: str) -> np.ndarray:
+    if not texts:
+        return np.zeros((0, 384), dtype=np.float32)
+    vecs = []
+    for t in texts:
+        v = asyncio.run(vm.embed(t, task=task))
+        arr = np.array(v, dtype=np.float32)
+        vecs.append(arr)
+    mat = np.stack(vecs, axis=0)
+    norms = np.linalg.norm(mat, axis=1, keepdims=True)
+    norms[norms == 0] = 1
+    mat = (mat / norms).astype(np.float32)
+    return mat
+
+
 class CaptionTextImageEmbedder(MediaEmbedder):
     modality = "image"
 
@@ -72,15 +100,7 @@ class CaptionTextImageEmbedder(MediaEmbedder):
             Path(self.cache_path).touch()
 
         # Initialize VectorMemory for text embeddings
-        self._tmpdir = tempfile.mkdtemp()
-        db_path = os.path.join(self._tmpdir, "vm.db")
-        self._vm = VectorMemory(db_path=db_path, embed_mode="onnx", onnx_path=self.onnx_dir)
-        asyncio.run(self._vm.init())
-        if (
-            getattr(self._vm, '_embed_mode', None) != 'onnx'
-            or getattr(self._vm, '_onnx_session', None) is None
-        ):
-            raise RuntimeError(f"MiniLM ONNX model did not load from {self.onnx_dir}")
+        self._vm, self._tmpdir = init_minilm_vm(self.onnx_dir)
 
         # Compute cache sha256 at init time? provenance says "captions_cache_sha256 (hex of the cache file at the time provenance() is called)"
         # We'll compute it when called
@@ -184,37 +204,13 @@ class CaptionTextImageEmbedder(MediaEmbedder):
         return caption_stripped
 
     def embed_queries(self, texts: list[str]) -> np.ndarray:
-        if not texts:
-            return np.zeros((0, 384), dtype=np.float32)
-        vecs = []
-        for t in texts:
-            v = asyncio.run(self._vm.embed(t, task="search_query"))
-            # v might be list or array
-            arr = np.array(v, dtype=np.float32)
-            vecs.append(arr)
-        mat = np.stack(vecs, axis=0)
-        # Ensure float32 and normalized
-        norms = np.linalg.norm(mat, axis=1, keepdims=True)
-        norms[norms == 0] = 1
-        mat = (mat / norms).astype(np.float32)
-        return mat
+        return embed_texts(self._vm, texts, task="search_query")
 
     def embed_items(self, paths: list[str]) -> np.ndarray:
         if not paths:
             return np.zeros((0, 384), dtype=np.float32)
-        captions = []
-        for p in paths:
-            captions.append(self._caption_image(p))
-        vecs = []
-        for c in captions:
-            v = asyncio.run(self._vm.embed(c, task="search_document"))
-            arr = np.array(v, dtype=np.float32)
-            vecs.append(arr)
-        mat = np.stack(vecs, axis=0)
-        norms = np.linalg.norm(mat, axis=1, keepdims=True)
-        norms[norms == 0] = 1
-        mat = (mat / norms).astype(np.float32)
-        return mat
+        captions = [self._caption_image(p) for p in paths]
+        return embed_texts(self._vm, captions, task="search_document")
 
     def provenance(self) -> dict:
         model_files = {}
