@@ -1142,7 +1142,6 @@ def make_fake(**kwargs):
 
 
 def test_run_without_rankings_path(tmp_path):
-    """Test that run() doesn't write rankings file when rankings_path is None."""
     manifest = tmp_path / "manifest.jsonl"
     items = []
     for i in range(2):
@@ -1201,3 +1200,133 @@ def test_run_without_rankings_path(tmp_path):
     # Check that result does NOT contain rankings_path or rankings_sha256
     assert "rankings_path" not in result
     assert "rankings_sha256" not in result
+
+
+class ScreenshotEmbedder:
+    """One-hot embedder mapping item stems and query texts to fixed vectors."""
+    
+    def __init__(self):
+        self.dim = 4
+        self.name = "screenshot-test-embedder"
+        self.modality = "image"
+        self._vecs = {
+            "item0": [1.0, 0.0, 0.0, 0.0],
+            "item1": [0.0, 1.0, 0.0, 0.0],
+            "item2": [0.0, 0.0, 1.0, 0.0],
+            "item3": [0.0, 0.0, 0.0, 1.0],
+        }
+
+    def embed_items(self, paths):
+        vecs = [self._vecs[Path(p).stem] for p in paths]
+        return np.array(vecs, dtype=np.float32)
+
+    def embed_queries(self, texts):
+        vecs = []
+        for text in texts:
+            key = "item" + text[1:] if text.startswith("q") else text
+            vecs.append(self._vecs[key])
+        return np.array(vecs, dtype=np.float32)
+
+    def provenance(self):
+        return {
+            "model_id": "fake-model",
+            "revision": "1.0",
+            "model_files": {"fake.onnx": "a" * 64},
+            "runtime": "onnxruntime",
+            "runtime_version": "1.16.0",
+            "execution_provider": "CPUExecutionProvider",
+            "dtype": "float32",
+        }
+
+
+def test_screenshot_subset_recall(tmp_path):
+    """Recall@K reported for the screenshot subset beside the overall figure.
+
+    item1 and item2 carry screenshot=True; every caption matches its own item
+    (one-hot), so overall recall is perfect and the screenshot subset recall
+    is perfect too, with subset size stated in the result.
+    """
+    for stem in ("item0", "item1", "item2", "item3"):
+        tmp_path.joinpath(f"{stem}.txt").write_text("x")
+
+    items = [
+        {"id": "item0", "path": str(tmp_path / "item0.txt"), "captions": ["q0"]},
+        {"id": "item1", "path": str(tmp_path / "item1.txt"), "captions": ["q1"], "screenshot": True},
+        {"id": "item2", "path": str(tmp_path / "item2.txt"), "captions": ["q2"], "screenshot": True},
+        {"id": "item3", "path": str(tmp_path / "item3.txt"), "captions": ["q3"]},
+    ]
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text("\n".join(json.dumps(it) for it in items) + "\n")
+
+    result = run(manifest, ScreenshotEmbedder())
+
+    assert result["n_items"] == 4
+    assert result["n_screenshot_items"] == 2
+    assert result["n_screenshot_queries"] == 2
+    assert result["metrics"]["R@1"] == 1.0
+    assert result["metrics"]["R@5"] == 1.0
+    assert result["metrics"]["R@1_screenshot"] == 1.0
+    assert result["metrics"]["R@5_screenshot"] == 1.0
+    assert result["metrics"]["R@10_screenshot"] == 1.0
+
+
+def test_screenshot_subset_partial_recall(tmp_path):
+    """Screenshot subset recall reflects only queries of screenshot items."""
+    for stem in ("item0", "item1", "item2"):
+        tmp_path.joinpath(f"{stem}.txt").write_text("x")
+
+    # item0 -> item0, item1 -> item1 (screenshot), item2 -> item2 (screenshot)
+    # but item2's caption vector matches item1's vector instead of item2.
+    items = [
+        {"id": "item0", "path": str(tmp_path / "item0.txt"), "captions": ["q0"]},
+        {"id": "item1", "path": str(tmp_path / "item1.txt"), "captions": ["q1"], "screenshot": True},
+        {"id": "item2", "path": str(tmp_path / "item2.txt"), "captions": ["q1"], "screenshot": True},
+    ]
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text("\n".join(json.dumps(it) for it in items) + "\n")
+
+    result = run(manifest, ScreenshotEmbedder())
+
+    assert result["n_screenshot_items"] == 2
+    assert result["n_screenshot_queries"] == 2
+    # Overall: q0 hits item0, q1 (of item1) hits item1, second q1 (of item2)
+    # hits item1 not item2 -> R@1 = 2/3.
+    assert result["metrics"]["R@1"] == pytest.approx(2 / 3)
+    # Screenshot subset: item1's own query hits (rank 0), item2's query hits
+    # item1 (rank 0) not item2 -> R@1 = 1/2.
+    assert result["metrics"]["R@1_screenshot"] == pytest.approx(0.5)
+
+
+def test_no_screenshot_items_means_no_subset_metrics(tmp_path):
+    """Without any screenshot flag the result carries no screenshot keys."""
+    tmp_path.joinpath("item0.txt").write_text("x")
+    tmp_path.joinpath("item1.txt").write_text("x")
+
+    items = [
+        {"id": "item0", "path": str(tmp_path / "item0.txt"), "captions": ["q0"]},
+        {"id": "item1", "path": str(tmp_path / "item1.txt"), "captions": ["q1"]},
+    ]
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text("\n".join(json.dumps(it) for it in items) + "\n")
+
+    result = run(manifest, ScreenshotEmbedder())
+
+    assert result["n_screenshot_items"] == 0
+    assert result["n_screenshot_queries"] == 0
+    for key in result["metrics"]:
+        assert not key.endswith("_screenshot")
+
+
+def test_load_manifest_rejects_non_bool_screenshot(tmp_path):
+    """A screenshot value that is not a bool is refused."""
+    manifest = tmp_path / "manifest.jsonl"
+    dummy = tmp_path / "d0.txt"
+    dummy.write_text("content")
+
+    items = [
+        {"id": "d0", "path": str(dummy), "captions": ["x"], "screenshot": "yes"},
+    ]
+    manifest.write_text("\n".join(json.dumps(it) for it in items) + "\n")
+
+    with pytest.raises(ValueError, match="screenshot must be a bool"):
+        load_manifest(manifest)

@@ -127,3 +127,173 @@ def test_golden_readme_image():
     query_emb = embedder.embed_texts(["Which planet is known as the Red Planet?"], kind="query")[0]
     doc_scores = doc_embs @ query_emb
     assert np.argmax(doc_scores) == 1
+
+
+# ---------------------------------------------------------------------------
+# Tests for image_token_budget (fakes: no onnxruntime/model files needed)
+# ---------------------------------------------------------------------------
+
+def test_image_token_budget_passthrough_and_provenance(tmp_path, monkeypatch):
+    from benchmarks.e048.eg2_embedder import EG2ImageEmbedder
+
+    import sys, types
+    import numpy as np
+
+    class FakeVisionSession:
+        def run(self, names, feeds):
+            return [np.zeros((2, 512), dtype=np.float32)]
+
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.InferenceSession = lambda *a, **k: FakeVisionSession()
+    fake_ort.__version__ = "1.16.0"
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    class FakeProcessor:
+        def __init__(self, *a, **k):
+            self.last_kwargs = dict(k)
+
+        @classmethod
+        def from_pretrained(cls, *a, **k):
+            return cls()
+
+        def __call__(self, *a, **k):
+            self.last_kwargs = dict(k)
+            input_ids = np.array([[1, 2, 3]], dtype=np.int64)
+            attention_mask = np.array([[1, 1, 1]], dtype=np.int64)
+            out = {"input_ids": input_ids, "attention_mask": attention_mask}
+            if "images" in k:
+                out["pixel_values"] = np.zeros((1, 18, 768), dtype=np.float32)
+                out["image_position_ids"] = np.zeros((1, 18, 2), dtype=np.int64)
+            return out
+
+    fake_transformers = types.ModuleType("transformers")
+    fake_transformers.AutoProcessor = FakeProcessor
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    model_dir = tmp_path / "eg2"
+    model_dir.mkdir()
+    embedder = EG2ImageEmbedder(str(model_dir), image_token_budget=140)
+
+    assert embedder.embedder.image_token_budget == 140
+
+    # Text-only processing still forwards the budget to the processor.
+    embedder.embed_queries(["a query"])
+    assert embedder.embedder.processor.last_kwargs["image_token_budget"] == 140
+
+    # Provenance records the budget.
+    prov = embedder.provenance()
+    assert prov["image_token_budget"] == 140
+
+
+def test_image_token_budget_default_is_280(tmp_path, monkeypatch):
+    from benchmarks.e048.eg2_embedder import EG2ImageEmbedder
+
+    import sys, types
+    import numpy as np
+
+    class FakeVisionSession:
+        def run(self, names, feeds):
+            return [np.zeros((2, 512), dtype=np.float32)]
+
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.InferenceSession = lambda *a, **k: FakeVisionSession()
+    fake_ort.__version__ = "1.16.0"
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    class FakeProcessor:
+        def __init__(self, *a, **k):
+            self.last_kwargs = dict(k)
+
+        @classmethod
+        def from_pretrained(cls, *a, **k):
+            return cls()
+
+        def __call__(self, *a, **k):
+            self.last_kwargs = dict(k)
+            input_ids = np.array([[1, 2, 3]], dtype=np.int64)
+            attention_mask = np.array([[1, 1, 1]], dtype=np.int64)
+            return {"input_ids": input_ids, "attention_mask": attention_mask}
+
+    fake_transformers = types.ModuleType("transformers")
+    fake_transformers.AutoProcessor = FakeProcessor
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    model_dir = tmp_path / "eg2"
+    model_dir.mkdir()
+    embedder = EG2ImageEmbedder(str(model_dir))
+
+    assert embedder.embedder.image_token_budget == 280
+    embedder.embed_queries(["a query"])
+    assert embedder.embedder.processor.last_kwargs["image_token_budget"] == 280
+
+
+def test_image_token_budget_images_call(tmp_path, monkeypatch):
+    from benchmarks.e048.eg2_embedder import EG2ImageEmbedder
+
+    import sys, types
+    import numpy as np
+
+    class FakeVisionSession:
+        def run(self, names, feeds):
+            return [np.zeros((2, 512), dtype=np.float32)]
+
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.InferenceSession = lambda *a, **k: FakeVisionSession()
+    fake_ort.__version__ = "1.16.0"
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    class FakeProcessor:
+        def __init__(self, *a, **k):
+            self.last_kwargs = dict(k)
+
+        @classmethod
+        def from_pretrained(cls, *a, **k):
+            return cls()
+
+        def __call__(self, *a, **k):
+            self.last_kwargs = dict(k)
+            input_ids = np.array([[258880, 5, 258880]], dtype=np.int64)
+            attention_mask = np.array([[1, 1, 1]], dtype=np.int64)
+            out = {"input_ids": input_ids, "attention_mask": attention_mask}
+            if "images" in k:
+                out["pixel_values"] = np.zeros((1, 18, 768), dtype=np.float32)
+                out["image_position_ids"] = np.zeros((1, 18, 2), dtype=np.int64)
+            return out
+
+    fake_transformers = types.ModuleType("transformers")
+    fake_transformers.AutoProcessor = FakeProcessor
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    model_dir = tmp_path / "eg2"
+    model_dir.mkdir()
+    embedder = EG2ImageEmbedder(str(model_dir), image_token_budget=70)
+
+    pytest.importorskip("PIL.Image")
+    from PIL import Image
+    img = Image.new("RGB", (8, 8), color="red")
+    embedder.embed_images([img])
+    assert embedder.embedder.processor.last_kwargs["image_token_budget"] == 70
+
+
+def test_image_token_budget_rejected_raises_naming_budget(tmp_path):
+    from benchmarks.e048.eg2_embedder import EG2ImageEmbedder
+
+    # Validation happens before any library import or model file access.
+    with pytest.raises(ValueError) as exc:
+        EG2ImageEmbedder(str(tmp_path / "eg2"), image_token_budget=500)
+    assert "500" in str(exc.value)
+    assert "image_token_budget" in str(exc.value)
+
+    for bad in (0, 100, 210, 1000):
+        with pytest.raises(ValueError) as exc:
+            EG2ImageEmbedder(str(tmp_path / "eg2"), image_token_budget=bad)
+        assert str(bad) in str(exc.value)

@@ -10,8 +10,12 @@ IMAGE_TOKEN_ID = 258880
 QUERY_PREFIX = "task: search result | query: "
 DOC_PREFIX = "title: none | text: "
 
+# image_token_budget values the EmbeddingGemma-2 ONNX graph accepts.
+# Any other value is rejected by the graph; never fall back silently.
+ALLOWED_IMAGE_TOKEN_BUDGETS = (70, 140, 280, 1120)
 
-def build_text_model_feeds(proc_out: dict, vision_session) -> dict:
+
+def build_text_model_feeds(proc_out: dict, vision_session, image_token_budget: int | None = None) -> dict:
     feeds = {
         "input_ids": proc_out["input_ids"].astype(np.int64),
         "attention_mask": proc_out["attention_mask"].astype(np.int64),
@@ -28,8 +32,13 @@ def build_text_model_feeds(proc_out: dict, vision_session) -> dict:
         )[0]
         n_placeholders = int((feeds["input_ids"] == IMAGE_TOKEN_ID).sum())
         if image_features.shape[0] != n_placeholders:
+            budget_detail = (
+                f" (image_token_budget={image_token_budget})"
+                if image_token_budget is not None
+                else ""
+            )
             raise ValueError(
-                f"image_features rows {image_features.shape[0]} != placeholder count {n_placeholders}"
+                f"image_features rows {image_features.shape[0]} != placeholder count {n_placeholders}{budget_detail}"
             )
         feeds["image_features"] = image_features.astype(np.float32)
     else:
@@ -48,7 +57,14 @@ class EG2Embedder:
         variant: str = "",
         providers: list[str] | None = None,
         load_vision: bool = True,
+        image_token_budget: int = 280,
     ):
+        if image_token_budget not in ALLOWED_IMAGE_TOKEN_BUDGETS:
+            raise ValueError(
+                f"Invalid image_token_budget {image_token_budget!r}; "
+                f"allowed values are {list(ALLOWED_IMAGE_TOKEN_BUDGETS)}"
+            )
+        self.image_token_budget = image_token_budget
         self.model_dir = Path(model_dir)
         self.variant = variant
         self.providers = providers or ["CPUExecutionProvider"]
@@ -77,8 +93,8 @@ class EG2Embedder:
         else:
             raise ValueError(f"Unknown kind: {kind}")
 
-        proc_out = self.processor(text=prefixed, return_tensors="np")
-        feeds = build_text_model_feeds(proc_out, self.vision_session)
+        proc_out = self.processor(text=prefixed, return_tensors="np", image_token_budget=self.image_token_budget)
+        feeds = build_text_model_feeds(proc_out, self.vision_session, image_token_budget=self.image_token_budget)
         outputs = self.text_session.run(["sentence_embedding"], feeds)[0]
         norms = np.linalg.norm(outputs, axis=1, keepdims=True)
         norms[norms == 0] = 1
@@ -87,7 +103,7 @@ class EG2Embedder:
     def embed_images(self, images: list) -> np.ndarray:
         embeddings = []
         for img in images:
-            proc_out = self.processor(text=None, images=[[img]], return_tensors="np")
+            proc_out = self.processor(text=None, images=[[img]], return_tensors="np", image_token_budget=self.image_token_budget)
             feeds = build_text_model_feeds(proc_out, self.vision_session)
             outputs = self.text_session.run(["sentence_embedding"], feeds)[0]
             embeddings.append(outputs[0])
@@ -135,8 +151,15 @@ class EG2ImageEmbedder:
         model_dir: str,
         variant: str = "",
         providers: list[str] | None = None,
+        image_token_budget: int = 280,
     ):
-        self.embedder = EG2Embedder(model_dir, variant=variant, providers=providers, load_vision=True)
+        self.embedder = EG2Embedder(
+            model_dir,
+            variant=variant,
+            providers=providers,
+            load_vision=True,
+            image_token_budget=image_token_budget,
+        )
 
     @property
     def name(self) -> str:
@@ -163,4 +186,5 @@ class EG2ImageEmbedder:
             "runtime_version": onnxruntime.__version__,
             "execution_provider": exec_provider,
             "dtype": dtype,
+            "image_token_budget": self.embedder.image_token_budget,
         }

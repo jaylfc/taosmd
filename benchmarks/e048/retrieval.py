@@ -91,6 +91,10 @@ def load_manifest(path) -> list[dict]:
             if "distractor" in entry and not isinstance(entry["distractor"], bool):
                 raise ValueError("distractor must be a bool")
 
+            # Validate screenshot field if present
+            if "screenshot" in entry and not isinstance(entry["screenshot"], bool):
+                raise ValueError("screenshot must be a bool")
+
             is_distractor = entry.get("distractor", False)
 
             if is_distractor:
@@ -252,6 +256,25 @@ def run(manifest_path, embedder, rankings_path=None) -> dict:
     
     # Compute metrics
     metrics = recall_at_k(query_vecs, item_vecs, query_item_index)
+
+    # Screenshot subset: queries whose ground-truth item is flagged screenshot.
+    # Reported beside the overall figure when any item carries the flag.
+    screenshot_flags = np.array(
+        [bool(entry.get("screenshot", False)) for entry in entries], dtype=bool
+    )
+    n_screenshot_items = int(screenshot_flags.sum())
+    n_screenshot_queries = 0
+    if n_screenshot_items > 0 and query_item_index.size > 0:
+        query_is_screenshot = screenshot_flags[query_item_index]
+        n_screenshot_queries = int(query_is_screenshot.sum())
+        if n_screenshot_queries > 0:
+            sub_metrics = recall_at_k(
+                query_vecs[query_is_screenshot],
+                item_vecs,
+                query_item_index[query_is_screenshot],
+            )
+            for key, value in sub_metrics.items():
+                metrics[f"{key}_screenshot"] = value
     
     # Write rankings file if requested
     if rankings_path is not None:
@@ -305,6 +328,8 @@ def run(manifest_path, embedder, rankings_path=None) -> dict:
         "n_items": len(item_paths),
         "n_queries": len(captions),
         "n_distractors": n_distractors,
+        "n_screenshot_items": n_screenshot_items,
+        "n_screenshot_queries": n_screenshot_queries,
         "embed_items_seconds": embed_items_seconds,
         "embed_queries_seconds": embed_queries_seconds,
         **({"rankings_path": str(rankings_path), "rankings_sha256": rankings_sha256} 
@@ -408,6 +433,11 @@ def main(argv=None):
     parser.add_argument("--out", required=True, help="Output file path")
     parser.add_argument("--rankings-out", help="Optional path to write rankings JSONL file")
     parser.add_argument("--factory-kwargs", default="{}", help="JSON kwargs for embedder factory")
+    parser.add_argument(
+        "--measure-cost",
+        action="store_true",
+        help="Also measure cost figures and store them in the results file",
+    )
     
     args = parser.parse_args(argv)
     
@@ -459,7 +489,21 @@ def main(argv=None):
     if args.rankings_out and "rankings_path" in result:
         payload["rankings_file"] = result["rankings_path"]
         payload["rankings_sha256"] = result["rankings_sha256"]
-    
+
+    # Optional cost measurement
+    if args.measure_cost:
+        from benchmarks.e048 import cost
+
+        try:
+            payload["cost"] = cost.measure_cost(
+                embedder,
+                factory,
+                factory_kwargs,
+                args.manifest,
+            )
+        except Exception as e:
+            raise ValueError(f"Cost measurement failed: {e}")
+
     # Write results
     try:
         write_results(args.out, payload)
