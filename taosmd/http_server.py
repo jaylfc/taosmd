@@ -105,7 +105,7 @@ Endpoints
                            excluded) and coerced to epoch seconds, and anything
                            that cannot be coerced is a 400; ``role`` is passed
                            through to the library's turn sanitising. ``source_id``
-                           retried turn idempotent on (shelf, source_id),
+                           makes a retried turn idempotent on (shelf, source_id),
                            same contract as ``/ingest/batch``: the retry reports
                            ``duplicate`` and writes nothing new, even when the
                            original turn was superseded -- supersede hides a

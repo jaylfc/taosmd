@@ -1635,7 +1635,11 @@ def test_ingest_naive_iso_timestamp_returns_400(live_server):
     """
     status, body = _post(
         f"{live_server}/ingest",
-        {"text": "naive timestamp must be refused over HTTP", "agent": "http-ts-naive", "timestamp": "2023-05-08T00:00:00"},
+        {
+            "text": "naive timestamp must be refused over HTTP",
+            "agent": "http-ts-naive",
+            "timestamp": "2023-05-08T00:00:00",
+        },
     )
     assert status == 400, body
     assert "timestamp" in body["error"].lower(), body
@@ -1648,7 +1652,11 @@ def test_ingest_bad_timestamp_400_omits_raw_value(live_server):
     """
     status, body = _post(
         f"{live_server}/ingest",
-        {"text": "raw value must not be echoed", "agent": "http-ts-noecho", "timestamp": "2023-05-08T00:00:00"},
+        {
+            "text": "raw value must not be echoed",
+            "agent": "http-ts-noecho",
+            "timestamp": "2023-05-08T00:00:00",
+        },
     )
     assert status == 400, body
     assert body["error"] == "invalid timestamp: str", body
