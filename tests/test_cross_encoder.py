@@ -1,7 +1,7 @@
 import sys
+import re
 
 import pytest
-import re
 
 from taosmd.cross_encoder import CrossEncoderReranker
 def test_reranker_fallback_no_model():
@@ -437,7 +437,7 @@ def test_cross_encoder_guard_valueerror_not_indexerror_when_session_has_no_outpu
     reranker._session.get_outputs.return_value = []
 
     results = [{"text": "test document"}]
-    with pytest.raises(ValueError, match=r"output name"):
+    with pytest.raises(ValueError, match=re.escape("Got (batch, 3)")):
         reranker._score("test query", results)
 
 
