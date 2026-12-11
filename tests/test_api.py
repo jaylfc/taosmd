@@ -1414,18 +1414,82 @@ def test_format_hit_kg_source_score(isolated_data_dir):
     assert formatted["score_kind"] == "graph"
 
 
-def test_format_hit_explicit_score_kind_wins(isolated_data_dir):
-    """an explicit hit['score_kind'] wins over the source fallback."""
+def test_format_hit_unknown_score_kind_becomes_none(isolated_data_dir, caplog):
+    """An adapter-supplied score_kind outside the enum becomes 'none' and is logged once."""
     hit = {
         "text": "test",
         "source": "vector",
         "source_score": 0.5,
         "metadata": {},
-        "score_kind": "custom",
+        "score_kind": "not-a-real-kind",
+    }
+    with caplog.at_level(logging.WARNING, logger="taosmd.api"):
+        formatted = taosmd_api._format_hit(hit)
+        formatted = taosmd_api._format_hit(hit)  # again: still logged only once
+    assert formatted["confidence"] == 0.5
+    assert formatted["score_kind"] == "none"
+    warnings = [r for r in caplog.records if "unknown score_kind" in r.getMessage()]
+    assert len(warnings) == 1, f"expected exactly one warning, got {len(warnings)}"
+
+
+def test_format_hit_archive_not_bm25_rank(isolated_data_dir):
+    """The archive adapter exposes no numeric FTS score, so an archive hit is
+    'none', never 'bm25-rank', even when it carries a score."""
+    hit = {
+        "text": "archive entry",
+        "source": "archive",
+        "source_score": 0.8,
+        "metadata": {},
     }
     formatted = taosmd_api._format_hit(hit)
-    assert formatted["confidence"] == 0.5
-    assert formatted["score_kind"] == "custom"
+    assert formatted["confidence"] == 0.8
+    assert formatted["score_kind"] == "none"
+
+
+def test_format_hit_archive_score_kind_accepted(isolated_data_dir):
+    """'archive-score' is a documented score_kind and passes validation."""
+    hit = {
+        "text": "archive entry",
+        "source": "archive",
+        "source_score": 0.8,
+        "metadata": {},
+        "score_kind": "archive-score",
+    }
+    formatted = taosmd_api._format_hit(hit)
+    assert formatted["score_kind"] == "archive-score"
+
+
+def test_search_scoreless_archive_hit_none(isolated_data_dir, monkeypatch):
+    """Through the library, a scoreless archive hit returns confidence 0.0
+    and score_kind 'none' (archive FTS exposes no numeric score).
+
+    The vector store indexes the same text as the archive and would normally
+    win the dedup, so suppress the vector adapter to let the archive hit
+    surface on its own.
+    """
+    import taosmd.retrieval as _retrieval
+
+    monkeypatch.setattr(_retrieval, "_adapt_vector", lambda *a, **k: [])
+
+    stores = _setup_stores(isolated_data_dir)  # noqa: F841
+    asyncio.run(
+        taosmd.ingest(
+            "the quick brown fox jumps over the lazy dog",
+            agent="lib-arch",
+            data_dir=str(isolated_data_dir),
+        )
+    )
+    hits = asyncio.run(
+        taosmd.search(
+            "quick brown fox",
+            agent="lib-arch",
+            data_dir=str(isolated_data_dir),
+        )
+    )
+    assert hits, "expected an archive hit"
+    assert hits[0]["source"] == "archive", hits[0]
+    assert hits[0]["confidence"] == 0.0, hits[0]
+    assert hits[0]["score_kind"] == "none", hits[0]
 
 
 def test_search_mode_bm25_hits_carry_bm25_rank(isolated_data_dir):

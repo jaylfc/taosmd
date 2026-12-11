@@ -647,6 +647,37 @@ def test_ingest_batch_roundtrip_and_idempotent_reimport(live_server):
     assert "Reverse" in body["hits"][0]["text"]
 
 
+def test_http_search_scoreless_archive_hit_none(live_server, monkeypatch):
+    """Through HTTP, a scoreless archive hit returns confidence 0.0 and
+    score_kind 'none' (archive FTS exposes no numeric score, never
+    'bm25-rank').
+
+    The vector store indexes the same text as the archive and would normally
+    win the dedup, so suppress the vector adapter to let the archive hit
+    surface on its own.
+    """
+    import taosmd.retrieval as _retrieval
+
+    monkeypatch.setattr(_retrieval, "_adapt_vector", lambda *a, **k: [])
+
+    status, body = _post(
+        f"{live_server}/ingest",
+        {"text": "the quick brown fox jumps over the lazy dog", "agent": "http-arch"},
+    )
+    assert status == 200, body
+    assert body["archived"] == 1
+
+    status, body = _get(
+        f"{live_server}/search?q=quick+brown+fox&agent=http-arch"
+    )
+    assert status == 200, body
+    assert body["hits"], "expected an archive hit"
+    hit = body["hits"][0]
+    assert hit["source"] == "archive", hit
+    assert hit["confidence"] == 0.0, hit
+    assert hit["score_kind"] == "none", hit
+
+
 def test_ingest_batch_validation_errors(live_server):
     status, body = _post(f"{live_server}/ingest/batch", {"agent": "a"})
     assert status == 400

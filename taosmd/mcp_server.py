@@ -214,8 +214,8 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         Returns up to ``limit`` ranked hits, each with
         ``text``/``source``/``timestamp``/``confidence``/``metadata``/``score_kind``.
         ``score_kind`` is one of ``"graph"`` (KG confidence), ``"cosine"``
-        (vector similarity), ``"bm25-rank"`` (BM25 rank), or ``"none"``
-        (unknown/absent). Scoped to ``agent``. Optional ``project`` scopes the
+        (vector similarity), ``"bm25-rank"`` (BM25 rank), ``"archive-score"``
+        (archive score), or ``"none"`` (unknown/absent). Scoped to ``agent``. Optional ``project`` scopes the
         search to one project; ``also_include`` (a list of agent names, only
         honoured with ``project``) adds those agents' memories within the
         project (cross-agent reads). Optional ``collection`` (an id from

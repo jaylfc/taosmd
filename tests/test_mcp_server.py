@@ -149,6 +149,40 @@ def test_ingest_then_search_roundtrip(server):
     assert "MCP server" in hits[0]["text"]
 
 
+def test_mcp_search_scoreless_archive_hit_none(server, monkeypatch):
+    """Through MCP, a scoreless archive hit returns confidence 0.0 and
+    score_kind 'none' (archive FTS exposes no numeric score, never
+    'bm25-rank').
+
+    The vector store indexes the same text as the archive and would normally
+    win the dedup, so suppress the vector adapter to let the archive hit
+    surface on its own.
+    """
+    import taosmd.retrieval as _retrieval
+
+    monkeypatch.setattr(_retrieval, "_adapt_vector", lambda *a, **k: [])
+
+    asyncio.run(
+        _call(
+            server,
+            "memory_ingest",
+            {"text": "the quick brown fox jumps over the lazy dog", "agent": "mcp-arch"},
+        )
+    )
+    hits = asyncio.run(
+        _call(
+            server,
+            "memory_search",
+            {"query": "quick brown fox", "agent": "mcp-arch"},
+        )
+    )
+    assert hits, "expected an archive hit"
+    hit = hits[0]
+    assert hit["source"] == "archive", hit
+    assert hit["confidence"] == 0.0, hit
+    assert hit["score_kind"] == "none", hit
+
+
 def test_stats_reports_count(server):
     asyncio.run(_call(
         server,

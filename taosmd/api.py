@@ -52,6 +52,18 @@ _ingest_locks_guard = asyncio.Lock()
 #: A turn's source_id must be a non-empty string of at most this many chars.
 _SOURCE_ID_MAX_LEN = 512
 
+#: Documented ``score_kind`` values for a formatted hit. ``bm25-rank`` is
+#: reserved for hits that carry a real BM25 numeric score (the vector store's
+#: BM25 index in ``mode="bm25"``). The archive adapter's FTS score is not
+#: exposed to consumers (it orders by BM25 internally but selects no score),
+#: so archive hits are ``"none"`` rather than ``"bm25-rank"``;
+#: ``score_kind == "none"`` is how consumers tell "no score" (confidence 0.0)
+#: from a genuine low score (``0.0 < confidence < 0.6``).
+SCORE_KINDS = frozenset({"graph", "cosine", "bm25-rank", "none", "archive-score"})
+#: ``score_kind`` values already warned about, so an adapter-supplied unknown
+#: value is logged once instead of on every hit.
+_logged_unknown_score_kinds: set[str] = set()
+
 
 def _source_id_reject_message(sid) -> str:
     """Reject message for an invalid source_id.
@@ -910,10 +922,23 @@ def _format_hit(hit: dict) -> dict:
                 score_kind = "graph"
             elif source == "vector":
                 score_kind = "cosine"
-            elif source == "archive":
-                score_kind = "bm25-rank"
+            # ``archive`` is not BM25-scored in the hit contract: the archive
+            # adapter exposes no numeric FTS score, so a scored archive hit is
+            # ``"none"`` rather than ``"bm25-rank"``. ``bm25-rank`` stays
+            # reserved for the vector store's real BM25 index (search
+            # mode="bm25"), whose hits carry source "vector".
             else:
                 score_kind = "none"
+    else:
+        # An adapter-supplied score_kind must be one of the documented enum
+        # values; anything else becomes "none" and is logged once.
+        if score_kind not in SCORE_KINDS:
+            if score_kind not in _logged_unknown_score_kinds:
+                _logged_unknown_score_kinds.add(score_kind)
+                logger.warning(
+                    "taosmd: unknown score_kind %r, treating as 'none'", score_kind
+                )
+            score_kind = "none"
     out = {
         "text": hit.get("text", ""),
         "source": hit.get("source", "unknown"),
@@ -1044,8 +1069,13 @@ async def search(
     """Search the librarian's shelves for passages relevant to ``query``.
 
     Returns ranked hits in the agent-rules contract shape with explicit
-    ``source``, ``timestamp``, and ``confidence`` fields. If the top hit
-    has ``confidence < 0.6`` per the rules block, agents should treat it
+    ``source``, ``timestamp``, and ``confidence`` fields. ``confidence`` is
+    always a float: a hit whose source carried no underlying score (e.g. an
+    archive FTS hit, which is ranked by BM25 internally but exposes no score)
+    is served with ``confidence == 0.0`` and ``score_kind == "none"``. Use
+    ``score_kind == "none"`` to tell "no score" from a genuine low score
+    (``0.0 < confidence < 0.6``), which is a real but weak match. If the top
+    hit has ``confidence < 0.6`` per the rules block, agents should treat it
     as "she didn't find anything" rather than invent.
 
     Args:

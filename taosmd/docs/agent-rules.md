@@ -32,6 +32,8 @@ Every conversation you have is logged verbatim. Every fact you've been told is o
 
 Call `await taosmd.search(query, agent="<your-agent-name>")`. She returns ranked passages with source, timestamp, and confidence. If the top result has confidence < 0.6, treat it as "she didn't find anything" and say so to the user. **Do not invent.**
 
+``confidence`` is always a float. A hit whose source carried no numeric score -- such as an archive FTS hit, which is ranked by BM25 internally but exposes no score -- is served with ``confidence == 0.0`` and ``score_kind == "none"``. Use ``score_kind == "none"`` to tell "the librarian found nothing scored" from a genuine low score (``0.0 < confidence < 0.6``), which is a real but weak match. Either way, when the top result is below 0.6 or carries no score, treat it as "she didn't find anything".
+
 ### How to brief her
 
 After every meaningful exchange, call `await taosmd.ingest(transcript, agent="<your-agent-name>")`. She'll shelve it. You don't need to summarise; she keeps the verbatim transcript and breaks it into chapters herself.
