@@ -104,9 +104,9 @@ Endpoints
                             retried turn idempotent on (shelf, source_id),
                             same contract as ``/ingest/batch``)
                             When one or more vector writes fail (embedder down), the result
-                           adds ``"vector_failures": int`` and ``"degraded": true``: the
-                           turns are archived but not searchable until reconcile repairs
-                           the gap.
+                            adds ``"vector_failures": int`` and ``"degraded": true``: the
+                            turns are archived but not searchable until reconcile repairs
+                            the gap.
 ``POST /ingest/batch``     ``{"items": [{"text", "id"?, "metadata"?: {"forget_after"?: float, "forget_reason"?: str, ...}}], "agent", "project"?}`` -> ``{"ingested", "skipped", ...}``
                            Per-item ``metadata`` may include ``forget_after`` (unix float) and
                            ``forget_reason`` (str) with the same TTL semantics as single ingest.
@@ -1699,9 +1699,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 or not source_id
                 or len(source_id) > _api._SOURCE_ID_MAX_LEN
             ):
-                raise _BadRequest(
-                    "source_id must be a non-empty string of at most "
-                    f"{_api._SOURCE_ID_MAX_LEN} characters, got {source_id!r}")
+                raise _BadRequest(_api._source_id_reject_message(source_id))
             opts = {"project": project} if project else {}
             # Optional turn fields forwarded verbatim, so /answer-context can
             # rebuild the turn's neighbours and date the session. Plain text

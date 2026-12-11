@@ -27,6 +27,7 @@ import os
 import time
 from collections.abc import Iterable
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 logger = logging.getLogger(__name__)
 
@@ -35,11 +36,26 @@ _stores_lock = asyncio.Lock()
 _stores_cache: dict[str, dict] = {}
 # One lock per (data_dir, shelf) serialises the ingest check-then-write so two
 # concurrent ingests of the same (agent, source_id) store exactly one row.
-_ingest_locks: dict[str, asyncio.Lock] = {}
+# A WeakValueDictionary bounds the table: a lock is dropped as soon as no live
+# caller holds it, so the map never grows without bound. Two live callers on
+# one key always get the same lock object because both hold a strong reference
+# while the guard serialises the lookup.
+_ingest_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 _ingest_locks_guard = asyncio.Lock()
 
 #: A turn's source_id must be a non-empty string of at most this many chars.
 _SOURCE_ID_MAX_LEN = 512
+
+
+def _source_id_reject_message(sid) -> str:
+    """Reject message for an invalid source_id.
+
+    The id is capped (``repr(sid)[:80]``) so a huge source_id is never echoed
+    in full in a 400 body. Shared by the service layer and the HTTP server.
+    """
+    return (
+        "source_id must be a non-empty string of at most "
+        f"{_SOURCE_ID_MAX_LEN} characters, got {repr(sid)[:80]}")
 
 
 def _resolve_data_dir(data_dir) -> str:
@@ -313,7 +329,7 @@ def _find_archive_row_by_source_id(archive, agent: str, project: str | None,
         except (json.JSONDecodeError, TypeError):
             continue
         if isinstance(data, dict) and data.get("source_id") == source_id:
-            return {"id": row["id"], "archive_span_id": row["id"], "vector_id": None}
+            return {"archive_span_id": row["id"], "vector_id": None}
     return None
 
 
@@ -371,9 +387,7 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
             if sid is not None and (
                 not isinstance(sid, str) or not sid or len(sid) > _SOURCE_ID_MAX_LEN
             ):
-                raise ValueError(
-                    "source_id must be a non-empty string of at most "
-                    f"{_SOURCE_ID_MAX_LEN} characters, got {repr(sid)[:80]}")
+                raise ValueError(_source_id_reject_message(sid))
 
         archived = 0
         vector_failures = 0
@@ -404,11 +418,12 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
                 if duplicate_archive_id is None:
                     duplicate_archive_id = existing["archive_span_id"]
                     # Vector rows carry their row id under "id"; archive-only
-                    # fallback rows (no vector row) carry "vector_id": None.
+                    # fallback rows (no vector row) carry "vector_id": None and
+                    # no longer carry "id".
                     if "vector_id" in existing:
                         duplicate_vector_id = existing["vector_id"]
                     else:
-                        duplicate_vector_id = existing["id"]
+                        duplicate_vector_id = existing.get("id")
                 continue
 
             span_id = await stores["archive"].record(
