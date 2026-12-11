@@ -256,9 +256,9 @@ def _normalize_transcript(transcript) -> list[dict]:
             else:
                 out.append({"role": "unknown", "content": str(item)})
         return out
-        raise TypeError(
-            f"transcript must be str, dict, or iterable, got {type(transcript).__name__}"
-        )
+    raise TypeError(
+        f"transcript must be str, dict, or iterable, got {type(transcript).__name__}"
+    )
 
 
 def _coerce_event_ts(value) -> float:
@@ -272,8 +272,8 @@ def _coerce_event_ts(value) -> float:
     if isinstance(value, bool):
         raise ValueError(f"invalid event timestamp: {value!r}")
     if isinstance(value, (int, float)):
-        if isinstance(value, float) and math.isnan(value):
-            raise ValueError("invalid event timestamp: NaN")
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"invalid event timestamp: {value!r}")
         if value < 0:
             raise ValueError(f"invalid event timestamp: {value!r}")
         return float(value)

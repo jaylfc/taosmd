@@ -155,6 +155,7 @@ def test_ingest_iso_event_timestamp_is_utc(isolated_data_dir):
         timestamp="2023-05-08T00:00:00+00:00",
         query="zqxklbm-ts-iso",
     )
+    assert hits_zero, "expected a hit for the ingested text"
     assert hits_zero[0]["timestamp"] == 1683504000.0
 
     hits_z = _search_unique(
@@ -163,6 +164,7 @@ def test_ingest_iso_event_timestamp_is_utc(isolated_data_dir):
         timestamp="2023-05-08T00:00:00Z",
         query="zqxklbm-ts-z",
     )
+    assert hits_z, "expected a hit for the ingested text"
     assert hits_z[0]["timestamp"] == 1683504000.0
 
     hits_two = _search_unique(
@@ -171,6 +173,7 @@ def test_ingest_iso_event_timestamp_is_utc(isolated_data_dir):
         timestamp="2023-05-08T00:00:00+02:00",
         query="zqxklbm-ts-plus2",
     )
+    assert hits_two, "expected a hit for the ingested text"
     assert hits_two[0]["timestamp"] == 1683496800.0
 
 
@@ -193,7 +196,7 @@ def test_ingest_event_timestamp_lives_next_to_ingestion_time(isolated_data_dir):
         timestamp=1683500000, role="user",
     ))
     archive_files = list((isolated_data_dir / "archive").rglob("*.jsonl"))
-    assert archive_files
+    assert len(archive_files) == 1, f"expected exactly one archive jsonl file, got {len(archive_files)}"
     line = archive_files[0].read_text().strip().splitlines()[-1]
     event = json.loads(line)
     assert event["data"]["event_timestamp"] == 1683500000.0
@@ -216,6 +219,7 @@ def test_ingest_omitted_timestamp_role_keeps_old_shape(isolated_data_dir):
         "zqxklbm-ts-shape omitted args keeps old shape",
         query="zqxklbm-ts-shape",
     )
+    assert hits, "expected a hit for the ingested text"
     assert hits[0]["metadata"]["role"] == "unknown"
 
 
@@ -227,17 +231,31 @@ def test_ingest_turn_own_timestamp_is_coerced(isolated_data_dir):
          "timestamp": "2023-05-08T00:00:00+00:00"},
         query="zqxklbm-ts-own",
     )
+    assert hits, "expected a hit for the ingested text"
     assert hits[0]["timestamp"] == 1683504000.0
 
 
 def test_ingest_bad_event_timestamp_types_raise(isolated_data_dir):
-    """bool, NaN, negative and other types raise ValueError from _coerce_event_ts."""
+    """bool, NaN, +/-inf, negative and other types raise ValueError from _coerce_event_ts."""
     from taosmd.api import _coerce_event_ts
     _setup_stores(isolated_data_dir)
-    for bad in (True, float("nan"), -1.5, "not-a-timestamp", ["2023"], None):
+    for bad in (True, float("nan"), float("inf"), float("-inf"), -1.5, "not-a-timestamp", ["2023"], None):
         with pytest.raises(ValueError):
             _coerce_event_ts(bad)
     assert _coerce_event_ts(0) == 0.0
+
+
+def test_ingest_non_iterable_transcript_raises_type_error(isolated_data_dir):
+    """A non-str/dict/iterable transcript raises TypeError before any store is created.
+
+    The unreachable raise in _normalize_transcript used to let ingest(42, ...)
+    fall through to a confusing 'NoneType is not iterable' error raised only
+    after the stores had already been created.
+    """
+    with pytest.raises(TypeError, match="transcript must be str, dict, or iterable, got int"):
+        asyncio.run(taosmd.ingest(42, agent="no-store-agent", data_dir=str(isolated_data_dir)))
+    archive_files = list((isolated_data_dir / "archive").rglob("*.jsonl"))
+    assert not archive_files, "no archive files may be created when the transcript is rejected"
 
 
 def test_ingest_role_wins_for_string_turn_keeps_dict_role(isolated_data_dir):
