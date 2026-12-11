@@ -625,22 +625,31 @@ def _seed_http(live):
             assert status == 200, body
 
 
-def test_http_returns_the_same_dict_as_the_library(live, monkeypatch):
-    _seed_http(live)
-    # Pin the exact stored hit by text: top-1 order is unstable without an
-    # embedder model, so the query must match exactly one row. The hit carries
-    # enough session metadata to widen and grow to its whole session block.
+def _pin_search(monkeypatch, text, session_id, turn_index):
+    """Pin ``text`` as the single stored hit: ``fake_search`` returns it only
+    when the query matches the stored text, else [].
+
+    With _patch_embedder installed ranking is deterministic but its top-1 ties
+    break in CPU-specific order, so the pin removes tie-breaking from the test
+    (the embedder is present, not missing). ``session_id``/``turn_index`` give
+    the hit its session metadata for widening and growing.
+    """
     hit = {
-        "text": SESSIONS["s1"][1][1][1], "source": "vector", "timestamp": 0,
+        "text": text, "source": "vector", "timestamp": 0,
         "confidence": 0.9,
-        "metadata": {"role": "assistant", "agent": "a", "session_id": "s1",
-                     "turn_index": 1},
+        "metadata": {"role": "assistant", "agent": "a", "session_id": session_id,
+                     "turn_index": turn_index},
     }
 
     async def fake_search(query, **kw):
-        return [hit]
+        return [hit] if query == text else []
 
     monkeypatch.setattr(ac._api, "search", fake_search)
+
+
+def test_http_returns_the_same_dict_as_the_library(live, monkeypatch):
+    _seed_http(live)
+    _pin_search(monkeypatch, SESSIONS["s1"][1][1][1], "s1", 1)
     ask = {"query": SESSIONS["s1"][1][1][1], "agent": "a", "budget_tokens": 100_000,
            "now": NOW, "neighbors": 1, "limit": 1}
     status, body = _post(f"{live.url}/answer-context", ask)
@@ -700,20 +709,7 @@ def test_mcp_returns_the_same_dict_as_the_library(tmp_path, monkeypatch):
     mcp = mcp_server.build_server(data_dir=str(d))
     loop = mcp._taosmd_service_loop
     _patch_embedder(loop.run(taosmd_api._ensure_stores(str(d))))
-    # Pin the exact stored hit by text: top-1 order is unstable without an
-    # embedder model, so the query must match exactly one row. The hit carries
-    # enough session metadata to widen and grow to its whole session block.
-    hit = {
-        "text": SESSIONS["s3"][1][1][1], "source": "vector", "timestamp": 0,
-        "confidence": 0.9,
-        "metadata": {"role": "assistant", "agent": "a", "session_id": "s3",
-                     "turn_index": 1},
-    }
-
-    async def fake_search(query, **kw):
-        return [hit]
-
-    monkeypatch.setattr(ac._api, "search", fake_search)
+    _pin_search(monkeypatch, SESSIONS["s3"][1][1][1], "s3", 1)
 
     async def call(name, args):
         result = await mcp.call_tool(name, args)
