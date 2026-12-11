@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from benchmarks.e048 import retrieval
 
@@ -188,3 +189,122 @@ def test_provenance_fields(monkeypatch, tmp_path):
     # count of empty OCR output is reported (and updates after embed_items)
     _ = embedder.embed_items([])  # no-op
     assert embedder.provenance()["empty_ocr_count"] == 0
+
+
+def test_empty_ocr_count_cumulative_across_calls(monkeypatch, tmp_path):
+    from benchmarks.e048 import ocr_text
+
+    onnx_dir = tmp_path / "models" / "minilm-onnx"
+    _write_minilm_files(onnx_dir)
+
+    blank = tmp_path / "blank.png"
+    blank.write_bytes(b"blank")
+
+    StubVM.instances = []
+    from benchmarks.e048 import caption_text
+    monkeypatch.setattr(caption_text, "VectorMemory", StubVM)
+
+    embedder = ocr_text.OcrTextImageEmbedder(
+        onnx_dir=str(onnx_dir),
+        ocr_fn=lambda p: "",
+        tesseract_version="tesseract 5.3.0",
+    )
+
+    # one blank image counts as one empty OCR
+    embedder.embed_items([str(blank)])
+    assert embedder.provenance()["empty_ocr_count"] == 1
+
+    # embed_items([]) must not reset the lifetime count
+    embedder.embed_items([])
+    assert embedder.provenance()["empty_ocr_count"] == 1
+
+
+class _FakeCompletedProcess:
+    def __init__(self, stdout: str):
+        self.stdout = stdout
+
+
+def test_provenance_records_first_line_of_raw_tesseract_version(
+    monkeypatch, tmp_path
+):
+    from benchmarks.e048 import ocr_text
+
+    onnx_dir = tmp_path / "models" / "minilm-onnx"
+    _write_minilm_files(onnx_dir)
+
+    monkeypatch.setattr(
+        ocr_text.subprocess,
+        "run",
+        lambda *args, **kwargs: _FakeCompletedProcess(
+            "tesseract 5.4.1\n leptonica-1.84.1\n  libjpeg 8d\n"
+        ),
+    )
+
+    StubVM.instances = []
+    from benchmarks.e048 import caption_text
+    monkeypatch.setattr(caption_text, "VectorMemory", StubVM)
+
+    embedder = ocr_text.OcrTextImageEmbedder(onnx_dir=str(onnx_dir))
+
+    prov = embedder.provenance()
+    # first line of the raw --version output, not a reformatted string
+    assert prov["ocr_version"] == "tesseract 5.4.1"
+    assert prov["revision"] == "tesseract 5.4.1"
+
+
+def test_missing_tesseract_raises_clear_error(monkeypatch, tmp_path):
+    from benchmarks.e048 import ocr_text
+
+    onnx_dir = tmp_path / "models" / "minilm-onnx"
+    _write_minilm_files(onnx_dir)
+
+    monkeypatch.setattr(
+        ocr_text.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            FileNotFoundError("[Errno 2] No such file or directory: 'tesseract'")
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="tesseract"):
+        ocr_text.OcrTextImageEmbedder(onnx_dir=str(onnx_dir))
+
+
+def test_broken_tesseract_raises_clear_error(monkeypatch, tmp_path):
+    import subprocess
+
+    from benchmarks.e048 import ocr_text
+
+    onnx_dir = tmp_path / "models" / "minilm-onnx"
+    _write_minilm_files(onnx_dir)
+
+    monkeypatch.setattr(
+        ocr_text.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            subprocess.CalledProcessError(1, "tesseract --version")
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="tesseract"):
+        ocr_text.OcrTextImageEmbedder(onnx_dir=str(onnx_dir))
+
+
+def test_injected_ocr_fn_labeled_injected_ocr_fn(monkeypatch, tmp_path):
+    from benchmarks.e048 import ocr_text
+
+    onnx_dir = tmp_path / "models" / "minilm-onnx"
+    _write_minilm_files(onnx_dir)
+
+    StubVM.instances = []
+    from benchmarks.e048 import caption_text
+    monkeypatch.setattr(caption_text, "VectorMemory", StubVM)
+
+    # an injected ocr_fn never probes the system binary
+    embedder = ocr_text.OcrTextImageEmbedder(
+        onnx_dir=str(onnx_dir), ocr_fn=lambda p: "hi"
+    )
+
+    prov = embedder.provenance()
+    assert prov["ocr_version"] == "injected ocr_fn"
+    assert prov["revision"] == "injected ocr_fn"
