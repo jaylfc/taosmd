@@ -100,7 +100,11 @@ Endpoints
 ``POST /ingest``           ``{"text", "agent", "project"?, "timestamp"?, "role"?, "source_id"?}`` -> ingest result
                            (a turn dict; optional ``role``, ``session_id``,
                            ``turn_index``, ``session_date`` and ``source_id``
-                           fields are forwarded verbatim; ``source_id`` makes a
+                            fields are forwarded verbatim; ``timestamp`` is
+                            type-checked (int, float, str, or omitted) and coerced
+                            to epoch seconds, and anything that cannot be coerced
+                            is a 400; ``role`` is passed through to the library's
+                            turn sanitising. ``source_id`` makes a
                            retried turn idempotent on (shelf, source_id),
                            same contract as ``/ingest/batch``: the retry reports
                            ``duplicate`` and writes nothing new, even when the
@@ -1833,6 +1837,14 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     raise _BadRequest(
                         "'timestamp' must be a number or string when provided"
                     )
+                # Coerce before calling the service so an uncoercible timestamp
+                # is a clean 400 here instead of surfacing out of service.ingest.
+                try:
+                    timestamp = _api._coerce_event_ts(timestamp)
+                except (ValueError, TypeError, OverflowError) as exc:
+                    raise _BadRequest(
+                        f"invalid timestamp: {timestamp!r}"
+                    ) from exc
             role = body.get("role")
             if role is not None and not isinstance(role, str):
                 raise _BadRequest("'role' must be a string when provided")
@@ -1885,10 +1897,13 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                         **call_kwargs,
                     )
                 )
-            except ValueError as exc:
-                # Coercion/validation failures (e.g. an uncoercible event
-                # timestamp) are client errors, not server errors.
-                raise _BadRequest(str(exc)) from exc
+            except ValueError:
+                # A ValueError raised inside service.ingest is a server-side
+                # failure: return 500 with a generic message and do not leak
+                # the internal error text to the client.
+                logger.exception("taosmd http: ingest failed for agent %r", agent)
+                self._send_json(500, {"error": "ingest failed"})
+                return
             self._send_json(200, result)
 
         def _handle_ingest_batch(self) -> None:
