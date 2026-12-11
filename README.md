@@ -670,10 +670,12 @@ model.save('models/mdbr-leaf-ir')
 ```
 
 or with `optimum-cli export onnx` over the complete model (Transformer +
-Pooling + Dense + Normalize). Then fetch:
+Pooling + Dense + Normalize). The export must include the Dense layer and
+expose `sentence_embedding`, and its weights live under `onnx/` so fetch
+them too:
 
 ```bash
-hf download MongoDB/mdbr-leaf-ir --include "onnx/model.onnx" "*.json" "tokenizer*" --local-dir models/mdbr-leaf-ir
+hf download MongoDB/mdbr-leaf-ir --include "onnx/*" "*.json" "tokenizer*" --local-dir models/mdbr-leaf-ir
 ```
 
 ## Embedding Speed

@@ -288,8 +288,21 @@ def _onnx_dense_head_config(model_dir: str) -> dict | None:
         modules = json.loads(modules_file.read_text())
     except (OSError, ValueError):
         return None
+    if not isinstance(modules, list):
+        # Any shape other than a list of module objects is "no module
+        # information": load exactly as before the Dense guard existed, with
+        # one debug log line. Never an error, never a reason to change embed
+        # mode (that would fall back to a different embedder).
+        logger.debug(
+            "modules.json at %s holds %s, not a list of module objects; "
+            "treating as no module information",
+            modules_file, type(modules).__name__,
+        )
+        return None
     dense_path = None
     for module in modules:
+        if not isinstance(module, dict):
+            continue
         if module.get("type") == "sentence_transformers.models.Dense":
             dense_path = module.get("path")
             break
@@ -347,8 +360,15 @@ def _onnx_declared_output_dim(model_dir: str) -> int | None:
         if data.get("output_dim"):
             dim = int(data["output_dim"])
     dense_cfg = _onnx_dense_head_config(model_dir)
-    if isinstance(dense_cfg, dict) and dense_cfg.get("out_features"):
-        dim = int(dense_cfg["out_features"])
+    if isinstance(dense_cfg, dict):
+        # An unreadable out_features skips only the dimension check, never
+        # the Dense guard (_onnx_require_sentence_embedding still applies).
+        try:
+            out_features = int(dense_cfg["out_features"])
+        except (KeyError, TypeError, ValueError):
+            out_features = None
+        if out_features:
+            dim = out_features
     return dim or None
 
 

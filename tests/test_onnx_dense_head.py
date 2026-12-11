@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import sys
 import types
@@ -57,12 +58,14 @@ def _clear_onnx_env(monkeypatch):
 
 def _make_model_dir(tmp_path, name="mdbr-leaf-ir", *, modules=None,
                     dense_out=768, sentence_embedding=True,
-                    st_config=None):
+                    st_config=None, dense_config=None):
     """Build a fake ONNX model dir mirroring a sentence-transformers export.
 
     ``modules`` is the modules.json content. When it lists a
     ``sentence_transformers.models.Dense`` module, a matching
-    ``<path>/config.json`` with ``out_features`` is written under ``2_Dense/``.
+    ``<path>/config.json`` is written under ``2_Dense/``; ``dense_config``
+    overrides the generated config when given (e.g. an unreadable
+    ``out_features``).
     """
     model_dir = tmp_path / name
     model_dir.mkdir()
@@ -71,13 +74,15 @@ def _make_model_dir(tmp_path, name="mdbr-leaf-ir", *, modules=None,
     (model_dir / "config.json").write_text('{"hidden_size": 384}')
     if modules is not None:
         (model_dir / "modules.json").write_text(json.dumps(modules))
-    if dense_out is not None:
+    if dense_out is not None or dense_config is not None:
         dense_dir = model_dir / "2_Dense"
         dense_dir.mkdir()
-        (dense_dir / "config.json").write_text(
-            json.dumps({"in_features": 384, "out_features": dense_out, "bias": True,
-                        "activation_function": "torch.nn.modules.linear.Identity"})
-        )
+        if dense_config is not None:
+            cfg = dense_config
+        else:
+            cfg = {"in_features": 384, "out_features": dense_out, "bias": True,
+                   "activation_function": "torch.nn.modules.linear.Identity"}
+        (dense_dir / "config.json").write_text(json.dumps(cfg))
     if st_config is not None:
         (model_dir / "config_sentence_transformers.json").write_text(
             json.dumps(st_config)
@@ -251,3 +256,165 @@ def test_leaf_prefix_env_override_wins(monkeypatch):
     monkeypatch.setenv("TAOSMD_ONNX_DOC_PREFIX", "d: ")
     assert _onnx_apply_prefix("models/mdbr-leaf-ir", "x", "search_query") == "q: x"
     assert _onnx_apply_prefix("models/mdbr-leaf-ir", "x", "search_document") == "d: x"
+
+
+# ---------------------------------------------------------------------------
+# (f) Dense 384 -> 384 with no sentence_embedding: the dimension check cannot
+#     catch this (384 == 384), so only the Dense guard refuses it.
+# ---------------------------------------------------------------------------
+def test_dense_384_to_384_stripped_export_raises_at_init(tmp_path, monkeypatch):
+    _clear_onnx_env(monkeypatch)
+    model_dir = _make_model_dir(
+        tmp_path, modules=_DENSE_MODULES, dense_out=384,
+        sentence_embedding=False,
+    )
+    session = _DenseMissingSession(["last_hidden_state"], dim=384)
+    _install_fake_onnx(monkeypatch, session)
+    vm = VectorMemory(
+        db_path=str(tmp_path / "vec.db"),
+        embed_mode="onnx", onnx_path=str(model_dir),
+    )
+    with pytest.raises(RuntimeError, match="sentence_embedding|Dense|export"):
+        asyncio.run(vm.init())
+
+
+# ---------------------------------------------------------------------------
+# (g) Dense module listed but no 2_Dense/config.json, no sentence_embedding:
+#     the guard still refuses (declared dim is unknown, so the dimension
+#     check is skipped).
+# ---------------------------------------------------------------------------
+def test_dense_listed_but_missing_config_json_raises_at_init(tmp_path, monkeypatch):
+    _clear_onnx_env(monkeypatch)
+    model_dir = _make_model_dir(
+        tmp_path, modules=_DENSE_MODULES, dense_out=None,
+        sentence_embedding=False,
+    )
+    session = _DenseMissingSession(["last_hidden_state"], dim=384)
+    _install_fake_onnx(monkeypatch, session)
+    vm = VectorMemory(
+        db_path=str(tmp_path / "vec.db"),
+        embed_mode="onnx", onnx_path=str(model_dir),
+    )
+    with pytest.raises(RuntimeError, match="sentence_embedding|Dense|export"):
+        asyncio.run(vm.init())
+
+
+# ---------------------------------------------------------------------------
+# (h) Dense 384 -> 384 with sentence_embedding present: works.
+# ---------------------------------------------------------------------------
+def test_dense_384_to_384_inclusive_export_works(tmp_path, monkeypatch):
+    _clear_onnx_env(monkeypatch)
+    model_dir = _make_model_dir(
+        tmp_path, modules=_DENSE_MODULES, dense_out=384,
+        sentence_embedding=True,
+    )
+    session = _SentenceEmbeddingSession(dim=384)
+    _install_fake_onnx(monkeypatch, session)
+    vm = VectorMemory(
+        db_path=str(tmp_path / "vec.db"),
+        embed_mode="onnx", onnx_path=str(model_dir),
+    )
+    asyncio.run(vm.init())
+    assert vm._embed_mode == "onnx"
+    assert vm._onnx_session is session
+    vec = vm._embed_onnx("any text", "search_document")
+    assert vec == pytest.approx([1.0 / math.sqrt(384)] * 384)
+    asyncio.run(vm.close())
+
+
+# ---------------------------------------------------------------------------
+# (i) modules.json of any shape other than a list of objects is "no module
+#     information": the model loads in onnx mode (no fallback), with one
+#     debug log line. Never an error, never a reason to change embed mode.
+# ---------------------------------------------------------------------------
+_UNREADABLE_DENSE_CFG = {
+    "in_features": 384,
+    "out_features": "high",  # truthy, but int() cannot read it
+    "bias": True,
+    "activation_function": "torch.nn.modules.linear.Identity",
+}
+
+
+def _init_with_modules(tmp_path, monkeypatch, modules, sentence_embedding=True,
+                       dense_config=None):
+    _clear_onnx_env(monkeypatch)
+    model_dir = _make_model_dir(
+        tmp_path, modules=modules, sentence_embedding=sentence_embedding,
+        dense_config=dense_config,
+    )
+    session = _SentenceEmbeddingSession(dim=384)
+    _install_fake_onnx(monkeypatch, session)
+    vm = VectorMemory(
+        db_path=str(tmp_path / "vec.db"),
+        embed_mode="onnx", onnx_path=str(model_dir),
+    )
+    return vm, model_dir
+
+
+def test_dict_shaped_modules_json_loads_without_fallback(tmp_path, monkeypatch,
+                                                         caplog):
+    vm, _ = _init_with_modules(tmp_path, monkeypatch, {"not": "a list"})
+    logging.getLogger("taosmd.vector_memory").setLevel(logging.DEBUG)
+    try:
+        with caplog.at_level(logging.DEBUG, logger="taosmd.vector_memory"):
+            asyncio.run(vm.init())
+    finally:
+        logging.getLogger("taosmd.vector_memory").setLevel(logging.NOTSET)
+    assert vm._embed_mode == "onnx"
+    assert vm._onnx_session is not None
+    assert any("no module information" in rec.getMessage()
+               for rec in caplog.records)
+    asyncio.run(vm.close())
+
+
+def test_list_of_strings_modules_json_loads_without_fallback(tmp_path, monkeypatch):
+    vm, _ = _init_with_modules(tmp_path, monkeypatch,
+                               ["Transformer", "Pooling", "Dense"])
+    asyncio.run(vm.init())
+    assert vm._embed_mode == "onnx"
+    asyncio.run(vm.close())
+
+
+def test_null_modules_json_loads_without_fallback(tmp_path, monkeypatch):
+    _clear_onnx_env(monkeypatch)
+    model_dir = _make_model_dir(tmp_path, modules=None, sentence_embedding=True)
+    # Valid JSON null is a shape other than a list of objects.
+    (model_dir / "modules.json").write_text("null")
+    session = _SentenceEmbeddingSession(dim=384)
+    _install_fake_onnx(monkeypatch, session)
+    vm = VectorMemory(
+        db_path=str(tmp_path / "vec.db"),
+        embed_mode="onnx", onnx_path=str(model_dir),
+    )
+    asyncio.run(vm.init())
+    assert vm._embed_mode == "onnx"
+    asyncio.run(vm.close())
+
+
+# ---------------------------------------------------------------------------
+# (j) A Dense entry whose out_features cannot be read skips only the dimension
+#     check, never the Dense guard.
+# ---------------------------------------------------------------------------
+def test_dense_entry_unreadable_out_features_skips_dim_check(tmp_path, monkeypatch):
+    vm, _ = _init_with_modules(tmp_path, monkeypatch, _DENSE_MODULES,
+                               sentence_embedding=True,
+                               dense_config=_UNREADABLE_DENSE_CFG)
+    asyncio.run(vm.init())
+    assert vm._embed_mode == "onnx"
+    asyncio.run(vm.close())
+
+
+def test_dense_entry_unreadable_out_features_guard_still_raises(tmp_path, monkeypatch):
+    _clear_onnx_env(monkeypatch)
+    model_dir = _make_model_dir(
+        tmp_path, modules=_DENSE_MODULES, sentence_embedding=False,
+        dense_config=_UNREADABLE_DENSE_CFG,
+    )
+    session = _DenseMissingSession(["last_hidden_state"], dim=384)
+    _install_fake_onnx(monkeypatch, session)
+    vm = VectorMemory(
+        db_path=str(tmp_path / "vec.db"),
+        embed_mode="onnx", onnx_path=str(model_dir),
+    )
+    with pytest.raises(RuntimeError, match="sentence_embedding|Dense|export"):
+        asyncio.run(vm.init())
