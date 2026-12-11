@@ -1332,6 +1332,16 @@ def _migrate_cmd(args: argparse.Namespace) -> int:
     from . import migrations  # noqa: PLC0415
 
     if args.import_legacy:
+        if args.probe or args.check:
+            bad = "--probe" if args.probe else "--check"
+            print(
+                f"error: {bad} cannot be combined with --import-legacy; "
+                f"import-legacy is a copy-then-verify command (dry run by "
+                f"default, or --apply to copy). Use --probe/--check without "
+                f"--import-legacy to inspect the data dir.",
+                file=sys.stderr,
+            )
+            return 2
         from .legacy_import import legacy_import  # noqa: PLC0415
 
         return legacy_import(

@@ -127,15 +127,26 @@ def store_probe(src: Path) -> dict:
     Returns a report with one entry per store present in ``src``, each with
     its size, plus ``total_bytes``. For databases the report also carries
     ``user_version``, ``integrity_ok``, per-table row counts, ``wal_bytes``
-    and ``hot_journal``.
+    and ``hot_journal``. Database detection uses ``taosmd.store_probe`` so
+    the same format rules apply here and in ``taosmd migrate --probe``.
     """
+    from .store_probe import ProbeState, probe_store as _probe_store
+
+    db_report = _probe_store(src)
     report: dict = {"src": str(src), "stores": {}, "total_bytes": 0}
     total = 0
-    for name in DB_STORES:
-        path = src / name
-        if not path.exists():
+    for db_probe in db_report.databases:
+        path = Path(db_probe.path)
+        name = path.name
+        if db_probe.state == ProbeState.ABSENT or not path.exists():
             continue
-        report["stores"][name] = _probe_database(path)
+        info = _probe_database(path)
+        # Carry over the format probe state so callers see the same verdict
+        # the store-probe command would give for this database.
+        info["probe_state"] = db_probe.state.value
+        if db_probe.reason:
+            info["probe_reason"] = db_probe.reason
+        report["stores"][name] = info
         total += report["stores"][name]["size"]
     for name in DIR_STORES:
         path = src / name
@@ -266,6 +277,7 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
         return 2
 
     present = [store for store in ALL_STORES if (src / store).exists()]
+    missing = [store for store in ALL_STORES if not (src / store).exists()]
     if not present:
         print(
             f"error: no legacy stores found in {src}; nothing to import "
@@ -323,8 +335,15 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
         print(f"  source: {src}")
         print(f"  destination: {dest}")
         if not present:
+            print("  stores present: (none)")
+            print(f"  stores missing: {', '.join(missing) if missing else '(none)'}")
             print("  no stores to copy")
         else:
+            print(f"  stores present: {', '.join(present)}")
+            if missing:
+                print(f"  stores missing (will not be imported): {', '.join(missing)}")
+            else:
+                print("  stores missing: (none)")
             print("  stores to copy:")
             for name in present:
                 info = report["stores"].get(name, {})
@@ -424,8 +443,37 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
                 except OSError:
                     pass
 
-    for temp_path, final_path in temps:
-        os.replace(temp_path, final_path)
+    renamed: list[tuple[Path, Path]] = []
+    try:
+        for temp_path, final_path in temps:
+            os.replace(temp_path, final_path)
+            renamed.append((temp_path, final_path))
+    except Exception as exc:  # noqa: BLE001
+        # Roll back earlier renames so DEST is left exactly as it was before
+        # the command. Move each already-renamed final back to its temp name,
+        # then remove all temp copies.
+        rollback_errors: list[str] = []
+        for temp_path, final_path in reversed(renamed):
+            try:
+                os.replace(final_path, temp_path)
+            except OSError as undo_exc:
+                rollback_errors.append(f"{final_path.name}: {undo_exc}")
+        _remove_temps(temps)
+        if rollback_errors:
+            print(
+                f"error: import failed during rename: {exc}; rollback also "
+                f"failed for {', '.join(rollback_errors)}; source {src} is "
+                f"unchanged",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"error: import failed during rename: {exc}; rolled back "
+                f"earlier renames and removed temp copies from {dest}; "
+                f"source {src} is unchanged",
+                file=sys.stderr,
+            )
+        return 1
 
     print(f"imported {len(temps)} store(s) from {src} into {dest}")
     for _, final_path in temps:
