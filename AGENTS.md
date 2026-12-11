@@ -24,7 +24,7 @@ taOSmd is a persistent memory system. It gives you structured, searchable memory
 - **Session Catalogue**: LLM-derived timeline directory over the archive, organised by topic
 - **Crystal Store**: compact session digests with lessons learned
 
-97.0% Recall@5 on LongMemEval-S (a retrieval metric, like-for-like with MemPalace 96.6% and agentmemory 95.2%), measured locally on a low-end reference stack. The end-to-end Judge baseline (corrected, post-PR #176) is 42.8% under a strict Qwen judge / 51.2% under llama3.1:8b with the shipped qwen3.5:9b generator; the `factual-recall` generator profile (gemma4:12b at 12 GB) reaches 53.8 / 61.4, parity with MemOS-lossless (54.0 / 61.2). Runs entirely locally, no cloud dependencies.
+97.0% Recall@5 on LongMemEval-S (a retrieval metric, like-for-like with MemPalace 96.6% and agentmemory 95.2%), measured locally on a low-end reference stack. Recall@5 counts a question as found when at least one of its evidence sessions is in the top 5. Separately, the end-to-end Judge baseline on LongMemEval oracle (corrected, post-PR #176) is 42.8% under a strict Qwen judge / 51.2% under llama3.1:8b with the shipped qwen3.5:9b generator; the `factual-recall` generator profile (gemma4:12b at 12 GB) reaches 53.8 / 61.4 on the same LongMemEval oracle set, parity with MemOS-lossless (54.0 / 61.2). Runs entirely locally, no cloud dependencies.
 
 ---
 
