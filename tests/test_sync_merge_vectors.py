@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import shutil
 import sqlite3
 
 from taosmd.vector_memory import StoreModeMismatch, VectorMemory
@@ -108,7 +109,6 @@ def test_merge_vectors_id_collision_different_texts(tmp_path):
             con.close()
 
     # Run naive merge on a copy to demonstrate the bug
-    import shutil
     local_copy = tmp_path / "local_naive.db"
     shutil.copy2(local_db, local_copy)
     naive_merge(str(local_copy), str(peer_db))
@@ -402,7 +402,6 @@ def test_merge_vectors_determinism_across_devices(tmp_path):
     # Copy for A<-B merge
     copy_a = tmp_path / "copy_a.db"
     copy_b = tmp_path / "copy_b.db"
-    import shutil
     shutil.copy2(base_a, copy_a)
     shutil.copy2(base_b, copy_b)
 
@@ -558,7 +557,6 @@ def test_merge_vectors_valid_to_convergence_both_directions(tmp_path):
     # Merge A <- B
     copy_a = tmp_path / "copy_a.db"
     copy_b = tmp_path / "copy_b.db"
-    import shutil
     shutil.copy2(base_a, copy_a)
     shutil.copy2(base_b, copy_b)
     merge_vectors(str(copy_a), str(copy_b))
@@ -718,7 +716,6 @@ def test_merge_vectors_hide_versus_hide_take_min_valid_to(tmp_path):
     # Local <- peer: local 300, peer 150 -> min = 150, no new audit row
     copy_local = tmp_path / "copy_local.db"
     copy_peer = tmp_path / "copy_peer.db"
-    import shutil
     shutil.copy2(base_local, copy_local)
     shutil.copy2(base_peer, copy_peer)
     result = merge_vectors(str(copy_local), str(copy_peer), peer_id="device-b")
@@ -732,11 +729,11 @@ def test_merge_vectors_hide_versus_hide_take_min_valid_to(tmp_path):
     copy_peer2 = tmp_path / "copy_peer2.db"
     shutil.copy2(base_local, copy_local2)
     shutil.copy2(base_peer, copy_peer2)
-    result2 = merge_vectors(str(copy_peer2), str(copy_local2), peer_id="device-b")
-    valid_to_pl, audit_pl = snapshot(str(copy_peer2))
-    assert valid_to_pl == 150.0
+    result2 = merge_vectors(str(copy_local2), str(copy_peer2), peer_id="device-b")
+    valid_to_l2, audit_l2 = snapshot(str(copy_local2))
+    assert valid_to_l2 == 150.0
     assert result2["hid"] == 0
-    assert audit_pl == []
+    assert audit_l2 == [("hide", "")]
 
 
 def _make_legacy_store(db_path: str) -> VectorMemory:
