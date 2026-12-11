@@ -12,6 +12,7 @@ Storage: data/archive/YYYY/MM/DD.jsonl (one JSON line per event, gzipped after d
 from __future__ import annotations
 
 import copy
+import errno
 import gzip
 import hashlib
 import json
@@ -176,6 +177,18 @@ CREATE INDEX IF NOT EXISTS idx_a2a_import_dedup_key ON a2a_import_dedup(key);
 
 INDEX_SCHEMA = INDEX_SCHEMA + A2A_ALARM_STATE_SCHEMA + A2A_IMPORT_DEDUP_SCHEMA
 
+# Errnos for which opening or fsyncing a directory is unsupported and must be
+# skipped quietly (None, e.g. ENOTSUP on platforms without it, is filtered out).
+_DIR_FSYNC_SKIP_ERRNOS = tuple(
+    e
+    for e in (
+        errno.EINVAL,
+        errno.EBADF,
+        getattr(errno, "ENOTSUP", None),
+    )
+    if e is not None
+)
+
 
 class ArchiveStore:
     """Append-only event archive with daily JSONL files and SQLite index."""
@@ -209,6 +222,10 @@ class ArchiveStore:
         self._warned_files: set[str] = set()
         # Rows the last legacy-map pass could not read (see _extend_legacy_map).
         self._legacy_unreadable: int = 0
+        # A directory fsync for the current day's file that failed and must be
+        # retried on the next record instead of being silently dropped.
+        self._dir_sync_pending: bool = False
+        self._dir_sync_path: Path | None = None
 
     async def init(self) -> None:
         self._archive_dir.mkdir(parents=True, exist_ok=True)
@@ -347,6 +364,42 @@ class ArchiveStore:
         dt = datetime.fromtimestamp(ts, tz=timezone.utc)
         return self._archive_dir / f"{dt.year}" / f"{dt.month:02d}" / f"{dt.day:02d}.jsonl"
 
+    @staticmethod
+    def _fsync_dir_once(dir_path: Path) -> bool:
+        """fsync a directory once so a newly created file's entry survives power loss.
+
+        Returns True when the directory fsync is done or safely skippable, False
+        when it failed and must remain pending for a later retry.
+
+        Skips quietly where directory fsync is unsupported (EINVAL, EBADF, or
+        ENOTSUP when present; ENOTSUP is looked up with getattr because not
+        every platform defines it). On Windows os.O_DIRECTORY is absent, so the
+        directory fsync is skipped entirely.
+        """
+        o_directory = getattr(os, "O_DIRECTORY", None)
+        if o_directory is None:
+            # Directory fsync is not supported on this platform (e.g. Windows).
+            return True
+        dir_fd = None
+        try:
+            dir_fd = os.open(dir_path, os.O_RDONLY | o_directory)
+        except OSError as exc:
+            if exc.errno in _DIR_FSYNC_SKIP_ERRNOS:
+                return True
+            logger.warning("directory sync open failed for %s: %s", dir_path, exc)
+            return False
+        try:
+            os.fsync(dir_fd)
+        except OSError as exc:
+            if exc.errno in _DIR_FSYNC_SKIP_ERRNOS:
+                return True
+            logger.warning("directory sync failed for %s: %s", dir_path, exc)
+            return False
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
+        return True
+
     def _ensure_file(self, ts: float) -> tuple[Any, str]:
         """Ensure the daily JSONL file is open for writing.
 
@@ -364,6 +417,20 @@ class ArchiveStore:
             path.parent.mkdir(parents=True, exist_ok=True)
             self._current_file = open(path, "a", encoding="utf-8")
             self._current_date = date_str
+            # Attempt the directory fsync for the new day's file. If it fails
+            # we keep it pending so the next record retries instead of
+            # silently dropping the sync.
+            self._dir_sync_pending = True
+            self._dir_sync_path = path.parent
+            if self._fsync_dir_once(path.parent):
+                self._dir_sync_pending = False
+                self._dir_sync_path = None
+        elif self._dir_sync_pending and self._dir_sync_path == path.parent:
+            # Retry a directory sync that failed on an earlier record for this
+            # file; keep retrying until it succeeds, then mark it done.
+            if self._fsync_dir_once(path.parent):
+                self._dir_sync_pending = False
+                self._dir_sync_path = None
         return self._current_file, str(path)
 
     async def record(
@@ -455,6 +522,17 @@ class ArchiveStore:
                 raw_written = True
                 self._seq_counter = max(self._seq_counter, seq)
                 f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError as exc:
+                    if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+                        self._line_counts.pop(file_path, None)
+                        raise
+                    logger.warning(
+                        "fsync refused on %s (errno %s); archive write not durable",
+                        file_path,
+                        exc.errno,
+                    )
 
                 # Count lines for line_number. Track in memory rather than re-reading
                 # the whole daily JSONL on every write: seed from disk the first time

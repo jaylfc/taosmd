@@ -650,3 +650,164 @@ def test_fts_match_query():
     assert _fts_match_query("and or the") == '"and" OR "or" OR "the"'
     assert _fts_match_query("anna anna lisbon") == '"anna" OR "lisbon"'
     assert _fts_match_query("Anna Lisbon") == '"anna" OR "lisbon"'
+
+
+@pytest.mark.asyncio
+async def test_record_fsync_enospc_invalidates_line_count(tmp_path, monkeypatch):
+    """A failed fsync (ENOSPC) must invalidate the line-count cache.
+
+    The raw line is already in the file (orphan), so the cache must be
+    dropped; otherwise the next record on the same day stores a line_number
+    off by one and every later provenance offset that day is wrong.
+    """
+    import errno
+
+    arc = ArchiveStore(archive_dir=str(tmp_path / "a"), index_path=str(tmp_path / "idx.db"))
+    await arc.init()
+
+    import stat
+
+    import taosmd.archive as archive_mod
+
+    fixed_ts = 1_700_000_000.0  # 2023-11-14 UTC
+    monkeypatch.setattr(archive_mod.time, "time", lambda: fixed_ts)
+
+    fsync_calls = {"n": 0}
+    real_fsync = os.fsync
+
+    def failing_fsync(fd):
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            return real_fsync(fd)
+        if stat.S_ISDIR(st.st_mode):
+            return real_fsync(fd)  # directory fsyncs always succeed
+        fsync_calls["n"] += 1
+        if fsync_calls["n"] == 2:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(archive_mod.os, "fsync", failing_fsync)
+
+    rid1 = await arc.record(event_type="conversation", data={"text": "one"}, agent_name="a")
+    assert rid1 == 1
+
+    with pytest.raises(OSError) as exc:
+        await arc.record(event_type="conversation", data={"text": "two"}, agent_name="a")
+    assert exc.value.errno == errno.ENOSPC
+
+    rid3 = await arc.record(event_type="conversation", data={"text": "three"}, agent_name="a")
+
+    jsonl = arc._archive_dir / "2023" / "11" / "14.jsonl"
+    lines = jsonl.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3  # one + orphan two + three
+
+    row = arc._conn.execute(
+        "SELECT file_path, line_number FROM archive_index WHERE id = ?", (rid3,)
+    ).fetchone()
+    assert row["line_number"] == len(lines) == 3
+
+
+@pytest.mark.asyncio
+async def test_record_new_day_fsyncs_directory_once(tmp_path, monkeypatch):
+    """The first record of a day fsyncs the new file's parent directory; a
+    second record the same day does not."""
+    import stat
+
+    arc = ArchiveStore(archive_dir=str(tmp_path / "a"), index_path=str(tmp_path / "idx.db"))
+    await arc.init()
+
+    import taosmd.archive as archive_mod
+
+    fixed_ts = 1_700_000_000.0  # 2023-11-14 UTC
+    monkeypatch.setattr(archive_mod.time, "time", lambda: fixed_ts)
+
+    dir_fsyncs: list[int] = []
+    real_fsync = os.fsync
+
+    def recording_fsync(fd):
+        try:
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                dir_fsyncs.append(fd)
+        except OSError:
+            pass
+        return real_fsync(fd)
+
+    monkeypatch.setattr(archive_mod.os, "fsync", recording_fsync)
+
+    await arc.record(event_type="conversation", data={"text": "one"}, agent_name="a")
+    await arc.record(event_type="conversation", data={"text": "two"}, agent_name="a")
+
+    assert len(dir_fsyncs) == 1, f"expected exactly one directory fsync, got {len(dir_fsyncs)}"
+
+
+@pytest.mark.asyncio
+async def test_record_fsync_uses_archive_file_fd(tmp_path, monkeypatch):
+    """The fsynced fd must be the archive file's own fd (compare st_ino)."""
+    arc = ArchiveStore(archive_dir=str(tmp_path / "a"), index_path=str(tmp_path / "idx.db"))
+    await arc.init()
+
+    import taosmd.archive as archive_mod
+
+    fixed_ts = 1_700_000_000.0  # 2023-11-14 UTC
+    monkeypatch.setattr(archive_mod.time, "time", lambda: fixed_ts)
+
+    fsynced_inos: list[int] = []
+    real_fsync = os.fsync
+
+    def recording_fsync(fd):
+        st = os.fstat(fd)
+        fsynced_inos.append(st.st_ino)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(archive_mod.os, "fsync", recording_fsync)
+
+    await arc.record(event_type="conversation", data={"text": "one"}, agent_name="a")
+
+    jsonl = arc._archive_dir / "2023" / "11" / "14.jsonl"
+    assert fsynced_inos, "expected at least one fsync"
+    assert jsonl.stat().st_ino in fsynced_inos, "archive file's fd was not fsynced"
+
+
+@pytest.mark.asyncio
+async def test_record_fsync_einval_swallowed(tmp_path, monkeypatch):
+    """fsync EINVAL is logged and swallowed; the record still succeeds."""
+    import errno
+
+    arc = ArchiveStore(archive_dir=str(tmp_path / "a"), index_path=str(tmp_path / "idx.db"))
+    await arc.init()
+
+    import taosmd.archive as archive_mod
+
+    monkeypatch.setattr(archive_mod.time, "time", lambda: 1_700_000_000.0)
+
+    def raising_fsync(fd):
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+    monkeypatch.setattr(archive_mod.os, "fsync", raising_fsync)
+
+    rid = await arc.record(event_type="conversation", data={"text": "one"}, agent_name="a")
+    assert rid == 1
+
+
+@pytest.mark.asyncio
+async def test_record_fsync_enotsup_swallowed(tmp_path, monkeypatch):
+    """fsync ENOTSUP is logged and swallowed; the record still succeeds."""
+    import errno
+
+    arc = ArchiveStore(archive_dir=str(tmp_path / "a"), index_path=str(tmp_path / "idx.db"))
+    await arc.init()
+
+    import taosmd.archive as archive_mod
+
+    monkeypatch.setattr(archive_mod.time, "time", lambda: 1_700_000_000.0)
+
+    enotsup = getattr(errno, "ENOTSUP")
+
+    def raising_fsync(fd):
+        raise OSError(enotsup, "Operation not supported")
+
+    monkeypatch.setattr(archive_mod.os, "fsync", raising_fsync)
+
+    rid = await arc.record(event_type="conversation", data={"text": "one"}, agent_name="a")
+    assert rid == 1
