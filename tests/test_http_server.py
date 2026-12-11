@@ -1532,3 +1532,95 @@ def test_memories_limit_at_cap(memories_server):
     status, body = _get(f"{memories_server}/memories?limit=500")
     assert status == 200, body
     assert len(body["memories"]) == 500
+
+
+# ----- POST /ingest timestamp coercion and error mapping (tsk-7bribr) -----
+
+
+def test_ingest_bool_timestamp_returns_400(live_server):
+    """A bool timestamp is rejected by the type gate (400)."""
+    status, body = _post(
+        f"{live_server}/ingest",
+        {"text": "bool timestamp", "agent": "http-ts-bool", "timestamp": True},
+    )
+    assert status == 400, body
+    assert "timestamp" in body["error"].lower(), body
+
+
+def test_ingest_non_scalar_timestamp_returns_400(live_server):
+    """A list or object timestamp is rejected by the type gate (400)."""
+    for timestamp in ([], {"x": 1}):
+        status, body = _post(
+            f"{live_server}/ingest",
+            {
+                "text": "bad typed timestamp",
+                "agent": "http-ts-typed",
+                "timestamp": timestamp,
+            },
+        )
+        assert status == 400, (timestamp, body)
+        assert "timestamp" in body["error"].lower(), body
+
+
+def test_ingest_uncoercible_timestamp_returns_400(live_server):
+    """A well-typed timestamp that cannot be coerced is a 400, not a 500.
+
+    Coercion happens in the HTTP handler before service.ingest is called, so
+    the service never sees a bad timestamp.
+    """
+    for timestamp in ("not-a-timestamp", -5):
+        status, body = _post(
+            f"{live_server}/ingest",
+            {
+                "text": "uncoercible timestamp",
+                "agent": "http-ts-value",
+                "timestamp": timestamp,
+            },
+        )
+        assert status == 400, (timestamp, body)
+        assert "timestamp" in body["error"].lower(), body
+
+
+def test_ingest_coerced_timestamp_reaches_service(live_server, monkeypatch):
+    """The timestamp is coerced before service.ingest is called.
+
+    service.ingest receives the coerced epoch float, never the raw string.
+    """
+    captured: dict = {}
+
+    async def fake_ingest(transcript, *, agent, data_dir, **opts):
+        captured["timestamp"] = opts.get("timestamp")
+        return {"archived": 1, "agent": agent}
+
+    monkeypatch.setattr("taosmd.service.ingest", fake_ingest)
+
+    expected = 1683504000.0  # 2023-05-08T00:00:00+00:00
+    for timestamp in (1683504000, "2023-05-08T00:00:00+00:00"):
+        status, body = _post(
+            f"{live_server}/ingest",
+            {
+                "text": "coerced timestamp",
+                "agent": "http-ts-coerce",
+                "timestamp": timestamp,
+            },
+        )
+        assert status == 200, (timestamp, body)
+        assert captured["timestamp"] == expected, (timestamp, captured)
+
+
+def test_ingest_service_value_error_returns_500_without_leak(live_server, monkeypatch):
+    """A ValueError raised inside service.ingest is a 500 with no internal message."""
+
+    async def failing_ingest(transcript, *, agent, data_dir, **opts):
+        raise ValueError("internal leak message: something broke inside")
+
+    monkeypatch.setattr("taosmd.service.ingest", failing_ingest)
+
+    internal = "internal leak message: something broke inside"
+    status, body = _post(
+        f"{live_server}/ingest",
+        {"text": "service error", "agent": "http-ts-500"},
+    )
+    assert status == 500, body
+    assert internal not in json.dumps(body), body
+    assert "error" in body
