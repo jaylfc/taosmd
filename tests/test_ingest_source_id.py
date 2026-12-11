@@ -461,7 +461,8 @@ def test_sanitised_role_and_source_id_compose(isolated):
     assert len(_vector_rows(stores)) == 1
 
     _vid, _text, meta = _vector_rows(stores)[0]
-    assert meta["role"] == _sanitise_field(role)[0]
+    sanitised_role, _changed = _sanitise_field(role)
+    assert meta["role"] == sanitised_role
 
 
 # ---------------------------------------------------------------------------
@@ -481,6 +482,9 @@ def test_auth_error_wins_over_bad_source_id(tmp_path, monkeypatch):
         )
         assert status != 400, (status, body)
         assert status in (401, 403), (status, body)
+        # The body must name an auth rejection, not a source_id rejection,
+        # proving auth won precedence over the malformed source_id.
+        assert "registry auth" in body.get("error", ""), body
 
 
 # ---------------------------------------------------------------------------
@@ -499,9 +503,13 @@ def test_bad_source_id_echo_is_capped(tmp_path, monkeypatch):
         assert status == 400, (status, body)
         error = body.get("error", "")
         assert "source_id" in error
-        tail = error.split("got ", 1)[1] if "got " in error else ""
-        assert len(tail) <= 80, tail
+        # Cap the echoed id characters against the whole body, not only a
+        # post-"got " tail: a body that never says "got " must still cap the
+        # echo. The rejected id is "x"*513; at most 80 of those chars may
+        # appear anywhere in the body, and the full id must never be echoed.
+        assert error.count("x") <= 80, error
         assert ("x" * 513) not in error
+        assert ("x" * 513) not in json.dumps(body)
 
 
 # ---------------------------------------------------------------------------

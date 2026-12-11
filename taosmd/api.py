@@ -417,13 +417,15 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
                 duplicate = True
                 if duplicate_archive_id is None:
                     duplicate_archive_id = existing["archive_span_id"]
-                    # Vector rows carry their row id under "id"; archive-only
-                    # fallback rows (no vector row) carry "vector_id": None and
-                    # no longer carry "id".
+                    # Two row shapes can reach here. A normal ingest stores a
+                    # vector row whose row id lives under "vector_id"; when the
+                    # vector store is degraded (add() returned -1) only an
+                    # archive row exists, and that fallback row has no
+                    # "vector_id", so its id is read from "id" instead.
                     if "vector_id" in existing:
-                        duplicate_vector_id = existing["vector_id"]
+                        duplicate_vector_id = existing["vector_id"]  # vector row
                     else:
-                        duplicate_vector_id = existing.get("id")
+                        duplicate_vector_id = existing.get("id")  # archive-only fallback
                 continue
 
             span_id = await stores["archive"].record(
