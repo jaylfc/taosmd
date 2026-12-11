@@ -1800,9 +1800,6 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     self._send_json(404, {"error": f"unknown route: {method} {path}"})
             except _BadRequest as exc:
                 self._send_json(400, {"error": str(exc)})
-            except ValueError as exc:
-                # Service-layer validation (e.g. missing agent, bad action).
-                self._send_json(400, {"error": str(exc)})
             except PermissionError as exc:
                 # Ownership / authorisation denials (e.g. membership checks).
                 self._send_json(403, {"error": f"permission: {exc}"})
@@ -1868,24 +1865,30 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 else text
             )
             call_kwargs: dict = {}
+            # Coerce and validate the event timestamp before calling ingest so
+            # only a coercion failure maps to a 400. Anything deeper (stores,
+            # the archive record, validation inside ingest) takes the normal
+            # path instead of being masked as a client error with a leaked
+            # internal message.
+            coerced_timestamp: float | None = None
             if timestamp is not None:
-                call_kwargs["timestamp"] = timestamp
+                try:
+                    coerced_timestamp = _api._coerce_event_ts(timestamp)
+                except ValueError as exc:
+                    raise _BadRequest(str(exc)) from exc
+            if coerced_timestamp is not None:
+                call_kwargs["timestamp"] = coerced_timestamp
             if role is not None:
                 call_kwargs["role"] = role
-            try:
-                result = runner.run(
-                    service.ingest(
-                        transcript,
-                        agent=agent,
-                        data_dir=data_dir,
-                        **opts,
-                        **call_kwargs,
-                    )
+            result = runner.run(
+                service.ingest(
+                    transcript,
+                    agent=agent,
+                    data_dir=data_dir,
+                    **opts,
+                    **call_kwargs,
                 )
-            except ValueError as exc:
-                # Coercion/validation failures (e.g. an uncoercible event
-                # timestamp) are client errors, not server errors.
-                raise _BadRequest(str(exc)) from exc
+            )
             self._send_json(200, result)
 
         def _handle_ingest_batch(self) -> None:

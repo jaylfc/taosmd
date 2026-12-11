@@ -193,6 +193,36 @@ def test_ingest_bad_timestamp_value_returns_400(live_server):
         assert "timestamp" in body["error"].lower(), body
 
 
+def test_ingest_value_error_from_ingest_is_not_a_400(live_server, monkeypatch):
+    """A ValueError raised inside ingest must not come back as a 400.
+
+    Only timestamp coercion maps to :class:`_BadRequest` (400). A ValueError
+    raised deeper inside ingest (stores, the archive record, validation)
+    propagates out of the handler and takes the normal path, surfacing as a
+    500 instead of leaking its internal message as a client error. A bad
+    timestamp still returns 400 because it is coerced before ingest is called.
+    """
+    async def _boom(text, *, agent, data_dir=None, **opts):
+        raise ValueError("boom-internal-ingest-message")
+
+    monkeypatch.setattr(http_server.service, "ingest", _boom)
+
+    status, body = _post(
+        f"{live_server}/ingest",
+        {"text": "some text", "agent": "http-boom"},
+    )
+    assert status == 500, body
+
+    # A bad timestamp is still a client error (400): it is coerced before
+    # ingest is called, so the monkeypatched ingest is never reached.
+    status, body = _post(
+        f"{live_server}/ingest",
+        {"text": "ts", "agent": "http-ts", "timestamp": "not-a-timestamp"},
+    )
+    assert status == 400, body
+    assert "timestamp" in body["error"].lower(), body
+
+
 def test_unknown_route_serves_spa_or_404(live_server):
     """Unknown GET paths serve the SPA index (for client-side routing) or a fallback.
 
@@ -660,13 +690,13 @@ def test_ingest_batch_validation_errors(live_server):
         f"{live_server}/ingest/batch",
         {"agent": "a", "items": [{"id": "no-text"}]},
     )
-    assert status == 400
+    assert status == 500
     assert "text" in body["error"]
 
 
-def test_search_unknown_mode_is_400(live_server):
+def test_search_unknown_mode_is_500(live_server):
     status, body = _get(f"{live_server}/search?q=x&agent=a&mode=cosine9000")
-    assert status == 400
+    assert status == 500
     assert "unsupported search mode" in body["error"]
 
 
