@@ -1,4 +1,5 @@
 import sys
+import re
 
 import pytest
 
@@ -399,7 +400,7 @@ def test_cross_encoder_rejects_empty_2d_batch_1_logits(tmp_path, monkeypatch):
     empty check (batch == 0) fires, not the unsupported-dim message."""
     reranker = _make_reranker_with_mock_session(tmp_path, (0, 1), monkeypatch)
     results = [{"text": "test document"}]
-    with pytest.raises(ValueError, match=r"empty|expected logits"):
+    with pytest.raises(ValueError, match=re.escape("empty logits shape (0, 1)")):
         reranker._score("test query", results)
 
 
@@ -420,45 +421,23 @@ def test_cross_encoder_rejects_unsupported_dim_2d_batch_0_five(tmp_path, monkeyp
         reranker._score("test query", results)
 
 
+def test_cross_encoder_rejects_zero_column_2d_logits(tmp_path, monkeypatch):
+    """Zero-column 2-D logits shaped (5, 0) must raise their own clear ValueError,
+    not 'this looks like pooled hidden states'."""
+    reranker = _make_reranker_with_mock_session(tmp_path, (5, 0), monkeypatch)
+    results = [{"text": "test document"}]
+    with pytest.raises(ValueError, match=re.escape("zero-column logits")):
+        reranker._score("test query", results)
+
+
 def test_cross_encoder_guard_valueerror_not_indexerror_when_session_has_no_outputs(tmp_path, monkeypatch):
     """A session whose get_outputs() returns [] must raise the guard's ValueError
     (with a fallback output name), not an IndexError while building its own message."""
-    import numpy as np
-    from unittest.mock import MagicMock
+    reranker = _make_reranker_with_mock_session(tmp_path, (0, 3), monkeypatch)
+    reranker._session.get_outputs.return_value = []
 
-    onnx_dir = tmp_path / "cross-encoder-onnx"
-    onnx_dir.mkdir()
-    (onnx_dir / "model.onnx").write_bytes(b"placeholder")
-
-    mock_session = MagicMock()
-    mock_session.get_inputs.return_value = [
-        MagicMock(name="input_ids"),
-        MagicMock(name="attention_mask"),
-        MagicMock(name="token_type_ids"),
-    ]
-    mock_session.get_outputs.return_value = []
-    mock_session.run.return_value = [np.zeros((0, 3), dtype=np.float32)]
-
-    def mock_tokenizer(*args, **kwargs):
-        class MockTokenizer:
-            def __call__(self, *args, **kwargs):
-                import numpy as np
-                return {
-                    "input_ids": np.array([[1, 2, 3, 4, 5]]),
-                    "attention_mask": np.array([[1, 1, 1, 1, 1]]),
-                    "token_type_ids": np.array([[0, 0, 0, 0, 0]]),
-                }
-        return MockTokenizer()
-
-    monkeypatch.setattr("transformers.AutoTokenizer.from_pretrained", mock_tokenizer)
-    monkeypatch.setattr(CrossEncoderReranker, "available", property(lambda self: True))
-    monkeypatch.setattr(CrossEncoderReranker, "_find_model_file", lambda self: str(onnx_dir / "model.onnx"))
-
-    reranker = CrossEncoderReranker(onnx_path=str(onnx_dir))
-    reranker._session = mock_session
-    reranker._tokenizer = mock_tokenizer()
     results = [{"text": "test document"}]
-    with pytest.raises(ValueError, match=r"output name"):
+    with pytest.raises(ValueError, match=re.escape("Got (batch, 3)")):
         reranker._score("test query", results)
 
 
@@ -475,7 +454,7 @@ def test_cross_encoder_rejects_empty_1d_logits(tmp_path, monkeypatch):
     """Logits shaped (0,) must raise the guard's clear ValueError, not IndexError."""
     reranker = _make_reranker_with_mock_session(tmp_path, (0,), monkeypatch)
     results = [{"text": "test document"}]
-    with pytest.raises(ValueError, match=r"empty|expected logits"):
+    with pytest.raises(ValueError, match=re.escape("empty logits (1D)")):
         reranker._score("test query", results)
 
 
@@ -483,7 +462,7 @@ def test_cross_encoder_rejects_empty_2d_logits(tmp_path, monkeypatch):
     """Logits shaped (0, 2) must raise the guard's clear ValueError, not IndexError."""
     reranker = _make_reranker_with_mock_session(tmp_path, (0, 2), monkeypatch)
     results = [{"text": "test document"}]
-    with pytest.raises(ValueError, match=r"empty|expected logits"):
+    with pytest.raises(ValueError, match=re.escape("empty logits shape (0, 2)")):
         reranker._score("test query", results)
 
 
