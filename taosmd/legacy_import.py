@@ -19,6 +19,7 @@ import os
 import shutil
 import sqlite3
 import sys
+import types
 from pathlib import Path
 
 from .migrations import DB_FILES
@@ -298,7 +299,7 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
 
     if os.path.lexists(dest_path) and not dest_path.is_dir():
         print(
-            f"error: --data-dir {dest} exists but is not a directory; "
+            f"error: --data-dir {dest_path} exists but is not a directory; "
             f"refusing to import",
             file=sys.stderr,
         )
@@ -374,7 +375,7 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
     dest_parent = dest
     while not dest_parent.exists():
         dest_parent = dest_parent.parent
-    free = shutil.disk_usage(dest_parent).free
+    free = disk_usage(dest_parent).free
     if free < 2 * total:
         print(
             f"error: only {free} bytes free at {dest_parent}; importing {src} "
@@ -540,3 +541,8 @@ def _remove_temps(temps: list[tuple[Path, Path]]) -> list[Path]:
                     if sidecar.exists():
                         failed.append(sidecar)
     return failed
+
+
+def disk_usage(path: Path) -> types.SimpleNamespace:
+    """Disk usage wrapper for mocking in tests."""
+    return types.SimpleNamespace(free=shutil.disk_usage(path).free)

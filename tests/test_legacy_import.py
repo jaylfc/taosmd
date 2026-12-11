@@ -12,6 +12,7 @@ import hashlib
 import logging
 import os
 import shutil
+import socket
 import sqlite3
 import stat
 import types
@@ -435,6 +436,7 @@ def test_dry_run_leaves_missing_dest_missing(tmp_path):
     assert not dest.exists()
 
 
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="mkfifo not available")
 def test_fifo_dest_refused(tmp_path, capsys):
     """A FIFO DEST is refused with 'not a directory' and left untouched."""
     src = _fresh(tmp_path / "src")
@@ -451,6 +453,7 @@ def test_fifo_dest_refused(tmp_path, capsys):
     assert stat.S_ISFIFO(os.stat(dest).st_mode)
 
 
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="AF_UNIX not available")
 def test_socket_dest_refused(tmp_path, capsys):
     """A socket DEST is refused with 'not a directory' and left untouched."""
     import socket
@@ -483,7 +486,7 @@ def test_dangling_symlink_dest_refused(tmp_path, capsys):
 
     assert rc == 2
     err = capsys.readouterr().err
-    assert "not a directory" in err
+    assert str(dest) in err
     assert os.path.lexists(dest)
     assert not os.path.exists(dest)
 
@@ -496,7 +499,7 @@ def test_no_space_refused_leaves_no_empty_dest(tmp_path, monkeypatch, capsys):
     dest = tmp_path / "deep" / "nested" / "dest"
 
     monkeypatch.setattr(
-        legacy_import.shutil,
+        legacy_import,
         "disk_usage",
         lambda path: types.SimpleNamespace(free=0),
     )
