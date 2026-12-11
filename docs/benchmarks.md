@@ -6,7 +6,7 @@
 
 Harness: [`benchmarks/longmemeval_recall.py`](../benchmarks/longmemeval_recall.py). Provenance: `benchmarks/results/enhanced_20260413_133215.json` (the `query_expand` variant, `top_k=5`).
 
-Honesty note (corrected 2026-06-14): an earlier edition of this section labelled the 97.0% as "end-to-end Judge accuracy." That was a mislabel. The number is and always was Recall@5 (top_k=5), as the source result file shows. A genuine end-to-end Judge measurement (retrieve, generate an answer, grade it against the reference) is reported separately below (on the LongMemEval oracle set); an earlier 74.6% figure (F-013) was inflated by a judge-parser bug (fixed 2026-06-23, PR #176, see the correction note below and research report N-017) and corrected to the 43 to 51 percent range. It is a different and stricter metric, and it is not this Recall@5 number.
+Honesty note (corrected 2026-06-14): an earlier edition of this section labelled the 97.0% as "end-to-end Judge accuracy." That was a mislabel. The number is and always was Recall@5 (top_k=5), as the source result file shows. A genuine end-to-end Judge measurement (retrieve, generate an answer, grade it against the reference) is reported separately below (on the LongMemEval-S oracle set); an earlier 74.6% figure (F-013) was inflated by a judge-parser bug (fixed 2026-06-23, PR #176, see the correction note below and research report N-017) and corrected to the 43 to 51 percent range. It is a different and stricter metric, and it is not this Recall@5 number.
 
 ### Per-category breakdown (Recall@5)
 
@@ -42,11 +42,11 @@ All four rows are Recall@5, so this is a direct comparison: taOSmd leads on the 
 
 <a id="end-to-end-judge-on-longmemeval-s-the-generation-side-number"></a>
 
-### End-to-end Judge on LongMemEval oracle (the generation-side number)
+### End-to-end Judge on LongMemEval-S oracle (the generation-side number)
 
-This is a SEPARATE number from the Recall@5 retrieval headline above and is never conflated with it. Measured with a local 9B generator and an external strict judge on the oracle 500-question set.
+This is a SEPARATE number from the Recall@5 retrieval headline above and is never conflated with it. Measured with a local 9B generator and an external strict judge on the LongMemEval-S oracle 500-question set.
 
-**CORRECTION (2026-06-23, N-017).** The F-012 47.2% and F-013 74.6% figures in the table below were inflated by a verdict-parser bug: the judge parser counted INCORRECT replies as passes (the string "INCORRECT" contains "CORRECT"), so the Judge score tracked non-abstention rather than correctness. Fixed in PR #176. The corrected LongMemEval oracle full-500 end-to-end Judge on the shipped qwen3.5:9b config is **42.8%** on the strict Qwen judge and **51.2%** on a cross-family llama judge. A gemma4:12b generator upgrade lifts it to **53.8%** on the strict Qwen judge and **61.4%** on the cross-family llama judge on LongMemEval oracle (full-500), bringing the taOSmd combo to PARITY with MemOS-lossless on a like-for-like head-to-head: at full-500 it is a statistical tie (combo 53.8 / 61.4 vs MemOS 54.0 / 61.2 on the two judges). Generator note: this gemma4:12b win is task-dependent. It wins on LongMemEval but UNDERperforms the shipped qwen3.5:9b on LoCoMo (0.63 vs 0.68, N-007) and BEAM (46% vs 49%), so the shipped default generator stays qwen3.5:9b (the multi-session and long-context leader); gemma4:12b is the better pick only for single-fact retrieval-QA workloads like LongMemEval. The original ablation table is retained below for the record; every Judge figure in it is inflated by this bug. Full provenance in the [research report](research-report.md) (N-017).
+**CORRECTION (2026-06-23, N-017).** The F-012 47.2% and F-013 74.6% figures in the table below were inflated by a verdict-parser bug: the judge parser counted INCORRECT replies as passes (the string "INCORRECT" contains "CORRECT"), so the Judge score tracked non-abstention rather than correctness. Fixed in PR #176. The corrected LongMemEval-S oracle full-500 end-to-end Judge on the shipped qwen3.5:9b config is **42.8%** on the strict Qwen judge and **51.2%** on a cross-family llama judge. A gemma4:12b generator upgrade lifts it to **53.8%** on the strict Qwen judge and **61.4%** on the cross-family llama judge on LongMemEval-S oracle (full-500), bringing the taOSmd combo to PARITY with MemOS-lossless on a like-for-like head-to-head: at full-500 it is a statistical tie (combo 53.8 / 61.4 vs MemOS 54.0 / 61.2 on the two judges). Generator note: this gemma4:12b win is task-dependent. It wins on LongMemEval-S oracle but UNDERperforms the shipped qwen3.5:9b on LoCoMo (0.63 vs 0.68, N-007) and BEAM (46% vs 49%), so the shipped default generator stays qwen3.5:9b (the multi-session and long-context leader); gemma4:12b is the better pick only for single-fact retrieval-QA workloads like LongMemEval-S oracle. The original ablation table is retained below for the record; every Judge figure in it is inflated by this bug. Full provenance in the [research report](research-report.md) (N-017).
 
 | config | Judge (oracle) |
 |--------|------|
@@ -529,14 +529,14 @@ The "qwen3.5:9b production / llama3.1:8b fast alternative" framing from the May 
 
 > **12 GB GPU production guidance (matched-judge methodology):**
 > - **Best overall quality** → `qwen3.5:9b` Q4_K_M (0.71 overall under gemma4:e2b)
-> - **Best factual recall (single-fact QA)** → the shipped `factual-recall` generator profile: `granite4.1:8b` at the 12 and 8 GB tiers (54.8 Qwen / 60.4 llama on the corrected LongMemEval oracle full-500, F-016; 4.9 GB q4, Apache-2.0), `llama3.1:8b` at the 4 GB tier (E-023/F-015). granite is a statistical tie with the prior 12 GB pick `gemma4:12b` (53.8 / 61.4, N-017); the VRAM headroom and license break the tie. LoCoMo caveat: granite fails the balanced-default kill criterion (0.475 vs 0.515 external judge, E-024), so this stays a single-fact-QA profile. The earlier `llama3.1:8b` Single-hop pick (0.65) stands as the LoCoMo-era measurement that seeded this profile.
+> - **Best factual recall (single-fact QA)** → the shipped `factual-recall` generator profile: `granite4.1:8b` at the 12 and 8 GB tiers (54.8 Qwen / 60.4 llama on the corrected LongMemEval-S oracle full-500, F-016; 4.9 GB q4, Apache-2.0), `llama3.1:8b` at the 4 GB tier (E-023/F-015). granite is a statistical tie with the prior 12 GB pick `gemma4:12b` (53.8 / 61.4, N-017); the VRAM headroom and license break the tie. LoCoMo caveat: granite fails the balanced-default kill criterion (0.475 vs 0.515 external judge, E-024), so this stays a single-fact-QA profile. The earlier `llama3.1:8b` Single-hop pick (0.65) stands as the LoCoMo-era measurement that seeded this profile.
 > - **Best temporal reasoning** → `mistral-small3.2` (0.71 Temporal, but 2.8× slower than qwen)
 > - **Production default**: still `qwen3.5:9b` (the `balanced` profile) because single-fact QA is one workload among several; broad workloads should optimise for Overall. Both `gemma4:12b` (LoCoMo 0.63 vs 0.68, BEAM 46 vs 49) and `granite4.1:8b` (LoCoMo 0.475 vs 0.515, E-024) lose on conversational/long-context work, so they stay per-task picks, not the default.
 > - **Specialty deployments**: pick the workload-matched generator profile above (`taosmd generator-profile`, see `taosmd/generator_profiles.py`).
 
 These per-workload picks are now selectable as generator profiles (balanced, factual-recall); see the README "Generator profiles" section and [docs/superpowers/specs/2026-06-24-task-aware-generator-profiles-design.md](superpowers/specs/2026-06-24-task-aware-generator-profiles-design.md).
 
-**July 2026 factual-recall update (F-016/E-024).** granite4.1:8b on the shipped combo config scores **54.8** on the strict Qwen judge and **60.4** on the cross-family llama judge (LongMemEval oracle full-500), a statistical tie with the gemma4:12b combo (53.8 / 61.4) and MemOS-lossless (54.0 / 61.2) at 4.9 GB q4 under Apache-2.0. It failed the pre-registered LoCoMo kill criterion (0.475 vs qwen3.5:9b 0.515, external qwen3:4b judge; wins SingleHop, loses Temporal and OpenDomain), so it ships only as the `factual-recall` profile pick at the 12 and 8 GB tiers, and the `balanced` default stays qwen3.5:9b. Provenance: `benchmarks/results/20260705-screening/` (screen summary, chain status, rescore logs), `benchmarks/results/20260706-locomo-granite/`, research report F-016/E-024.
+**July 2026 factual-recall update (F-016/E-024).** granite4.1:8b on the shipped combo config scores **54.8** on the strict Qwen judge and **60.4** on the cross-family llama judge (LongMemEval-S oracle full-500), a statistical tie with the gemma4:12b combo (53.8 / 61.4) and MemOS-lossless (54.0 / 61.2) at 4.9 GB q4 under Apache-2.0. It failed the pre-registered LoCoMo kill criterion (0.475 vs qwen3.5:9b 0.515, external qwen3:4b judge; wins SingleHop, loses Temporal and OpenDomain), so it ships only as the `factual-recall` profile pick at the 12 and 8 GB tiers, and the `balanced` default stays qwen3.5:9b. Provenance: `benchmarks/results/20260705-screening/` (screen summary, chain status, rescore logs), `benchmarks/results/20260706-locomo-granite/`, research report F-016/E-024.
 
 Measured on Fedora 12 GB 3060 host, May 7 2026. Dual-rescore script at `/home/jay/dual_judge_rescore.sh`; full summary at `/tmp/dual_judge_rescore_summary.tsv`. The full leaderboard above (line 54+) was scored exclusively under `qwen3:4b` and is *not* retroactively rescored — every cell from May 7 onward carries both judge attributions explicitly.
 
@@ -783,11 +783,11 @@ Practical operational notes (learned the hard way): use the official ≥4 A USB-
 
 This is also the LongMemEval-S 97.0% reference stack — same configuration as the LoCoMo measurements above.
 
-- **Generator**: `Qwen3-4B` via `rkllama` on the RK3588 NPU (~17 s/turn). Exact stack used for both the 97 % LongMemEval-S claim and the LoCoMo measurements at this tier.
+- **Generator**: `Qwen3-4B` via `rkllama` on the RK3588 NPU (~17 s/turn). Exact stack used for both the 97% LongMemEval-S Recall@5 claim and the LoCoMo measurements at this tier.
 - **Embedder**: `all-MiniLM-L6-v2` ONNX on CPU (0.3 ms — NPU is slower for small models).
 - **Reranker**: `Qwen3-Reranker-0.6B` on NPU.
 - **Query expansion**: `qmd-query-expansion 1.7B` on NPU.
-- **Expected best LoCoMo config**: `--adjacent-turns 2` (architecturally consistent with the 12 GB measurements; not yet validated on the NPU stack). The LongMemEval 97.0% Recall@5 measurement used the cross-encoder + query expansion retrieval path without an explicit adj flag — that path's per-section Recall@5 scores are in the LongMemEval table above.
+- **Expected best LoCoMo config**: `--adjacent-turns 2` (architecturally consistent with the 12 GB measurements; not yet validated on the NPU stack). The LongMemEval-S 97.0% Recall@5 measurement used the cross-encoder + query expansion retrieval path without an explicit adj flag — that path's per-section Recall@5 scores are in the LongMemEval-S table above.
 - **Don't run the judge on the same Pi.** Offload to a peer (Fedora or another Pi) to avoid dual-loading.
 
 ### 4 GB GPU (GTX 1050 Ti, LXC) — measured
@@ -852,7 +852,7 @@ Three-axis harness on long-horizon sessions (60 turns, fact buried at turn 5). A
 ## Reproducing benchmarks
 
 ```bash
-# Full LongMemEval oracle (500 questions, Judge)
+# Full LongMemEval-S oracle (500 questions, Judge)
 python benchmarks/longmemeval_runner.py
 
 # Recall@5 only
