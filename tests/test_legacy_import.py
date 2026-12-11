@@ -154,6 +154,30 @@ def test_dry_run_total_excludes_extra_databases(tmp_path, capsys):
     assert not (dest / "custom-extra.db").exists()
 
 
+def test_dry_run_tolerates_store_outside_copy_list(tmp_path, capsys):
+    """A store in src that is not in ALL_STORES (outside the copy list) and
+    has a nonzero size: store_probe still reports it, the dry run prints the
+    report with it listed as excluded, and returns 0 instead of raising the
+    deleted total == total_bytes assert."""
+    src = _fresh(tmp_path / "src")
+    dest = _fresh(tmp_path / "dest")
+    _make_legacy_source(src)
+    (src / "scratch.db").write_bytes(b"\x00" * 1000)
+
+    report = legacy_import.store_probe(src)
+    assert "scratch.db" in report["stores"]
+    assert report["stores"]["scratch.db"]["size"] == 1000
+    assert report["total_bytes"] == legacy_import._directory_size(src) - 1000
+
+    rc = _run_import(src, dest, apply=False)
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "dry run" in out.lower()
+    assert "excluded (not copied): scratch.db" in out
+    assert f"  total: {report['total_bytes']} bytes" in out
+
+
 # ----------------------------------------------------------------------
 # (b) --apply copies and verifies
 # ----------------------------------------------------------------------
@@ -957,6 +981,7 @@ def test_remove_temps_sidecars_still_cleaned_when_temp_unlink_fails(tmp_path):
         failed = legacy_import._remove_temps([(temp, dest / "vector-memory.db")])
 
     assert failed == [temp]
+    assert temp.exists()
     assert not sidecar.exists()
     assert not wal_sidecar.exists()
 

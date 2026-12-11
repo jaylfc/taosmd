@@ -329,9 +329,6 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
 
     report = store_probe(src)
 
-    total = sum(report["stores"][name]["size"] for name in present)
-    assert total == report["total_bytes"]
-
     if not apply:
         print(f"taosmd migrate --import-legacy {src} (dry run, nothing will be copied)")
         print(f"  source: {src}")
@@ -376,10 +373,10 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
     while not dest_parent.exists():
         dest_parent = dest_parent.parent
     free = shutil.disk_usage(dest_parent).free
-    if free < 2 * total:
+    if free < 2 * report["total_bytes"]:
         print(
             f"error: only {free} bytes free at {dest_parent}; importing {src} "
-            f"needs at least {2 * total} bytes (2x source size {total})",
+            f"needs at least {2 * report['total_bytes']} bytes (2x source size {report['total_bytes']})",
             file=sys.stderr,
         )
         return 2
