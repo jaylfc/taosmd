@@ -362,20 +362,34 @@ def test_dict_shaped_modules_json_loads_without_fallback(tmp_path, monkeypatch,
         logging.getLogger("taosmd.vector_memory").setLevel(logging.NOTSET)
     assert vm._embed_mode == "onnx"
     assert vm._onnx_session is not None
-    assert any("no module information" in rec.getMessage()
-               for rec in caplog.records)
+    hits = [rec for rec in caplog.records
+            if "no module information" in rec.getMessage()]
+    assert len(hits) == 1
+    assert hits[0].levelno == logging.DEBUG
     asyncio.run(vm.close())
 
 
-def test_list_of_strings_modules_json_loads_without_fallback(tmp_path, monkeypatch):
+def test_list_of_strings_modules_json_loads_without_fallback(tmp_path, monkeypatch,
+                                                             caplog):
     vm, _ = _init_with_modules(tmp_path, monkeypatch,
                                ["Transformer", "Pooling", "Dense"])
-    asyncio.run(vm.init())
+    logging.getLogger("taosmd.vector_memory").setLevel(logging.DEBUG)
+    try:
+        with caplog.at_level(logging.DEBUG, logger="taosmd.vector_memory"):
+            asyncio.run(vm.init())
+    finally:
+        logging.getLogger("taosmd.vector_memory").setLevel(logging.NOTSET)
     assert vm._embed_mode == "onnx"
+    assert vm._onnx_session is not None
+    hits = [rec for rec in caplog.records
+            if "no module information" in rec.getMessage()]
+    assert len(hits) == 1
+    assert hits[0].levelno == logging.DEBUG
     asyncio.run(vm.close())
 
 
-def test_null_modules_json_loads_without_fallback(tmp_path, monkeypatch):
+def test_null_modules_json_loads_without_fallback(tmp_path, monkeypatch,
+                                                  caplog):
     _clear_onnx_env(monkeypatch)
     model_dir = _make_model_dir(tmp_path, modules=None, sentence_embedding=True)
     # Valid JSON null is a shape other than a list of objects.
@@ -386,8 +400,18 @@ def test_null_modules_json_loads_without_fallback(tmp_path, monkeypatch):
         db_path=str(tmp_path / "vec.db"),
         embed_mode="onnx", onnx_path=str(model_dir),
     )
-    asyncio.run(vm.init())
+    logging.getLogger("taosmd.vector_memory").setLevel(logging.DEBUG)
+    try:
+        with caplog.at_level(logging.DEBUG, logger="taosmd.vector_memory"):
+            asyncio.run(vm.init())
+    finally:
+        logging.getLogger("taosmd.vector_memory").setLevel(logging.NOTSET)
     assert vm._embed_mode == "onnx"
+    assert vm._onnx_session is not None
+    hits = [rec for rec in caplog.records
+            if "no module information" in rec.getMessage()]
+    assert len(hits) == 1
+    assert hits[0].levelno == logging.DEBUG
     asyncio.run(vm.close())
 
 
