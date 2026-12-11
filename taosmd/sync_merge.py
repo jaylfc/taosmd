@@ -144,11 +144,12 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
 
     Restore guard: when a peer row is hidden (valid_to set) and the same key
     exists locally, the peer's hidden state only hides the local row if the
-    local row has no later 'restored' audit entry. The latest local audit event
-    (hide or restore) wins over an older peer state, so a memory restored
-    locally is not re-hidden by a peer that still has it hidden. Every hide a
-    merge applies writes a ``supersede_audit`` row (reason 'sync', the peer id
-    if available).
+    local row has no later 'restored' audit entry; only a later local
+    'restored' overrides an older peer hide. When both sides have the row
+    hidden, the merge takes min(local valid_to, peer valid_to) so both peers
+    converge on the same closure time whichever merges first, and the row is
+    hidden either way. Every hide a merge applies writes a ``supersede_audit``
+    row (reason 'sync', the peer id if available).
     """
     # Open local read-write, peer read-only via URI
     local_conn = sqlite3.connect(local_db_path)
@@ -223,11 +224,13 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
                 new_valid_to = local_valid_to
                 hid_this = False
                 if valid_to is not None:
-                    # Peer wants to hide this row. A later local 'restored'
-                    # audit entry wins over the peer's older hidden state, so a
+                    # Peer wants to hide this row. Only a later local
+                    # 'restored' audit entry overrides an older peer hide; a
                     # memory restored locally is not re-hidden by a peer that
-                    # still has it hidden. The latest local audit event (hide or
-                    # restore) wins over an older peer state.
+                    # still has it hidden. When both sides have the row hidden,
+                    # the merge takes min(local valid_to, peer valid_to) so both
+                    # peers converge on the same closure time whichever merges
+                    # first, and the row is hidden either way.
                     latest_audit = local_conn.execute(
                         "SELECT reason, at FROM supersede_audit WHERE row_id = ? "
                         "ORDER BY id DESC LIMIT 1",
