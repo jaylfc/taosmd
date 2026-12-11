@@ -121,15 +121,17 @@ def _build_local_key_index(local_conn: sqlite3.Connection) -> dict[str, dict]:
     return index
 
 
-def merge_vectors(local_db_path: str, peer_db_path: str) -> dict:
+def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = None) -> dict:
     """Merge peer vector_memory into local.
 
     Args:
         local_db_path: Path to local SQLite database (read-write).
         peer_db_path: Path to peer SQLite database (opened read-only via URI).
+        peer_id: Optional identifier of the peer device, recorded on the
+            ``supersede_audit`` row for every hide this merge applies.
 
     Returns:
-        Dict with keys: "added", "deduped", "metadata_updated".
+        Dict with keys: "added", "deduped", "metadata_updated", "hid".
 
     Content key per row = sha256(json.dumps([agent, project, normalised_text])).
     For each peer row:
@@ -137,7 +139,16 @@ def merge_vectors(local_db_path: str, peer_db_path: str) -> dict:
       - key present -> keep local row; if peer created_at newer, replace metadata_json;
         on EQUAL created_at, lexicographically larger metadata_json wins;
         set local valid_to = peer's when peer's is set.
-    Never deletes, never writes a peer id. One transaction, rollback on error.
+    Never deletes, never writes a peer id, never changes a row's text or embedding.
+    One transaction, rollback on error.
+
+    Restore guard: when a peer row is hidden (valid_to set) and the same key
+    exists locally, the peer's hidden state only hides the local row if the
+    local row has no later 'restored' audit entry. The latest local audit event
+    (hide or restore) wins over an older peer state, so a memory restored
+    locally is not re-hidden by a peer that still has it hidden. Every hide a
+    merge applies writes a ``supersede_audit`` row (reason 'sync', the peer id
+    if available).
     """
     # Open local read-write, peer read-only via URI
     local_conn = sqlite3.connect(local_db_path)
@@ -156,6 +167,7 @@ def merge_vectors(local_db_path: str, peer_db_path: str) -> dict:
         added = 0
         deduped = 0
         metadata_updated = 0
+        hid = 0
 
         # Build local key index for O(1) lookups
         local_index = _build_local_key_index(local_conn)
@@ -209,12 +221,33 @@ def merge_vectors(local_db_path: str, peer_db_path: str) -> dict:
                         new_metadata_json = metadata_json
 
                 new_valid_to = local_valid_to
-                if local_valid_to is not None and valid_to is not None:
-                    # Both sides have valid_to set -> keep the EARLIER (min) one (convergence, bus 7404)
-                    new_valid_to = min(local_valid_to, valid_to)
-                elif valid_to is not None:
-                    # Only peer has valid_to set -> closure wins (bus 7401)
-                    new_valid_to = valid_to
+                hid_this = False
+                if valid_to is not None:
+                    # Peer wants to hide this row. A later local 'restored'
+                    # audit entry wins over the peer's older hidden state, so a
+                    # memory restored locally is not re-hidden by a peer that
+                    # still has it hidden. The latest local audit event (hide or
+                    # restore) wins over an older peer state.
+                    latest_audit = local_conn.execute(
+                        "SELECT reason, at FROM supersede_audit WHERE row_id = ? "
+                        "ORDER BY id DESC LIMIT 1",
+                        (match_row["id"],),
+                    ).fetchone()
+                    if (
+                        latest_audit is not None
+                        and latest_audit["reason"] == "restored"
+                        and latest_audit["at"] > valid_to
+                    ):
+                        # Local restore is newer than the peer's hide: keep visible.
+                        pass
+                    else:
+                        if local_valid_to is not None and valid_to is not None:
+                            # Both sides have valid_to set -> keep the EARLIER (min) one (convergence, bus 7404)
+                            new_valid_to = min(local_valid_to, valid_to)
+                        elif valid_to is not None:
+                            # Only peer has valid_to set -> closure wins (bus 7401)
+                            new_valid_to = valid_to
+                        hid_this = True
                 # else: only local has it or neither -> keep local_valid_to (which may be None)
 
                 if update_metadata or new_valid_to != local_valid_to:
@@ -225,12 +258,21 @@ def merge_vectors(local_db_path: str, peer_db_path: str) -> dict:
                     """, (new_metadata_json, new_valid_to, match_row["id"]))
                     if update_metadata and new_metadata_json != local_metadata_json:
                         metadata_updated += 1
+                    if hid_this and local_valid_to is None:
+                        # Every hide a merge applies is audited with reason 'sync'
+                        # and the peer id when available.
+                        local_conn.execute(
+                            "INSERT INTO supersede_audit (row_id, at, reason, ref, caller) "
+                            "VALUES (?, ?, ?, ?, ?)",
+                            (match_row["id"], time.time(), "sync", peer_id or "", ""),
+                        )
+                        hid += 1
                     # Update local index for consistency
                     match_row["metadata_json"] = new_metadata_json
                     match_row["valid_to"] = new_valid_to
 
         local_conn.commit()
-        return {"added": added, "deduped": deduped, "metadata_updated": metadata_updated}
+        return {"added": added, "deduped": deduped, "metadata_updated": metadata_updated, "hid": hid}
 
     except BaseException:
         local_conn.rollback()
