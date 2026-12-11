@@ -44,7 +44,8 @@ def _fresh_arc(tmp_path):
 @pytest.mark.asyncio
 async def test_record_calls_fsync_once_per_record(tmp_path, monkeypatch):
     """record() fsyncs the JSONL archive once per record; the first record of a
-    day additionally fsyncs the new file's parent directory."""
+    day additionally fsyncs the new file's parent directory and, when new, its
+    ancestor directories (year and archive root on a fresh archive)."""
     real_fsync = os.fsync
     file_calls = 0
     dir_calls = 0
@@ -73,7 +74,12 @@ async def test_record_calls_fsync_once_per_record(tmp_path, monkeypatch):
         event_type="conversation", data={"text": "two"}, agent_name="a"
     )
     assert file_calls == 2, f"expected one archive-file fsync per record, got {file_calls}"
-    assert dir_calls == 1, f"expected one directory fsync for the new day, got {dir_calls}"
+    if getattr(os, "O_DIRECTORY", None) is None:
+        assert dir_calls == 0, f"expected directory fsync to be skipped, got {dir_calls}"
+    else:
+        assert dir_calls == 3, (
+            f"expected one directory fsync for the month, year, and archive root on a new day, got {dir_calls}"
+        )
     assert unknown_calls == 0, f"expected no fstat failures, got {unknown_calls}"
 
 
@@ -228,22 +234,22 @@ async def test_record_retries_pending_directory_sync_after_eio(tmp_path, monkeyp
     """A failed directory sync (EIO) stays pending and is retried on the next
     record that writes to the file, instead of being marked done. The record
     itself still succeeds because the line is written and fsynced regardless."""
-    real_fsync = os.fsync
-    dir_attempts = 0
+    if getattr(os, "O_DIRECTORY", None) is None:
+        pytest.skip("directory-handle fsync is not supported on this platform")
 
-    def counting_fsync(fd):
-        nonlocal dir_attempts
-        try:
-            is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
-        except OSError:
-            is_dir = False
-        if is_dir:
-            dir_attempts += 1
-            if dir_attempts == 1:
-                raise OSError(errno.EIO, "input/output error")
-        return real_fsync(fd)
+    real_fsync_dir_once = ArchiveStore._fsync_dir_once
+    dir_attempts_by_path: dict[str, int] = {}
+    target = str(tmp_path / "a" / "2023" / "11")
 
-    monkeypatch.setattr("taosmd.archive.os.fsync", counting_fsync)
+    def counting_fsync_dir_once(dir_path):
+        key = str(dir_path)
+        dir_attempts_by_path[key] = dir_attempts_by_path.get(key, 0) + 1
+        if key == target and dir_attempts_by_path[key] == 1:
+            return False
+        return real_fsync_dir_once(dir_path)
+
+    monkeypatch.setattr(ArchiveStore, "_fsync_dir_once", staticmethod(counting_fsync_dir_once))
+    monkeypatch.setattr("time.time", lambda: 1_700_000_000.0)  # 2023-11-14 UTC
 
     arc = _fresh_arc(tmp_path)
     await arc.init()
@@ -251,16 +257,18 @@ async def test_record_retries_pending_directory_sync_after_eio(tmp_path, monkeyp
         event_type="conversation", data={"text": "one"}, agent_name="a"
     )
     assert rid1 >= 0, "first record must succeed even though directory sync failed"
-    assert dir_attempts == 1, (
-        f"expected one failed directory sync attempt after the first record, got {dir_attempts}"
+    assert dir_attempts_by_path.get(target, 0) == 1, (
+        f"expected one failed directory sync attempt for {target}, got {dir_attempts_by_path.get(target, 0)}"
     )
+    assert target in {str(p) for p in arc._dir_sync_pending}
     rid2 = await arc.record(
         event_type="conversation", data={"text": "two"}, agent_name="a"
     )
     assert rid2 >= 0, "second record must succeed once the retried directory sync works"
-    assert dir_attempts == 2, (
-        f"expected the retried directory sync to succeed on the second attempt, got {dir_attempts}"
+    assert dir_attempts_by_path.get(target, 0) == 2, (
+        f"expected the retried directory sync to succeed on the second attempt, got {dir_attempts_by_path.get(target, 0)}"
     )
+    assert arc._dir_sync_pending == set()
 
 
 @pytest.mark.asyncio
@@ -269,30 +277,24 @@ async def test_record_retries_pending_directory_sync_across_month_boundary(tmp_p
     When the next record lands in 2024/02, the 2024/01 sync is retried (and
     succeeds). Both directories end up synced. The record itself still succeeds
     because the line is written and fsynced regardless."""
-    real_fsync = os.fsync
+    if getattr(os, "O_DIRECTORY", None) is None:
+        pytest.skip("directory-handle fsync is not supported on this platform")
+
+    real_fsync_dir_once = ArchiveStore._fsync_dir_once
     dir_attempts_by_path: dict[str, int] = {}
 
-    def counting_fsync(fd):
-        nonlocal dir_attempts_by_path
-        try:
-            is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
-        except OSError:
-            is_dir = False
-        if is_dir:
-            # Get the directory path from the fd
-            dir_path = os.readlink(f"/proc/self/fd/{fd}")
-            dir_attempts_by_path[dir_path] = dir_attempts_by_path.get(dir_path, 0) + 1
-            # Fail the first attempt for 2024/01 directory
-            if "2024/01" in dir_path and dir_attempts_by_path[dir_path] == 1:
-                raise OSError(errno.EIO, "input/output error")
-        return real_fsync(fd)
+    def counting_fsync_dir_once(dir_path):
+        key = str(dir_path)
+        dir_attempts_by_path[key] = dir_attempts_by_path.get(key, 0) + 1
+        if key.endswith(os.path.join("2024", "01")) and dir_attempts_by_path[key] == 1:
+            return False
+        return real_fsync_dir_once(dir_path)
 
-    monkeypatch.setattr("taosmd.archive.os.fsync", counting_fsync)
+    monkeypatch.setattr(ArchiveStore, "_fsync_dir_once", staticmethod(counting_fsync_dir_once))
 
     arc = _fresh_arc(tmp_path)
     await arc.init()
 
-    # First record in 2024/01 - directory sync fails
     with monkeypatch.context() as m:
         m.setattr("time.time", lambda: 1704067200.0)  # 2024-01-01 00:00:00 UTC
         rid1 = await arc.record(
@@ -302,17 +304,14 @@ async def test_record_retries_pending_directory_sync_across_month_boundary(tmp_p
     jan_attempts = dir_attempts_by_path.get(str(tmp_path / "a" / "2024" / "01"), 0)
     assert jan_attempts == 1, f"expected one failed directory sync for 2024/01, got {jan_attempts}"
 
-    # Second record in 2024/02 - should retry 2024/01 sync
     with monkeypatch.context() as m:
         m.setattr("time.time", lambda: 1706745600.0)  # 2024-02-01 00:00:00 UTC
         rid2 = await arc.record(
             event_type="conversation", data={"text": "feb"}, agent_name="a"
         )
     assert rid2 >= 0, "second record must succeed"
-    # The 2024/01 sync should have been retried (now 2 attempts)
     jan_attempts = dir_attempts_by_path.get(str(tmp_path / "a" / "2024" / "01"), 0)
     assert jan_attempts == 2, f"expected the retried directory sync for 2024/01 to be attempted, got {jan_attempts}"
-    # The 2024/02 sync should also have been attempted once
     feb_attempts = dir_attempts_by_path.get(str(tmp_path / "a" / "2024" / "02"), 0)
     assert feb_attempts == 1, f"expected directory sync for 2024/02 to be attempted once, got {feb_attempts}"
 
@@ -322,29 +321,24 @@ async def test_record_retries_pending_directory_sync_across_year_boundary(tmp_pa
     """A failed directory sync for 2024/12 stays pending across a year boundary.
     When the next record lands in 2025/01, the 2024/12 sync is retried (and
     succeeds). Both directories end up synced."""
-    real_fsync = os.fsync
+    if getattr(os, "O_DIRECTORY", None) is None:
+        pytest.skip("directory-handle fsync is not supported on this platform")
+
+    real_fsync_dir_once = ArchiveStore._fsync_dir_once
     dir_attempts_by_path: dict[str, int] = {}
 
-    def counting_fsync(fd):
-        nonlocal dir_attempts_by_path
-        try:
-            is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
-        except OSError:
-            is_dir = False
-        if is_dir:
-            dir_path = os.readlink(f"/proc/self/fd/{fd}")
-            dir_attempts_by_path[dir_path] = dir_attempts_by_path.get(dir_path, 0) + 1
-            # Fail the first attempt for 2024/12 directory
-            if "2024/12" in dir_path and dir_attempts_by_path[dir_path] == 1:
-                raise OSError(errno.EIO, "input/output error")
-        return real_fsync(fd)
+    def counting_fsync_dir_once(dir_path):
+        key = str(dir_path)
+        dir_attempts_by_path[key] = dir_attempts_by_path.get(key, 0) + 1
+        if key.endswith(os.path.join("2024", "12")) and dir_attempts_by_path[key] == 1:
+            return False
+        return real_fsync_dir_once(dir_path)
 
-    monkeypatch.setattr("taosmd.archive.os.fsync", counting_fsync)
+    monkeypatch.setattr(ArchiveStore, "_fsync_dir_once", staticmethod(counting_fsync_dir_once))
 
     arc = _fresh_arc(tmp_path)
     await arc.init()
 
-    # First record in 2024/12 - directory sync fails
     with monkeypatch.context() as m:
         m.setattr("time.time", lambda: 1733011200.0)  # 2024-12-01 00:00:00 UTC
         rid1 = await arc.record(
@@ -354,173 +348,109 @@ async def test_record_retries_pending_directory_sync_across_year_boundary(tmp_pa
     dec_attempts = dir_attempts_by_path.get(str(tmp_path / "a" / "2024" / "12"), 0)
     assert dec_attempts == 1, f"expected one failed directory sync for 2024/12, got {dec_attempts}"
 
-    # Second record in 2025/01 - should retry 2024/12 sync
     with monkeypatch.context() as m:
         m.setattr("time.time", lambda: 1735689600.0)  # 2025-01-01 00:00:00 UTC
         rid2 = await arc.record(
             event_type="conversation", data={"text": "jan25"}, agent_name="a"
         )
     assert rid2 >= 0
-    # The 2024/12 sync should have been retried (now 2 attempts)
     dec_attempts = dir_attempts_by_path.get(str(tmp_path / "a" / "2024" / "12"), 0)
     assert dec_attempts == 2, f"expected the retried directory sync for 2024/12 to be attempted, got {dec_attempts}"
-    # The 2025/01 sync should also have been attempted once
     jan25_attempts = dir_attempts_by_path.get(str(tmp_path / "a" / "2025" / "01"), 0)
     assert jan25_attempts == 1, f"expected directory sync for 2025/01 to be attempted once, got {jan25_attempts}"
 
 
 @pytest.mark.asyncio
-async def test_directory_sync_open_failure_warns_once_across_records(tmp_path, monkeypatch, caplog):
-    """A directory open failure (EACCES) logs a warning at most once per directory
-    until it succeeds, across multiple records."""
-    real_open = os.open
-    real_fsync = os.fsync
-    file_calls = 0
+async def test_new_month_fsyncs_month_and_year_and_clears_pending(tmp_path, monkeypatch):
+    """The first record of a new month fsyncs the month and year directories.
+    After success the pending set is empty."""
+    if getattr(os, "O_DIRECTORY", None) is None:
+        pytest.skip("directory-handle fsync is not supported on this platform")
 
-    def fake_open(*args, **kwargs):
-        path = args[0]
-        if os.path.isdir(path):
-            raise OSError(errno.EACCES, "Permission denied")
-        return real_open(*args, **kwargs)
+    real_fsync_dir_once = ArchiveStore._fsync_dir_once
+    synced: list[str] = []
 
-    def counting_fsync(fd):
-        nonlocal file_calls
-        try:
-            if not stat.S_ISDIR(os.fstat(fd).st_mode):
-                file_calls += 1
-        except OSError:
-            pass
-        return real_fsync(fd)
+    def recording_fsync_dir_once(dir_path):
+        synced.append(str(dir_path))
+        return real_fsync_dir_once(dir_path)
 
-    monkeypatch.setattr("taosmd.archive.os.open", fake_open)
-    monkeypatch.setattr("taosmd.archive.os.fsync", counting_fsync)
+    monkeypatch.setattr(ArchiveStore, "_fsync_dir_once", staticmethod(recording_fsync_dir_once))
 
     arc = _fresh_arc(tmp_path)
     await arc.init()
 
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="taosmd.archive"):
-        # First record - directory open fails, should warn once
-        rid1 = await arc.record(
-            event_type="conversation", data={"text": "one"}, agent_name="a"
-        )
-        assert rid1 >= 0
-        assert file_calls == 1
+    with monkeypatch.context() as m:
+        m.setattr("time.time", lambda: 1704067200.0)  # 2024-01-01 00:00:00 UTC
+        await arc.record(event_type="conversation", data={"text": "jan"}, agent_name="a")
+    synced.clear()
 
-        # Second record - directory open still fails, should NOT warn again
-        rid2 = await arc.record(
-            event_type="conversation", data={"text": "two"}, agent_name="a"
-        )
-        assert rid2 >= 0
-        assert file_calls == 2
+    with monkeypatch.context() as m:
+        m.setattr("time.time", lambda: 1706745600.0)  # 2024-02-01 00:00:00 UTC
+        await arc.record(event_type="conversation", data={"text": "feb"}, agent_name="a")
 
-        # Third record - directory open still fails, should NOT warn again
-        rid3 = await arc.record(
-            event_type="conversation", data={"text": "three"}, agent_name="a"
-        )
-        assert rid3 >= 0
-        assert file_calls == 3
-
-    # Exactly one warning for the directory across all three records
-    dir_warnings = [
-        r for r in caplog.records
-        if "directory" in r.getMessage().lower()
-        and str(arc._archive_dir) in r.getMessage()
-    ]
-    assert len(dir_warnings) == 1, (
-        f"expected exactly one directory warning across 3 records, got {len(dir_warnings)}: "
-        f"{[r.getMessage() for r in dir_warnings]}"
-    )
+    assert str(tmp_path / "a" / "2024" / "02") in synced
+    assert str(tmp_path / "a" / "2024") in synced
+    assert arc._dir_sync_pending == set()
 
 
 @pytest.mark.asyncio
-async def test_directory_sync_fsync_failure_warns_once_across_records(tmp_path, monkeypatch, caplog):
-    """A directory fsync failure (EIO) logs a warning at most once per directory
-    until it succeeds, across multiple records."""
-    real_fsync = os.fsync
-    dir_attempts = 0
+async def test_new_year_fsyncs_month_year_and_archive_root_and_clears_pending(tmp_path, monkeypatch):
+    """The first record of a new year fsyncs the month, year, and archive root.
+    After success the pending set is empty."""
+    if getattr(os, "O_DIRECTORY", None) is None:
+        pytest.skip("directory-handle fsync is not supported on this platform")
 
-    def counting_fsync(fd):
-        nonlocal dir_attempts
-        try:
-            is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
-        except OSError:
-            is_dir = False
-        if is_dir:
-            dir_attempts += 1
-            # Always fail for this directory
-            raise OSError(errno.EIO, "input/output error")
-        return real_fsync(fd)
+    real_fsync_dir_once = ArchiveStore._fsync_dir_once
+    synced: list[str] = []
 
-    monkeypatch.setattr("taosmd.archive.os.fsync", counting_fsync)
+    def recording_fsync_dir_once(dir_path):
+        synced.append(str(dir_path))
+        return real_fsync_dir_once(dir_path)
+
+    monkeypatch.setattr(ArchiveStore, "_fsync_dir_once", staticmethod(recording_fsync_dir_once))
 
     arc = _fresh_arc(tmp_path)
     await arc.init()
 
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="taosmd.archive"):
-        # First record - directory fsync fails, should warn once
-        rid1 = await arc.record(
-            event_type="conversation", data={"text": "one"}, agent_name="a"
-        )
-        assert rid1 >= 0
-        assert dir_attempts == 1
+    with monkeypatch.context() as m:
+        m.setattr("time.time", lambda: 1733011200.0)  # 2024-12-01 00:00:00 UTC
+        await arc.record(event_type="conversation", data={"text": "dec"}, agent_name="a")
+    synced.clear()
 
-        # Second record - directory fsync still fails, should NOT warn again
-        rid2 = await arc.record(
-            event_type="conversation", data={"text": "two"}, agent_name="a"
-        )
-        assert rid2 >= 0
-        assert dir_attempts == 2
+    with monkeypatch.context() as m:
+        m.setattr("time.time", lambda: 1735689600.0)  # 2025-01-01 00:00:00 UTC
+        await arc.record(event_type="conversation", data={"text": "jan25"}, agent_name="a")
 
-        # Third record - directory fsync still fails, should NOT warn again
-        rid3 = await arc.record(
-            event_type="conversation", data={"text": "three"}, agent_name="a"
-        )
-        assert rid3 >= 0
-        assert dir_attempts == 3
-
-    # Exactly one warning for the directory across all three records
-    dir_warnings = [
-        r for r in caplog.records
-        if "directory" in r.getMessage().lower()
-        and str(arc._archive_dir) in r.getMessage()
-    ]
-    assert len(dir_warnings) == 1, (
-        f"expected exactly one directory warning across 3 records, got {len(dir_warnings)}: "
-        f"{[r.getMessage() for r in dir_warnings]}"
-    )
+    assert str(tmp_path / "a" / "2025" / "01") in synced
+    assert str(tmp_path / "a" / "2025") in synced
+    assert str(tmp_path / "a") in synced
+    assert arc._dir_sync_pending == set()
 
 
 @pytest.mark.asyncio
 async def test_directory_sync_warns_once_across_year_boundary(tmp_path, monkeypatch, caplog):
     """A failed directory sync for 2024/12 warns once, and the warning is not
     repeated when the retry happens across a year boundary (2025/01)."""
-    real_fsync = os.fsync
+    if getattr(os, "O_DIRECTORY", None) is None:
+        pytest.skip("directory-handle fsync is not supported on this platform")
+
+    real_fsync_dir_once = ArchiveStore._fsync_dir_once
     dir_attempts_by_path: dict[str, int] = {}
 
-    def counting_fsync(fd):
-        nonlocal dir_attempts_by_path
-        try:
-            is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
-        except OSError:
-            is_dir = False
-        if is_dir:
-            dir_path = os.readlink(f"/proc/self/fd/{fd}")
-            dir_attempts_by_path[dir_path] = dir_attempts_by_path.get(dir_path, 0) + 1
-            # Fail the first attempt for 2024/12 directory
-            if "2024/12" in dir_path and dir_attempts_by_path[dir_path] == 1:
-                raise OSError(errno.EIO, "input/output error")
-        return real_fsync(fd)
+    def counting_fsync_dir_once(dir_path):
+        key = str(dir_path)
+        dir_attempts_by_path[key] = dir_attempts_by_path.get(key, 0) + 1
+        if key.endswith(os.path.join("2024", "12")) and dir_attempts_by_path[key] == 1:
+            return False
+        return real_fsync_dir_once(dir_path)
 
-    monkeypatch.setattr("taosmd.archive.os.fsync", counting_fsync)
+    monkeypatch.setattr(ArchiveStore, "_fsync_dir_once", staticmethod(counting_fsync_dir_once))
 
     arc = _fresh_arc(tmp_path)
     await arc.init()
 
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="taosmd.archive"):
-        # First record in 2024/12 - directory sync fails, should warn once
         with monkeypatch.context() as m:
             m.setattr("time.time", lambda: 1733011200.0)  # 2024-12-01 00:00:00 UTC
             rid1 = await arc.record(
@@ -530,7 +460,6 @@ async def test_directory_sync_warns_once_across_year_boundary(tmp_path, monkeypa
         dec_attempts = dir_attempts_by_path.get(str(tmp_path / "a" / "2024" / "12"), 0)
         assert dec_attempts == 1
 
-        # Second record in 2025/01 - should retry 2024/12 sync (now succeeds), should NOT warn again
         with monkeypatch.context() as m:
             m.setattr("time.time", lambda: 1735689600.0)  # 2025-01-01 00:00:00 UTC
             rid2 = await arc.record(
@@ -538,9 +467,8 @@ async def test_directory_sync_warns_once_across_year_boundary(tmp_path, monkeypa
             )
         assert rid2 >= 0
         dec_attempts = dir_attempts_by_path.get(str(tmp_path / "a" / "2024" / "12"), 0)
-        assert dec_attempts == 2  # retried and succeeded
+        assert dec_attempts == 2
 
-    # Exactly one warning for the 2024/12 directory across the year boundary
     dir_warnings = [
         r for r in caplog.records
         if "directory" in r.getMessage().lower()

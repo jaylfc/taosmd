@@ -710,10 +710,8 @@ async def test_record_fsync_enospc_invalidates_line_count(tmp_path, monkeypatch)
 
 @pytest.mark.asyncio
 async def test_record_new_day_fsyncs_directory_once(tmp_path, monkeypatch):
-    """The first record of a day fsyncs the new file's parent directory; a
-    second record the same day does not."""
-    import stat
-
+    """The first record of a day fsyncs the new file's parent directory and its
+    ancestor directories once; a second record the same day does not."""
     arc = ArchiveStore(archive_dir=str(tmp_path / "a"), index_path=str(tmp_path / "idx.db"))
     await arc.init()
 
@@ -722,23 +720,27 @@ async def test_record_new_day_fsyncs_directory_once(tmp_path, monkeypatch):
     fixed_ts = 1_700_000_000.0  # 2023-11-14 UTC
     monkeypatch.setattr(archive_mod.time, "time", lambda: fixed_ts)
 
-    dir_fsyncs: list[int] = []
-    real_fsync = os.fsync
+    synced: list[str] = []
+    real_fsync_dir_once = ArchiveStore._fsync_dir_once
 
-    def recording_fsync(fd):
-        try:
-            if stat.S_ISDIR(os.fstat(fd).st_mode):
-                dir_fsyncs.append(fd)
-        except OSError:
-            pass
-        return real_fsync(fd)
+    def recording_fsync_dir_once(dir_path):
+        synced.append(str(dir_path))
+        return real_fsync_dir_once(dir_path)
 
-    monkeypatch.setattr(archive_mod.os, "fsync", recording_fsync)
+    monkeypatch.setattr(archive_mod.ArchiveStore, "_fsync_dir_once", staticmethod(recording_fsync_dir_once))
 
     await arc.record(event_type="conversation", data={"text": "one"}, agent_name="a")
     await arc.record(event_type="conversation", data={"text": "two"}, agent_name="a")
 
-    assert len(dir_fsyncs) == 1, f"expected exactly one directory fsync, got {len(dir_fsyncs)}"
+    if getattr(os, "O_DIRECTORY", None) is None:
+        assert synced == []
+    else:
+        assert set(synced) == {
+            str(tmp_path / "a" / "2023" / "11"),
+            str(tmp_path / "a" / "2023"),
+            str(tmp_path / "a"),
+        }
+        assert len(synced) == 3
 
 
 @pytest.mark.asyncio

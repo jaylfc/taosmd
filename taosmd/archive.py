@@ -420,6 +420,16 @@ class ArchiveStore:
         if self._current_date != date_str:
             if self._current_file:
                 self._current_file.close()
+            # Queue the containing directory of every directory we are about to
+            # create, so the new directory's entry in its parent survives power
+            # loss (archive root for a new year, the year for a new month).
+            d = path.parent
+            while True:
+                if not d.exists():
+                    self._dir_sync_pending.add(d.parent)
+                if d == self._archive_dir or d.parent == d:
+                    break
+                d = d.parent
             path.parent.mkdir(parents=True, exist_ok=True)
             self._current_file = open(path, "a", encoding="utf-8")
             self._current_date = date_str

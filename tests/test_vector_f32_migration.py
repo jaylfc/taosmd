@@ -5,6 +5,7 @@ this file covers the format written by fresh stores, the untouched binary-quant
 and late-interaction paths, and store-mode mismatch protection.
 """
 
+import hashlib
 import asyncio
 import base64
 import json
@@ -25,7 +26,7 @@ class FixedEmbedder:
         self.dim = dim
 
     async def embed(self, text: str, task: str = "search_document") -> list[float]:
-        h = hash(text) & 0xFFFFFFFFFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:8], "big")
         rng = np.random.default_rng(h)
         vec = rng.normal(0, 1, self.dim).astype(np.float32)
         vec = vec / (np.linalg.norm(vec) + 1e-8)
