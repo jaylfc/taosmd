@@ -520,3 +520,24 @@ def test_status_all_with_live_wal_falls_back_and_reports(tmp_path):
         writer.close()
     claims = next(r for r in rows if r["db"] == "claims")
     assert claims["exists"] is True and claims["user_version"] is not None
+
+
+# ---------------------------------------------------------------- marker cap
+
+def test_unparseable_marker_reason_is_capped(tmp_path, capsys):
+    """A huge BLOB marker classifies UNKNOWN with a capped reason: the reason
+    names the unparseable marker plus its length but never emits the BLOB
+    itself, in the report and in `migrate --probe` text output."""
+    huge = bytes(range(256)) * 200
+    _make_vector_db(tmp_path / VEC, marker=huge, rows=["[0.1]"])
+    v = _vec(_probe(tmp_path))
+    assert v.state.value == "unknown"
+    assert "unparseable marker" in v.reason
+    assert len(v.reason) < 200
+    assert repr(huge) not in v.reason
+
+    rc = cli.main(["--data-dir", str(tmp_path), "migrate", "--probe"])
+    assert rc == 11
+    out = capsys.readouterr().out
+    assert "unparseable marker" in out
+    assert repr(huge) not in out

@@ -475,12 +475,15 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
                 rollback_errors.append(f"{final_path.name}: {undo_exc}")
         failed = _remove_temps(temps)
         if rollback_errors:
-            print(
+            msg = (
                 f"error: import failed during rename: {exc}; rollback also "
                 f"failed for {', '.join(rollback_errors)}; source {src} is "
-                f"unchanged",
-                file=sys.stderr,
+                f"unchanged"
             )
+            if failed:
+                failed_list = ", ".join(str(path) for path in failed)
+                msg += f"; could not remove temp copies from {dest}: {failed_list}"
+            print(msg, file=sys.stderr)
         elif failed:
             failed_list = ", ".join(str(path) for path in failed)
             print(
@@ -511,15 +514,30 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
 def _remove_temps(temps: list[tuple[Path, Path]]) -> list[Path]:
     failed: list[Path] = []
     for temp_path, _ in temps:
-        try:
-            if temp_path.is_dir():
-                shutil.rmtree(temp_path, ignore_errors=True)
-            elif temp_path.exists():
+        if temp_path.is_dir():
+            # rmtree without ignore_errors: a failed directory removal is
+            # caught and reported instead of silently swallowed.
+            try:
+                shutil.rmtree(temp_path)
+            except OSError:
+                if temp_path.exists():
+                    failed.append(temp_path)
+        elif temp_path.exists():
+            try:
                 temp_path.unlink()
-            for suffix in ("-wal", "-shm"):
-                sidecar = Path(str(temp_path) + suffix)
-                if sidecar.exists():
+            except OSError:
+                if temp_path.exists():
+                    failed.append(temp_path)
+                continue
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(temp_path) + suffix)
+            if sidecar.exists():
+                try:
                     sidecar.unlink()
-        except OSError:
-            failed.append(temp_path)
+                except OSError:
+                    # Report only paths that actually remain: a removed temp
+                    # with a stranded sidecar reports the sidecar, not the
+                    # temp that is already gone.
+                    if sidecar.exists():
+                        failed.append(sidecar)
     return failed

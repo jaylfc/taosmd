@@ -18,6 +18,8 @@ import types
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 from taosmd import cli
 import taosmd.legacy_import as legacy_import
 
@@ -865,6 +867,7 @@ def test_abort_message_reports_kept_temps(tmp_path, capsys):
 # ----------------------------------------------------------------------
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
 def test_rename_failure_with_failed_rollback_reports_it(tmp_path, capsys):
     """If a rename fails after the first store was renamed and the rollback
     itself fails, the message says 'rollback also failed for ...'."""
@@ -890,4 +893,86 @@ def test_rename_failure_with_failed_rollback_reports_it(tmp_path, capsys):
     assert "rollback also failed for" in err
     assert "injected rollback failure" in err
     # the source is never touched
+    assert _snapshot(src) == before_src
+
+
+# ----------------------------------------------------------------------
+# (j) temp cleanup: honest per-path reporting on a real unwritable DEST
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_remove_temps_directory_temp_kept_on_unwritable_dest(tmp_path):
+    """_remove_temps reports a directory temp it cannot remove: rmtree no
+    longer uses ignore_errors, so a failed removal keeps and reports the
+    directory path. Real unwritable DEST (chmod 0o500), no mocked os.unlink."""
+    dest = _fresh(tmp_path / "dest")
+    temp = dest / ".archive.taosmd-import-tmp-7"
+    temp.mkdir()
+    (temp / "turn-1.json").write_bytes(b"{}")
+    os.chmod(dest, 0o500)
+    try:
+        failed = legacy_import._remove_temps([(temp, dest / "archive")])
+    finally:
+        os.chmod(dest, 0o755)
+    assert failed == [temp]
+    assert temp.exists()
+
+
+def test_remove_temps_reports_kept_sidecar_not_temp(tmp_path):
+    """The temp file is removed but its -shm sidecar (left behind as a
+    directory) cannot be unlinked: report the sidecar path as kept, not the
+    temp, and report only paths that actually remain. Real filesystem
+    failure, no mocked os.unlink."""
+    dest = _fresh(tmp_path / "dest")
+    temp = dest / ".vector-memory.db.taosmd-import-tmp-42"
+    temp.write_bytes(b"temp copy")
+    sidecar = Path(str(temp) + "-shm")
+    sidecar.mkdir()
+    failed = legacy_import._remove_temps([(temp, dest / "vector-memory.db")])
+    assert failed == [sidecar]
+    assert not temp.exists()
+    assert sidecar.is_dir()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_rollback_message_lists_cleanup_failures_too(tmp_path, capsys):
+    """When rollback fails, the failure message must also list the cleanup
+    failures: today `elif failed:` makes the cleanup branch unreachable.
+    The first rename succeeds, then DEST is made unwritable (chmod 0o500) so
+    the second rename, its rollback, and the temp cleanup all fail for real."""
+    src = _fresh(tmp_path / "src")
+    dest = _fresh(tmp_path / "dest")
+    _make_legacy_source(src)
+    before_src = _snapshot(src)
+
+    real_replace = legacy_import.os.replace
+    state = {"done": False}
+
+    def interposed(src_path, dst_path):
+        result = real_replace(src_path, dst_path)
+        if not state["done"]:
+            state["done"] = True
+            os.chmod(dest, 0o500)
+        return result
+
+    with mock.patch.object(legacy_import.os, "replace", side_effect=interposed):
+        rc = _run_import(src, dest, apply=True)
+    os.chmod(dest, 0o755)
+
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "rollback also failed for" in err
+    assert "could not remove temp copies from" in err
+    # the first store in copy order was renamed before DEST became
+    # unwritable, so its temp was renamed into place (no temp remains);
+    # every later store still has its temp, all listed in the message
+    present = [name for name in legacy_import.ALL_STORES if (src / name).exists()]
+    renamed_final = dest / present[0]
+    assert renamed_final.exists()
+    assert not legacy_import._temp_name(dest, present[0]).exists()
+    for name in present[1:]:
+        temp_path = legacy_import._temp_name(dest, name)
+        assert str(temp_path) in err, f"kept temp missing from message: {err!r}"
+        assert temp_path.exists(), f"kept temp was removed: {temp_path}"
     assert _snapshot(src) == before_src
