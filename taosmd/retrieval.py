@@ -60,19 +60,28 @@ def _adapt_kg(results: list[dict]) -> list[dict]:
     """
     adapted = []
     for rank, r in enumerate(results):
-        direction = r.get("direction", "outgoing")
+        direction = r.get("direction")
         if direction == "outgoing":
             # Anchor is the subject; predicate points toward the object.
-            # query_entity() for outgoing joins on object_id → object_name.
+            # query_entity() for outgoing joins on object_id -> object_name.
             subject = r.get("subject_name", r.get("subject_id", ""))
             obj = r.get("object_name", r.get("object_id", ""))
-        else:
+            entity = r.get("subject_id", "")
+        elif direction == "incoming":
             # Anchor is the object side of the triple; the far node is the
-            # subject.  query_entity() for incoming joins on subject_id →
+            # subject.  query_entity() for incoming joins on subject_id ->
             # subject_name, so object_name is absent; use object_id (the
             # normalised anchor key) as a readable fallback.
             subject = r.get("subject_name", r.get("subject_id", ""))
             obj = r.get("object_name") or r.get("object_id", "")
+            entity = r.get("object_id", "")
+        else:
+            # Unknown or absent direction: never guess which side is the
+            # anchor.  Use the incoming readable shape for text only, and take
+            # entity from the row's own direction field if present, else None.
+            subject = r.get("subject_name", r.get("subject_id", ""))
+            obj = r.get("object_name") or r.get("object_id", "")
+            entity = r.get("direction")
 
         predicate = r.get("predicate", "")
         text = f"{subject} {predicate} {obj}"
@@ -80,13 +89,9 @@ def _adapt_kg(results: list[dict]) -> list[dict]:
         if row_id is not None:
             source_id = str(row_id)
         else:
-            source_id = f"{r.get('subject_id', '')}|{r.get('predicate', '')}|{r.get('object_id', '')}"
+            source_id = f"{r.get('subject_id', '')}|{predicate}|{r.get('object_id', '')}"
 
         confidence = r.get("confidence")
-        if direction == "outgoing":
-            entity = r.get("subject_id", "")
-        else:
-            entity = r.get("object_id", "")
         adapted.append(
             {
                 "text": text,
