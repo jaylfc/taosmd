@@ -936,13 +936,15 @@ def test_remove_temps_reports_kept_sidecar_not_temp(tmp_path):
 
 
 def test_remove_temps_sidecars_still_cleaned_when_temp_unlink_fails(tmp_path):
-    """The temp file's unlink fails but its -shm sidecar is still removed:
-    sidecars are always processed and the temp itself is the only kept path."""
+    """The temp file's unlink fails but its -wal and -shm sidecars are still
+    removed: both suffixes are processed and the temp itself is the only kept path."""
     dest = _fresh(tmp_path / "dest")
     temp = dest / ".vector-memory.db.taosmd-import-tmp-42"
     temp.write_bytes(b"temp copy")
     sidecar = Path(str(temp) + "-shm")
     sidecar.write_bytes(b"sidecar")
+    wal_sidecar = Path(str(temp) + "-wal")
+    wal_sidecar.write_bytes(b"wal")
 
     real_unlink = Path.unlink
 
@@ -955,8 +957,25 @@ def test_remove_temps_sidecars_still_cleaned_when_temp_unlink_fails(tmp_path):
         failed = legacy_import._remove_temps([(temp, dest / "vector-memory.db")])
 
     assert failed == [temp]
-    assert temp.exists()
     assert not sidecar.exists()
+    assert not wal_sidecar.exists()
+
+
+def test_remove_temps_temp_and_sidecar_both_unlink_fail(tmp_path):
+    """The temp unlink fails and so does its -shm sidecar's: both paths are
+    reported as kept, and only those two paths."""
+    dest = _fresh(tmp_path / "dest")
+    temp = dest / ".vector-memory.db.taosmd-import-tmp-42"
+    temp.write_bytes(b"temp copy")
+    sidecar = Path(str(temp) + "-shm")
+    sidecar.write_bytes(b"sidecar")
+
+    with mock.patch.object(os, "unlink", side_effect=OSError("permission denied")):
+        failed = legacy_import._remove_temps([(temp, dest / "vector-memory.db")])
+
+    assert failed == [temp, sidecar]
+    assert temp.exists()
+    assert sidecar.exists()
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")

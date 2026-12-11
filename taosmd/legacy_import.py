@@ -330,6 +330,7 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
     report = store_probe(src)
 
     total = sum(report["stores"][name]["size"] for name in present)
+    assert total == report["total_bytes"]
 
     if not apply:
         print(f"taosmd migrate --import-legacy {src} (dry run, nothing will be copied)")
