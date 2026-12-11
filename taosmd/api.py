@@ -430,17 +430,22 @@ async def ingest(
         turns). When a turn is a duplicate of an already-stored source_id,
         nothing is written and the result additionally carries
         ``"duplicate": True`` and ``"archive_id"`` of the existing row. When
-        several duplicates exist, only the first one found is reported.
-        ``"vector_id"`` is reported only when the existing vector row is still
-        visible, i.e. not superseded: an expired (TTL-passed) row is still
-        present on disk, so its real vector id is reported, while a superseded
-        row's vector row is hidden and retrying that source_id falls back to
-        the retained archive row whose ``"vector_id"`` key is present with
-        value ``None``. A retried turn reports ``duplicate`` and writes nothing
-        new -- no new archive row, no new vector row -- even when the original
-        turn was superseded: supersede hides a turn but never deletes it
-        (zero-loss), so the retained archive row still carries the id and
-        retrying it does not resurrect the turn. ``source_id`` is validated
+        several duplicates exist, only the first one found -- first in the
+        items' order -- is reported.
+        ``"vector_id"`` is always present when ``duplicate`` is reported: it
+        holds the existing vector row's real id when that row is still
+        visible (a TTL-expired row is still on disk, so its real id is
+        reported), and ``None`` when the vector row is hidden by supersede
+        (or no vector row exists -- an empty turn or a degraded store), in
+        which case the retained archive row is the dedup source. A retried
+        turn reports ``duplicate`` and writes nothing new -- no new archive
+        row, no new vector row -- even when the original turn was superseded:
+        supersede hides a turn but never deletes it (zero-loss), so the
+        retained archive row still carries its archive id and retrying it does
+        not resurrect the turn. An archive row that originated from
+        ``/ingest/batch`` is treated the same: ``ingest_batch`` stamps
+        ``source_id`` on the row, so ``ingest``'s dedup finds it by source_id
+        and reports the identical keys. ``source_id`` is validated
         before the agent registry or any store is touched, so an invalid
         ``source_id`` raises before anything is written: no registry entry for
         a new agent and no store files. When one or more vector writes fail
