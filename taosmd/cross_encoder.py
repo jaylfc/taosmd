@@ -91,6 +91,17 @@ class CrossEncoderReranker:
         )
         self._tokenizer = AutoTokenizer.from_pretrained(self._onnx_path)
 
+    def _output_name(self) -> str:
+        """Name of the session's first output, or a fallback when none exist.
+
+        A session with no outputs must not raise IndexError while the guard is
+        building its own error message.
+        """
+        try:
+            return self._session.get_outputs()[0].name
+        except (IndexError, AttributeError):
+            return "<unknown output>"
+
     def _extract_logits(self, output: list, model_path: str) -> np.ndarray:
         """Extract and validate logits from ONNX model output.
 
@@ -111,47 +122,55 @@ class CrossEncoderReranker:
         ndim = arr.ndim
         shape = arr.shape
 
+        if ndim == 0:
+            raise ValueError(
+                f"Cross-encoder model at {model_path} produced a scalar (0-D) output "
+                f"(output name: {self._output_name()}). "
+                f"Expected logits shaped (batch,), (batch, 1), or (batch, 2). "
+                f"A scalar output is not a per-example logit -- ensure the ONNX export "
+                f"includes the scoring head."
+            )
         if ndim == 1:
             # (batch,) - already logits
             if shape[0] == 0:
                 raise ValueError(
                     f"Cross-encoder model at {model_path} produced empty logits shape {shape} "
-                    f"(output name: {self._session.get_outputs()[0].name}). "
+                    f"(output name: {self._output_name()}). "
                     f"Expected logits shaped (batch,), (batch, 1), or (batch, 2) "
                     f"with at least one row."
                 )
             return arr
-        elif ndim == 2:
+        if ndim == 2:
             batch, dim = shape
+            # Report an unsupported dim before the empty check so (0, 3) and
+            # (0, 5) surface the dim message instead of 'empty logits'.
+            if dim not in (1, 2):
+                raise ValueError(
+                    f"Cross-encoder model at {model_path} produced output shape {shape} "
+                    f"(output name: {self._output_name()}). "
+                    f"Expected logits shaped (batch,), (batch, 1), or (batch, 2). "
+                    f"Got (batch, {dim}) -- this looks like pooled hidden states, not logits. "
+                    f"Ensure the ONNX export includes the scoring head."
+                )
             if batch == 0:
                 raise ValueError(
                     f"Cross-encoder model at {model_path} produced empty logits shape {shape} "
-                    f"(output name: {self._session.get_outputs()[0].name}). "
+                    f"(output name: {self._output_name()}). "
                     f"Expected logits shaped (batch,), (batch, 1), or (batch, 2) "
                     f"with at least one row."
                 )
             if dim == 1:
                 # (batch, 1) - squeeze to (batch,)
                 return arr.reshape(batch)
-            elif dim == 2:
-                # (batch, 2) - binary classification, use positive class (index 1)
-                return arr[:, 1]
-            else:
-                raise ValueError(
-                    f"Cross-encoder model at {model_path} produced output shape {shape} "
-                    f"(output name: {self._session.get_outputs()[0].name}). "
-                    f"Expected logits shaped (batch,), (batch, 1), or (batch, 2). "
-                    f"Got (batch, {dim}) -- this looks like pooled hidden states, not logits. "
-                    f"Ensure the ONNX export includes the scoring head."
-                )
-        else:
-            raise ValueError(
-                f"Cross-encoder model at {model_path} produced {ndim}-D output shape {shape} "
-                f"(output name: {self._session.get_outputs()[0].name}). "
-                f"Expected logits shaped (batch,), (batch, 1), or (batch, 2). "
-                f"This looks like last_hidden_state (batch, seq, hidden) -- "
-                f"the ONNX export is missing the scoring head."
-            )
+            # dim == 2 - binary classification, use positive class (index 1)
+            return arr[:, 1]
+        raise ValueError(
+            f"Cross-encoder model at {model_path} produced {ndim}-D output shape {shape} "
+            f"(output name: {self._output_name()}). "
+            f"Expected logits shaped (batch,), (batch, 1), or (batch, 2). "
+            f"This looks like last_hidden_state (batch, seq, hidden) -- "
+            f"the ONNX export is missing the scoring head."
+        )
 
     def _score(self, query: str, results: list[dict]) -> list[float]:
         """Score (query, text) pairs and return a list of cross-encoder scores.
