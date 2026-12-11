@@ -29,12 +29,36 @@ import time
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_DATA_DIR = os.path.expanduser("~/.taosmd")
 _stores_lock = asyncio.Lock()
 _stores_cache: dict[str, dict] = {}
+# One lock per (data_dir, shelf) serialises the ingest check-then-write so two
+# concurrent ingests of the same (agent, source_id) store exactly one row.
+# A WeakValueDictionary bounds the table: a lock is dropped as soon as no live
+# caller holds it, so the map never grows without bound. Two live callers on
+# one key always get the same lock object because both hold a strong reference
+# while the guard serialises the lookup.
+_ingest_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+_ingest_locks_guard = asyncio.Lock()
+
+#: A turn's source_id must be a non-empty string of at most this many chars.
+_SOURCE_ID_MAX_LEN = 512
+
+
+def _source_id_reject_message(sid) -> str:
+    """Reject message for an invalid source_id.
+
+    The id is capped (``repr(sid)[:80]``) so a huge source_id is never echoed
+    in full in a 400 body. Shared by the service layer and the HTTP server.
+    """
+    return (
+        "source_id must be a non-empty string of at most "
+        f"{_SOURCE_ID_MAX_LEN} characters, got {repr(sid)[:80]}"
+    )
 
 
 def _resolve_data_dir(data_dir) -> str:
@@ -55,6 +79,22 @@ def _load_config(data_dir: str) -> dict:
     except (json.JSONDecodeError, OSError) as exc:
         logger.warning("taosmd: failed to read %s: %s", cfg_path, exc)
         return {}
+
+
+async def _ingest_lock_for(data_dir: str, agent: str) -> asyncio.Lock:
+    """Per-(data_dir, shelf) lock serialising ingest's check-then-write.
+
+    Keyed on the resolved data dir and agent name so the same source_id on two
+    shelves is never mutually blocked, while two concurrent ingests of the same
+    (shelf, source_id) serialize and store exactly one row.
+    """
+    key = f"{data_dir}\x00{agent}"
+    async with _ingest_locks_guard:
+        lock = _ingest_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            _ingest_locks[key] = lock
+        return lock
 
 
 def _is_lfs_pointer(p: Path) -> bool:
@@ -88,9 +128,8 @@ def _has_onnx_model(d: Path) -> bool:
     """
     root_model = d / "model.onnx"
     onnx_model = d / "onnx" / "model.onnx"
-    return (
-        (root_model.exists() and not _is_lfs_pointer(root_model))
-        or (onnx_model.exists() and not _is_lfs_pointer(onnx_model))
+    return (root_model.exists() and not _is_lfs_pointer(root_model)) or (
+        onnx_model.exists() and not _is_lfs_pointer(onnx_model)
     )
 
 
@@ -109,7 +148,9 @@ def _resolve_onnx_path(data_dir: str, model_name: str = "minilm-onnx") -> str | 
         return env
     candidates = [
         Path(data_dir) / "models" / model_name,
-        Path(os.environ.get("TAOSMD_DIR", os.path.expanduser("~/taosmd"))) / "models" / model_name,
+        Path(os.environ.get("TAOSMD_DIR", os.path.expanduser("~/taosmd")))
+        / "models"
+        / model_name,
     ]
     for candidate in candidates:
         if _has_onnx_model(candidate):
@@ -144,7 +185,9 @@ async def _ensure_stores(data_dir=None) -> dict:
         # The dense embedder is configurable (seeded from the recommended recipe
         # at setup): the low tiers default to arctic-embed-s, others to MiniLM.
         embed_model = config.get("vector_memory", {}).get("embed_model", "minilm-onnx")
-        onnx_path = _resolve_onnx_path(resolved, embed_model) if embed_mode == "onnx" else ""
+        onnx_path = (
+            _resolve_onnx_path(resolved, embed_model) if embed_mode == "onnx" else ""
+        )
         if embed_mode == "onnx" and onnx_path is None:
             logger.warning(
                 "taosmd: ONNX model not found under %s/models or $TAOSMD_DIR; "
@@ -176,12 +219,15 @@ async def _ensure_stores(data_dir=None) -> dict:
         kg = TemporalKnowledgeGraph(db_path=str(path / "knowledge-graph.db"))
         await kg.init()
         from taosmd.claims.store import ClaimStore  # noqa: PLC0415
+
         claims = ClaimStore(db_path=str(path / "claims.db"))
         await claims.init()
         from taosmd.mentions import MentionStore  # noqa: PLC0415
+
         mentions = MentionStore(db_path=str(path / "a2a-mentions.db"))
         await mentions.init()
         from taosmd.receipts import ReceiptStore  # noqa: PLC0415
+
         receipts = ReceiptStore(db_path=str(path / "a2a-receipts.db"))
         await receipts.init()
 
@@ -210,6 +256,7 @@ def _session_meta(item: dict) -> dict:
     name is added to ``_sanitised_fields`` when anything changed.
     """
     from .answer_context import _sanitise_field, _identifier_malformed  # noqa: PLC0415
+
     out: dict = {}
     sanitised: list[str] = []
     sid = item.get("session_id")
@@ -261,6 +308,42 @@ def _normalize_transcript(transcript) -> list[dict]:
     )
 
 
+def _find_archive_row_by_source_id(
+    archive, agent: str, project: str | None, source_id: str
+) -> dict | None:
+    """Find an archive row carrying ``source_id`` in its stored turn data.
+
+    Dedup fallback for when no vector row exists: an empty turn, or a degraded
+    vector store where ``add()`` returned -1, both write the archive row
+    (stamped with ``source_id`` in the turn data) but no vector row. Without
+    this fallback a retry of that turn would archive it twice. Matches
+    (agent, project, source_id) exactly and returns the existing archive row's
+    id, or None when nothing is archived under that key.
+    """
+    conditions = ["event_type = 'conversation'"]
+    params: list = []
+    if agent:
+        conditions.append("agent_name = ?")
+        params.append(agent)
+    if project is None:
+        conditions.append("project IS NULL")
+    else:
+        conditions.append("project = ?")
+        params.append(project)
+    where = " AND ".join(conditions)
+    rows = archive._conn.execute(
+        f"SELECT id, data_json FROM archive_index WHERE {where}", params
+    ).fetchall()
+    for row in rows:
+        try:
+            data = json.loads(row["data_json"] or "{}")
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(data, dict) and data.get("source_id") == source_id:
+            return {"archive_span_id": row["id"], "vector_id": None}
+    return None
+
+
 def _coerce_event_ts(value) -> float:
     """Coerce an event timestamp to a float epoch-seconds UTC value.
 
@@ -291,7 +374,15 @@ def _coerce_event_ts(value) -> float:
     raise ValueError(f"invalid event timestamp: {value!r}")
 
 
-async def ingest(transcript, *, agent: str, project: str | None = None, data_dir=None, timestamp=None, role=None) -> dict:
+async def ingest(
+    transcript,
+    *,
+    agent: str,
+    project: str | None = None,
+    data_dir=None,
+    timestamp=None,
+    role=None,
+) -> dict:
     """Shelve a transcript into the zero-loss archive and embed it for search.
 
     Per the agent-rules contract: call after every meaningful exchange.
@@ -311,6 +402,9 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
             different agents working on the same project can find each
             other's memories via ``search(..., also_include=[...])``.
             Use ``taosmd.project.get_project_id()`` for automatic detection.
+            The dedup key for ``source_id`` is (agent, project, source_id):
+            the same source_id on two different shelves or projects is two
+            different turns and both are stored.
         data_dir: Optional taosmd data dir. Defaults to ``$TAOSMD_DATA_DIR``
             or ``~/.taosmd``.
         timestamp: Optional event time applied to every turn that does not
@@ -324,9 +418,12 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
             this defaults its role).
 
     Returns:
-        ``{"archived": int, "agent": str, "project": str|None, "data_dir": str}``, where ``archived``
+        ``{"archived": int, "agent": str, "project": str|None, "data_dir": str}`` where ``archived``
         is the count of turns that were archived (including empty/whitespace
-        turns). When one or more vector writes fail (embedder down),
+        turns). When a turn is a duplicate of an already-stored source_id,
+        nothing is written and the result additionally carries
+        ``"duplicate": True``, ``"archive_id"`` and ``"vector_id"`` of the
+        existing row. When one or more vector writes fail (embedder down),
         ``"vector_failures": int`` and ``"degraded": True`` are added: the
         turns are safe in the archive but not searchable until
         :func:`reconcile` repairs the gap.
@@ -338,79 +435,145 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
     stores = await _ensure_stores(data_dir)
 
     from taosmd.agents import ensure_agent, update_stats
+
     ensure_agent(agent, data_dir=data_dir)
 
-    archived = 0
-    vector_failures = 0
-    for item in items:
-        if "timestamp" in item:
-            item["timestamp"] = _coerce_event_ts(item["timestamp"])
-        elif timestamp is not None:
-            item["timestamp"] = _coerce_event_ts(timestamp)
-        if "timestamp" in item:
-            item["event_timestamp"] = item["timestamp"]
-        if default_role is not None and item.get("role") in (None, "unknown"):
-            item["role"] = default_role
-        raw_text = str(item.get("content", ""))
-        span_id = await stores["archive"].record(
-            "conversation",
-            item,
-            agent_name=agent,
-            summary=raw_text[:80],
-            project=project,
-        )
-        archived += 1
+    lock = await _ingest_lock_for(stores["data_dir"], agent)
+    async with lock:
+        # Validate every source_id before any write, so a 400 never leaves a
+        # half-applied ingest.
+        for item in items:
+            sid = item.get("source_id")
+            if sid is not None and (
+                not isinstance(sid, str) or not sid or len(sid) > _SOURCE_ID_MAX_LEN
+            ):
+                raise ValueError(_source_id_reject_message(sid))
 
-        text = raw_text.strip()
-        if not text:
-            continue
+        archived = 0
+        vector_failures = 0
+        duplicate = False
+        duplicate_archive_id: int | None = None
+        duplicate_vector_id: int | None = None
+        for item in items:
+            if "timestamp" in item:
+                item["timestamp"] = _coerce_event_ts(item["timestamp"])
+            elif timestamp is not None:
+                item["timestamp"] = _coerce_event_ts(timestamp)
+            if "timestamp" in item:
+                item["event_timestamp"] = item["timestamp"]
+            if default_role is not None and item.get("role") in (None, "unknown"):
+                item["role"] = default_role
 
-        meta: dict = {"agent": agent}
-        if project:
-            meta["project"] = project
-        role = item.get("role")
-        if role is not None:
-            from .answer_context import _sanitise_field  # noqa: PLC0415
-            if isinstance(role, str):
-                role_s, role_changed = _sanitise_field(role)
-                meta["role"] = role_s
-                if role_changed:
-                    meta.setdefault("_sanitised_fields", [])
-                    if "role" not in meta["_sanitised_fields"]:
-                        meta["_sanitised_fields"].append("role")
-            else:
-                meta["role"] = role
-        if "timestamp" in item:
-            meta["timestamp"] = item["timestamp"]
-        # Session structure, so answer_context() can rebuild a turn's
-        # neighbours in order and head each session with its own date. All
-        # three are optional and only ever added to NEW rows.
-        session_meta = _session_meta(item)
-        sanitised = session_meta.pop("_sanitised_fields", [])
-        meta.update(session_meta)
-        if sanitised:
-            meta.setdefault("_sanitised_fields", [])
-            for f in sanitised:
-                if f not in meta["_sanitised_fields"]:
-                    meta["_sanitised_fields"].append(f)
-        # Provenance: tag the vector row with its archive span so the recall
-        # gate can look up the verification status of the claims it backs.
-        if isinstance(span_id, int) and span_id >= 0:
-            meta["archive_span_id"] = span_id
-        if await stores["vector"].add(text, metadata=meta) == -1:
-            vector_failures += 1
-        # Claims layer (additive): extract facts as claims tagged with the same
-        # archive span. Stored unverified; the verify-pass checks them async.
-        if "claims" in stores and isinstance(span_id, int) and span_id >= 0:
-            from taosmd.claims.extract import claims_from_text  # noqa: PLC0415
-            from taosmd.secret_filter import redact_secrets  # noqa: PLC0415
-            redacted_text = redact_secrets(text)[0]
-            for c in claims_from_text(redacted_text, span_id):
-                await stores["claims"].add_claim(
-                    c["text"], c["archive_span_ids"], c["source_extractor"])
+            raw_text = str(item.get("content", ""))
+            source_id = item.get("source_id")
+
+            # Idempotent retry: dedup check before the archive write so the
+            # append-only archive never gains a duplicate row.
+            existing = None
+            if source_id is not None:
+                existing = stores["vector"].find_row_by_source_id(
+                    source_id, agent=agent, project=project
+                )
+                if existing is None:
+                    # No vector row: an empty turn, or a degraded vector store
+                    # where add() returned -1, writes the archive row (stamped
+                    # with source_id) but no vector row. Fall back to the
+                    # archive so a retry is still reported as a duplicate
+                    # instead of archiving the turn twice.
+                    existing = _find_archive_row_by_source_id(
+                        stores["archive"], agent, project, source_id
+                    )
+            if existing is not None:
+                duplicate = True
+                if duplicate_archive_id is None:
+                    duplicate_archive_id = existing["archive_span_id"]
+                    # Two row shapes can reach here. A normal ingest stores a
+                    # vector row whose row id lives under "id"; when the vector
+                    # store is degraded (add() returned -1) only an archive row
+                    # exists, and that fallback row carries "vector_id": None.
+                    if "vector_id" in existing:
+                        duplicate_vector_id = existing[
+                            "vector_id"
+                        ]  # archive-only fallback
+                    else:
+                        duplicate_vector_id = existing.get("id")  # vector row
+                continue
+
+            span_id = await stores["archive"].record(
+                "conversation",
+                item,
+                agent_name=agent,
+                summary=raw_text[:80],
+                project=project,
+            )
+            archived += 1
+
+            text = raw_text.strip()
+            if not text:
+                continue
+
+            meta: dict = {"agent": agent}
+            if project:
+                meta["project"] = project
+            role = item.get("role")
+            if role is not None:
+                from .answer_context import _sanitise_field  # noqa: PLC0415
+
+                if isinstance(role, str):
+                    role_s, role_changed = _sanitise_field(role)
+                    meta["role"] = role_s
+                    if role_changed:
+                        meta.setdefault("_sanitised_fields", [])
+                        if "role" not in meta["_sanitised_fields"]:
+                            meta["_sanitised_fields"].append("role")
+                else:
+                    meta["role"] = role
+            if "timestamp" in item:
+                meta["timestamp"] = item["timestamp"]
+            # Session structure, so answer_context() can rebuild a turn's
+            # neighbours in order and head each session with its own date. All
+            # three are optional and only ever added to NEW rows.
+            session_meta = _session_meta(item)
+            sanitised = session_meta.pop("_sanitised_fields", [])
+            meta.update(session_meta)
+            if sanitised:
+                meta.setdefault("_sanitised_fields", [])
+                for f in sanitised:
+                    if f not in meta["_sanitised_fields"]:
+                        meta["_sanitised_fields"].append(f)
+            # Idempotency key, same name and storage as ingest_batch:
+            # source_id in the stored user metadata of the vector row.
+            if source_id is not None:
+                meta["source_id"] = source_id
+            # Provenance: tag the vector row with its archive span so the recall
+            # gate can look up the verification status of the claims it backs.
+            if isinstance(span_id, int) and span_id >= 0:
+                meta["archive_span_id"] = span_id
+            if await stores["vector"].add(text, metadata=meta) == -1:
+                vector_failures += 1
+            # Claims layer (additive): extract facts as claims tagged with the same
+            # archive span. Stored unverified; the verify-pass checks them async.
+            if "claims" in stores and isinstance(span_id, int) and span_id >= 0:
+                from taosmd.claims.extract import claims_from_text  # noqa: PLC0415
+                from taosmd.secret_filter import redact_secrets  # noqa: PLC0415
+
+                redacted_text = redact_secrets(text)[0]
+                for c in claims_from_text(redacted_text, span_id):
+                    await stores["claims"].add_claim(
+                        c["text"], c["archive_span_ids"], c["source_extractor"]
+                    )
 
     update_stats(agent, last_ingest_at=int(time.time()), data_dir=data_dir)
-    result = {"archived": archived, "agent": agent, "project": project, "data_dir": stores["data_dir"]}
+    result = {
+        "archived": archived,
+        "agent": agent,
+        "project": project,
+        "data_dir": stores["data_dir"],
+    }
+    if duplicate:
+        result["duplicate"] = True
+        result["archive_id"] = duplicate_archive_id
+        result["vector_id"] = duplicate_vector_id
     if vector_failures:
         # Archive-first zero-loss: the archive writes stand and ingest does
         # not raise on embed failure (sqlite/redaction errors still propagate
@@ -419,7 +582,9 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
         logger.warning(
             "taosmd ingest: %d/%d vector writes failed (embed backend %s); "
             "turns are archived and recoverable via reconcile",
-            vector_failures, archived, stores["vector"]._embedder_identity(),
+            vector_failures,
+            archived,
+            stores["vector"]._embedder_identity(),
         )
         result["vector_failures"] = vector_failures
         result["degraded"] = True
@@ -484,6 +649,7 @@ async def ingest_batch(
     stores = await _ensure_stores(data_dir)
 
     from taosmd.agents import ensure_agent, update_stats
+
     ensure_agent(agent, data_dir=data_dir)
 
     seen = stores["vector"].existing_source_ids(agent=agent)
@@ -540,10 +706,12 @@ async def ingest_batch(
         if "claims" in stores and isinstance(span_id, int) and span_id >= 0:
             from taosmd.claims.extract import claims_from_text  # noqa: PLC0415
             from taosmd.secret_filter import redact_secrets  # noqa: PLC0415
+
             redacted_text = redact_secrets(text)[0]
             for c in claims_from_text(redacted_text, span_id):
                 await stores["claims"].add_claim(
-                    c["text"], c["archive_span_ids"], c["source_extractor"])
+                    c["text"], c["archive_span_ids"], c["source_extractor"]
+                )
         if sid:
             seen.add(sid)
         ingested += 1
@@ -564,14 +732,18 @@ async def ingest_batch(
         logger.warning(
             "taosmd ingest_batch: %d/%d vector writes failed (embed backend %s); "
             "items are archived and recoverable via reconcile",
-            vector_failures, ingested, stores["vector"]._embedder_identity(),
+            vector_failures,
+            ingested,
+            stores["vector"]._embedder_identity(),
         )
         result["vector_failures"] = vector_failures
         result["degraded"] = True
     return result
 
 
-async def _attach_and_gate_claims(hits: list[dict], claim_store, mode: str) -> list[dict]:
+async def _attach_and_gate_claims(
+    hits: list[dict], claim_store, mode: str
+) -> list[dict]:
     """Attach each hit's backing-claim status (looked up by its source archive
     span) and apply the recall gate. ``mode`` "off" is a no-op passthrough.
 
@@ -583,6 +755,7 @@ async def _attach_and_gate_claims(hits: list[dict], claim_store, mode: str) -> l
     if mode == "off" or not hits:
         return hits
     from taosmd.claims.gate import apply_claims_gate  # noqa: PLC0415
+
     for h in hits:
         span = (h.get("metadata") or {}).get("archive_span_id")
         spans = [span] if isinstance(span, int) else []
@@ -675,7 +848,11 @@ def _format_hit(hit: dict) -> dict:
                 "taosmd: review_by %r is not a string, is_past_review defaults to False",
                 review_by,
             )
-        is_past_review = has_review_by and isinstance(review_by, str) and review_by < time.strftime("%Y-%m-%d")
+        is_past_review = (
+            has_review_by
+            and isinstance(review_by, str)
+            and review_by < time.strftime("%Y-%m-%d")
+        )
 
         user_md["is_current"] = is_current
         user_md["as_of"] = as_of
@@ -759,7 +936,9 @@ def _apply_runtime_overrides(recipe_retrieval: dict, overrides: dict) -> dict:
     """
     rc = dict(recipe_retrieval)
     if "reranker" in overrides:
-        rc["reranker"] = "none" if overrides["reranker"] == "off" else overrides["reranker"]
+        rc["reranker"] = (
+            "none" if overrides["reranker"] == "off" else overrides["reranker"]
+        )
     if "fusion" in overrides:
         rc["fusion"] = overrides["fusion"]
     if "adjacent_turns" in overrides:
@@ -800,6 +979,7 @@ def _resolve_search_agents(
     # caller cannot probe for their existence.
     if collections:
         from taosmd.collections import CollectionNotFoundError, CollectionStore  # noqa: PLC0415
+
         cstore = CollectionStore(_resolve_data_dir(data_dir))
         try:
             granted: list[str] = []
@@ -891,9 +1071,11 @@ async def search(
     # not pass one explicitly. The gate ships on by default (prefer_verified);
     # a per-call argument always overrides the stored control.
     from taosmd import config as _config  # noqa: PLC0415
+
     if prefer_verified is None:
         prefer_verified = _config.get_controls(data_dir).get(
-            "prefer_verified", "prefer_verified")
+            "prefer_verified", "prefer_verified"
+        )
 
     stores = await _ensure_stores(data_dir)
 
@@ -903,7 +1085,12 @@ async def search(
     # resolved in memory below. Registration belongs to the write paths.
 
     search_agents = _resolve_search_agents(
-        agent, project, also_include, collections, collections_only, data_dir,
+        agent,
+        project,
+        also_include,
+        collections,
+        collections_only,
+        data_dir,
     )
     if search_agents is None:
         return []
@@ -919,33 +1106,47 @@ async def search(
         for h in raw:
             md = dict(h.get("metadata") or {})
             md.setdefault("created_at", h.get("created_at"))
-            hits.append(_format_hit({
-                "text": h.get("text", ""),
-                "source": "vector",
-                "source_score": h.get("similarity", 0.0),
-                "metadata": md,
-                "score_kind": "bm25-rank",
-            }))
-        return await _attach_and_gate_claims(hits, stores.get("claims"), prefer_verified)
+            hits.append(
+                _format_hit(
+                    {
+                        "text": h.get("text", ""),
+                        "source": "vector",
+                        "source_score": h.get("similarity", 0.0),
+                        "metadata": md,
+                        "score_kind": "bm25-rank",
+                    }
+                )
+            )
+        return await _attach_and_gate_claims(
+            hits, stores.get("claims"), prefer_verified
+        )
 
     # Resolve the active recipe (per-agent -> global default -> recommend()[0])
     # and map its retrieval knobs onto the retrieve() call below. The recipe is
     # the baseline; persisted runtime controls (dashboard / PUT /controls) then
     # override reranker, fusion, and adjacency for this query.
-    recipe, implied_librarian = _recipes.resolve_recipe_in_memory(agent, data_dir=data_dir)
+    recipe, implied_librarian = _recipes.resolve_recipe_in_memory(
+        agent, data_dir=data_dir
+    )
     # With no stored recipe, retrieval's fan-out comes from the librarian block
     # applying the recipe would have stored (nothing is stored on a read).
     from taosmd.agents import fanout_for_librarian, has_custom_fanout  # noqa: PLC0415
+
     fanout_k = None
-    if implied_librarian is not None and not has_custom_fanout(agent, data_dir=data_dir):
+    if implied_librarian is not None and not has_custom_fanout(
+        agent, data_dir=data_dir
+    ):
         fanout_k = fanout_for_librarian(implied_librarian)
-    rc = _apply_runtime_overrides(recipe.retrieval, _config.get_runtime_overrides(data_dir))
+    rc = _apply_runtime_overrides(
+        recipe.retrieval, _config.get_runtime_overrides(data_dir)
+    )
 
     # Build the reranker the recipe asks for; degrade (not block) when absent.
     reranker = None
     degraded = None
     if rc.get("reranker") == "bge-v2-m3":
         from taosmd.cross_encoder import CrossEncoderReranker  # noqa: PLC0415
+
         ce = CrossEncoderReranker(data_dir=stores["data_dir"])
         if ce.available:
             reranker = ce
@@ -975,7 +1176,8 @@ async def search(
         fusion=rc.get("fusion", "boost"),
         candidate_top_k=(
             max(rc["candidate_top_k"], min_candidates)
-            if min_candidates and rc.get("candidate_top_k") else rc.get("candidate_top_k")
+            if min_candidates and rc.get("candidate_top_k")
+            else rc.get("candidate_top_k")
         ),
         project=project,
         search_agents=search_agents,
@@ -999,11 +1201,15 @@ async def list_projects(*, data_dir=None) -> list[dict]:
     """
     stores = await _ensure_stores(data_dir)
 
-    rows = stores["archive"]._conn.execute(
-        "SELECT project, agent_name, MAX(timestamp) as last_ts "
-        "FROM archive_index WHERE project IS NOT NULL "
-        "GROUP BY project, agent_name ORDER BY last_ts DESC"
-    ).fetchall()
+    rows = (
+        stores["archive"]
+        ._conn.execute(
+            "SELECT project, agent_name, MAX(timestamp) as last_ts "
+            "FROM archive_index WHERE project IS NOT NULL "
+            "GROUP BY project, agent_name ORDER BY last_ts DESC"
+        )
+        .fetchall()
+    )
 
     projects: dict[str, dict] = {}
     for row in rows:
@@ -1051,21 +1257,29 @@ async def dashboard_stats(*, scope: str | None = None, data_dir=None) -> dict:
     rate = await claims.rate() if claims is not None else {}
     supported = int(rate.get("supported", 0))
     unverified = int(rate.get("unverified", 0))
-    flagged = (int(rate.get("partial", 0)) + int(rate.get("unsupported", 0))
-               + int(rate.get("contradicted", 0)))
+    flagged = (
+        int(rate.get("partial", 0))
+        + int(rate.get("unsupported", 0))
+        + int(rate.get("contradicted", 0))
+    )
 
     projects = await list_projects(data_dir=data_dir)
 
     # Temporal extent of the knowledge graph, so the Explorer's time-travel
     # scrubber knows its [earliest, now] range without a second round trip.
     kg = stores.get("kg")
-    span = await kg.time_span() if kg is not None else {"earliest": None, "now": time.time()}
+    span = (
+        await kg.time_span()
+        if kg is not None
+        else {"earliest": None, "now": time.time()}
+    )
 
     # Semantic categories of the memories in scope. upgrade-path: classify at
     # ingest (librarian LLM when enriched, KG types where the graph is rich) and
     # GROUP BY a stored category; for now classify recent texts at read time,
     # capped so a very large store stays responsive.
     from taosmd import categories as _categories  # noqa: PLC0415
+
     mem_rows = await arc.list_memories(agent=agent, limit=2000)
     categories = _categories.category_counts(m["text"] for m in mem_rows)
 
@@ -1093,7 +1307,9 @@ async def dashboard_stats(*, scope: str | None = None, data_dir=None) -> dict:
     }
 
 
-async def list_memories(*, scope: str | None = None, limit: int = 50, data_dir=None) -> list[dict]:
+async def list_memories(
+    *, scope: str | None = None, limit: int = 50, data_dir=None
+) -> list[dict]:
     """Recent archived memories for the dashboard browse view.
 
     ``scope`` is ``all`` (every namespace), ``user`` (the reserved personal
@@ -1113,8 +1329,9 @@ async def graph(*, limit: int = 300, as_of: float | None = None, data_dir=None) 
     return await stores["kg"].graph(limit=limit, as_of=as_of)
 
 
-async def graph_activations(*, since: float | None = None, window: float = 60.0,
-                            limit: int = 100, data_dir=None) -> dict:
+async def graph_activations(
+    *, since: float | None = None, window: float = 60.0, limit: int = 100, data_dir=None
+) -> dict:
     """Entities the retrieve path recalled recently, for the live-recall pulse.
 
     ``since`` is a unix time; when omitted it defaults to the last ``window``
@@ -1142,12 +1359,16 @@ async def list_shelves(*, project: str, data_dir=None) -> list[dict]:
     """
     stores = await _ensure_stores(data_dir)
 
-    rows = stores["archive"]._conn.execute(
-        "SELECT agent_name, COUNT(*) as cnt, MAX(timestamp) as last_ts "
-        "FROM archive_index WHERE project = ? "
-        "GROUP BY agent_name ORDER BY last_ts DESC",
-        (project,),
-    ).fetchall()
+    rows = (
+        stores["archive"]
+        ._conn.execute(
+            "SELECT agent_name, COUNT(*) as cnt, MAX(timestamp) as last_ts "
+            "FROM archive_index WHERE project = ? "
+            "GROUP BY agent_name ORDER BY last_ts DESC",
+            (project,),
+        )
+        .fetchall()
+    )
 
     return [
         {
@@ -1160,7 +1381,10 @@ async def list_shelves(*, project: str, data_dir=None) -> list[dict]:
 
 
 async def list_pending_decisions(
-    *, limit: int = 20, subject: str | None = None, data_dir=None,
+    *,
+    limit: int = 20,
+    subject: str | None = None,
+    data_dir=None,
 ) -> list[dict]:
     """Return unresolved KG-update decisions deferred by the librarian.
 
@@ -1171,6 +1395,7 @@ async def list_pending_decisions(
     """
     from pathlib import Path
     from taosmd.pending_decisions import PendingDecisionsStore
+
     resolved = Path(_resolve_data_dir(data_dir))
     store = PendingDecisionsStore(db_path=resolved / "knowledge-graph.db")
     await store.init()
@@ -1204,7 +1429,9 @@ async def resolve_pending_decision(
 
     if action not in {"accept", "reject", "modify"}:
         raise ValueError(f"action must be accept|reject|modify, got {action!r}")
-    resolution = {"accept": "accepted", "reject": "rejected", "modify": "modified"}[action]
+    resolution = {"accept": "accepted", "reject": "rejected", "modify": "modified"}[
+        action
+    ]
     resolved_data_dir = Path(_resolve_data_dir(data_dir))
     kg_path = resolved_data_dir / "knowledge-graph.db"
 
@@ -1216,7 +1443,10 @@ async def resolve_pending_decision(
             return {"ok": False, "applied_kg": False, "resolution": resolution}
 
         applied_kg = False
-        if resolution == "accepted" and decision["suggested_action"] == "invalidate_old_add_new":
+        if (
+            resolution == "accepted"
+            and decision["suggested_action"] == "invalidate_old_add_new"
+        ):
             kg = TemporalKnowledgeGraph(db_path=kg_path)
             await kg.init()
             try:
@@ -1365,7 +1595,9 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
                 if "timestamp" in data:
                     meta["timestamp"] = data["timestamp"]
                 meta.update(_session_meta(data))
-                if "timestamp" not in meta and isinstance(row.get("timestamp"), (int, float)):
+                if "timestamp" not in meta and isinstance(
+                    row.get("timestamp"), (int, float)
+                ):
                     meta["timestamp"] = row["timestamp"]
                 # Carry the archive row's nested user metadata (source_id,
                 # forget_after, ...). Without it a repaired batch row loses its
@@ -1547,7 +1779,8 @@ async def supersede_vectors(
     """
     stores = await _ensure_stores(data_dir)
     ids = await stores["vector"].supersede_matching(
-        match, agent=agent, force=force, caller="api")
+        match, agent=agent, force=force, caller="api"
+    )
     return len(ids)
 
 
