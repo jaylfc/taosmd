@@ -420,6 +420,15 @@ def test_cross_encoder_rejects_unsupported_dim_2d_batch_0_five(tmp_path, monkeyp
         reranker._score("test query", results)
 
 
+def test_cross_encoder_rejects_zero_column_2d_logits(tmp_path, monkeypatch):
+    """Zero-column 2-D logits shaped (5, 0) must raise their own clear ValueError,
+    not 'this looks like pooled hidden states'."""
+    reranker = _make_reranker_with_mock_session(tmp_path, (5, 0), monkeypatch)
+    results = [{"text": "test document"}]
+    with pytest.raises(ValueError, match=r"zero-column"):
+        reranker._score("test query", results)
+
+
 def test_cross_encoder_guard_valueerror_not_indexerror_when_session_has_no_outputs(tmp_path, monkeypatch):
     """A session whose get_outputs() returns [] must raise the guard's ValueError
     (with a fallback output name), not an IndexError while building its own message."""
