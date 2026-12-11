@@ -22,6 +22,22 @@ jobs:
       - name: Tests
         run: uv run pytest tests/ -q
 
+  test-py310:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - name: Install Python
+        run: uv python install 3.10
+      - name: Install deps (dev dependency-group; onnx extra has no cp310 wheel)
+        run: uv sync --python 3.10
+      - name: Compile check (two merged branches previously shipped files that do not parse)
+        run: uv run python -m compileall -q taosmd/
+      - name: Lint (pyflakes via ruff; its own step so a lint failure is not read as a test failure)
+        run: uv run ruff check taosmd/ tests/ benchmarks/
+      - name: Tests
+        run: uv run --python 3.10 pytest tests/ -q
+
   clean-install:
     runs-on: ubuntu-latest
     steps:

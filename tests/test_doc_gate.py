@@ -128,7 +128,10 @@ def _init_repo(tmp_path):
 
 
 def _load_cfg(repo):
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python < 3.11
+        import tomli as tomllib
     with open(repo / "docs" / "doc-gate.toml", "rb") as f:
         return tomllib.load(f)
 

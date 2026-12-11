@@ -524,7 +524,7 @@ def _remove_temps(temps: list[tuple[Path, Path]]) -> list[Path]:
                     failed.append(temp_path)
         elif temp_path.exists():
             try:
-                temp_path.unlink()
+                os.unlink(temp_path)
             except OSError:
                 if temp_path.exists():
                     failed.append(temp_path)
@@ -532,7 +532,7 @@ def _remove_temps(temps: list[tuple[Path, Path]]) -> list[Path]:
             sidecar = Path(str(temp_path) + suffix)
             if sidecar.exists():
                 try:
-                    sidecar.unlink()
+                    os.unlink(sidecar)
                 except OSError:
                     # Report only paths that actually remain: a removed temp
                     # with a stranded sidecar reports the sidecar, not the
