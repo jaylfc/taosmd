@@ -261,3 +261,109 @@ async def test_record_retries_pending_directory_sync_after_eio(tmp_path, monkeyp
     assert dir_attempts == 2, (
         f"expected the retried directory sync to succeed on the second attempt, got {dir_attempts}"
     )
+
+
+@pytest.mark.asyncio
+async def test_record_retries_pending_directory_sync_across_month_boundary(tmp_path, monkeypatch):
+    """A failed directory sync for 2024/01 stays pending across a month boundary.
+    When the next record lands in 2024/02, the 2024/01 sync is retried (and
+    succeeds). Both directories end up synced. The record itself still succeeds
+    because the line is written and fsynced regardless."""
+    real_fsync = os.fsync
+    dir_attempts_by_path: dict[str, int] = {}
+
+    def counting_fsync(fd):
+        nonlocal dir_attempts_by_path
+        try:
+            is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
+        except OSError:
+            is_dir = False
+        if is_dir:
+            # Get the directory path from the fd
+            dir_path = os.readlink(f"/proc/self/fd/{fd}")
+            dir_attempts_by_path[dir_path] = dir_attempts_by_path.get(dir_path, 0) + 1
+            # Fail the first attempt for 2024/01 directory
+            if "2024/01" in dir_path and dir_attempts_by_path[dir_path] == 1:
+                raise OSError(errno.EIO, "input/output error")
+        return real_fsync(fd)
+
+    monkeypatch.setattr("taosmd.archive.os.fsync", counting_fsync)
+
+    arc = _fresh_arc(tmp_path)
+    await arc.init()
+
+    # First record in 2024/01 - directory sync fails
+    with monkeypatch.context() as m:
+        m.setattr("time.time", lambda: 1704067200.0)  # 2024-01-01 00:00:00 UTC
+        rid1 = await arc.record(
+            event_type="conversation", data={"text": "jan"}, agent_name="a"
+        )
+    assert rid1 >= 0, "first record must succeed even though directory sync failed"
+    jan_attempts = dir_attempts_by_path.get(str(tmp_path / "a" / "2024" / "01"), 0)
+    assert jan_attempts == 1, f"expected one failed directory sync for 2024/01, got {jan_attempts}"
+
+    # Second record in 2024/02 - should retry 2024/01 sync
+    with monkeypatch.context() as m:
+        m.setattr("time.time", lambda: 1706745600.0)  # 2024-02-01 00:00:00 UTC
+        rid2 = await arc.record(
+            event_type="conversation", data={"text": "feb"}, agent_name="a"
+        )
+    assert rid2 >= 0, "second record must succeed"
+    # The 2024/01 sync should have been retried (now 2 attempts)
+    jan_attempts = dir_attempts_by_path.get(str(tmp_path / "a" / "2024" / "01"), 0)
+    assert jan_attempts == 2, f"expected the retried directory sync for 2024/01 to be attempted, got {jan_attempts}"
+    # The 2024/02 sync should also have been attempted once
+    feb_attempts = dir_attempts_by_path.get(str(tmp_path / "a" / "2024" / "02"), 0)
+    assert feb_attempts == 1, f"expected directory sync for 2024/02 to be attempted once, got {feb_attempts}"
+
+
+@pytest.mark.asyncio
+async def test_record_retries_pending_directory_sync_across_year_boundary(tmp_path, monkeypatch):
+    """A failed directory sync for 2024/12 stays pending across a year boundary.
+    When the next record lands in 2025/01, the 2024/12 sync is retried (and
+    succeeds). Both directories end up synced."""
+    real_fsync = os.fsync
+    dir_attempts_by_path: dict[str, int] = {}
+
+    def counting_fsync(fd):
+        nonlocal dir_attempts_by_path
+        try:
+            is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
+        except OSError:
+            is_dir = False
+        if is_dir:
+            dir_path = os.readlink(f"/proc/self/fd/{fd}")
+            dir_attempts_by_path[dir_path] = dir_attempts_by_path.get(dir_path, 0) + 1
+            # Fail the first attempt for 2024/12 directory
+            if "2024/12" in dir_path and dir_attempts_by_path[dir_path] == 1:
+                raise OSError(errno.EIO, "input/output error")
+        return real_fsync(fd)
+
+    monkeypatch.setattr("taosmd.archive.os.fsync", counting_fsync)
+
+    arc = _fresh_arc(tmp_path)
+    await arc.init()
+
+    # First record in 2024/12 - directory sync fails
+    with monkeypatch.context() as m:
+        m.setattr("time.time", lambda: 1733011200.0)  # 2024-12-01 00:00:00 UTC
+        rid1 = await arc.record(
+            event_type="conversation", data={"text": "dec"}, agent_name="a"
+        )
+    assert rid1 >= 0
+    dec_attempts = dir_attempts_by_path.get(str(tmp_path / "a" / "2024" / "12"), 0)
+    assert dec_attempts == 1, f"expected one failed directory sync for 2024/12, got {dec_attempts}"
+
+    # Second record in 2025/01 - should retry 2024/12 sync
+    with monkeypatch.context() as m:
+        m.setattr("time.time", lambda: 1735689600.0)  # 2025-01-01 00:00:00 UTC
+        rid2 = await arc.record(
+            event_type="conversation", data={"text": "jan25"}, agent_name="a"
+        )
+    assert rid2 >= 0
+    # The 2024/12 sync should have been retried (now 2 attempts)
+    dec_attempts = dir_attempts_by_path.get(str(tmp_path / "a" / "2024" / "12"), 0)
+    assert dec_attempts == 2, f"expected the retried directory sync for 2024/12 to be attempted, got {dec_attempts}"
+    # The 2025/01 sync should also have been attempted once
+    jan25_attempts = dir_attempts_by_path.get(str(tmp_path / "a" / "2025" / "01"), 0)
+    assert jan25_attempts == 1, f"expected directory sync for 2025/01 to be attempted once, got {jan25_attempts}"
