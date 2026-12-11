@@ -77,11 +77,10 @@ def _adapt_kg(results: list[dict]) -> list[dict]:
             entity = r.get("object_id", "")
         else:
             # Unknown or absent direction: never guess which side is the
-            # anchor.  Use the incoming readable shape for text only, and take
-            # entity from the row's own direction field if present, else None.
+            # anchor. entity is None; never the direction string, never guessed.
             subject = r.get("subject_name", r.get("subject_id", ""))
             obj = r.get("object_name") or r.get("object_id", "")
-            entity = r.get("direction")
+            entity = None
 
         predicate = r.get("predicate", "")
         text = f"{subject} {predicate} {obj}"

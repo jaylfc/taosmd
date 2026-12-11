@@ -177,10 +177,10 @@ def test_adapt_kg_rejects_unknown_direction():
     results = _adapt_kg(raw)
 
     assert len(results) == 3
-    # 'both' is not folded into incoming: entity echoes the direction field.
-    assert results[0]["metadata"]["entity"] == "both"
-    # Misspelled value: entity echoes the row's own direction field.
-    assert results[1]["metadata"]["entity"] == "outgoign"
+    # 'both' is not folded into incoming: entity is None, not the direction string.
+    assert results[0]["metadata"]["entity"] is None
+    # Misspelled value: entity is None, not the bad direction value.
+    assert results[1]["metadata"]["entity"] is None
     # Absent direction: entity is None, never guessed from subject/object.
     assert results[2]["metadata"]["entity"] is None
 
