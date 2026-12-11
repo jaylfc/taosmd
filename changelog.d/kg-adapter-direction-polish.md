@@ -6,3 +6,5 @@
   computed predicate local instead of rereading the row. The only reader of KG
   `source_id` is the RRF merge key (`source:source_id`) in retrieval.py;
   answer_context, claims and the http, mcp and remote layers do not key on it.
+  Rows with an unknown or absent direction are still returned, and only their
+  metadata.entity is None.

@@ -143,8 +143,8 @@ def test_adapt_kg():
     assert second["metadata"] == {**raw[1], "entity": "person:bob"}
 
 
-def test_adapt_kg_rejects_unknown_direction():
-    """Only 'outgoing' and 'incoming' are accepted; unknown/absent values never guess entity."""
+def test_adapt_kg_unknown_direction_entity_is_none():
+    """Unknown or absent direction: the row is still returned, and only metadata.entity is None."""
     raw = [
         {
             "subject_id": "person:alice",
