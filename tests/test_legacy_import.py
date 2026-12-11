@@ -970,7 +970,14 @@ def test_remove_temps_temp_and_sidecar_both_unlink_fail(tmp_path):
     sidecar = Path(str(temp) + "-shm")
     sidecar.write_bytes(b"sidecar")
 
-    with mock.patch.object(os, "unlink", side_effect=OSError("permission denied")):
+    real_unlink = Path.unlink
+
+    def unlink_raises_for_both(self, *args, **kwargs):
+        if self in (temp, sidecar):
+            raise OSError("permission denied")
+        return real_unlink(self, *args, **kwargs)
+
+    with mock.patch.object(Path, "unlink", unlink_raises_for_both):
         failed = legacy_import._remove_temps([(temp, dest / "vector-memory.db")])
 
     assert failed == [temp, sidecar]
