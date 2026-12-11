@@ -212,6 +212,7 @@ def test_ingest_value_error_from_ingest_is_not_a_400(live_server, monkeypatch):
         {"text": "some text", "agent": "http-boom"},
     )
     assert status == 500, body
+    assert "boom-internal-ingest-message" not in body["error"], body
 
     # A bad timestamp is still a client error (400): it is coerced before
     # ingest is called, so the monkeypatched ingest is never reached.
@@ -690,13 +691,13 @@ def test_ingest_batch_validation_errors(live_server):
         f"{live_server}/ingest/batch",
         {"agent": "a", "items": [{"id": "no-text"}]},
     )
-    assert status == 500
+    assert status == 400
     assert "text" in body["error"]
 
 
-def test_search_unknown_mode_is_500(live_server):
+def test_search_unknown_mode_is_400(live_server):
     status, body = _get(f"{live_server}/search?q=x&agent=a&mode=cosine9000")
-    assert status == 500
+    assert status == 400
     assert "unsupported search mode" in body["error"]
 
 

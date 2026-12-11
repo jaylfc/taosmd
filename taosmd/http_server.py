@@ -98,15 +98,20 @@ Endpoints
                            ``commit``/``built_at`` are best-effort and may be ``null``.
                            See :mod:`taosmd.capabilities`.
 ``POST /ingest``           ``{"text", "agent", "project"?, "timestamp"?, "role"?, "source_id"?}`` -> ingest result
-                           (a turn dict; optional ``role``, ``session_id``,
-                           ``turn_index``, ``session_date`` and ``source_id``
-                           fields are forwarded verbatim; ``source_id`` makes a
-                           retried turn idempotent on (shelf, source_id),
-                           same contract as ``/ingest/batch``).
-                           When one or more vector writes fail (embedder down), the result
-                           adds ``"vector_failures": int`` and ``"degraded": true``: the
-                           turns are archived but not searchable until reconcile repairs
-                           the gap.
+                            (a turn dict; optional ``role``, ``session_id``,
+                            ``turn_index``, ``session_date`` and ``source_id``
+                            fields are forwarded verbatim; ``source_id`` makes a
+                            retried turn idempotent on (shelf, source_id),
+                            same contract as ``/ingest/batch``). ``timestamp``
+                            (epoch seconds or an offset-aware ISO-8601 string)
+                            and ``role`` are coerced and validated before
+                            ingest: an uncoercible timestamp is a 400. Any
+                            other ValueError raised inside ingest surfaces as a
+                            500 without leaking its internal message.
+                            When one or more vector writes fail (embedder down), the result
+                            adds ``"vector_failures": int`` and ``"degraded": true``: the
+                            turns are archived but not searchable until reconcile repairs
+                            the gap.
 ``POST /ingest/batch``     ``{"items": [{"text", "id"?, "metadata"?: {"forget_after"?: float, "forget_reason"?: str, ...}}], "agent", "project"?}`` -> ``{"ingested", "skipped", ...}``
                            Per-item ``metadata`` may include ``forget_after`` (unix float) and
                            ``forget_reason`` (str) with the same TTL semantics as single ingest.
@@ -124,13 +129,8 @@ Endpoints
                            "sessions_dropped", "hits_total", "tokens_used", "budget_available", "expanded"}``.
                            The context an agent answers from: ``Current date:`` line, then dated
                            session blocks oldest first, each turn kept whole and in order, inside
-                           ``budget_tokens`` (a session that does not fit is trimmed to the hits that fit, never cut mid-turn).
+                            ``budget_tokens`` (a session that does not fit is trimmed to the hits that fit, never cut mid-turn).
                             Same auth, token binding, scoping and grants as ``/search``.
-                            ``/ingest`` also takes optional ``timestamp`` (epoch
-                            seconds or an offset-aware ISO-8601 string) and
-                            ``role``, plus ``session_id``, ``turn_index`` and
-                            ``session_date`` so a turn can be placed in its
-                            session.
 ``GET  /search?q=&agent=&limit=&project=&also_include=a,b&mode=bm25&collection=&collections=a,b&collections_only=true``  -> ``{"hits": [...]}``
 ``GET  /projects``                                         -> ``{"projects": [...]}``
 ``GET  /shelves?project=``                                 -> ``{"shelves": [...]}``
@@ -1800,6 +1800,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     self._send_json(404, {"error": f"unknown route: {method} {path}"})
             except _BadRequest as exc:
                 self._send_json(400, {"error": str(exc)})
+            except ValueError as exc:
+                # Service-layer validation (e.g. missing agent, bad action,
+                # bad collection link type, unknown search mode).
+                self._send_json(400, {"error": str(exc)})
             except PermissionError as exc:
                 # Ownership / authorisation denials (e.g. membership checks).
                 self._send_json(403, {"error": f"permission: {exc}"})
@@ -1880,15 +1884,22 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 call_kwargs["timestamp"] = coerced_timestamp
             if role is not None:
                 call_kwargs["role"] = role
-            result = runner.run(
-                service.ingest(
-                    transcript,
-                    agent=agent,
-                    data_dir=data_dir,
-                    **opts,
-                    **call_kwargs,
+            try:
+                result = runner.run(
+                    service.ingest(
+                        transcript,
+                        agent=agent,
+                        data_dir=data_dir,
+                        **opts,
+                        **call_kwargs,
+                    )
                 )
-            )
+            except ValueError as exc:
+                # _dispatch maps ValueError to 400 globally, but a ValueError
+                # raised inside ingest is a server fault, not a client error:
+                # re-raise as a different exception type so it surfaces as a
+                # 500 without leaking its internal message.
+                raise RuntimeError("ingest failed") from exc
             self._send_json(200, result)
 
         def _handle_ingest_batch(self) -> None:
