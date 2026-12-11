@@ -13,6 +13,8 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+ARCHIVE_TEXT_MAX_CHARS = 2000
+
 from taosmd.agents import is_task_enabled  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -93,7 +95,7 @@ def _adapt_kg(results: list[dict]) -> list[dict]:
                 "source": "kg",
                 "source_id": source_id,
                 "rank": rank,
-                "source_score": float(confidence) if confidence is not None else None,
+                "source_score": float(confidence) if confidence is not None else 0.0,
                 "metadata": {**r, "entity": entity},
             }
         )
@@ -135,24 +137,63 @@ def _adapt_archive(results: list[dict]) -> list[dict]:
 
     Input fields: id, summary, data_json, event_type, timestamp.
 
-    Text is the summary if present; otherwise falls back to parsed data_json
-    content (stringified).
+    Precedence for text: data_json content > data_json text > summary > empty string.
+    data_json may be a str or an already-parsed dict. A None summary never raises.
+    Text is truncated to ARCHIVE_TEXT_MAX_CHARS.
+    Score-less archive rows keep source_score None (confidence stays null).
     """
     adapted = []
     for rank, r in enumerate(results):
-        summary = r.get("summary", "")
-        if summary:
-            text = summary
-        else:
-            raw = r.get("data_json", "")
-            if raw:
+        text = ""
+        raw = r.get("data_json", "")
+        if raw is not None:
+            if isinstance(raw, dict):
+                # data_json is an already-parsed dict
+                content = raw.get("content")
+                if isinstance(content, str) and content:
+                    text = content
+                else:
+                    text_val = raw.get("text")
+                    if isinstance(text_val, str) and text_val:
+                        text = text_val
+                    # If neither content nor text is a non-empty str, fall
+                    # through to summary below (data_json not usable for text).
+            elif isinstance(raw, str):
+                # data_json is a string; try parsing as JSON first.
                 try:
                     data = json.loads(raw)
-                    text = str(data)
                 except (json.JSONDecodeError, TypeError):
+                    data = None
+                if data is not None and isinstance(data, dict):
+                    content = data.get("content")
+                    if isinstance(content, str) and content:
+                        text = content
+                    else:
+                        text_val = data.get("text")
+                        if isinstance(text_val, str) and text_val:
+                            text = text_val
+                    # If data is a dict without useable content, fall through
+                    # to summary below.
+                elif data is not None:
+                    # Parsed as non-dict JSON (e.g. a number or literal); use
+                    # the parsed value's string form.
+                    text = str(data)
+                else:
+                    # Not valid JSON; use the raw string as content.
                     text = raw
             else:
-                text = ""
+                text = str(raw)
+        # Fall back to summary only if data_json produced no text
+        if not text:
+            summary = r.get("summary")
+            if summary:
+                text = summary
+
+        if not isinstance(text, str):
+            text = "" if text is None else str(text)
+
+        if len(text) > ARCHIVE_TEXT_MAX_CHARS:
+            text = text[:ARCHIVE_TEXT_MAX_CHARS]
 
         score = r.get("score")
         adapted.append(
@@ -239,47 +280,43 @@ def _rrf_merge(
 
 
 def _deduplicate(results: list[dict], threshold: float = 0.8) -> list[dict]:
-    """Remove near-duplicate results by Jaccard word-set similarity.
+    """Remove archive hits that duplicate a vector hit's archive span.
 
-    Compares each pair of results on the "text" field. When similarity
-    >= threshold, the result with the lower rrf_score is dropped. Uses an
-    O(n^2) approach; n is expected to be small (<100 results).
+    Drops an archive hit only when a VECTOR hit's ``metadata.archive_span_id``
+    equals the archive hit's ``source_id``, compared as strings (so ``123 == '123'``).
+    A KG hit citing the same span does NOT drop it.
+
+    The previous Jaccard‑similarity near‑duplicate removal has been replaced
+    with this source‑specific span-based dedup.
 
     Args:
-        results: List of normalised result dicts (should have "rrf_score").
-        threshold: Jaccard similarity threshold above which results are
-            considered duplicates (default 0.8).
+        results: List of normalised result dicts.
+        threshold: Reserved for API compatibility; not used in the new
+            span‑based dedup.
 
     Returns:
-        Filtered list with near-duplicates removed.
+        Filtered list with archive hits that match a vector span removed.
     """
-    to_remove: set[int] = set()
+    # Collect archive_span_ids from vector hits only.
+    # KG hits also carry an archive_span_id for provenance, but the full
+    # archive row is still the primary evidence and must not be dropped just
+    # because KG facts cite it.
+    archive_span_ids: set[str] = set()
+    for hit in results:
+        if hit.get("source") == "vector":
+            um = _user_metadata(hit)
+            span_id = um.get("archive_span_id")
+            if isinstance(span_id, (str, int)):
+                archive_span_ids.add(str(span_id))
 
-    for i in range(len(results)):
-        if i in to_remove:
-            continue
-        words_i = set(results[i]["text"].lower().split())
-        for j in range(i + 1, len(results)):
-            if j in to_remove:
-                continue
-            words_j = set(results[j]["text"].lower().split())
-            union = words_i | words_j
-            if not union:
-                continue
-            jaccard = len(words_i & words_j) / len(union)
-            if jaccard >= threshold:
-                score_i = results[i].get("rrf_score", 0.0)
-                score_j = results[j].get("rrf_score", 0.0)
-                to_remove.add(j if score_i >= score_j else i)
+    # Drop archive hits that match a vector hit's archive_span_id
+    if archive_span_ids:
+        results = [
+            r for r in results
+            if not (r.get("source") == "archive" and str(r.get("source_id")) in archive_span_ids)
+        ]
 
-    filtered = [r for idx, r in enumerate(results) if idx not in to_remove]
-    logger.debug(
-        "_deduplicate: kept %d/%d results (threshold=%.2f)",
-        len(filtered),
-        len(results),
-        threshold,
-    )
-    return filtered
+    return results
 
 
 # ---------------------------------------------------------------------------
