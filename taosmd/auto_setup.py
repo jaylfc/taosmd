@@ -381,9 +381,11 @@ _EMBEDDER_DOWNLOAD = {
         '--include "onnx/model.onnx" "*.json" "tokenizer*" "vocab*" "special_tokens*" '
         "--local-dir models/arctic-embed-s"
     ),
+    # onnx/* pulls model.onnx plus onnx/model.onnx_data weights; the export
+    # must include the Dense layer and expose sentence_embedding.
     "mdbr-leaf-ir": (
         "hf download MongoDB/mdbr-leaf-ir "
-        '--include "onnx/model.onnx" "*.json" "tokenizer*" "vocab*" "special_tokens*" '
+        '--include "onnx/*" "*.json" "tokenizer*" "vocab*" "special_tokens*" '
         "--local-dir models/mdbr-leaf-ir"
     ),
 }
