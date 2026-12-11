@@ -140,6 +140,49 @@ def test_adapt_kg():
     assert second["rank"] == 1
     assert second["source_score"] == 0.80
     assert second["source_id"] == "person:bob|knows|person:alice"
+    assert second["metadata"] == {**raw[1], "entity": "person:bob"}
+
+
+def test_adapt_kg_rejects_unknown_direction():
+    """Only 'outgoing' and 'incoming' are accepted; unknown/absent values never guess entity."""
+    raw = [
+        {
+            "subject_id": "person:alice",
+            "subject_name": "Alice",
+            "predicate": "works_at",
+            "object_id": "org:acme",
+            "object_name": "Acme",
+            "direction": "both",
+            "confidence": 0.9,
+        },
+        {
+            "subject_id": "person:bob",
+            "subject_name": "Bob",
+            "predicate": "knows",
+            "object_id": "person:alice",
+            "object_name": "Alice",
+            "direction": "outgoign",
+            "confidence": 0.8,
+        },
+        {
+            "subject_id": "person:carol",
+            "subject_name": "Carol",
+            "predicate": "lives_in",
+            "object_id": "city:lisbon",
+            "object_name": "Lisbon",
+            "confidence": 0.7,
+        },
+    ]
+
+    results = _adapt_kg(raw)
+
+    assert len(results) == 3
+    # 'both' is not folded into incoming: entity is None, not the direction string.
+    assert results[0]["metadata"]["entity"] is None
+    # Misspelled value: entity is None, not the bad direction value.
+    assert results[1]["metadata"]["entity"] is None
+    # Absent direction: entity is None, never guessed from subject/object.
+    assert results[2]["metadata"]["entity"] is None
 
 
 def test_adapt_kg_distinct_ids_same_subject():
