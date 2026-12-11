@@ -703,7 +703,7 @@ def test_merge_vectors_hide_versus_hide_take_min_valid_to(tmp_path):
                 ("shared fact",),
             ).fetchone()
             if row is None:
-                return None, []
+                raise AssertionError(f"snapshot: no 'shared fact' row in {db_path}")
             row_id, valid_to = row
             audit_rows = con.execute(
                 "SELECT reason, ref FROM supersede_audit WHERE row_id = ? ORDER BY id",
@@ -724,16 +724,18 @@ def test_merge_vectors_hide_versus_hide_take_min_valid_to(tmp_path):
     assert result["hid"] == 0
     assert audit_lp == [("hide", "")]
 
-    # Peer <- local: must converge to the same valid_to
+    # Peer <- local: peer device copy is the merge target, local device copy
+    # is the peer source (read-only). Converges to min(150.0, 300.0) == 150.0,
+    # matching the forward leg so both copies converge whichever merges first.
     copy_local2 = tmp_path / "copy_local2.db"
     copy_peer2 = tmp_path / "copy_peer2.db"
     shutil.copy2(base_local, copy_local2)
     shutil.copy2(base_peer, copy_peer2)
-    result2 = merge_vectors(str(copy_local2), str(copy_peer2), peer_id="device-b")
-    valid_to_l2, audit_l2 = snapshot(str(copy_local2))
-    assert valid_to_l2 == 150.0
+    result2 = merge_vectors(str(copy_peer2), str(copy_local2), peer_id="device-a")
+    valid_to_pl, audit_pl = snapshot(str(copy_peer2))
+    assert valid_to_pl == 150.0
     assert result2["hid"] == 0
-    assert audit_l2 == [("hide", "")]
+    assert audit_pl == []
 
 
 def _make_legacy_store(db_path: str) -> VectorMemory:
