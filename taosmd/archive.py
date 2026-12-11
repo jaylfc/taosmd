@@ -379,8 +379,8 @@ class ArchiveStore:
         ENOTSUP when present; ENOTSUP is looked up with getattr because not
         every platform defines it). On Windows os.O_DIRECTORY is absent, so the
         directory fsync is skipped entirely. Open failures with unsupported
-        errnos are skipped quietly; other open failures are logged and return
-        False so the caller can retry.
+        errnos are skipped quietly; other failures (open or fsync) return False
+        so the caller can retry and log with its own rate-limiting.
         """
         o_directory = getattr(os, "O_DIRECTORY", None)
         if o_directory is None:
@@ -392,7 +392,6 @@ class ArchiveStore:
         except OSError as exc:
             if exc.errno in _DIR_FSYNC_SKIP_ERRNOS:
                 return True
-            logger.warning("directory sync open failed for %s: %s", dir_path, exc)
             return False
         try:
             os.fsync(dir_fd)
@@ -541,7 +540,9 @@ class ArchiveStore:
                 try:
                     os.fsync(f.fileno())
                 except OSError as exc:
-                    if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+                    enotsup = getattr(errno, "ENOTSUP", None)
+                    skip_errnos = (errno.EINVAL, enotsup) if enotsup is not None else (errno.EINVAL,)
+                    if exc.errno not in skip_errnos:
                         self._line_counts.pop(file_path, None)
                         raise
                     logger.warning(

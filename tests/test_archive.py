@@ -802,7 +802,9 @@ async def test_record_fsync_enotsup_swallowed(tmp_path, monkeypatch):
 
     monkeypatch.setattr(archive_mod.time, "time", lambda: 1_700_000_000.0)
 
-    enotsup = getattr(errno, "ENOTSUP")
+    enotsup = getattr(errno, "ENOTSUP", None)
+    if enotsup is None:
+        pytest.skip("ENOTSUP not defined on this platform")
 
     def raising_fsync(fd):
         raise OSError(enotsup, "Operation not supported")
