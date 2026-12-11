@@ -130,7 +130,7 @@ def store_probe(src: Path) -> dict:
     and ``hot_journal``. Database detection uses ``taosmd.store_probe`` so
     the same format rules apply here and in ``taosmd migrate --probe``.
     """
-    from .store_probe import ProbeState, probe_store as _probe_store
+    from .store_probe import ProbeState, probe_store as _probe_store  # noqa: PLC0415  (avoids a cycle)
 
     db_report = _probe_store(src)
     report: dict = {"src": str(src), "stores": {}, "total_bytes": 0}
@@ -147,7 +147,8 @@ def store_probe(src: Path) -> dict:
         if db_probe.reason:
             info["probe_reason"] = db_probe.reason
         report["stores"][name] = info
-        total += report["stores"][name]["size"]
+        if name in ALL_STORES:
+            total += report["stores"][name]["size"]
     for name in DIR_STORES:
         path = src / name
         if not path.exists():
@@ -303,8 +304,6 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
         )
         return 2
 
-    total = _directory_size(src)
-
     for name in DB_STORES:
         path = src / name
         if not path.exists():
@@ -330,38 +329,38 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
 
     report = store_probe(src)
 
+    total = sum(report["stores"][name]["size"] for name in present)
+
     if not apply:
         print(f"taosmd migrate --import-legacy {src} (dry run, nothing will be copied)")
         print(f"  source: {src}")
         print(f"  destination: {dest}")
-        if not present:
-            print("  stores present: (none)")
-            print(f"  stores missing: {', '.join(missing) if missing else '(none)'}")
-            print("  no stores to copy")
+        print(f"  stores present: {', '.join(present)}")
+        if missing:
+            print(f"  stores missing (will not be imported): {', '.join(missing)}")
         else:
-            print(f"  stores present: {', '.join(present)}")
-            if missing:
-                print(f"  stores missing (will not be imported): {', '.join(missing)}")
-            else:
-                print("  stores missing: (none)")
-            print("  stores to copy:")
-            for name in present:
-                info = report["stores"].get(name, {})
-                size = info.get("size", "-")
-                line = f"    {name:<32} {size} bytes"
-                if info.get("kind") == "db":
-                    extra = []
-                    if info.get("integrity_ok") is not None:
-                        extra.append(
-                            f"integrity={'ok' if info['integrity_ok'] else info.get('integrity')}"
-                        )
-                    if info.get("wal_bytes"):
-                        extra.append(f"wal={info['wal_bytes']}B")
-                    if info.get("hot_journal"):
-                        extra.append("hot-journal")
-                    if extra:
-                        line += "  (" + ", ".join(extra) + ")"
-                print(line)
+            print("  stores missing: (none)")
+        print("  stores to copy:")
+        for name in present:
+            info = report["stores"].get(name, {})
+            size = info.get("size", "-")
+            line = f"    {name:<32} {size} bytes"
+            if info.get("kind") == "db":
+                extra = []
+                if info.get("integrity_ok") is not None:
+                    extra.append(
+                        f"integrity={'ok' if info['integrity_ok'] else info.get('integrity')}"
+                    )
+                if info.get("wal_bytes"):
+                    extra.append(f"wal={info['wal_bytes']}B")
+                if info.get("hot_journal"):
+                    extra.append("hot-journal")
+                if extra:
+                    line += "  (" + ", ".join(extra) + ")"
+            print(line)
+        excluded = sorted(name for name in report["stores"] if name not in present)
+        if excluded:
+            print(f"  excluded (not copied): {', '.join(excluded)}")
         print(f"  total: {report['total_bytes']} bytes")
         print(
             "  use --apply to copy each store into the data dir and verify it "
@@ -416,20 +415,36 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
                         f"verification failed for {name} (sha256 mismatch)"
                     )
     except LegacyImportError:
-        _remove_temps(temps)
-        print(
-            f"error: import aborted; removed temp copies from {dest}; "
-            f"source {src} is unchanged",
-            file=sys.stderr,
-        )
+        failed = _remove_temps(temps)
+        if failed:
+            print(
+                f"error: import aborted; could not remove temp copies from "
+                f"{dest}: {', '.join(str(path) for path in failed)}; source "
+                f"{src} is unchanged",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"error: import aborted; removed temp copies from {dest}; "
+                f"source {src} is unchanged",
+                file=sys.stderr,
+            )
         return 1
     except Exception as exc:  # noqa: BLE001
-        _remove_temps(temps)
-        print(
-            f"error: import failed: {exc}; removed temp copies from {dest}; "
-            f"source {src} is unchanged",
-            file=sys.stderr,
-        )
+        failed = _remove_temps(temps)
+        if failed:
+            print(
+                f"error: import failed: {exc}; could not remove temp copies "
+                f"from {dest}: {', '.join(str(path) for path in failed)}; "
+                f"source {src} is unchanged",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"error: import failed: {exc}; removed temp copies from {dest}; "
+                f"source {src} is unchanged",
+                file=sys.stderr,
+            )
         return 1
 
     # Clean up any -wal/-shm sidecars left by verification connections
@@ -458,11 +473,22 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
                 os.replace(final_path, temp_path)
             except OSError as undo_exc:
                 rollback_errors.append(f"{final_path.name}: {undo_exc}")
-        _remove_temps(temps)
+        failed = _remove_temps(temps)
         if rollback_errors:
-            print(
+            msg = (
                 f"error: import failed during rename: {exc}; rollback also "
                 f"failed for {', '.join(rollback_errors)}; source {src} is "
+                f"unchanged"
+            )
+            if failed:
+                failed_list = ", ".join(str(path) for path in failed)
+                msg += f"; could not remove temp copies from {dest}: {failed_list}"
+            print(msg, file=sys.stderr)
+        elif failed:
+            failed_list = ", ".join(str(path) for path in failed)
+            print(
+                f"error: import failed during rename: {exc}; could not remove "
+                f"temp copies from {dest}: {failed_list}; source {src} is "
                 f"unchanged",
                 file=sys.stderr,
             )
@@ -485,17 +511,32 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
     return 0
 
 
-def _remove_temps(temps: list[tuple[Path, Path]]) -> None:
+def _remove_temps(temps: list[tuple[Path, Path]]) -> list[Path]:
+    failed: list[Path] = []
     for temp_path, _ in temps:
-        try:
-            if temp_path.is_dir():
-                shutil.rmtree(temp_path, ignore_errors=True)
-            elif temp_path.exists():
+        if temp_path.is_dir():
+            # rmtree without ignore_errors: a failed directory removal is
+            # caught and reported instead of silently swallowed.
+            try:
+                shutil.rmtree(temp_path)
+            except OSError:
+                if temp_path.exists():
+                    failed.append(temp_path)
+        elif temp_path.exists():
+            try:
                 temp_path.unlink()
-            # Also remove any -wal/-shm sidecars for database temps
-            for suffix in ("-wal", "-shm"):
-                sidecar = Path(str(temp_path) + suffix)
-                if sidecar.exists():
+            except OSError:
+                if temp_path.exists():
+                    failed.append(temp_path)
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(temp_path) + suffix)
+            if sidecar.exists():
+                try:
                     sidecar.unlink()
-        except OSError:
-            pass
+                except OSError:
+                    # Report only paths that actually remain: a removed temp
+                    # with a stranded sidecar reports the sidecar, not the
+                    # temp that is already gone.
+                    if sidecar.exists():
+                        failed.append(sidecar)
+    return failed

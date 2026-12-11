@@ -18,6 +18,8 @@ import types
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 from taosmd import cli
 import taosmd.legacy_import as legacy_import
 
@@ -127,6 +129,29 @@ def test_dry_run_lists_files_and_changes_nothing(tmp_path, capsys):
         assert store in out, f"missing {store} in dry-run listing: {out!r}"
     assert _snapshot(src) == before_src
     assert _snapshot(dest) == before_dest
+
+
+def test_dry_run_total_excludes_extra_databases(tmp_path, capsys):
+    """The dry-run total counts stores on the copy list only. An extra database
+    in the source (custom-extra.db) is not copied, so it is excluded from the
+    total and listed separately."""
+    src = _fresh(tmp_path / "src")
+    dest = _fresh(tmp_path / "dest")
+    _make_legacy_source(src)
+    conn = sqlite3.connect(str(src / "custom-extra.db"))
+    conn.execute("CREATE TABLE t(x)")
+    conn.execute("INSERT INTO t VALUES (1)")
+    conn.commit()
+    conn.close()
+    extra_size = (src / "custom-extra.db").stat().st_size
+
+    rc = _run_import(src, dest, apply=False)
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert f"  total: {legacy_import._directory_size(src) - extra_size} bytes" in out
+    assert "excluded (not copied): custom-extra.db" in out
+    assert not (dest / "custom-extra.db").exists()
 
 
 # ----------------------------------------------------------------------
@@ -791,3 +816,187 @@ def test_verify_failure_removes_temps_and_leaves_source_message(tmp_path, capsys
         f"error: import aborted; removed temp copies from {dest.resolve()}; "
         f"source {src.resolve()} is unchanged\n"
     )
+
+
+# ----------------------------------------------------------------------
+# (i) temp cleanup reports paths it could not remove
+# ----------------------------------------------------------------------
+
+
+def test_remove_temps_reports_failed_on_unwritable_dest(tmp_path):
+    """_remove_temps returns the paths it could not remove instead of
+    swallowing the error: an injected removal failure keeps its temp copies."""
+    dest = _fresh(tmp_path / "dest")
+    temp = dest / ".vector-memory.db.taosmd-import-tmp-42"
+    temp.write_bytes(b"temp copy")
+    with mock.patch.object(os, "unlink", side_effect=OSError("permission denied")):
+        failed = legacy_import._remove_temps([(temp, dest / "vector-memory.db")])
+    assert failed == [temp]
+    assert temp.exists()
+
+
+def test_remove_temps_removes_all_on_writable_dest(tmp_path):
+    dest = _fresh(tmp_path / "dest")
+    temp = dest / ".vector-memory.db.taosmd-import-tmp-42"
+    temp.write_bytes(b"temp copy")
+    assert legacy_import._remove_temps([(temp, dest / "vector-memory.db")]) == []
+    assert not temp.exists()
+
+
+def test_abort_message_reports_kept_temps(tmp_path, capsys):
+    """When cleanup fails, the abort message reports the kept temps instead of
+    claiming they were removed."""
+    src = _fresh(tmp_path / "src")
+    dest = _fresh(tmp_path / "dest")
+    _make_legacy_source(src)
+    kept = dest / ".knowledge-graph.db.taosmd-import-tmp-9"
+    with mock.patch.object(legacy_import, "_verify_database", return_value=False), \
+         mock.patch.object(legacy_import, "_remove_temps", return_value=[kept]):
+        rc = _run_import(src, dest, apply=True)
+
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert err == (
+        f"error: import aborted; could not remove temp copies from "
+        f"{dest.resolve()}: {kept}; source {src.resolve()} is unchanged\n"
+    )
+
+
+# ----------------------------------------------------------------------
+# (1) rename-phase rollback: failure on second rename leaves DEST unchanged
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_rename_failure_with_failed_rollback_reports_it(tmp_path, capsys):
+    """If a rename fails after the first store was renamed and the rollback
+    itself fails, the message says 'rollback also failed for ...'."""
+    src = _fresh(tmp_path / "src")
+    dest = _fresh(tmp_path / "dest")
+    _make_legacy_source(src)
+    before_src = _snapshot(src)
+
+    real_replace = legacy_import.os.replace
+    outcomes = iter([None, OSError("injected rename failure"), OSError("injected rollback failure")])
+
+    def flaky_replace(src_path, dst_path):
+        outcome = next(outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return real_replace(src_path, dst_path)
+
+    with mock.patch.object(legacy_import.os, "replace", side_effect=flaky_replace):
+        rc = _run_import(src, dest, apply=True)
+
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "rollback also failed for" in err
+    assert "injected rollback failure" in err
+    # the source is never touched
+    assert _snapshot(src) == before_src
+
+
+# ----------------------------------------------------------------------
+# (j) temp cleanup: honest per-path reporting on a real unwritable DEST
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_remove_temps_directory_temp_kept_on_unwritable_dest(tmp_path):
+    """_remove_temps reports a directory temp it cannot remove: rmtree no
+    longer uses ignore_errors, so a failed removal keeps and reports the
+    directory path. Real unwritable DEST (chmod 0o500), no mocked os.unlink."""
+    dest = _fresh(tmp_path / "dest")
+    temp = dest / ".archive.taosmd-import-tmp-7"
+    temp.mkdir()
+    (temp / "turn-1.json").write_bytes(b"{}")
+    os.chmod(dest, 0o500)
+    try:
+        failed = legacy_import._remove_temps([(temp, dest / "archive")])
+    finally:
+        os.chmod(dest, 0o755)
+    assert failed == [temp]
+    assert temp.exists()
+
+
+def test_remove_temps_reports_kept_sidecar_not_temp(tmp_path):
+    """The temp file is removed but its -shm sidecar (left behind as a
+    directory) cannot be unlinked: report the sidecar path as kept, not the
+    temp, and report only paths that actually remain. Real filesystem
+    failure, no mocked os.unlink."""
+    dest = _fresh(tmp_path / "dest")
+    temp = dest / ".vector-memory.db.taosmd-import-tmp-42"
+    temp.write_bytes(b"temp copy")
+    sidecar = Path(str(temp) + "-shm")
+    sidecar.mkdir()
+    failed = legacy_import._remove_temps([(temp, dest / "vector-memory.db")])
+    assert failed == [sidecar]
+    assert not temp.exists()
+    assert sidecar.is_dir()
+
+
+def test_remove_temps_sidecars_still_cleaned_when_temp_unlink_fails(tmp_path):
+    """The temp file's unlink fails but its -shm sidecar is still removed:
+    sidecars are always processed and the temp itself is the only kept path."""
+    dest = _fresh(tmp_path / "dest")
+    temp = dest / ".vector-memory.db.taosmd-import-tmp-42"
+    temp.write_bytes(b"temp copy")
+    sidecar = Path(str(temp) + "-shm")
+    sidecar.write_bytes(b"sidecar")
+
+    real_unlink = Path.unlink
+
+    def unlink_raises_for_temp(self, *args, **kwargs):
+        if self == temp:
+            raise PermissionError("temp unlink failed")
+        return real_unlink(self, *args, **kwargs)
+
+    with mock.patch.object(Path, "unlink", unlink_raises_for_temp):
+        failed = legacy_import._remove_temps([(temp, dest / "vector-memory.db")])
+
+    assert failed == [temp]
+    assert temp.exists()
+    assert not sidecar.exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_rollback_message_lists_cleanup_failures_too(tmp_path, capsys):
+    """When rollback fails, the failure message must also list the cleanup
+    failures: today `elif failed:` makes the cleanup branch unreachable.
+    The first rename succeeds, then DEST is made unwritable (chmod 0o500) so
+    the second rename, its rollback, and the temp cleanup all fail for real."""
+    src = _fresh(tmp_path / "src")
+    dest = _fresh(tmp_path / "dest")
+    _make_legacy_source(src)
+    before_src = _snapshot(src)
+
+    real_replace = legacy_import.os.replace
+    state = {"done": False}
+
+    def interposed(src_path, dst_path):
+        result = real_replace(src_path, dst_path)
+        if not state["done"]:
+            state["done"] = True
+            os.chmod(dest, 0o500)
+        return result
+
+    with mock.patch.object(legacy_import.os, "replace", side_effect=interposed):
+        rc = _run_import(src, dest, apply=True)
+    os.chmod(dest, 0o755)
+
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "rollback also failed for" in err
+    assert "could not remove temp copies from" in err
+    # the first store in copy order was renamed before DEST became
+    # unwritable, so its temp was renamed into place (no temp remains);
+    # every later store still has its temp, all listed in the message
+    present = [name for name in legacy_import.ALL_STORES if (src / name).exists()]
+    renamed_final = dest / present[0]
+    assert renamed_final.exists()
+    assert not legacy_import._temp_name(dest, present[0]).exists()
+    for name in present[1:]:
+        temp_path = legacy_import._temp_name(dest, name)
+        assert str(temp_path) in err, f"kept temp missing from message: {err!r}"
+        assert temp_path.exists(), f"kept temp was removed: {temp_path}"
+    assert _snapshot(src) == before_src
