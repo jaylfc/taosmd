@@ -129,6 +129,29 @@ def test_dry_run_lists_files_and_changes_nothing(tmp_path, capsys):
     assert _snapshot(dest) == before_dest
 
 
+def test_dry_run_total_excludes_extra_databases(tmp_path, capsys):
+    """The dry-run total counts stores on the copy list only. An extra database
+    in the source (custom-extra.db) is not copied, so it is excluded from the
+    total and listed separately."""
+    src = _fresh(tmp_path / "src")
+    dest = _fresh(tmp_path / "dest")
+    _make_legacy_source(src)
+    conn = sqlite3.connect(str(src / "custom-extra.db"))
+    conn.execute("CREATE TABLE t(x)")
+    conn.execute("INSERT INTO t VALUES (1)")
+    conn.commit()
+    conn.close()
+    extra_size = (src / "custom-extra.db").stat().st_size
+
+    rc = _run_import(src, dest, apply=False)
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert f"  total: {legacy_import._directory_size(src) - extra_size} bytes" in out
+    assert "excluded (not copied): custom-extra.db" in out
+    assert not (dest / "custom-extra.db").exists()
+
+
 # ----------------------------------------------------------------------
 # (b) --apply copies and verifies
 # ----------------------------------------------------------------------
@@ -791,3 +814,83 @@ def test_verify_failure_removes_temps_and_leaves_source_message(tmp_path, capsys
         f"error: import aborted; removed temp copies from {dest.resolve()}; "
         f"source {src.resolve()} is unchanged\n"
     )
+
+
+# ----------------------------------------------------------------------
+# (i) temp cleanup reports paths it could not remove
+# ----------------------------------------------------------------------
+
+
+def test_remove_temps_reports_failed_on_unwritable_dest(tmp_path):
+    """_remove_temps returns the paths it could not remove instead of
+    swallowing the error: an unwritable DEST keeps its temp copies."""
+    dest = _fresh(tmp_path / "dest")
+    temp = dest / ".vector-memory.db.taosmd-import-tmp-42"
+    temp.write_bytes(b"temp copy")
+    os.chmod(dest, 0o555)
+    try:
+        failed = legacy_import._remove_temps([(temp, dest / "vector-memory.db")])
+    finally:
+        os.chmod(dest, 0o755)
+    assert failed == [temp]
+    assert temp.exists()
+
+
+def test_remove_temps_removes_all_on_writable_dest(tmp_path):
+    dest = _fresh(tmp_path / "dest")
+    temp = dest / ".vector-memory.db.taosmd-import-tmp-42"
+    temp.write_bytes(b"temp copy")
+    assert legacy_import._remove_temps([(temp, dest / "vector-memory.db")]) == []
+    assert not temp.exists()
+
+
+def test_abort_message_reports_kept_temps(tmp_path, capsys):
+    """When cleanup fails, the abort message reports the kept temps instead of
+    claiming they were removed."""
+    src = _fresh(tmp_path / "src")
+    dest = _fresh(tmp_path / "dest")
+    _make_legacy_source(src)
+    kept = dest / ".knowledge-graph.db.taosmd-import-tmp-9"
+    with mock.patch.object(legacy_import, "_verify_database", return_value=False), \
+         mock.patch.object(legacy_import, "_remove_temps", return_value=[kept]):
+        rc = _run_import(src, dest, apply=True)
+
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert err == (
+        f"error: import aborted; could not remove temp copies from "
+        f"{dest.resolve()}: {kept}; source {src.resolve()} is unchanged\n"
+    )
+
+
+# ----------------------------------------------------------------------
+# (1) rename-phase rollback: failure on second rename leaves DEST unchanged
+# ----------------------------------------------------------------------
+
+
+def test_rename_failure_with_failed_rollback_reports_it(tmp_path, capsys):
+    """If a rename fails after the first store was renamed and the rollback
+    itself fails, the message says 'rollback also failed for ...'."""
+    src = _fresh(tmp_path / "src")
+    dest = _fresh(tmp_path / "dest")
+    _make_legacy_source(src)
+    before_src = _snapshot(src)
+
+    real_replace = legacy_import.os.replace
+    outcomes = iter([None, OSError("injected rename failure"), OSError("injected rollback failure")])
+
+    def flaky_replace(src_path, dst_path):
+        outcome = next(outcomes)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return real_replace(src_path, dst_path)
+
+    with mock.patch.object(legacy_import.os, "replace", side_effect=flaky_replace):
+        rc = _run_import(src, dest, apply=True)
+
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "rollback also failed for" in err
+    assert "injected rollback failure" in err
+    # the source is never touched
+    assert _snapshot(src) == before_src

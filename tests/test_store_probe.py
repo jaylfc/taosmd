@@ -245,6 +245,22 @@ def test_unparseable_marker_is_unknown(tmp_path):
     assert _vec(_probe(tmp_path)).state.value == "unknown"
 
 
+def test_blob_marker_is_unknown_not_typeerror(tmp_path):
+    """store_meta.mode stored as a BLOB reaches marker.split(";") and must be
+    classified UNKNOWN instead of raising TypeError (which stops both the dry
+    run and --apply). TEXT handling is unchanged."""
+    blob_dir = tmp_path / "blob"
+    blob_dir.mkdir()
+    _make_vector_db(blob_dir / VEC, marker=F32_MARKER.encode(), rows=[_f32([0.1])])
+    v = _vec(_probe(blob_dir))
+    assert v.state.value == "unknown"
+    assert "unparseable marker" in v.reason
+    text_dir = tmp_path / "text"
+    text_dir.mkdir()
+    _make_vector_db(text_dir / VEC, marker=F32_MARKER, rows=[_f32([0.1])])
+    assert _vec(_probe(text_dir)).state.value == "current"
+
+
 def test_non_sqlite_file_is_unknown(tmp_path):
     (tmp_path / "claims.db").write_bytes(b"this is not a database" * 50)
     r = _probe(tmp_path)
