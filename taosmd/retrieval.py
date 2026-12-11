@@ -26,6 +26,11 @@ from taosmd.agents import is_task_enabled  # noqa: E402
 #     "metadata": dict,      # source-specific data (full original result)
 # }
 # ---------------------------------------------------------------------------
+# Archive hit text is truncated to this many characters so long turns do not
+# dominate the fused result list while still serving full context beyond the
+# 80-character stored summary.
+ARCHIVE_TEXT_MAX_CHARS = 2000
+# ---------------------------------------------------------------------------
 
 
 def _adapt_vector(results: list[dict]) -> list[dict]:
@@ -135,33 +140,40 @@ def _adapt_archive(results: list[dict]) -> list[dict]:
 
     Input fields: id, summary, data_json, event_type, timestamp.
 
-    Text is the summary if present; otherwise falls back to parsed data_json
-    content (stringified).
+    Text is taken from data_json key "content", else "text" when it is a
+    non-empty str, otherwise falls back to the summary. Bad JSON is tolerated
+    and falls back to the summary. Text is truncated to ARCHIVE_TEXT_MAX_CHARS.
+    source_score is the BM25 rank reciprocal 1.0 / (1 + rank).
     """
     adapted = []
     for rank, r in enumerate(results):
-        summary = r.get("summary", "")
-        if summary:
+        summary = r.get("summary", "") or ""
+        text = ""
+        raw = r.get("data_json", "")
+        if raw:
+            try:
+                data = json.loads(raw)
+            except (json.JSONDecodeError, TypeError):
+                data = None
+            if isinstance(data, dict):
+                for key in ("content", "text"):
+                    val = data.get(key)
+                    if isinstance(val, str) and val:
+                        text = val
+                        break
+        if not text:
             text = summary
-        else:
-            raw = r.get("data_json", "")
-            if raw:
-                try:
-                    data = json.loads(raw)
-                    text = str(data)
-                except (json.JSONDecodeError, TypeError):
-                    text = raw
-            else:
-                text = ""
+        text = text[:ARCHIVE_TEXT_MAX_CHARS]
 
-        score = r.get("score")
+        source_score = 1.0 / (1 + rank)
         adapted.append(
             {
                 "text": text,
                 "source": "archive",
                 "source_id": str(r["id"]),
                 "rank": rank,
-                "source_score": float(score) if score is not None else None,
+                "source_score": source_score,
+                "score_kind": "bm25-rank",
                 "metadata": r,
             }
         )
@@ -253,6 +265,28 @@ def _deduplicate(results: list[dict], threshold: float = 0.8) -> list[dict]:
     Returns:
         Filtered list with near-duplicates removed.
     """
+    # Drop archive hits that duplicate a vector hit's archive span. Vector
+    # rows carry archive_span_id in their user metadata, so an archive hit
+    # whose source_id matches it is the same turn already served and must not
+    # take a slot from the full vector hit.
+    span_ids: set[str] = set()
+    for hit in results:
+        if hit.get("source") == "archive":
+            continue
+        user_md = _user_metadata(hit) or {}
+        span_id = user_md.get("archive_span_id")
+        if span_id is not None:
+            span_ids.add(str(span_id))
+    if span_ids:
+        results = [
+            r
+            for r in results
+            if not (
+                r.get("source") == "archive"
+                and str(r.get("source_id")) in span_ids
+            )
+        ]
+
     to_remove: set[int] = set()
 
     for i in range(len(results)):

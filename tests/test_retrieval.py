@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 from taosmd.retrieval import (
+    ARCHIVE_TEXT_MAX_CHARS,
+    _adapt_archive,
     _adapt_catalog,
     _adapt_kg,
     _adapt_vector,
@@ -290,6 +293,113 @@ def test_adapt_catalog():
     assert "Deep work" in second["text"]
     assert "10:00" in second["text"]
     assert second["rank"] == 1
+
+
+def test_adapt_archive_uses_full_content():
+    """A 300-char data_json content yields the full text, not the 80-char summary."""
+    raw = [
+        {
+            "id": 3,
+            "summary": "So, a long update about the weekend. So, a ...",
+            "data_json": json.dumps({"content": "x" * 300}),
+            "event_type": "conversation",
+            "timestamp": 1744531200.0,
+        },
+    ]
+    results = _adapt_archive(raw)
+
+    assert len(results) == 1
+    assert results[0]["text"] == "x" * 300
+    assert len(results[0]["text"]) == 300
+
+
+def test_adapt_archive_truncates_at_max_chars():
+    """Content over 2000 chars is cut to ARCHIVE_TEXT_MAX_CHARS."""
+    raw = [
+        {
+            "id": 3,
+            "summary": "short summary",
+            "data_json": json.dumps({"content": "x" * 3000}),
+            "event_type": "conversation",
+            "timestamp": 1744531200.0,
+        },
+    ]
+    results = _adapt_archive(raw)
+
+    assert results[0]["text"] == "x" * ARCHIVE_TEXT_MAX_CHARS
+    assert len(results[0]["text"]) == ARCHIVE_TEXT_MAX_CHARS
+
+
+def test_adapt_archive_source_score_is_bm25_rank():
+    """source_score is 1.0, 0.5, 0.333.. for ranks 0, 1, 2."""
+    raw = [
+        {"id": 1, "summary": "s0", "data_json": json.dumps({"content": "a"}),
+         "event_type": "conversation", "timestamp": 1744531200.0},
+        {"id": 2, "summary": "s1", "data_json": json.dumps({"content": "b"}),
+         "event_type": "conversation", "timestamp": 1744531200.0},
+        {"id": 3, "summary": "s2", "data_json": json.dumps({"content": "c"}),
+         "event_type": "conversation", "timestamp": 1744531200.0},
+    ]
+    results = _adapt_archive(raw)
+
+    assert [r["source_score"] for r in results] == [1.0, 0.5, 1.0 / 3.0]
+    assert all(r["score_kind"] == "bm25-rank" for r in results)
+
+
+def test_adapt_archive_falls_back_to_summary():
+    """Missing or invalid data_json falls back to the summary."""
+    cases = [
+        {"id": 1, "summary": "the summary", "event_type": "conversation", "timestamp": 1.0},
+        {"id": 2, "summary": "the summary", "data_json": "{not valid json",
+         "event_type": "conversation", "timestamp": 1.0},
+        {"id": 3, "summary": "the summary", "data_json": "{}",
+         "event_type": "conversation", "timestamp": 1.0},
+        {"id": 4, "summary": "the summary", "data_json": json.dumps({"text": ""}),
+         "event_type": "conversation", "timestamp": 1.0},
+    ]
+    results = _adapt_archive(cases)
+
+    assert all(r["text"] == "the summary" for r in results)
+
+
+def test_deduplicate_drops_archive_hit_matching_vector_archive_span():
+    """_deduplicate drops an archive hit whose source_id matches a vector
+    hit's archive_span_id and keeps an archive hit with no match."""
+    vector_hit = {
+        "text": "Jay created taOS on Orange Pi",
+        "source": "vector",
+        "source_id": "9",
+        "rank": 0,
+        "source_score": 0.9,
+        "rrf_score": 0.02,
+        "metadata": {"id": 9, "metadata": {"archive_span_id": 7, "position": 3}},
+    }
+    archive_dup = {
+        "text": "Jay created taOS on Orange Pi",
+        "source": "archive",
+        "source_id": "7",
+        "rank": 0,
+        "source_score": 1.0,
+        "rrf_score": 0.015,
+        "metadata": {},
+    }
+    archive_keep = {
+        "text": "Completely unrelated archive turn about pottery",
+        "source": "archive",
+        "source_id": "42",
+        "rank": 1,
+        "source_score": 0.5,
+        "rrf_score": 0.01,
+        "metadata": {},
+    }
+
+    results = [vector_hit, archive_dup, archive_keep]
+    filtered = _deduplicate(results)
+
+    ids = {r["source_id"] for r in filtered}
+    assert "7" not in ids, "archive hit sharing the vector span id should be dropped"
+    assert "42" in ids, "archive hit with no matching span id should be kept"
+    assert "9" in ids, "the vector hit itself should be kept"
 
 
 def _make_result(source: str, source_id: str, rank: int, text: str = "some text") -> dict:
