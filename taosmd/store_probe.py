@@ -184,6 +184,9 @@ def _probe_vector_rows(conn: sqlite3.Connection, user_version: int) -> tuple[Pro
             return ProbeState.UNKNOWN, "rows without a marker include non-JSON embeddings", detail
         return ProbeState.OLD, _JSON_NOTE.format(what="legacy JSON vectors with no marker"), detail
 
+    if not isinstance(marker, str):
+        return ProbeState.UNKNOWN, f"unparseable marker {marker!r}", detail
+
     parsed: dict[str, str] = {}
     for part in marker.split(";"):
         if not part:

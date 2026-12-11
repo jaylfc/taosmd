@@ -823,15 +823,12 @@ def test_verify_failure_removes_temps_and_leaves_source_message(tmp_path, capsys
 
 def test_remove_temps_reports_failed_on_unwritable_dest(tmp_path):
     """_remove_temps returns the paths it could not remove instead of
-    swallowing the error: an unwritable DEST keeps its temp copies."""
+    swallowing the error: an injected removal failure keeps its temp copies."""
     dest = _fresh(tmp_path / "dest")
     temp = dest / ".vector-memory.db.taosmd-import-tmp-42"
     temp.write_bytes(b"temp copy")
-    os.chmod(dest, 0o555)
-    try:
+    with mock.patch.object(os, "unlink", side_effect=OSError("permission denied")):
         failed = legacy_import._remove_temps([(temp, dest / "vector-memory.db")])
-    finally:
-        os.chmod(dest, 0o755)
     assert failed == [temp]
     assert temp.exists()
 
