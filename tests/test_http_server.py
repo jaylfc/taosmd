@@ -193,7 +193,41 @@ def test_ingest_bad_timestamp_value_returns_400(live_server):
         assert "timestamp" in body["error"].lower(), body
 
 
-def test_unknown_route_serves_spa_or_404(live_server):
+def test_ingest_timestamp_coerced_before_service_call_returns_400(live_server, monkeypatch):
+    """An uncoercible event timestamp is refused (400) before service.ingest
+    is called. 'not-a-timestamp' and a negative epoch both fail coercion, so
+    the service layer must never see them.
+    """
+    called = []
+
+    async def _fake_ingest(*args, **kwargs):
+        called.append(True)
+        return {"archived": 0, "agent": "nope"}
+
+    monkeypatch.setattr(http_server.service, "ingest", _fake_ingest)
+    for timestamp in ("not-a-timestamp", -5):
+        status, body = _post(
+            f"{live_server}/ingest",
+            {"text": "ts", "agent": "ts-agent", "timestamp": timestamp},
+        )
+        assert status == 400, body
+        assert "timestamp" in body["error"].lower(), body
+    assert not called, "service.ingest must not be called with an uncoercible timestamp"
+
+
+def test_ingest_value_error_inside_ingest_returns_500_without_leak(live_server, monkeypatch):
+    """A ValueError raised inside service.ingest is a 500 whose body never
+    echoes the internal message.
+    """
+    internal = "boom: something internal went wrong inside ingest"
+
+    async def _boom(*args, **kwargs):
+        raise ValueError(internal)
+
+    monkeypatch.setattr(http_server.service, "ingest", _boom)
+    status, body = _post(f"{live_server}/ingest", {"text": "t", "agent": "a"})
+    assert status == 500, body
+    assert internal not in body.get("error", ""), body
     """Unknown GET paths serve the SPA index (for client-side routing) or a fallback.
 
     With the built webui present (the default in a source checkout), unknown

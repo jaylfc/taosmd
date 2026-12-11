@@ -98,11 +98,16 @@ Endpoints
                            ``commit``/``built_at`` are best-effort and may be ``null``.
                            See :mod:`taosmd.capabilities`.
 ``POST /ingest``           ``{"text", "agent", "project"?, "timestamp"?, "role"?, "source_id"?}`` -> ingest result
-                           (a turn dict; optional ``role``, ``session_id``,
-                           ``turn_index``, ``session_date`` and ``source_id``
-                           fields are forwarded verbatim; ``source_id`` makes a
-                           retried turn idempotent on (shelf, source_id),
-                           same contract as ``/ingest/batch``).
+                            (a turn dict; optional ``role``, ``session_id``,
+                            ``turn_index``, ``session_date`` and ``source_id``
+                            fields are forwarded verbatim; ``source_id`` makes a
+                            retried turn idempotent on (shelf, source_id),
+                            same contract as ``/ingest/batch``).
+                            ``timestamp`` (epoch seconds or an offset-aware
+                            ISO-8601 string) is coerced and validated here, so
+                            an uncoercible value returns 400; ``role`` is
+                            passed through to the library's sanitising and is
+                            not validated in HTTP.
                            When one or more vector writes fail (embedder down), the result
                            adds ``"vector_failures": int`` and ``"degraded": true``: the
                            turns are archived but not searchable until reconcile repairs
@@ -1823,13 +1828,16 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             if project is not None and not isinstance(project, str):
                 raise _BadRequest("'project' must be a string when provided")
             timestamp = body.get("timestamp")
+            timestamp_value = None
             if timestamp is not None:
-                if isinstance(timestamp, bool) or not isinstance(
-                    timestamp, (int, float, str)
-                ):
-                    raise _BadRequest(
-                        "'timestamp' must be a number or string when provided"
-                    )
+                # Coerce and validate the event timestamp here, before
+                # service.ingest is called, so an uncoercible timestamp is a
+                # 400 from this layer rather than a ValueError surfaced from
+                # inside ingest.
+                try:
+                    timestamp_value = _api._coerce_event_ts(timestamp)
+                except ValueError as exc:
+                    raise _BadRequest(f"invalid event timestamp: {timestamp!r}") from exc
             role = body.get("role")
             if role is not None and not isinstance(role, str):
                 raise _BadRequest("'role' must be a string when provided")
@@ -1868,8 +1876,8 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 else text
             )
             call_kwargs: dict = {}
-            if timestamp is not None:
-                call_kwargs["timestamp"] = timestamp
+            if timestamp_value is not None:
+                call_kwargs["timestamp"] = timestamp_value
             if role is not None:
                 call_kwargs["role"] = role
             try:
@@ -1882,10 +1890,14 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                         **call_kwargs,
                     )
                 )
-            except ValueError as exc:
-                # Coercion/validation failures (e.g. an uncoercible event
-                # timestamp) are client errors, not server errors.
-                raise _BadRequest(str(exc)) from exc
+            except ValueError:
+                # A ValueError raised inside service.ingest -- the timestamp
+                # was pre-coerced above -- is a server error, not a client
+                # error: 500 with a generic body that never leaks the
+                # internal message.
+                logger.exception("taosmd http: /ingest failed")
+                self._send_json(500, {"error": "ingest failed"})
+                return
             self._send_json(200, result)
 
         def _handle_ingest_batch(self) -> None:
