@@ -12,6 +12,7 @@ Storage: data/archive/YYYY/MM/DD.jsonl (one JSON line per event, gzipped after d
 from __future__ import annotations
 
 import copy
+import errno
 import gzip
 import hashlib
 import json
@@ -455,6 +456,16 @@ class ArchiveStore:
                 raw_written = True
                 self._seq_counter = max(self._seq_counter, seq)
                 f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError as exc:
+                    if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+                        raise
+                    logger.warning(
+                        "fsync refused on %s (errno %s); archive write not durable",
+                        file_path,
+                        exc.errno,
+                    )
 
                 # Count lines for line_number. Track in memory rather than re-reading
                 # the whole daily JSONL on every write: seed from disk the first time
