@@ -8,6 +8,7 @@ by default, an explicit supersede is agent-scoped, guarded and audited, and
 """
 
 from __future__ import annotations
+import hashlib
 
 import asyncio
 import json
@@ -33,7 +34,7 @@ def _run(coro):
 
 def _fake_embed(vmem: VectorMemory) -> None:
     async def _embed(text: str, task: str = "search_document") -> list[float]:
-        h = hash(text) & 0xFFFFFFFFFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:8], "big")
         return [((h >> (i * 3)) & 0xFF) / 255.0 - 0.5 for i in range(16)]
 
     vmem.embed = _embed  # type: ignore[assignment]
