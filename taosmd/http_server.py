@@ -100,11 +100,11 @@ Endpoints
 ``POST /ingest``           ``{"text", "agent", "project"?, "timestamp"?, "role"?, "source_id"?}`` -> ingest result
                            (a turn dict; optional ``role``, ``session_id``,
                            ``turn_index``, ``session_date`` and ``source_id``
-                            fields are forwarded verbatim; ``timestamp`` is
-                            type-checked (int, float, str, or omitted) and coerced
-                            to epoch seconds, and anything that cannot be coerced
-                            is a 400; ``role`` is passed through to the library's
-                            turn sanitising. ``source_id`` makes a
+                           fields are forwarded verbatim; ``timestamp`` is
+                           type-checked (int, float, str, or omitted; bool is
+                           excluded) and coerced to epoch seconds, and anything
+                           that cannot be coerced is a 400; ``role`` is passed
+                           through to the library's turn sanitising. ``source_id``
                            retried turn idempotent on (shelf, source_id),
                            same contract as ``/ingest/batch``: the retry reports
                            ``duplicate`` and writes nothing new, even when the
@@ -1843,7 +1843,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     timestamp = _api._coerce_event_ts(timestamp)
                 except (ValueError, TypeError, OverflowError) as exc:
                     raise _BadRequest(
-                        f"invalid timestamp: {timestamp!r}"
+                        f"invalid timestamp: {type(timestamp).__name__}"
                     ) from exc
             role = body.get("role")
             if role is not None and not isinstance(role, str):
