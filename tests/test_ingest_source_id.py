@@ -9,15 +9,27 @@ tmp data dir with a deterministic fake embedder (no ONNX/QMD needed).
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
 import hashlib
 import json
 import threading
 
 import pytest
 
+pytest.importorskip("jwt")
+pytest.importorskip("cryptography")
+
+import jwt as pyjwt
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
 import taosmd
 from taosmd import api as taosmd_api
 from taosmd import http_server
+from taosmd import registry_auth
+from taosmd.answer_context import _sanitise_field
+from taosmd.registry_auth import REGISTRY_ISS
 
 TEXT = "The turn to retry exactly as written."
 SOURCE_ID = "t1|alice"
@@ -88,18 +100,80 @@ def live_server_ctx(tmp_path, monkeypatch):
         httpd.service_loop.close()
 
 
-def _post(base_url: str, payload: dict) -> tuple[int, dict]:
+def _post(base_url: str, payload: dict, headers: dict | None = None) -> tuple[int, dict]:
     import urllib.error
     import urllib.request
     data = json.dumps(payload).encode()
+    req_headers = {"Content-Type": "application/json"}
+    if headers:
+        req_headers.update(headers)
     req = urllib.request.Request(
         f"{base_url}/ingest", data=data,
-        headers={"Content-Type": "application/json"}, method="POST")
+        headers=req_headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.status, json.loads(resp.read().decode())
     except urllib.error.HTTPError as exc:
         return exc.code, json.loads(exc.read().decode())
+
+
+# ---------------------------------------------------------------------------
+# registry-auth test fixtures (opt-in crypto extra, importorskip'd above)
+# ---------------------------------------------------------------------------
+
+_PRIV = Ed25519PrivateKey.generate()
+_PUB_PEM = _PRIV.public_key().public_bytes(
+    encoding=serialization.Encoding.PEM,
+    format=serialization.PublicFormat.SubjectPublicKeyInfo,
+).decode()
+
+
+def _registry_opener(url: str, token=None) -> str:
+    if url.endswith("pubkey"):
+        return json.dumps({"pubkey": _PUB_PEM})
+    return json.dumps([])
+
+
+def _registry_verifier():
+    return registry_auth.verifier_from_url(
+        "http://reg.test", opener=_registry_opener, expected_iss=REGISTRY_ISS)
+
+
+def _mint_token(sub: str) -> str:
+    return pyjwt.encode({"sub": sub, "iss": REGISTRY_ISS}, _PRIV, algorithm="EdDSA")
+
+
+@contextlib.contextmanager
+def _verified_live_server_ctx(tmp_path, monkeypatch, verifier):
+    """Live /ingest server with a registry verifier configured.
+
+    Mirrors ``live_server_ctx`` but wires ``verifier`` into ``make_server`` so
+    Bearer tokens are verified (bad token -> 403) before source_id validation.
+    """
+    data_dir = tmp_path / "taosmd-data"
+    data_dir.mkdir()
+    monkeypatch.setattr(taosmd_api, "_stores_cache", {})
+    httpd = http_server.make_server(
+        "127.0.0.1", 0, data_dir=str(data_dir), verifier=verifier)
+    stores = httpd.service_loop.run(taosmd_api._ensure_stores(str(data_dir)))
+    _patch_embedder(stores)
+    host, port = httpd.server_address[:2]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield _ServerCtx(f"http://{host}:{port}", httpd, stores)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+        for s in list(taosmd_api._stores_cache.values()):
+            for store in (s.get("archive"), s.get("vector"), s.get("kg")):
+                if store and hasattr(store, "close"):
+                    try:
+                        httpd.service_loop.run(store.close())
+                    except Exception:
+                        pass
+        httpd.service_loop.close()
 
 
 def _turn(source_id=SOURCE_ID):
@@ -361,3 +435,89 @@ def test_answer_context_after_retry_shows_turn_once(isolated):
         budget_tokens=100_000))
     assert out["hits_total"] == 1, out
     assert out["context"].count(TEXT) == 1, out["context"]
+
+
+# ---------------------------------------------------------------------------
+# (g) sanitised role + source_id compose: dedup survives a sanitised role
+# ---------------------------------------------------------------------------
+
+def test_sanitised_role_and_source_id_compose(isolated):
+    stores = asyncio.run(taosmd_api._ensure_stores(str(isolated)))
+    _patch_embedder(stores)
+
+    role = "u" * 600
+    first = asyncio.run(taosmd.ingest(
+        {"role": role, "content": TEXT, "source_id": "s1"},
+        agent="alice", data_dir=str(isolated)))
+    assert first["archived"] == 1
+    assert "duplicate" not in first
+
+    second = asyncio.run(taosmd.ingest(
+        {"role": role, "content": TEXT, "source_id": "s1"},
+        agent="alice", data_dir=str(isolated)))
+    assert second["duplicate"] is True
+
+    assert len(_archive_rows(stores, "alice")) == 1
+    assert len(_vector_rows(stores)) == 1
+
+    _vid, _text, meta = _vector_rows(stores)[0]
+    assert meta["role"] == _sanitise_field(role)[0]
+
+
+# ---------------------------------------------------------------------------
+# (h) auth error takes precedence over a bad source_id over HTTP
+# ---------------------------------------------------------------------------
+
+def test_auth_error_wins_over_bad_source_id(tmp_path, monkeypatch):
+    verifier = _registry_verifier()
+    bad_priv = Ed25519PrivateKey.generate()
+    bad_token = pyjwt.encode(
+        {"sub": "someone", "iss": REGISTRY_ISS}, bad_priv, algorithm="EdDSA")
+    with _verified_live_server_ctx(tmp_path, monkeypatch, verifier) as ctx:
+        status, body = _post(
+            ctx.url,
+            {"text": TEXT, "agent": "alice", "source_id": "x" * 513},
+            headers={"Authorization": f"Bearer {bad_token}"},
+        )
+        assert status != 400, (status, body)
+        assert status in (401, 403), (status, body)
+
+
+# ---------------------------------------------------------------------------
+# (i) bad source_id echo is capped at 80 chars over HTTP
+# ---------------------------------------------------------------------------
+
+def test_bad_source_id_echo_is_capped(tmp_path, monkeypatch):
+    verifier = _registry_verifier()
+    token = _mint_token("alice")
+    with _verified_live_server_ctx(tmp_path, monkeypatch, verifier) as ctx:
+        status, body = _post(
+            ctx.url,
+            {"text": TEXT, "agent": "alice", "source_id": "x" * 513},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert status == 400, (status, body)
+        error = body.get("error", "")
+        assert "source_id" in error
+        tail = error.split("got ", 1)[1] if "got " in error else ""
+        assert len(tail) <= 80, tail
+        assert ("x" * 513) not in error
+
+
+# ---------------------------------------------------------------------------
+# (j) ingest lock registry is bounded by weak references
+# ---------------------------------------------------------------------------
+
+def test_ingest_locks_bounded():
+    from taosmd.api import _ingest_lock_for, _ingest_locks
+
+    async def _same_key_twice():
+        lock_a = await _ingest_lock_for("/tmp/taosmd-lock-test", "alice")
+        lock_b = await _ingest_lock_for("/tmp/taosmd-lock-test", "alice")
+        return lock_a is lock_b
+    assert asyncio.run(_same_key_twice()) is True
+
+    for i in range(1000):
+        asyncio.run(_ingest_lock_for(f"/tmp/taosmd-lock-test-{i}", f"agent-{i}"))
+    gc.collect()
+    assert len(_ingest_locks) < 100, len(_ingest_locks)
