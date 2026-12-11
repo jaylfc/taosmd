@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -30,13 +31,28 @@ def _default_ocr(path: str) -> str:
 
 
 def _default_tesseract_version() -> str:
-    import pytesseract  # imported lazily
-
     try:
-        v = pytesseract.get_tesseract_version()
-        return f"tesseract {v}"
-    except Exception:
-        return "tesseract unknown"
+        result = subprocess.run(
+            ["tesseract", "--version"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "tesseract binary not found: install tesseract to use OCR "
+            "(tesseract --version must succeed)"
+        ) from exc
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError(
+            f"tesseract --version failed (exit {exc.returncode}): "
+            f"{(exc.stderr or '').strip()}"
+        ) from exc
+
+    lines = [line for line in result.stdout.splitlines() if line.strip()]
+    if not lines:
+        raise RuntimeError("tesseract --version produced no output")
+    return lines[0].strip()
 
 
 class OcrTextImageEmbedder(MediaEmbedder):
@@ -54,7 +70,7 @@ class OcrTextImageEmbedder(MediaEmbedder):
             self._tesseract_version = str(tesseract_version)
         elif ocr_fn is not None:
             # Tests inject a fake OCR function; do not probe the system binary.
-            self._tesseract_version = "tesseract unknown"
+            self._tesseract_version = "injected ocr_fn"
         else:
             self._tesseract_version = _default_tesseract_version()
 
@@ -76,17 +92,14 @@ class OcrTextImageEmbedder(MediaEmbedder):
 
     def embed_items(self, paths: list[str]) -> np.ndarray:
         if not paths:
-            self._empty_ocr_count = 0
             return np.zeros((0, 384), dtype=np.float32)
         texts: list[str] = []
-        empty_count = 0
         for p in paths:
             text = self._ocr_image(p)
             if text.strip() == "":
                 text = ""
-                empty_count += 1
+                self._empty_ocr_count += 1
             texts.append(text)
-        self._empty_ocr_count = empty_count
         return embed_texts(self._vm, texts, task="search_document")
 
     def provenance(self) -> dict:
