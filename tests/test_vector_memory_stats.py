@@ -8,13 +8,14 @@ stats() now returns a count.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 
 from taosmd.vector_memory import VectorMemory
 
 
 def _deterministic_embedder(vmem: VectorMemory) -> None:
     async def _fake_embed(text: str, task: str = "search_document") -> list[float]:
-        h = hash(text) & 0xFFFFFFFFFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "big")
         return [((h >> (i * 3)) & 0xFF) / 255.0 - 0.5 for i in range(16)]
 
     vmem.embed = _fake_embed  # type: ignore[assignment]

@@ -7,6 +7,7 @@ readable by 0.4.x. A fresh store still writes float32.
 """
 
 import asyncio
+import hashlib
 import json
 import sqlite3
 
@@ -42,7 +43,7 @@ class FixedEmbedder:
     async def embed(self, text: str, task: str = "search_document") -> list[float]:
         import numpy as np
 
-        h = hash(text) & 0xFFFFFFFFFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "big")
         rng = np.random.default_rng(h)
         vec = rng.normal(0, 1, self.dim).astype(np.float32)
         vec = vec / (np.linalg.norm(vec) + 1e-8)

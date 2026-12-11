@@ -1,6 +1,7 @@
 # tests/test_recipes_search.py
 from __future__ import annotations
 import asyncio
+import hashlib
 import pytest
 from taosmd import retrieval
 
@@ -42,7 +43,7 @@ def _patch_embedder(stores):
     vmem = stores["vector"]
 
     async def _fake(text, task="search_document"):
-        h = hash(text) & 0xFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode()).digest()[:4], "big")
         return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
 
     vmem.embed = _fake

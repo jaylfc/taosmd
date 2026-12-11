@@ -8,6 +8,7 @@ Covers the four membership service functions added in tsk-a3rwa4:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import threading
 import urllib.error
@@ -38,7 +39,7 @@ def _patch_embedder(stores: dict) -> None:
     vmem = stores["vector"]
 
     async def _fake_embed(text: str, task: str = "search_document") -> list[float]:
-        h = hash(text) & 0xFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode()).digest()[:4], "big")
         return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
 
     vmem.embed = _fake_embed  # type: ignore[assignment]

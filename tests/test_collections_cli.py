@@ -6,6 +6,7 @@ an error on stderr for validation failures.
 """
 from __future__ import annotations
 
+import hashlib
 import pytest
 
 from taosmd import config
@@ -97,7 +98,7 @@ def test_index_runs_synchronously(data_dir, source_dir, capsys, monkeypatch):
     stores = asyncio.run(taosmd_api._ensure_stores(data_dir))
 
     async def _fake_embed(text, task="search_document"):
-        h = hash(text) & 0xFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode()).digest()[:4], "big")
         return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
 
     stores["vector"].embed = _fake_embed
