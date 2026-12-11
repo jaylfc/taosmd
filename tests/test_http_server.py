@@ -169,6 +169,30 @@ def test_missing_field_returns_400(live_server):
     assert "agent" in body["error"]
 
 
+def test_ingest_bad_timestamp_type_returns_400(live_server):
+    status, body = _post(
+        f"{live_server}/ingest",
+        {"text": "bad timestamp must be refused", "agent": "http-ts", "timestamp": {"not": "a number"}},
+    )
+    assert status == 400
+    assert "timestamp" in body["error"]
+
+
+def test_ingest_bad_timestamp_value_returns_400(live_server):
+    """A well-typed timestamp that cannot be coerced is a 400, not a 500.
+
+    Covers an unparseable string, a naive ISO string (no UTC offset), and a
+    negative epoch value -- each has a valid JSON type but fails coercion.
+    """
+    for timestamp in ("not-a-timestamp", "2023-05-08T00:00:00", -5):
+        status, body = _post(
+            f"{live_server}/ingest",
+            {"text": "bad timestamp value must be refused", "agent": "http-ts-value", "timestamp": timestamp},
+        )
+        assert status == 400, body
+        assert "timestamp" in body["error"].lower(), body
+
+
 def test_unknown_route_serves_spa_or_404(live_server):
     """Unknown GET paths serve the SPA index (for client-side routing) or a fallback.
 

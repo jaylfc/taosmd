@@ -23,9 +23,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import time
 from collections.abc import Iterable
+from datetime import datetime, timezone
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -259,7 +261,37 @@ def _normalize_transcript(transcript) -> list[dict]:
     )
 
 
-async def ingest(transcript, *, agent: str, project: str | None = None, data_dir=None) -> dict:
+def _coerce_event_ts(value) -> float:
+    """Coerce an event timestamp to a float epoch-seconds UTC value.
+
+    int or float (never bool): epoch seconds. str: parsed with
+    datetime.fromisoformat (a trailing "Z" is accepted); a naive string
+    with no UTC offset is rejected. bool, NaN, negative or any other type
+    raises ValueError.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"invalid event timestamp: {value!r}")
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"invalid event timestamp: {value!r}")
+        if value < 0:
+            raise ValueError(f"invalid event timestamp: {value!r}")
+        return float(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError as exc:
+            raise ValueError(f"invalid event timestamp: {value!r}") from exc
+        if dt.tzinfo is None:
+            raise ValueError(f"naive event timestamp: {value!r}")
+        return float(dt.astimezone(timezone.utc).timestamp())
+    raise ValueError(f"invalid event timestamp: {value!r}")
+
+
+async def ingest(transcript, *, agent: str, project: str | None = None, data_dir=None, timestamp=None, role=None) -> dict:
     """Shelve a transcript into the zero-loss archive and embed it for search.
 
     Per the agent-rules contract: call after every meaningful exchange.
@@ -281,6 +313,15 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
             Use ``taosmd.project.get_project_id()`` for automatic detection.
         data_dir: Optional taosmd data dir. Defaults to ``$TAOSMD_DATA_DIR``
             or ``~/.taosmd``.
+        timestamp: Optional event time applied to every turn that does not
+            already carry its own ``timestamp``. Accepts epoch seconds (int or
+            float) or an ISO-8601 string with a UTC offset (a trailing "Z"
+            is accepted); naive strings are rejected with ValueError. The
+            coerced value is stored on each turn as ``timestamp`` and
+            ``event_timestamp`` next to the archive's own ingestion time.
+        role: Optional role applied to every turn that does not already
+            carry one (a bare string turn normalises to role "unknown", so
+            this defaults its role).
 
     Returns:
         ``{"archived": int, "agent": str, "project": str|None, "data_dir": str}``, where ``archived``
@@ -292,6 +333,7 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
     """
     if not agent:
         raise ValueError("agent name is required")
+    default_role = role
     items = _normalize_transcript(transcript)
     stores = await _ensure_stores(data_dir)
 
@@ -301,6 +343,14 @@ async def ingest(transcript, *, agent: str, project: str | None = None, data_dir
     archived = 0
     vector_failures = 0
     for item in items:
+        if "timestamp" in item:
+            item["timestamp"] = _coerce_event_ts(item["timestamp"])
+        elif timestamp is not None:
+            item["timestamp"] = _coerce_event_ts(timestamp)
+        if "timestamp" in item:
+            item["event_timestamp"] = item["timestamp"]
+        if default_role is not None and item.get("role") in (None, "unknown"):
+            item["role"] = default_role
         raw_text = str(item.get("content", ""))
         span_id = await stores["archive"].record(
             "conversation",

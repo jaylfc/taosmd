@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -124,6 +125,153 @@ def test_ingest_accepts_dict_and_iterable(isolated_data_dir):
         data_dir=str(isolated_data_dir),
     ))
     assert many["archived"] == 3
+
+
+def _search_unique(data_dir, agent, text, query=None, **ingest_kwargs):
+    _setup_stores(data_dir)
+    asyncio.run(taosmd.ingest(text, agent=agent, data_dir=str(data_dir), **ingest_kwargs))
+    q = query or text
+    return asyncio.run(taosmd.search(q, agent=agent, mode="bm25", data_dir=str(data_dir)))
+
+
+def test_ingest_event_timestamp_and_role(isolated_data_dir):
+    """kwarg timestamp/role apply to a bare string turn and are searchable."""
+    hits = _search_unique(
+        isolated_data_dir, "ts-role-agent",
+        "zqxklbm-ts-role event timestamp and role",
+        timestamp=1683500000, role="user",
+        query="zqxklbm-ts-role",
+    )
+    assert hits, "expected a hit for the ingested text"
+    assert hits[0]["timestamp"] == 1683500000.0
+    assert hits[0]["metadata"]["role"] == "user"
+
+
+def test_ingest_iso_event_timestamp_is_utc(isolated_data_dir):
+    """Offset-aware ISO strings coerce to epoch UTC; "Z" and "+02:00" shift correctly."""
+    hits_zero = _search_unique(
+        isolated_data_dir, "ts-iso-agent",
+        "zqxklbm-ts-iso zero offset",
+        timestamp="2023-05-08T00:00:00+00:00",
+        query="zqxklbm-ts-iso",
+    )
+    assert hits_zero, "expected a hit for the ingested text"
+    assert hits_zero[0]["timestamp"] == 1683504000.0
+
+    hits_z = _search_unique(
+        isolated_data_dir, "ts-z-agent",
+        "zqxklbm-ts-z trailing z",
+        timestamp="2023-05-08T00:00:00Z",
+        query="zqxklbm-ts-z",
+    )
+    assert hits_z, "expected a hit for the ingested text"
+    assert hits_z[0]["timestamp"] == 1683504000.0
+
+    hits_two = _search_unique(
+        isolated_data_dir, "ts-plus2-agent",
+        "zqxklbm-ts-plus2 plus two",
+        timestamp="2023-05-08T00:00:00+02:00",
+        query="zqxklbm-ts-plus2",
+    )
+    assert hits_two, "expected a hit for the ingested text"
+    assert hits_two[0]["timestamp"] == 1683496800.0
+
+
+def test_ingest_naive_iso_event_timestamp_raises(isolated_data_dir):
+    """A naive ISO string (no UTC offset) is rejected with ValueError."""
+    _setup_stores(isolated_data_dir)
+    with pytest.raises(ValueError, match="naive event timestamp"):
+        asyncio.run(taosmd.ingest(
+            "x", agent="test-agent", data_dir=str(isolated_data_dir),
+            timestamp="2023-05-08T00:00:00",
+        ))
+
+
+def test_ingest_event_timestamp_lives_next_to_ingestion_time(isolated_data_dir):
+    """The archive row's own timestamp is now; the JSONL data holds event_timestamp."""
+    _setup_stores(isolated_data_dir)
+    asyncio.run(taosmd.ingest(
+        "zqxklbm-ts-next event_timestamp next to ingestion time",
+        agent="test-agent", data_dir=str(isolated_data_dir),
+        timestamp=1683500000, role="user",
+    ))
+    archive_files = list((isolated_data_dir / "archive").rglob("*.jsonl"))
+    assert len(archive_files) == 1, f"expected exactly one archive jsonl file, got {len(archive_files)}"
+    line = archive_files[0].read_text().strip().splitlines()[-1]
+    event = json.loads(line)
+    assert event["data"]["event_timestamp"] == 1683500000.0
+    assert event["data"]["timestamp"] == 1683500000.0
+    assert abs(event["timestamp"] - time.time()) < 60
+
+
+def test_ingest_omitted_timestamp_role_keeps_old_shape(isolated_data_dir):
+    """Omitting both args leaves result shape and role default unchanged."""
+    _setup_stores(isolated_data_dir)
+    result = asyncio.run(taosmd.ingest(
+        "zqxklbm-ts-shape omitted args keeps old shape",
+        agent="test-agent", data_dir=str(isolated_data_dir),
+    ))
+    assert set(result) == {"archived", "agent", "project", "data_dir"}
+    assert result["archived"] == 1
+
+    hits = _search_unique(
+        isolated_data_dir, "ts-shape-agent",
+        "zqxklbm-ts-shape omitted args keeps old shape",
+        query="zqxklbm-ts-shape",
+    )
+    assert hits, "expected a hit for the ingested text"
+    assert hits[0]["metadata"]["role"] == "unknown"
+
+
+def test_ingest_turn_own_timestamp_is_coerced(isolated_data_dir):
+    """A turn carrying its own timestamp is coerced through the helper."""
+    hits = _search_unique(
+        isolated_data_dir, "ts-own-agent",
+        {"role": "assistant", "content": "zqxklbm-ts-own own timestamp coerced",
+         "timestamp": "2023-05-08T00:00:00+00:00"},
+        query="zqxklbm-ts-own",
+    )
+    assert hits, "expected a hit for the ingested text"
+    assert hits[0]["timestamp"] == 1683504000.0
+
+
+def test_ingest_bad_event_timestamp_types_raise(isolated_data_dir):
+    """bool, NaN, +/-inf, negative and other types raise ValueError from _coerce_event_ts."""
+    from taosmd.api import _coerce_event_ts
+    _setup_stores(isolated_data_dir)
+    for bad in (True, float("nan"), float("inf"), float("-inf"), -1.5, "not-a-timestamp", ["2023"], None):
+        with pytest.raises(ValueError):
+            _coerce_event_ts(bad)
+    assert _coerce_event_ts(0) == 0.0
+
+
+def test_ingest_non_iterable_transcript_raises_type_error(isolated_data_dir):
+    """A non-str/dict/iterable transcript raises TypeError before any store is created.
+
+    The unreachable raise in _normalize_transcript used to let ingest(42, ...)
+    fall through to a confusing 'NoneType is not iterable' error raised only
+    after the stores had already been created.
+    """
+    with pytest.raises(TypeError, match="transcript must be str, dict, or iterable, got int"):
+        asyncio.run(taosmd.ingest(42, agent="no-store-agent", data_dir=str(isolated_data_dir)))
+    archive_files = list((isolated_data_dir / "archive").rglob("*.jsonl"))
+    assert not archive_files, "no archive files may be created when the transcript is rejected"
+
+
+def test_ingest_role_wins_for_string_turn_keeps_dict_role(isolated_data_dir):
+    """The role kwarg defaults a bare string turn but never overrides a turn's own role."""
+    _setup_stores(isolated_data_dir)
+    asyncio.run(taosmd.ingest(
+        [{"role": "assistant", "content": "zqxklbm-ts-role dict keeps its role"},
+         "zqxklbm-ts-role bare string takes the kwarg"],
+        agent="test-agent", data_dir=str(isolated_data_dir), role="user",
+    ))
+    hits = asyncio.run(taosmd.search(
+        "zqxklbm-ts-role", agent="test-agent", mode="bm25",
+        data_dir=str(isolated_data_dir),
+    ))
+    roles = {hit["metadata"].get("role") for hit in hits}
+    assert roles == {"assistant", "user"}
 
 
 def test_ingest_requires_agent(isolated_data_dir):

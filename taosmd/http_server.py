@@ -97,7 +97,7 @@ Endpoints
                            serve the dashboard SPA, so a 200 proves nothing.
                            ``commit``/``built_at`` are best-effort and may be ``null``.
                            See :mod:`taosmd.capabilities`.
-``POST /ingest``           ``{"text", "agent", "project"?}`` -> ingest result
+``POST /ingest``           ``{"text", "agent", "project"?, "timestamp"?, "role"?}`` -> ingest result
                            (does not accept per-turn user metadata; use ``/ingest/batch``
                            for ``forget_after`` and other metadata).
                            When one or more vector writes fail (embedder down), the result
@@ -122,10 +122,12 @@ Endpoints
                            The context an agent answers from: ``Current date:`` line, then dated
                            session blocks oldest first, each turn kept whole and in order, inside
                            ``budget_tokens`` (a session that does not fit is trimmed to the hits that fit, never cut mid-turn).
-                           Same auth, token binding, scoping and grants as ``/search``.
-                           ``/ingest`` also takes optional ``role``, ``session_id``,
-                           ``turn_index`` and ``session_date`` so a turn can be placed in its
-                           session.
+                            Same auth, token binding, scoping and grants as ``/search``.
+                            ``/ingest`` also takes optional ``timestamp`` (epoch
+                            seconds or an offset-aware ISO-8601 string) and
+                            ``role``, plus ``session_id``, ``turn_index`` and
+                            ``session_date`` so a turn can be placed in its
+                            session.
 ``GET  /search?q=&agent=&limit=&project=&also_include=a,b&mode=bm25&collection=&collections=a,b&collections_only=true``  -> ``{"hits": [...]}``
 ``GET  /projects``                                         -> ``{"projects": [...]}``
 ``GET  /shelves?project=``                                 -> ``{"shelves": [...]}``
@@ -1684,6 +1686,13 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
                 raise _BadRequest("'agent' (non-empty string) is required")
             if project is not None and not isinstance(project, str):
                 raise _BadRequest("'project' must be a string when provided")
+            timestamp = body.get("timestamp")
+            if timestamp is not None:
+                if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float, str)):
+                    raise _BadRequest("'timestamp' must be a number or string when provided")
+            role = body.get("role")
+            if role is not None and not isinstance(role, str):
+                raise _BadRequest("'role' must be a string when provided")
             project, ok = self._apply_token_binding(agent, project)
             if not ok:
                 return
@@ -1693,7 +1702,17 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None,
             turn_fields = {k: body[k] for k in ("role", "session_id", "turn_index", "session_date")
                            if body.get(k) is not None}
             transcript = {"role": "unknown", "content": text, **turn_fields} if turn_fields else text
-            result = runner.run(service.ingest(transcript, agent=agent, data_dir=data_dir, **opts))
+            call_kwargs: dict = {}
+            if timestamp is not None:
+                call_kwargs["timestamp"] = timestamp
+            if role is not None:
+                call_kwargs["role"] = role
+            try:
+                result = runner.run(service.ingest(transcript, agent=agent, data_dir=data_dir, **opts, **call_kwargs))
+            except ValueError as exc:
+                # Coercion/validation failures (e.g. an uncoercible event
+                # timestamp) are client errors, not server errors.
+                raise _BadRequest(str(exc)) from exc
             self._send_json(200, result)
 
         def _handle_ingest_batch(self) -> None:
