@@ -629,10 +629,12 @@ def _pin_search(monkeypatch, text, session_id, turn_index):
     """Pin ``text`` as the single stored hit: ``fake_search`` returns it only
     when the query matches the stored text, else [].
 
-    With _patch_embedder installed ranking is deterministic but its top-1 ties
-    break in CPU-specific order, so the pin removes tie-breaking from the test
-    (the embedder is present, not missing). ``session_id``/``turn_index`` give
-    the hit its session metadata for widening and growing.
+    With _patch_embedder installed the embedder is present and top-1 ranking
+    ties break in CPU-specific order; where it is not installed there is no
+    embedder at all. Either way the pin removes tie-breaking from the test.
+    answer_context passes the query to search unmodified, so ``query == text``
+    is an exact match, not a substring or token search. ``session_id``/
+    ``turn_index`` give the hit its session metadata for widening and growing.
     """
     hit = {
         "text": text, "source": "vector", "timestamp": 0,
@@ -642,6 +644,8 @@ def _pin_search(monkeypatch, text, session_id, turn_index):
     }
 
     async def fake_search(query, **kw):
+        # The query reaches search unmodified, so the comparison is exact:
+        # only the stored text pins the hit, anything else is a miss.
         return [hit] if query == text else []
 
     monkeypatch.setattr(ac._api, "search", fake_search)
@@ -659,6 +663,19 @@ def test_http_returns_the_same_dict_as_the_library(live, monkeypatch):
         neighbors=1, limit=1))
     assert body == lib
     assert body["context"] == "Current date: 2023-06-10 (Sat)\n\n" + _block("s1", 0, 4)
+
+
+def test_different_query_pins_nothing(monkeypatch, data_dir):
+    """The pinned fake returns [] for any query other than the stored text, so
+    a different query yields no hits. This test fails if the helper always
+    returns [hit] instead of honouring its else [] branch."""
+    _pin_search(monkeypatch, "stored text", "s1", 1)
+    out = asyncio.run(taosmd.answer_context(
+        "a different query", agent="a", data_dir=data_dir,
+        budget_tokens=100_000, now=NOW, neighbors=1, limit=1))
+    assert out["hits_total"] == 0
+    assert out["sessions_included"] == 0
+    assert out["context"] == ""
 
 
 def test_http_validation(live):
