@@ -323,7 +323,11 @@ def _make_reranker_with_mock_session(tmp_path, output_shape, monkeypatch):
         MagicMock(name="attention_mask"),
         MagicMock(name="token_type_ids"),
     ]
-    mock_session.run.return_value = [np.random.randn(*output_shape).astype(np.float32)]
+    if output_shape is None:
+        # an empty output list, not an empty array
+        mock_session.run.return_value = []
+    else:
+        mock_session.run.return_value = [np.asarray(np.random.randn(*output_shape)).astype(np.float32)]
 
     def mock_tokenizer(*args, **kwargs):
         class MockTokenizer:
@@ -384,6 +388,42 @@ def test_cross_encoder_accepts_logits_2d_batch_1(tmp_path, monkeypatch):
 
 def test_cross_encoder_rejects_empty_output_list(tmp_path, monkeypatch):
     """An empty output list must raise the guard's clear ValueError, not IndexError."""
+    reranker = _make_reranker_with_mock_session(tmp_path, None, monkeypatch)
+    results = [{"text": "test document"}]
+    with pytest.raises(ValueError, match=r"no outputs|expected logits"):
+        reranker._score("test query", results)
+
+
+def test_cross_encoder_rejects_empty_2d_batch_1_logits(tmp_path, monkeypatch):
+    """Logits shaped (0, 1) must raise 'empty logits': dim 1 is supported, so the
+    empty check (batch == 0) fires, not the unsupported-dim message."""
+    reranker = _make_reranker_with_mock_session(tmp_path, (0, 1), monkeypatch)
+    results = [{"text": "test document"}]
+    with pytest.raises(ValueError, match=r"empty|expected logits"):
+        reranker._score("test query", results)
+
+
+def test_cross_encoder_rejects_unsupported_dim_2d_batch_0(tmp_path, monkeypatch):
+    """(0, 3): an unsupported dim is reported before the empty check, so it is not
+    masked as 'empty logits'."""
+    reranker = _make_reranker_with_mock_session(tmp_path, (0, 3), monkeypatch)
+    results = [{"text": "test document"}]
+    with pytest.raises(ValueError, match=r"pooled hidden states|scoring head"):
+        reranker._score("test query", results)
+
+
+def test_cross_encoder_rejects_unsupported_dim_2d_batch_0_five(tmp_path, monkeypatch):
+    """(0, 5): an unsupported dim is reported before the empty check."""
+    reranker = _make_reranker_with_mock_session(tmp_path, (0, 5), monkeypatch)
+    results = [{"text": "test document"}]
+    with pytest.raises(ValueError, match=r"pooled hidden states|scoring head"):
+        reranker._score("test query", results)
+
+
+def test_cross_encoder_guard_valueerror_not_indexerror_when_session_has_no_outputs(tmp_path, monkeypatch):
+    """A session whose get_outputs() returns [] must raise the guard's ValueError
+    (with a fallback output name), not an IndexError while building its own message."""
+    import numpy as np
     from unittest.mock import MagicMock
 
     onnx_dir = tmp_path / "cross-encoder-onnx"
@@ -396,7 +436,8 @@ def test_cross_encoder_rejects_empty_output_list(tmp_path, monkeypatch):
         MagicMock(name="attention_mask"),
         MagicMock(name="token_type_ids"),
     ]
-    mock_session.run.return_value = []
+    mock_session.get_outputs.return_value = []
+    mock_session.run.return_value = [np.zeros((0, 3), dtype=np.float32)]
 
     def mock_tokenizer(*args, **kwargs):
         class MockTokenizer:
@@ -417,7 +458,16 @@ def test_cross_encoder_rejects_empty_output_list(tmp_path, monkeypatch):
     reranker._session = mock_session
     reranker._tokenizer = mock_tokenizer()
     results = [{"text": "test document"}]
-    with pytest.raises(ValueError, match=r"no outputs|expected logits"):
+    with pytest.raises(ValueError, match=r"output name"):
+        reranker._score("test query", results)
+
+
+def test_cross_encoder_rejects_scalar_output(tmp_path, monkeypatch):
+    """A scalar (0-D) output must raise its own clear message, not the
+    last_hidden_state text meant for 3-D outputs."""
+    reranker = _make_reranker_with_mock_session(tmp_path, (), monkeypatch)
+    results = [{"text": "test document"}]
+    with pytest.raises(ValueError, match=r"scalar output|not a per-example logit"):
         reranker._score("test query", results)
 
 
