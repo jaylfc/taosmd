@@ -183,6 +183,9 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         own ingestion time and exposed to later searches. ``session_id``,
         ``turn_index`` and ``session_date`` place the turn in its session so
         ``memory_answer_context`` can show it with its neighbours and date.
+        A retried turn is idempotent: repeating it reports ``duplicate`` and
+        writes nothing new, and a superseded turn is never resurrected --
+        supersede hides a turn but never deletes it (zero-loss).
         Returns ``{"archived", "agent", "project", "data_dir"}``.
         """
         opts = {"project": project} if project else {}

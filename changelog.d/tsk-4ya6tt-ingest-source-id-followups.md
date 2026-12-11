@@ -1,0 +1,4 @@
+### Fixed
+- A retried turn whose ``source_id`` matches a stored turn reports ``duplicate`` and writes nothing new -- no new archive row, no new vector row -- even when the original turn was superseded. Supersede hides a turn but never deletes it (zero-loss), so the retained archive row still carries the id and retrying a superseded turn's source_id always reports duplicate and never resurrects the turn. Pinned by test.
+- ``taosmd.ingest`` now validates ``source_id`` before the agent registry or any store is touched, so an invalid ``source_id`` raises before anything is written: no registry entry for a new agent and no store files.
+- Clarified the ingest lock wording: it is keyed on (data_dir, agent), which is coarser than the dedup key (agent, project, source_id) but sufficient -- concurrent retries of the same turn store exactly one row and different agents never block each other. Previously described as "per-(data_dir, shelf)"; no behaviour change.

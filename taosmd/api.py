@@ -36,12 +36,16 @@ logger = logging.getLogger(__name__)
 _DEFAULT_DATA_DIR = os.path.expanduser("~/.taosmd")
 _stores_lock = asyncio.Lock()
 _stores_cache: dict[str, dict] = {}
-# One lock per (data_dir, shelf) serialises the ingest check-then-write so two
+# One lock per (data_dir, agent) serialises the ingest check-then-write so two
 # concurrent ingests of the same (agent, source_id) store exactly one row.
-# A WeakValueDictionary bounds the table: a lock is dropped as soon as no live
-# caller holds it, so the map never grows without bound. Two live callers on
-# one key always get the same lock object because both hold a strong reference
-# while the guard serialises the lookup.
+# The key is (data_dir, agent), which is coarser than the dedup key
+# (agent, project, source_id): the same source_id on two projects of one agent
+# is still two turns, but serialising per agent is enough to make concurrent
+# retries of the same turn store exactly one row, and different agents on the
+# same shelf never block each other. A WeakValueDictionary bounds the table: a
+# lock is dropped as soon as no live caller holds it, so the map never grows
+# without bound. Two live callers on one key always get the same lock object
+# because both hold a strong reference while the guard serialises the lookup.
 _ingest_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 _ingest_locks_guard = asyncio.Lock()
 
@@ -82,11 +86,14 @@ def _load_config(data_dir: str) -> dict:
 
 
 async def _ingest_lock_for(data_dir: str, agent: str) -> asyncio.Lock:
-    """Per-(data_dir, shelf) lock serialising ingest's check-then-write.
+    """Per-(data_dir, agent) lock serialising ingest's check-then-write.
 
-    Keyed on the resolved data dir and agent name so the same source_id on two
-    shelves is never mutually blocked, while two concurrent ingests of the same
-    (shelf, source_id) serialize and store exactly one row.
+    Keyed on the resolved data dir and agent name: two agents on the same
+    shelf never block each other, while concurrent ingests of the same
+    (agent, source_id) serialize and store exactly one row. The lock key is
+    coarser than the dedup key (agent, project, source_id) -- the same
+    source_id on two projects of one agent is still two turns -- but
+    serialising per agent is sufficient for the idempotency contract.
     """
     key = f"{data_dir}\x00{agent}"
     async with _ingest_locks_guard:
@@ -423,15 +430,33 @@ async def ingest(
         turns). When a turn is a duplicate of an already-stored source_id,
         nothing is written and the result additionally carries
         ``"duplicate": True``, ``"archive_id"`` and ``"vector_id"`` of the
-        existing row. When one or more vector writes fail (embedder down),
-        ``"vector_failures": int`` and ``"degraded": True`` are added: the
-        turns are safe in the archive but not searchable until
+        existing row. A retried turn reports ``duplicate`` and writes nothing
+        new -- no new archive row, no new vector row -- even when the original
+        turn was superseded: supersede hides a turn but never deletes it
+        (zero-loss), so the retained archive row still carries the id and
+        retrying it does not resurrect the turn. ``source_id`` is validated
+        before the agent registry or any store is touched, so an invalid
+        ``source_id`` raises before anything is written: no registry entry for
+        a new agent and no store files. When one or more vector writes fail
+        (embedder down), ``"vector_failures": int`` and ``"degraded": True``
+        are added: the turns are safe in the archive but not searchable until
         :func:`reconcile` repairs the gap.
     """
     if not agent:
         raise ValueError("agent name is required")
     default_role = role
     items = _normalize_transcript(transcript)
+
+    # Validate every source_id before the agent registry or any store is
+    # touched, so an invalid source_id raises before anything is written:
+    # no registry entry for a new agent, no store files, not even a lock.
+    for item in items:
+        sid = item.get("source_id")
+        if sid is not None and (
+            not isinstance(sid, str) or not sid or len(sid) > _SOURCE_ID_MAX_LEN
+        ):
+            raise ValueError(_source_id_reject_message(sid))
+
     stores = await _ensure_stores(data_dir)
 
     from taosmd.agents import ensure_agent, update_stats
@@ -440,15 +465,6 @@ async def ingest(
 
     lock = await _ingest_lock_for(stores["data_dir"], agent)
     async with lock:
-        # Validate every source_id before any write, so a 400 never leaves a
-        # half-applied ingest.
-        for item in items:
-            sid = item.get("source_id")
-            if sid is not None and (
-                not isinstance(sid, str) or not sid or len(sid) > _SOURCE_ID_MAX_LEN
-            ):
-                raise ValueError(_source_id_reject_message(sid))
-
         archived = 0
         vector_failures = 0
         duplicate = False
