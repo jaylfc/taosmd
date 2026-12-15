@@ -53,6 +53,7 @@
   - [6.x E-061: Query date-window retrieval with hs-date-1 (CPU only, judge-free Recall@5)](#6x-e-061-query-date-window-retrieval-with-hs-date-1-cpu-only-judge-free-recall5)
   - [6.x E-062: Memory-focused reranker bake-off (ettin-150m-memory, QRRanker, hs-decide-1-flash) and conditional abstention gate](#6x-e-062-memory-focused-reranker-bake-off-ettin-150m-memory-qrranker-hs-decide-1-flash-and-conditional-abstention-gate)
   - [6.x E-063: LongMemEval-S end-to-end with a fully local reader, under the official judge protocol and our strict judges](#6x-e-063-longmemeval-s-end-to-end-with-a-fully-local-reader-under-the-official-judge-protocol-and-our-strict-judges)
+  - [6.x E-064: A reader screen beyond Qwen4 (24 GB and 12 GB candidates) on the E-059 screen set](#6x-e-064-a-reader-screen-beyond-qwen4-24-gb-and-12-gb-candidates-on-the-e-059-screen-set)
   - [6.x E-051: Which read-path streams earn their place on LongMemEval oracle (leave-one-out and each-alone ablation of the runner's three context streams)](#6x-e-051-which-read-path-streams-earn-their-place-on-longmemeval-oracle-leave-one-out-and-each-alone-ablation-of-the-runners-three-context-streams)
   - [6.x E-052: UltraBERT-Embed-150M against arctic-embed-s as the dense embedder (judge-free R@K and CPU cost)](#6x-e-052-ultrabert-embed-150m-against-arctic-embed-s-as-the-dense-embedder-judge-free-rk-and-cpu-cost)
   - [6.x E-053: Granite-4.2-3B on the Orange Pi NPU (rkllm w8a8), speed and memory only, against Qwen3.5-2B](#6x-e-053-granite-42-3b-on-the-orange-pi-npu-rkllm-w8a8-speed-and-memory-only-against-qwen35-2b)
@@ -180,6 +181,7 @@ Every row is stable. IDs are never reused. E-ids carry over when an experiment m
 | E-061 | Query date windows in retrieval from hs-date-1 (MIT, CPU, about 1 ms): judge-free any- and all-evidence Recall@5 on LongMemEval-S temporal questions and LoCoMo temporal questions, with an invented-date guard on non-temporal queries; a candidate arm for E-058 if it passes | [6.x](#6x-e-061-query-date-window-retrieval-with-hs-date-1-cpu-only-judge-free-recall5) | pre-registered | this entry, 2026-12-15 |
 | E-062 | Memory reranker bake-off (ettin-150m memory fine-tune on CPU, QRRanker and hs-decide-1-flash on the 3060) against bge-reranker-v2-m3 and no reranker, judge-free Recall@10 with per-tier latency and VRAM caps, models trained on LoCoMo or LongMemEval excluded, plus a conditional hs-decide-1-flash abstention gate | [6.x](#6x-e-062-memory-focused-reranker-bake-off-ettin-150m-memory-qrranker-hs-decide-1-flash-and-conditional-abstention-gate) | pre-registered | this entry, 2026-12-15 |
 | E-063 | LongMemEval-S full 500 end-to-end through the product path with a fully local Qwen4 reader, judged by the official LongMemEval prompts with gemma4:31b and by our strict judges; field-level claim only at 467/500 or above under the official protocol | [6.x](#6x-e-063-longmemeval-s-end-to-end-with-a-fully-local-reader-under-the-official-judge-protocol-and-our-strict-judges) | pre-registered | this entry, 2026-12-15 |
+| E-064 | Reader screen beyond Qwen4: five 24 GB and four 12 GB open models on the 240 E-059 screen questions, judges checked for strictness first and never of a candidate's family; up to two per tier advance to the full E-059 and E-063 runs | [6.x](#6x-e-064-a-reader-screen-beyond-qwen4-24-gb-and-12-gb-candidates-on-the-e-059-screen-set) | pre-registered | this entry, 2026-12-15 |
 
 ---
 
@@ -1900,12 +1902,29 @@ KILL CRITERION, fixed before any compute (verbatim): "taOSmd claims a LongMemEva
 
 Open items, not decided here: (1) The runner needs a dataset switch for LongMemEval-S, the official judge prompts as an option, and a judge backend for gemma4:31b; carded with this entry. (2) Judge and reader share the 3090 by time, never at once (judges run after generation completes). (3) gemma4:31b is a different family from the reader; the qwen3 judge shares a family with Qwen4, so that column carries the family-bias caveat.
 
+### 6.x E-064: A reader screen beyond Qwen4 (24 GB and 12 GB candidates) on the E-059 screen set
+
+Pre-registered 2026-12-15, before any compute. Runs on the same 240 screen questions as E-059 Stage 0 (120 LongMemEval oracle, 120 LoCoMo, fixed seed, ids listed before any run), the same product-mode prompt shape (guidance as a fixed system message, --reader-ctx-tokens 32768) and the same output-budget, truncation and loop rules.
+
+Why. E-059 tests only the taOS resident model. Several other open models that fit one 3090 or one 3060 have strong long-context or in-house results, and the owner asked that they be tried too. A model that beats the resident model as a reader is worth knowing even if taOS keeps Qwen4 loaded for other work.
+
+Candidates, each at its model card's recommended sampling, every sampling field sent explicitly, each run as a queued taOStask job. 24 GB: Qwen3.8-27B (Q4_K_M), Gemma 4 31B (QAT), Inkling 2 Mini (UD-Q4_K_M), Gemma 4 26B-A4B (QAT), Granite 4.2 30B (Q4_K_M). 12 GB: Gemma 4 12B (QAT), Qwen3.8-27B at IQ2_XS, Granite 4.2 8B (thinking off), and MiniCPM5-15B-A2.5B if its 32K context fits. The exact tag or file and its digest are recorded before each run. Models trained on LongMemEval or LoCoMo are excluded and named in the results. Each licence is read and recorded.
+
+Judges. Before any scoring, each judge passes a strictness check: deliberately wrong but on-topic answers plus 50 hand-labelled LongMemEval items, and a judge that passes more than 10 percent of the wrong answers is not used. Judges: gpt-oss:20b at low reasoning effort (not the family of any candidate), llama3.1:8b as the anchor to past numbers, and qwen3:4b-instruct-2507 for non-Qwen candidates only. A judge never scores a candidate of its own family.
+
+Selection rule, fixed now: rank by the mean of the eligible judges over all 240 screen questions. A candidate advances to the full runs (E-059 arms and E-063) only if it beats the E-059 Stage 0 winning Qwen4 combo by at least 3 points on that mean, or ties it within 3 points at half the latency or less. At most two advance per tier. The screen's scores pick candidates only and are not reported as findings.
+
+KILL CRITERION, fixed before any compute (verbatim): "A non-Qwen4 reader is recommended for taOS or for a hardware tier only if it advances from the E-064 screen and then meets the E-059 kill criterion against the same controls on the full runs, under judges of a different family from it. Otherwise the resident model and the shipped readers stay as they are and the screen is recorded under Negative results."
+
+Open items, not decided here: (1) Disk: the candidates are about 120 GB together; downloads go to the new leads server or are cleared with taOS-dev first, one model at a time, deleted after its run unless it advances, and backed up to Drive before delete. (2) Each candidate run is a taOStask engine_swap job on the 3090 or the 3060.
+
 ## 7. Revision Log
 
 This log is append-only. History is never rewritten.
 
 | Date | Edition | Changes |
 |---|---|---|
+| 2026-12-15 | 1.97 | Pre-registered E-064, a reader screen beyond Qwen4 (five 24 GB and four 12 GB open models) on the E-059 screen set, with a judge strictness check and a no-same-family judging rule, before any compute. Index row and contents entry added in the same edit. |
 | 2026-12-15 | 1.96 | Pre-registered E-063: LongMemEval-S end-to-end with a fully local reader through the product path, judged both by the official LongMemEval protocol (gemma4:31b) and by our strict judges, with a field-level threshold of 467/500 and a leading threshold of 478/500, before any compute. Index row and contents entry added in the same edit. |
 | 2026-12-15 | 1.95 | Before any compute, folded in the PR review of E-058 to E-062. E-059 controls are now the shipped readers (granite4.1:8b factual-recall and qwen3.5:9b balanced), since the 12 GB factual-recall profile ships granite, not gemma4:12b; a conditional arm D runs the runner-up on LoCoMo before it can replace the winner; the index row describes Stage 0. E-058 uses the F-001 file for the S control and limits a product-path claim to the product arm. E-060 holds reasoning fixed across the framing arms. E-061 fixes w at 0.2 instead of tuning it, and marks the 1 ms latency as vendor-reported. E-062 names any-evidence Recall@10 as deciding and decides arm 4 on held-out questions. The reader-range numbers now cite N-017 and F-016. E-051 to E-062 added to the table of contents. |
 | 2026-12-15 | 1.94 | Index wording only: the E-058 row now names the question-type breakdown that its section already requires. No design, threshold or result changed. |
