@@ -164,6 +164,8 @@ Every row is stable. IDs are never reused. E-ids carry over when an experiment m
 | E-058 | LongMemEval-M at months scale: judge-free Recall@5 on the full 500 questions (about 500 dated sessions, roughly 1.5M tokens per question) under the shipped retrieval config, with a same-host LongMemEval-S control, a breakdown by evidence age, and ingest, latency, size and memory cost | [6.x](#6x-e-058-longmemeval-m-at-months-scale-judge-free-recall5) | pre-registered | this entry, 2026-12-15 |
 | E-059 | taOS resident model as the taOSmd reader: Qwen4-35B-A3B on the taOS Strata engine, shared through its OpenAI-compatible gateway, answering through answer_context on LongMemEval oracle (full 500, reasoning off and low) and LoCoMo (full 1540, reasoning off), judged by fixed external judges against a same-commit run of the 12 GB factual-recall reader | [6.x](#6x-e-059-the-taos-resident-model-as-the-taosmd-reader) | pre-registered | this entry, 2026-12-15 |
 | E-060 | Reader framing on Qwen4-35B-A3B, one lever at a time on LongMemEval-S full 500 with LoCoMo confirmation: relative-age session headers plus upgraded guidance, compact Chain-of-Note JSON, and an evidence-budget sweep (4K to 32K), against a same-commit control using the E-059 winning settings | [6.x](#6x-e-060-qwen4-35b-a3b-reader-framing-chain-of-note-prompting-and-evidence-budget-on-longmemeval-s-and-locomo) | pre-registered | this entry, 2026-12-15 |
+| E-061 | Query date windows in retrieval from hs-date-1 (MIT, CPU, about 1 ms): judge-free any- and all-evidence Recall@5 on LongMemEval-S temporal questions and LoCoMo temporal questions, with an invented-date guard on non-temporal queries; a candidate arm for E-058 if it passes | [6.x](#6x-e-061-query-date-window-retrieval-with-hs-date-1-cpu-only-judge-free-recall5) | pre-registered | this entry, 2026-12-15 |
+| E-062 | Memory reranker bake-off (ettin-150m memory fine-tune on CPU, QRRanker and hs-decide-1-flash on the 3060) against bge-reranker-v2-m3 and no reranker, judge-free Recall@10 with per-tier latency and VRAM caps, models trained on LoCoMo or LongMemEval excluded, plus a conditional hs-decide-1-flash abstention gate | [6.x](#6x-e-062-memory-focused-reranker-bake-off-ettin-150m-memory-qrranker-hs-decide-1-flash-and-conditional-abstention-gate) | pre-registered | this entry, 2026-12-15 |
 
 ---
 
@@ -1799,12 +1801,74 @@ Open items, not decided here: (1) Control C0's reasoning_effort and sampling pre
 
 Below is the full inline markdown of my E-058/E-059 & Strong-Reader Review report (taosmd-e058-e059-reader-review.md):
 
+### 6.x E-061: Query date-window retrieval with hs-date-1 (CPU only, judge-free Recall@5)
+
+Pre-registered 2026-12-15, before any compute.
+
+Step 0 (licence and contamination gate, before any download or run). Pin `hindsight-ai/hs-date-1` at commit `00c3bf0f66f442f6391a888af345f6698bc8d050` and pin the `hindsightai/text2date` release/commit. Read the full `LICENSE` text in both the Hugging Face repo and the `text2date` GitHub repo (card states MIT; confirm no restrictive rider or third-party weight restriction). Inspect `hindsight-ai/hs-date-1-data` documentation/sample metadata to confirm it is synthetic temporal-expression parsing data and does not train on LongMemEval or LoCoMo. If either licence or contamination fails, E-061 stops at Step 0 and is recorded under Negative results.
+
+Why. `taosmd/temporal_boost.py` today regex-matches surface time words ("yesterday", "last week", month names) and boosts text containing date strings, without ever resolving a query's date window or comparing against stored `session_date` metadata. `hindsight-ai/hs-date-1` (4.8M params, 9.7 MB FP16 safetensors, pure NumPy, ~1 ms per query on CPU, Pi-friendly) parses relative and absolute temporal expressions into deterministic Python `DateRange(start, end)` objects anchored to the query date. Adding soft date-window scoring (never hard-dropping undated or out-of-window sessions unless explicitly tested) should lift temporal retrieval without hurting non-temporal queries, and is directly relevant at months scale (E-058 LongMemEval-M).
+
+Arms (all CPU only, judge-free retrieval, pinned taOSmd commit, real product ingest/search path where `session_date` metadata is stored):
+- Control (C0): shipped product retrieval config (no `hs-date-1` date-window boost; existing `temporal_boost` behavior untouched).
+- Arm 1 (Soft window boost): parse query with `hs-date-1` anchored to `question_date`; when one or more `DateRange` intervals are returned, add a bounded score boost (single pre-registered weight, e.g. `+w` in RRF/score space, plus a 1-day padding tolerance around range edges for timezone/boundary drift) to candidate sessions whose `session_date` falls inside the resolved window. Queries where `hs-date-1` returns `[]` pass through identically to C0.
+- Arm 2 (Soft boost + date-window candidate union): before final reranking/fusion, union top-K sessions whose `session_date` falls inside the resolved `DateRange` into the candidate pool (capped at `candidate_top_k`) so temporally matching sessions that missed lexical/vector top-K still enter scoring.
+- Conditional follow-up (E-058 M-scale candidate): ONLY if Arm 1 or Arm 2 passes the kill criterion below on LongMemEval-S and LoCoMo, register the winning arm as a candidate arm on E-058's LongMemEval-M full-500 run.
+
+Data.
+1. LongMemEval-S (`longmemeval_s_cleaned.json`, full 500, with temporal-reasoning subset reported separately and non-temporal subset checked for regressions).
+2. LoCoMo full-1540 (temporal category reported separately alongside overall).
+3. Parser sanity set: a frozen local query set of 200 queries (100 explicit/relative temporal queries with ground-truth `DateRange` spans + 100 non-temporal queries from our own benchmark/product prompts) measuring exact date-range match accuracy and false/invented-date rate on non-temporal queries.
+
+Metrics. Primary: judge-free Recall@5 on LongMemEval-S (reporting BOTH `any-evidence R@5` and `all-evidence R@5` plus mean evidence fraction, excluding `_abs` from the retrieval denominator and reporting N explicitly) and LoCoMo temporal R@5. Secondary: Recall@10, non-temporal subset R@5 (regression check), parser exact-match accuracy and invented-date rate on the 200-query sanity set, and CPU parse latency p50/p95 + RSS delta.
+
+KILL CRITERION, fixed before any compute (verbatim): "hs-date-1 date-window retrieval is kept as a product feature (and promoted as an E-058 LongMemEval-M candidate arm) only if Arm 1 or Arm 2 improves LongMemEval-S temporal-reasoning all-evidence R@5 by at least 2.0 points OR LoCoMo temporal R@5 by at least 3.0 points over same-commit C0, while non-temporal R@5 on both datasets regresses by at most 0.5 points, invented-date rate on the 100 non-temporal sanity queries is at most 3.0%, and CPU parse latency p95 is at most 10 ms. Otherwise C0 stays unchanged and the result is recorded under Negative results."
+
+Open items, not decided here: (1) The exact soft-boost weight `w` is tuned ONLY on a fixed 50-question dev slice (never the full test set) or fixed at one conservative pre-run value before running full 500 / full 1540. (2) Exact `text2date` wheel/commit SHA is recorded in Step 0. (3) Promotion to LongMemEval-M runs only after S passes.
+
+---
+
+### 6.x E-062: Memory-focused reranker bake-off (ettin-150m-memory, QRRanker, hs-decide-1-flash) and conditional abstention gate
+
+Pre-registered 2026-12-15, before any compute.
+
+Step 0 (licence and contamination gate, before any download or run). Read the full `LICENSE` file and training-data documentation at each pinned Hugging Face commit:
+1. `Daecore/ettin-150m-memory-reranker-ft-v1` at `f213109811fd715976b7dedaecf3ab09342cbf87` (card states Apache-2.0; trained on 2,882 synthetic model-judged queries, not LoCoMo or LongMemEval; verify `LICENSE` and `model.vulkan.onnx` CPU FP32 parity).
+2. `MindscapeRAG/QRRanker` at `dc868313bcd24549026681ec4515dba9ff2d7075` (card states Apache-2.0; EMNLP 2026 paper uses `Aman279/Locomo` for evaluation only, trained on multi-hop/narrative sources such as MuSiQue/NarrativeQA; Step 0 MUST verify in the ACL Anthology PDF `2026.emnlp-main.1607` and repo code that zero LoCoMo or LongMemEval examples entered training or QR-head seed selection, and audit `trust_remote_code` modeling code before loading).
+3. `hindsight-ai/hs-decide-1-flash` at `9875b2b2f0f710dc37f583e33972aec9976715d2` (revision `1127`, card states Apache-2.0, base `Qwen/Qwen3.5-0.8B`; Step 0 reads `LICENSE` and checks training-data provenance to confirm neither LoCoMo nor LongMemEval was trained on).
+
+Explicit contamination exclusions (named and excluded from E-062):
+- `zstanjj/MemSifter-4B-Thinking` (explicitly trained on LoCoMo and LongMemEval trajectories).
+- `wtqiu/DimMem-4B-Longmemeval` (fine-tuned on LongMemEval).
+- `Belha83/privatmemo-locomo-ranker` (trained on LoCoMo and CC-BY-NC-4.0).
+If Step 0 discovers LoCoMo or LongMemEval training leakage in any of the three candidates above, that candidate is dropped from the contaminated benchmark (or excluded entirely) before compute.
+
+Why. E-055 screens general rerankers (`bge-reranker-v2-m3`, Qwen3-Reranker-0.6B, base `ettin-reranker-150m`, LateOn). Three newly released permissive-licence models specifically target memory/long-context ranking and scoring: a 150M memory-tuned CPU ONNX cross-encoder (`ettin-150m-memory`), a 4B listwise QR-head memory-aware reranker (`QRRanker`), and a 0.8B single-forward-pass decision scorer (`hs-decide-1-flash`). Testing them in one paired judge-free bake-off against both `bge-reranker-v2-m3` and no-reranker isolates whether memory-specific training beats general rerankers within practical latency caps.
+
+Arms (paired on the exact same `candidate_top_k = 50` retrieval pools at one pinned taOSmd commit, judge-free first):
+- Floor (F0): no reranker (hybrid fusion order only).
+- Control (C0): shipped `bge-reranker-v2-m3` (CPU and/or 3060, recorded separately).
+- Arm 1 (`ettin-150m-memory`): `Daecore/ettin-150m-memory-reranker-ft-v1` on CPU ONNX (`model.vulkan.onnx` FP32).
+- Arm 2 (`QRRanker`): `MindscapeRAG/QRRanker` (4B listwise QR-head reranker) on RTX 3060 (12 GB, BF16/FP16).
+- Arm 3 (`hs-decide-1-flash` reranker): `hindsight-ai/hs-decide-1-flash` (0.8B `score` mode, single forward pass) on RTX 3060 (12 GB).
+- Conditional Arm 4 (`hs-decide-1-flash` abstention gate, separate trigger): runs ONLY IF E-059 reports either true abstention on LongMemEval `_abs` (n=30) below 80% OR false-abstention rate on answerable items (n=470) above 8% for `Qwen4-35B-A3B`. Arm 4 places `hs-decide-1-flash` (`noul` yes/no mode on the retrieved `answer_context` + question) as a pre-reader sufficiency gate on LongMemEval-S full 500 (including `_abs`), sweeping the decision threshold on a fixed 50-item dev split and evaluating true abstention, false abstention, and end-to-end judged accuracy on the remaining 450 items (plus full 500 with fixed threshold).
+
+Data and metrics.
+- Primary (Stage 1, judge-free): paired **Recall@10** (reporting both `any-evidence` and `all-evidence` R@10, plus R@5 and nDCG@10) on LoCoMo full-1540 and LongMemEval-S full 500 (excluding `_abs` from retrieval recall denominator).
+- Latency and cost: p50 and p95 rerank time per 50-candidate pool, peak VRAM (on 3060) and peak RSS (on CPU).
+- Stage 2 (conditional end-to-end): only candidates passing the Stage 1 kill criterion proceed to judged end-to-end evaluation with resident `Qwen4-35B-A3B`.
+
+KILL CRITERION, fixed before any compute (verbatim): "A candidate reranker in E-062 advances over shipped `bge-reranker-v2-m3` (and beats the no-reranker floor F0) only if it improves paired judge-free Recall@10 by at least 2.0 points on LoCoMo full-1540 OR at least 2.0 points on LongMemEval-S full 500 (with the other dataset non-regressing within 0.5 points), AND meets its tier latency cap for a 50-candidate pool: CPU arms (`ettin-150m-memory`) p50 at most 2.0 s and p95 at most 4.0 s; 3060 GPU arms (`QRRanker`, `hs-decide-1-flash`) p50 at most 1.0 s and p95 at most 2.0 s with peak VRAM at most 10 GiB (coexistence-safe on 12 GB 3060). Conditional Arm 4 (`hs-decide-1-flash` abstention gate) is kept only if it lifts `_abs` true abstention by at least 10 points (at least 3 questions) while increasing false-abstention rate by at most 2.0 points and keeping overall judged accuracy non-regressing within 1.0 point under both external judges. Candidates failing these thresholds are recorded under Negative results and shipped defaults stay unchanged."
+
+Open items, not decided here: (1) Step 0 licence, `trust_remote_code` audit, and QR-head seed-data check for `QRRanker` plus training-data provenance check for `hs-decide-1-flash`. (2) 3060 GPU bench slot coordinated with taOS-dev (since 3060 hosts Caveling and voice/image services). (3) Conditional Arm 4 remains dormant until E-059 abstention numbers report.
+
 ## 7. Revision Log
 
 This log is append-only. History is never rewritten.
 
 | Date | Edition | Changes |
 |---|---|---|
+| 2026-12-15 | 1.93 | Pre-registered E-061 (hs-date-1 query date windows in retrieval) and E-062 (memory reranker bake-off with a conditional abstention gate), each with a licence and contamination Step 0 and a kill criterion, before any compute. Drafted by the taOSmd research advisor and adopted unchanged. Index rows added in the same edit. |
 | 2026-12-15 | 1.92 | Pre-registered E-060 (reader framing on the taOS resident model: relative-age headers and upgraded guidance, compact Chain-of-Note, evidence-budget sweep, on LongMemEval-S with LoCoMo confirmation) with its kill criterion before any compute. Drafted by the taOSmd research advisor and adopted with one change: the low-effort output budget is aligned with E-059 (8192). Index row added in the same edit. |
 | 2026-12-15 | 1.91 | Amended E-059 before any compute with the engine owner's answers: the vendor sampling for each reasoning mode is written in, every sampling field is sent explicitly, the output budget at high and xhigh is raised to 16384 tokens, and temperature-0 thinking combos are checked for repetition loops (over 2 percent excludes a combo from selection). Selection rule and kill thresholds unchanged. |
 | 2026-12-15 | 1.90 | Amended E-058 and E-059 before any compute, folding in the advisor review. E-058: the primary arm is labelled F-001 continuity and a product-path arm is added for reporting; all-evidence recall and evidence fraction are reported beside any-evidence Recall@5; age buckets are given by youngest, oldest and per evidence session; cross-question embedding caching is allowed with uncached cost measured separately. E-059: output budget raised to 512 or 8192 tokens with truncation logged and a 2 percent void rule; guidance moved to a fixed system message for both arms; temperature always explicit; the per-category guard needs at least 3 questions; abstention reported as true and false abstention; a VRAM fit check for the control. Kill thresholds unchanged apart from the 3-question floor on the category guard. |
