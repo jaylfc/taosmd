@@ -333,3 +333,18 @@ def test_token_on_argv_is_refused(mod, tmp_path, capsys):
     with pytest.raises(SystemExit):
         _parse(mod, tmp_path, [*OPENAI, "--api-key", "sk-test-not-real"])
     assert "sk-test-not-real" not in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_reader_http_status_error_does_not_leak_the_host(mod, monkeypatch, tmp_path):
+    class Unauthorized(_Client):
+        async def post(self, url, json=None, timeout=30, headers=None):
+            if url.endswith("/v1/chat/completions"):
+                return httpx.Response(401, request=httpx.Request("POST", url))
+            return await super().post(url, json=json, timeout=timeout, headers=headers)
+
+    with pytest.raises(SystemExit):
+        await _run(mod, monkeypatch, tmp_path, Unauthorized(), OPENAI)
+    text = (tmp_path / "out.json").read_text()
+    assert "reader.invalid" not in text
+    assert "401" in json.loads(text)["results"][0]["product"]["answer_error"]

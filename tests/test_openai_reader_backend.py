@@ -523,3 +523,34 @@ def test_openai_reader_module_parse_is_shared_with_llama_server(mod):
     from benchmarks import openai_reader
     content, meta = openai_reader.parse_chat_response({"choices": []})
     assert content == "" and meta["finish_reason"] is None
+
+
+def test_reader_http_errors_never_carry_the_endpoint_host():
+    import httpx
+
+    from benchmarks import openai_reader
+
+    class C:
+        async def post(self, url, json=None, **kw):
+            req = httpx.Request("POST", url)
+            return httpx.Response(401, request=req)
+
+    reader = openai_reader.ReaderConfig(
+        base_url=READER_URL, model="qwen4", temperature=0.0, max_tokens=None,
+        reasoning_effort=None, api_key_env=None, system_prefix_file=None,
+        endpoint_label="bench-gw", guidance_as_system=False, taostask_ref=None)
+    with pytest.raises(openai_reader.ReaderRequestError) as exc:
+        asyncio.run(reader.answer(C(), "q"))
+    msg = str(exc.value)
+    assert "reader.invalid" not in msg and "401" in msg and "bench-gw" in msg
+    assert "reader.invalid" not in repr(exc.value)
+
+
+def test_a_new_lease_id_still_resumes_the_same_run(mod, tmp_path):
+    flag = tmp_path / "PAUSE"
+    flag.write_text("")
+    common = [*OPENAI, "--pause-flag", str(flag)]
+    rc, _ = _run(mod, tmp_path, [*common, "--taostask-ref", "lease-1", "--ckpt"])
+    assert rc == 3
+    rc, _ = _run(mod, tmp_path, [*common, "--taostask-ref", "lease-2", "--resume"])
+    assert rc == 3  # resumed (and paused again), not refused

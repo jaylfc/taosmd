@@ -1861,7 +1861,7 @@ async def run(args: argparse.Namespace) -> int:
     # Reader options enter the hash only when set, so existing runs' config
     # hashes (and their --resume sidecars) are unchanged.
     if reader is not None:
-        meta_for_hash["reader"] = reader.provenance()
+        meta_for_hash["reader"] = reader.hash_fields()
     elif getattr(args, "guidance_as_system", False):
         meta_for_hash["guidance_as_system"] = True
     cfg_hash = config_hash(meta_for_hash)

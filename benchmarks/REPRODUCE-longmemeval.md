@@ -117,12 +117,13 @@ python benchmarks/longmemeval_runner.py --limit 500 --llm \
   --model qwen4 --reasoning-effort low --max-tokens 8192 --gen-temp 1.0 \
   --guidance-as-system --system-prefix-file <prefix.txt> \
   --api-key-env READER_TOKEN --endpoint-label <label> \
+  --reader-timeout 1800 \
   --taostask-ref <job-or-lease-id> --out benchmarks/results/e059_lme_<arm>.json
 
 # LoCoMo, full 1540 (product mode only; the inline self-judge is refused on
 # this backend, so the two external judges run afterwards).
 python benchmarks/locomo_runner.py --context product --reader-ctx-tokens 32768 \
-  --no-inline-judge \
+  --no-inline-judge --timeout 1800 \
   --llm-backend openai --llm-server-url http://<gateway-host>:<port> \
   --model qwen4 --reasoning-effort low --max-tokens 8192 --gen-temp 1.0 \
   --guidance-as-system --system-prefix-file <prefix.txt> \
@@ -152,6 +153,12 @@ of `reasoning_content`, with the source named) and `answer_tokens`, and a
 `reader_summary` with the empty-answer and `finish_reason=length` rates. An
 arm with more than 2 percent of either is void (E-059 amendment 1). Only the
 answer content is scored; `reasoning_content` never reaches a judge.
+`reader_summary` counts the requests that returned: a call that timed out or
+failed is not in it. LongMemEval counts those in `answer_failures` and exits
+1; LoCoMo counts them in `failed_qa`. Raise the timeouts above (`--timeout`
+defaults to 120 s, `--reader-timeout` to 600 s) for long reasoning budgets.
+Errors written to the log or the results file have the endpoint host
+replaced by the label too.
 
 Not covered by these flags: E-059 Stage 0 also sends top_p, top_k, min_p and
 the presence and repetition penalties explicitly. The runners do not send

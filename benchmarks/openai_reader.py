@@ -185,6 +185,12 @@ async def openai_chat(client, base_url: str, *, model: str, messages: list[dict]
     return parse_chat_response(resp.json())
 
 
+class ReaderRequestError(RuntimeError):
+    """A reader request failed. The message names the original error type and
+    has the endpoint host replaced by its label, so it is safe to log and to
+    write to a results file."""
+
+
 class ReaderConfig:
     """Everything the openai reader needs, resolved once per run."""
 
@@ -201,6 +207,8 @@ class ReaderConfig:
         self.headers = bearer_headers(api_key_env)
         self.system_prefix, self.system_prefix_sha256 = load_system_prefix(system_prefix_file)
         self.endpoint = redact_url(self.base_url, endpoint_label)
+        self._host = urlsplit(self.base_url).hostname or ""
+        self._label = endpoint_label or DEFAULT_ENDPOINT_LABEL
         self.guidance_as_system = guidance_as_system
         self.taostask_ref = taostask_ref
 
@@ -217,14 +225,28 @@ class ReaderConfig:
             "taostask_ref": self.taostask_ref,
         }
 
+    def hash_fields(self) -> dict:
+        """Provenance that defines the run, for the resume config hash. The
+        taOStask reference is left out: a resumed run may hold a new lease."""
+        return {k: v for k, v in self.provenance().items() if k != "taostask_ref"}
+
+    def _scrub(self, text: str) -> str:
+        text = text.replace(self.base_url, self.endpoint)
+        return text.replace(self._host, self._label) if self._host else text
+
     async def answer(self, client, user: str, *, system: str | None = None,
                      timeout: float | None = None) -> tuple[str, dict]:
-        return await openai_chat(
-            client, self.base_url, model=self.model,
-            messages=build_messages(user, system_prefix=self.system_prefix, system=system),
-            temperature=self.temperature, max_tokens=self.max_tokens,
-            reasoning_effort=self.reasoning_effort, headers=self.headers, timeout=timeout,
-        )
+        """One request; errors are re-raised as :class:`ReaderRequestError`
+        with the host redacted (httpx messages carry the full URL)."""
+        try:
+            return await openai_chat(
+                client, self.base_url, model=self.model,
+                messages=build_messages(user, system_prefix=self.system_prefix, system=system),
+                temperature=self.temperature, max_tokens=self.max_tokens,
+                reasoning_effort=self.reasoning_effort, headers=self.headers, timeout=timeout,
+            )
+        except Exception as exc:
+            raise ReaderRequestError(self._scrub(f"{type(exc).__name__}: {exc}")) from None
 
 
 def summarize(answers: list[str], metas: list[dict]) -> dict:
