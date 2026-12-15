@@ -1,0 +1,241 @@
+"""OpenAI-compatible reader backend shared by the LoCoMo and LongMemEval runners.
+
+Opt-in (``--llm-backend openai``). It POSTs ``{base}/v1/chat/completions`` with
+model, messages and temperature (always sent), plus ``max_tokens`` and a
+top-level ``reasoning_effort`` only when they are set. A bearer token is read
+only from the environment variable named by ``--api-key-env``, never from argv.
+
+Only ``message.content`` is ever returned as the answer. ``reasoning_content``
+is counted, never scored: the judge sees the answer text alone.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import re
+from urllib.parse import urlsplit, urlunsplit
+
+REASONING_EFFORTS = ("off", "low", "high", "xhigh")
+
+#: Stands in for the host when no ``--endpoint-label`` is given.
+DEFAULT_ENDPOINT_LABEL = "redacted"
+
+
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+class _RefuseToken(argparse.Action):
+    """``--api-key`` exists only to refuse a token on argv (argv is readable by
+    every local user), and so that it is not taken as an abbreviation of
+    ``--api-key-env``. The value is never echoed."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        parser.error("a token is not accepted on the command line; put it in an "
+                     "environment variable and name that with --api-key-env")
+
+
+def add_cli_flags(p: argparse.ArgumentParser) -> None:
+    """The reader flags both runners share (``--llm-backend`` is per runner)."""
+    p.add_argument("--reasoning-effort", choices=REASONING_EFFORTS, default=None,
+                   help="openai backend: sent as the top-level reasoning_effort field. "
+                        "Unset (the default) sends no field.")
+    p.add_argument("--max-tokens", type=int, default=None,
+                   help="openai backend: sent as max_tokens (reasoning plus answer on "
+                        "most gateways). Unset sends no field.")
+    p.add_argument("--api-key-env", default=None, metavar="VAR",
+                   help="openai backend: name of an environment variable holding a bearer "
+                        "token. The token itself is never accepted on the command line.")
+    p.add_argument("--api-key", action=_RefuseToken, help=argparse.SUPPRESS)
+    p.add_argument("--system-prefix-file", default=None, metavar="PATH",
+                   help="openai backend: prepend a system message with this file's exact "
+                        "contents to every reader request, so the engine's prefix cache "
+                        "applies. Its sha256 is recorded.")
+    p.add_argument("--endpoint-label", default=None, metavar="LABEL",
+                   help="openai backend: label that replaces the endpoint host in the "
+                        f"results file (default '{DEFAULT_ENDPOINT_LABEL}').")
+    p.add_argument("--guidance-as-system", action="store_true",
+                   help="Product mode, any backend: send the fixed answer_context guidance "
+                        "as a system message and the context plus question as the user "
+                        "message. Off by default (payloads unchanged).")
+    p.add_argument("--taostask-ref", default=None, metavar="REF",
+                   help="taOStask GPU queue job id or lease id the run operates under, "
+                        "recorded verbatim in the results provenance.")
+
+
+def openai_flag_problems(args, backend: str) -> list[str]:
+    """Flags that only mean something on the openai backend."""
+    if backend == "openai":
+        return []
+    names = ("reasoning_effort", "max_tokens", "api_key_env", "system_prefix_file", "endpoint_label")
+    return [f"--{n.replace('_', '-')} needs --llm-backend openai"
+            for n in names if getattr(args, n, None) is not None]
+
+
+def bearer_headers(api_key_env: str | None) -> dict:
+    """``Authorization`` header from the named env var; {} when none is named.
+
+    Raises ValueError when the variable is named but empty, so a run never
+    goes out unauthenticated by accident.
+    """
+    if not api_key_env:
+        return {}
+    if not _ENV_NAME.fullmatch(api_key_env):
+        raise ValueError("--api-key-env takes the name of an environment variable, not a value")
+    token = os.environ.get(api_key_env, "")
+    if not token:
+        raise ValueError(f"--api-key-env names {api_key_env}, which is unset or empty")
+    return {"Authorization": f"Bearer {token}"}
+
+
+def load_system_prefix(path: str | None) -> tuple[str | None, str | None]:
+    """``(contents, sha256)`` of the prefix file, read as exact UTF-8 bytes."""
+    if not path:
+        return None, None
+    with open(path, "rb") as f:
+        raw = f.read()
+    return raw.decode("utf-8"), hashlib.sha256(raw).hexdigest()
+
+
+def redact_url(url: str, label: str | None) -> str:
+    """The base URL with its host replaced by ``label`` (scheme, port, path kept)."""
+    parts = urlsplit(url)
+    netloc = label or DEFAULT_ENDPOINT_LABEL
+    if parts.port is not None:
+        netloc = f"{netloc}:{parts.port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+def build_messages(user: str, *, system_prefix: str | None = None,
+                   system: str | None = None) -> list[dict]:
+    """Chat messages: at most one system message, then the user message.
+
+    The prefix file comes first, byte for byte, and the guidance (when sent as
+    system) follows it in the same message, so templates that accept a single
+    leading system message still work and the cached prefix is unchanged.
+    """
+    sys_text = (system_prefix or "") + (system or "")
+    messages = [{"role": "system", "content": sys_text}] if sys_text else []
+    messages.append({"role": "user", "content": user})
+    return messages
+
+
+def parse_chat_response(body: dict) -> tuple[str, dict]:
+    """``(answer, meta)`` from a /v1/chat/completions body.
+
+    The answer is ``message.content`` stripped, never ``reasoning_content``.
+    ``reasoning_tokens`` comes from ``usage.completion_tokens_details`` when
+    present, else the character length of ``reasoning_content`` (its source is
+    recorded). ``answer_tokens`` is completion minus reasoning only when both
+    come from usage, the whole completion when there was no reasoning, and
+    None when the split is unknown.
+    """
+    choices = body.get("choices") or []
+    choice = choices[0] if choices else {}
+    msg = choice.get("message") or {}
+    content = (msg.get("content") or "").strip()
+    usage = body.get("usage") or {}
+    prompt_tokens = usage.get("prompt_tokens")
+    completion_tokens = usage.get("completion_tokens")
+    details = usage.get("completion_tokens_details") or {}
+    reasoning_tokens = details.get("reasoning_tokens") if isinstance(details, dict) else None
+    source = "usage" if reasoning_tokens is not None else None
+    reasoning_text = msg.get("reasoning_content")
+    if reasoning_tokens is None and reasoning_text:
+        reasoning_tokens, source = len(reasoning_text), "reasoning_content_chars"
+    if completion_tokens is None:
+        answer_tokens = None
+    elif source == "usage":
+        answer_tokens = completion_tokens - reasoning_tokens
+    elif source is None:
+        answer_tokens = completion_tokens
+    else:
+        answer_tokens = None
+    return content, {
+        "finish_reason": choice.get("finish_reason"),
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "reasoning_tokens_source": source,
+        "answer_tokens": answer_tokens,
+    }
+
+
+async def openai_chat(client, base_url: str, *, model: str, messages: list[dict],
+                      temperature: float, max_tokens: int | None = None,
+                      reasoning_effort: str | None = None, headers: dict | None = None,
+                      timeout: float | None = None) -> tuple[str, dict]:
+    """One reader request; returns ``(answer, meta)``. HTTP errors raise."""
+    payload: dict = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "stream": False,
+    }
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+    if reasoning_effort is not None:
+        payload["reasoning_effort"] = reasoning_effort
+    kw: dict = {"json": payload, "headers": headers or {}}
+    if timeout is not None:
+        kw["timeout"] = timeout
+    resp = await client.post(f"{base_url}/v1/chat/completions", **kw)
+    resp.raise_for_status()
+    return parse_chat_response(resp.json())
+
+
+class ReaderConfig:
+    """Everything the openai reader needs, resolved once per run."""
+
+    def __init__(self, *, base_url: str, model: str, temperature: float,
+                 max_tokens: int | None, reasoning_effort: str | None,
+                 api_key_env: str | None, system_prefix_file: str | None,
+                 endpoint_label: str | None, guidance_as_system: bool,
+                 taostask_ref: str | None):
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self.reasoning_effort = reasoning_effort
+        self.headers = bearer_headers(api_key_env)
+        self.system_prefix, self.system_prefix_sha256 = load_system_prefix(system_prefix_file)
+        self.endpoint = redact_url(self.base_url, endpoint_label)
+        self.guidance_as_system = guidance_as_system
+        self.taostask_ref = taostask_ref
+
+    def provenance(self) -> dict:
+        return {
+            "backend": "openai",
+            "endpoint": self.endpoint,
+            "model": self.model,
+            "reasoning_effort": self.reasoning_effort,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "system_prefix_sha256": self.system_prefix_sha256,
+            "guidance_as_system": self.guidance_as_system,
+            "taostask_ref": self.taostask_ref,
+        }
+
+    async def answer(self, client, user: str, *, system: str | None = None,
+                     timeout: float | None = None) -> tuple[str, dict]:
+        return await openai_chat(
+            client, self.base_url, model=self.model,
+            messages=build_messages(user, system_prefix=self.system_prefix, system=system),
+            temperature=self.temperature, max_tokens=self.max_tokens,
+            reasoning_effort=self.reasoning_effort, headers=self.headers, timeout=timeout,
+        )
+
+
+def summarize(answers: list[str], metas: list[dict]) -> dict:
+    """Empty-answer and finish_reason=length rates over the reader requests."""
+    n = len(metas)
+    empty = sum(1 for a in answers if not (a or "").strip())
+    length = sum(1 for m in metas if m.get("finish_reason") == "length")
+    return {
+        "requests": n,
+        "empty_answers": empty,
+        "finish_reason_length": length,
+        "empty_answer_rate": round(empty / n, 4) if n else 0.0,
+        "finish_reason_length_rate": round(length / n, 4) if n else 0.0,
+    }

@@ -27,6 +27,7 @@ from benchmarks.product_context import (
     PRODUCT_AGENT,
     DEFAULT_READER_OVERHEAD,
     PRODUCT_PROMPT,
+    PRODUCT_USER_PROMPT,
     count_in,
     check_ingest,
     new_product_dir,
@@ -38,6 +39,7 @@ from benchmarks.product_context import (
     release_product_stores,
     resolve_context_mode as _resolve_context_mode,
 )
+from benchmarks import openai_reader
 from taosmd import api as _api
 from taosmd.answer_context import answer_context as _answer_context
 from taosmd.knowledge_graph import TemporalKnowledgeGraph
@@ -586,7 +588,8 @@ class ReaderError(RuntimeError):
 
 
 async def llm_answer_product(client, context: str, question: str, guidance: str,
-                             num_ctx: int, timeout: float = 600.0) -> tuple[str, int | None]:
+                             num_ctx: int, timeout: float = 600.0,
+                             guidance_as_system: bool = False) -> tuple[str, int | None]:
     """Generate the answer from an answer_context result.
 
     The guidance text is the instruction, the context goes in whole (no
@@ -597,14 +600,21 @@ async def llm_answer_product(client, context: str, question: str, guidance: str,
     so a prompt the server truncated or a token estimate that was too low shows
     in the results. A failed call raises :class:`ReaderError` instead of
     returning an empty answer, so a timeout is never scored as a wrong answer.
+    ``guidance_as_system`` sends the guidance as a system message and the
+    context plus question as the user message (default off: unchanged).
     """
-    prompt = PRODUCT_PROMPT.format(guidance=guidance, context=context, question=question)
+    if guidance_as_system:
+        messages = openai_reader.build_messages(
+            PRODUCT_USER_PROMPT.format(context=context, question=question), system=guidance)
+    else:
+        prompt = PRODUCT_PROMPT.format(guidance=guidance, context=context, question=question)
+        messages = [{"role": "user", "content": prompt}]
     try:
         resp = await client.post(
             f"{REMOTE_LLM_URL}/api/chat",
             json={
                 "model": REMOTE_LLM_MODEL,
-                "messages": [{"role": "user", "content": prompt}],
+                "messages": messages,
                 "stream": False,
                 "think": False,
                 "options": _gen_options(num_ctx=num_ctx, temperature=0, num_predict=100),
@@ -617,6 +627,66 @@ async def llm_answer_product(client, context: str, question: str, guidance: str,
     except Exception as exc:
         raise ReaderError(f"{type(exc).__name__}: {exc}") from exc
     return body.get("message", {}).get("content", ""), body.get("prompt_eval_count")
+
+
+async def llm_answer_product_openai(client, reader: openai_reader.ReaderConfig, context: str,
+                                    question: str, guidance: str,
+                                    timeout: float = 600.0) -> tuple[str, dict]:
+    """The product-mode reader on the openai backend: ``(answer, meta)``.
+
+    Same prompt as :func:`llm_answer_product`; the answer is the message
+    content only (never reasoning_content). A failed call raises
+    :class:`ReaderError`.
+    """
+    if reader.guidance_as_system:
+        user, system = PRODUCT_USER_PROMPT.format(context=context, question=question), guidance
+    else:
+        user = PRODUCT_PROMPT.format(guidance=guidance, context=context, question=question)
+        system = None
+    try:
+        return await reader.answer(client, user, system=system, timeout=timeout)
+    except Exception as exc:
+        raise ReaderError(f"{type(exc).__name__}: {exc}") from exc
+
+
+def _check_reader_args(args, context_mode: str, use_llm: bool) -> openai_reader.ReaderConfig | None:
+    """Refuse reader flags that would be ignored; build the openai reader."""
+    if args is None:
+        return None
+    backend = getattr(args, "llm_backend", "ollama") or "ollama"
+    problems = openai_reader.openai_flag_problems(args, backend)
+    gas = bool(getattr(args, "guidance_as_system", False))
+    if gas and context_mode != "product":
+        problems.append("--guidance-as-system needs --context product")
+    if backend != "openai":
+        refuse(problems)
+        return None
+    if context_mode != "product":
+        problems.append("--llm-backend openai needs --context product")
+    if not use_llm:
+        problems.append("--llm-backend openai needs --llm")
+    if not getattr(args, "llm_server_url", None):
+        problems.append("--llm-backend openai needs --llm-server-url")
+    if not getattr(args, "model", None):
+        problems.append("--llm-backend openai needs --model")
+    reader = None
+    if not problems:
+        try:
+            reader = openai_reader.ReaderConfig(
+                base_url=args.llm_server_url, model=args.model,
+                temperature=float(getattr(args, "gen_temp", 0.0)),
+                max_tokens=getattr(args, "max_tokens", None),
+                reasoning_effort=getattr(args, "reasoning_effort", None),
+                api_key_env=getattr(args, "api_key_env", None),
+                system_prefix_file=getattr(args, "system_prefix_file", None),
+                endpoint_label=getattr(args, "endpoint_label", None),
+                guidance_as_system=gas,
+                taostask_ref=getattr(args, "taostask_ref", None),
+            )
+        except (OSError, ValueError) as exc:
+            problems.append(str(exc))
+    refuse(problems)
+    return reader
 
 
 MULTIHOP_PROMPT = """Split this question into 2 or 3 shorter, focused sub-queries that together cover everything needed to answer it. Respond with one sub-query per line. No numbering, no explanation.
@@ -1120,6 +1190,10 @@ async def run_benchmark(
     reader_timeout = 600.0
     product_env = None
     answer_failures = 0
+    guidance_as_system = False
+    taostask_ref = None
+    reader_answers: list[str] = []
+    reader_metas: list[dict] = []
     if args is not None:
         limit = args.limit
         question_type = args.type
@@ -1138,6 +1212,9 @@ async def run_benchmark(
         answer_limit = getattr(args, "answer_limit", None)
         answer_neighbors = getattr(args, "answer_neighbors", None)
         reader_timeout = float(getattr(args, "reader_timeout", None) or 600.0)
+        guidance_as_system = bool(getattr(args, "guidance_as_system", False))
+        taostask_ref = getattr(args, "taostask_ref", None)
+    reader = _check_reader_args(args, context_mode, use_llm)
 
     # Parse TAOSMD_LME_STREAMS (exits on invalid value)
     streams = _parse_streams_env()
@@ -1422,11 +1499,23 @@ async def run_benchmark(
             # Step 1: LLM generates answer from recalled context
             if context_mode == "product":
                 try:
-                    answer, prompt_tokens = await llm_answer_product(
-                        llm_client, full_context, question, prod["guidance"],
-                        reader_ctx_tokens + reader_overhead, timeout=reader_timeout)
-                    product_meta["prompt_eval_count"] = prompt_tokens
-                    if prompt_tokens is not None and prompt_tokens >= reader_ctx_tokens + reader_overhead:
+                    if reader is not None:
+                        answer, rmeta = await llm_answer_product_openai(
+                            llm_client, reader, full_context, question, prod["guidance"],
+                            timeout=reader_timeout)
+                        product_meta["prompt_eval_count"] = rmeta["prompt_tokens"]
+                        product_meta["reader"] = rmeta
+                        reader_answers.append(answer)
+                        reader_metas.append(rmeta)
+                    else:
+                        answer, prompt_tokens = await llm_answer_product(
+                            llm_client, full_context, question, prod["guidance"],
+                            reader_ctx_tokens + reader_overhead, timeout=reader_timeout,
+                            guidance_as_system=guidance_as_system)
+                        product_meta["prompt_eval_count"] = prompt_tokens
+                    # The openai gateway's window is its own, not num_ctx.
+                    if (reader is None and prompt_tokens is not None
+                            and prompt_tokens >= reader_ctx_tokens + reader_overhead):
                         product_meta["prompt_truncated"] = True
                         print(f"    [PROMPT TRUNCATED] q={i}: server read {prompt_tokens} tokens, "
                               f"window {reader_ctx_tokens + reader_overhead}", file=sys.stderr)
@@ -1542,7 +1631,7 @@ async def run_benchmark(
         result_doc = {
             "question_type": question_type,
             "limit": limit,
-            "generator": REMOTE_LLM_MODEL,
+            "generator": reader.model if reader is not None else REMOTE_LLM_MODEL,
             "judge": JUDGE_MODEL,
             "rerank": RERANK,
             "decompose": DECOMPOSE,
@@ -1583,6 +1672,18 @@ async def run_benchmark(
                 "method_regex": method_regex_count,
             },
         }
+        # New keys only when their flag is set, so default result files keep
+        # their shape.
+        if reader is not None:
+            result_doc["reader_provenance"] = reader.provenance()
+            result_doc["reader_summary"] = openai_reader.summarize(reader_answers, reader_metas)
+            rs = result_doc["reader_summary"]
+            print(f"  reader: {rs['requests']} requests, empty answers {rs['empty_answer_rate']:.1%}, "
+                  f"finish_reason=length {rs['finish_reason_length_rate']:.1%}")
+        elif guidance_as_system:
+            result_doc["guidance_as_system"] = True
+        if taostask_ref:
+            result_doc["taostask_ref"] = taostask_ref
         with open(out_path, "w") as f:
             json.dump(result_doc, f, indent=2)
         print(f"  results -> {out_path}")
@@ -1599,7 +1700,7 @@ async def run_benchmark(
     return overall
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Evaluate taOSmd on LongMemEval")
     parser.add_argument("--limit", type=int, default=50, help="Number of questions to run")
     parser.add_argument("--type", type=str, default=None, help="Filter by question type")
@@ -1686,7 +1787,28 @@ def main() -> None:
         default=None,
         help="Product mode: neighbouring turns either side of each hit (default: the product default).",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--llm-backend",
+        default="ollama",
+        choices=("ollama", "openai"),
+        help="Product-mode reader backend. 'ollama' (default) is the reader at "
+             "TAOSMD_OLLAMA_URL. 'openai' POSTs /v1/chat/completions on an "
+             "OpenAI-compatible gateway (--llm-server-url, --model) and records "
+             "per-request usage. The judge always stays on the Ollama judge path.",
+    )
+    parser.add_argument("--llm-server-url", default=None,
+                        help="openai backend: base URL of the gateway (host redacted in "
+                             "the results, see --endpoint-label).")
+    parser.add_argument("--model", default=None, help="openai backend: model name sent per request.")
+    parser.add_argument("--gen-temp", type=float, default=0.0,
+                        help="openai backend: temperature, always sent explicitly and "
+                             "recorded (default 0.0, as the product-mode reader).")
+    openai_reader.add_cli_flags(parser)
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
 
     asyncio.run(run_benchmark(args=args))
 
