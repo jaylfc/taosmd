@@ -47,6 +47,18 @@
   - [6.x E-055: jina-reranker-v3 and v3.5 as an opt-in reranker against bge-reranker-v2-m3 and free rerankers (judge-free LoCoMo R@K)](#6x-e-055-jina-reranker-v3-and-v35-as-an-opt-in-reranker-against-bge-reranker-v2-m3-and-free-rerankers-judge-free-locomo-rk)
   - [6.x E-056: Bespoke Nimble as an opt-in auxiliary judge (agreement with the primary judge and with a blind-labelled sample)](#6x-e-056-bespoke-nimble-as-an-opt-in-auxiliary-judge-agreement-with-the-primary-judge-and-with-a-blind-labelled-sample)
   - [6.x E-057: PerLTQA as an opt-in eval set (does it rank the shipped recipes differently from LoCoMo?)](#6x-e-057-perltqa-as-an-opt-in-eval-set-does-it-rank-the-shipped-recipes-differently-from-locomo)
+  - [6.x E-058: LongMemEval-M at months scale (judge-free Recall@5)](#6x-e-058-longmemeval-m-at-months-scale-judge-free-recall5)
+  - [6.x E-059: the taOS resident model as the taOSmd reader](#6x-e-059-the-taos-resident-model-as-the-taosmd-reader)
+  - [6.x E-060: Qwen4-35B-A3B reader framing, Chain-of-Note prompting, and evidence budget on LongMemEval-S and LoCoMo](#6x-e-060-qwen4-35b-a3b-reader-framing-chain-of-note-prompting-and-evidence-budget-on-longmemeval-s-and-locomo)
+  - [6.x E-061: Query date-window retrieval with hs-date-1 (CPU only, judge-free Recall@5)](#6x-e-061-query-date-window-retrieval-with-hs-date-1-cpu-only-judge-free-recall5)
+  - [6.x E-062: Memory-focused reranker bake-off (ettin-150m-memory, QRRanker, hs-decide-1-flash) and conditional abstention gate](#6x-e-062-memory-focused-reranker-bake-off-ettin-150m-memory-qrranker-hs-decide-1-flash-and-conditional-abstention-gate)
+  - [6.x E-051: Which read-path streams earn their place on LongMemEval oracle (leave-one-out and each-alone ablation of the runner's three context streams)](#6x-e-051-which-read-path-streams-earn-their-place-on-longmemeval-oracle-leave-one-out-and-each-alone-ablation-of-the-runners-three-context-streams)
+  - [6.x E-052: UltraBERT-Embed-150M against arctic-embed-s as the dense embedder (judge-free R@K and CPU cost)](#6x-e-052-ultrabert-embed-150m-against-arctic-embed-s-as-the-dense-embedder-judge-free-rk-and-cpu-cost)
+  - [6.x E-053: Granite-4.2-3B on the Orange Pi NPU (rkllm w8a8), speed and memory only, against Qwen3.5-2B](#6x-e-053-granite-42-3b-on-the-orange-pi-npu-rkllm-w8a8-speed-and-memory-only-against-qwen35-2b)
+  - [6.x E-054: Nemotron-3.5-Embed-1B as a GPU-tier embedder against arctic-embed-s (judge-free R@K)](#6x-e-054-nemotron-35-embed-1b-as-a-gpu-tier-embedder-against-arctic-embed-s-judge-free-rk)
+  - [6.x E-055: jina-reranker-v3 and v3.5 as an opt-in reranker against bge-reranker-v2-m3 and free rerankers (judge-free LoCoMo R@K)](#6x-e-055-jina-reranker-v3-and-v35-as-an-opt-in-reranker-against-bge-reranker-v2-m3-and-free-rerankers-judge-free-locomo-rk)
+  - [6.x E-056: Bespoke Nimble as an opt-in auxiliary judge (agreement with the primary judge and with a blind-labelled sample)](#6x-e-056-bespoke-nimble-as-an-opt-in-auxiliary-judge-agreement-with-the-primary-judge-and-with-a-blind-labelled-sample)
+  - [6.x E-057: PerLTQA as an opt-in eval set (does it rank the shipped recipes differently from LoCoMo?)](#6x-e-057-perltqa-as-an-opt-in-eval-set-does-it-rank-the-shipped-recipes-differently-from-locomo)
 - [7. Revision Log](#7-revision-log)
 
 ### Finding Index
@@ -162,7 +174,7 @@ Every row is stable. IDs are never reused. E-ids carry over when an experiment m
 | E-056 | Bespoke Nimble 9B decision models as an opt-in auxiliary judge: v1 and v2 (Apache-2.0, read 2026-11-25) first, then v3 (CC BY-NC 4.0, read 2026-11-25: non-commercial use only, benchmark judge only, fetched after the user accepts the licence on first use), plus the Qwen3.5-9B base with our judge prompt, against qwen3:4b-instruct-2507 (primary) with llama3.1:8b, gemma4:e2b and nemotron-3-nano:4b as reference judges, on saved, already-judged reader answers (about 1,800 items, no reader re-run) and a 300-item blind-labelled sample. Kill: unusable adapter output on more than 2% of items, pooled Cohen's kappa against the primary more than 0.04 below llama3.1:8b's, or blind-sample accuracy 5 points or more below llama3.1:8b's. Never changes the judge of a published number | [6](#6x-e-056-bespoke-nimble-as-an-opt-in-auxiliary-judge-agreement-with-the-primary-judge-and-with-a-blind-labelled-sample) | PRE-REGISTERED 2026-11-25, not run; defaults and judges unchanged until it resolves | none yet (results will land under benchmarks/results/) |
 | E-057 | PerLTQA (personal semantic and episodic memory QA, reported CC BY-NC 4.0, licence to be read at a pinned commit before any compute; eval only, fetched after the user accepts the licence on first use, never vendored, results files hold ids and scores only) as an opt-in eval set: maxsim-rerank-9b, fast-8b and lite-pi (retrieval only) through answer_context on a fixed-seed 1,000-question stratified sample, qwen3:4b-instruct-2507 primary and llama3.1:8b judges, and judge-free retrieval R@5 if gold evidence ids exist. Kept only if it separates two arms that tie on LoCoMo and LongMemEval by 4 or more points or orders them differently; otherwise recorded as redundant. Kill: scoring or publishing not permitted, a runner port over about 1 day, or more than 5% of questions unanswerable from the provided memory | [6](#6x-e-057-perltqa-as-an-opt-in-eval-set-does-it-rank-the-shipped-recipes-differently-from-locomo) | PRE-REGISTERED 2026-11-25, not run; harness-gated (no PerLTQA runner yet); defaults unchanged (an eval set changes no default) | none yet (results will land under benchmarks/results/) |
 | E-058 | LongMemEval-M at months scale: judge-free Recall@5 on the full 500 questions (about 500 dated sessions, roughly 1.5M tokens per question) under the shipped retrieval config, with a same-host LongMemEval-S control, a breakdown by question type and evidence age, and ingest, latency, size and memory cost | [6.x](#6x-e-058-longmemeval-m-at-months-scale-judge-free-recall5) | pre-registered | this entry, 2026-12-15 |
-| E-059 | taOS resident model as the taOSmd reader: Qwen4-35B-A3B on the taOS Strata engine, shared through its OpenAI-compatible gateway, answering through answer_context on LongMemEval oracle (full 500, reasoning off and low) and LoCoMo (full 1540, reasoning off), judged by fixed external judges against a same-commit run of the 12 GB factual-recall reader | [6.x](#6x-e-059-the-taos-resident-model-as-the-taosmd-reader) | pre-registered | this entry, 2026-12-15 |
+| E-059 | taOS resident model as the taOSmd reader: Qwen4-35B-A3B on the taOS Strata engine, shared through its OpenAI-compatible gateway, answering through answer_context: a 240-question Stage 0 screen over reasoning off, low, high and xhigh and two sampling sets picks a winner and runner-up, which then run on LongMemEval oracle (full 500) and LoCoMo (full 1540), judged by fixed external judges against same-commit runs of the shipped readers (granite4.1:8b factual-recall and qwen3.5:9b balanced) | [6.x](#6x-e-059-the-taos-resident-model-as-the-taosmd-reader) | pre-registered | this entry, 2026-12-15 |
 | E-060 | Reader framing on Qwen4-35B-A3B, one lever at a time on LongMemEval-S full 500 with LoCoMo confirmation: relative-age session headers plus upgraded guidance, compact Chain-of-Note JSON, and an evidence-budget sweep (4K to 32K), against a same-commit control using the E-059 winning settings | [6.x](#6x-e-060-qwen4-35b-a3b-reader-framing-chain-of-note-prompting-and-evidence-budget-on-longmemeval-s-and-locomo) | pre-registered | this entry, 2026-12-15 |
 | E-061 | Query date windows in retrieval from hs-date-1 (MIT, CPU, about 1 ms): judge-free any- and all-evidence Recall@5 on LongMemEval-S temporal questions and LoCoMo temporal questions, with an invented-date guard on non-temporal queries; a candidate arm for E-058 if it passes | [6.x](#6x-e-061-query-date-window-retrieval-with-hs-date-1-cpu-only-judge-free-recall5) | pre-registered | this entry, 2026-12-15 |
 | E-062 | Memory reranker bake-off (ettin-150m memory fine-tune on CPU, QRRanker and hs-decide-1-flash on the 3060) against bge-reranker-v2-m3 and no reranker, judge-free Recall@10 with per-tier latency and VRAM caps, models trained on LoCoMo or LongMemEval excluded, plus a conditional hs-decide-1-flash abstention gate | [6.x](#6x-e-062-memory-focused-reranker-bake-off-ettin-150m-memory-qrranker-hs-decide-1-flash-and-conditional-abstention-gate) | pre-registered | this entry, 2026-12-15 |
@@ -1738,7 +1750,7 @@ Why. F-001 (97.0% Recall@5) is measured on LongMemEval-S, where each question's 
 
 Arms. One primary arm: the shipped retrieval config exactly as used for F-001 (benchmarks/longmemeval_enhanced.py defaults, the shipped embedder), at a pinned taOSmd commit recorded before the run. One control arm: LongMemEval-S, full 500, same commit, same host, same config, run in the same session as the primary arm. No reader model and no judge: this is retrieval only.
 
-Data. longmemeval_m_cleaned.json and longmemeval_s_cleaned.json from the upstream LongMemEval release, each pinned by sha256 in benchmarks/data/README.md before any run. Full 500 questions for both; no sampling.
+Data. longmemeval_m_cleaned.json from the upstream LongMemEval release, plus the F-001 file longmemeval_s_full.json for the LongMemEval-S control, each pinned by sha256 in benchmarks/data/README.md before any run. Full 500 questions for both; no sampling.
 
 Metrics. Primary: Recall@5 on M (a question counts as found when at least one of its evidence sessions is in the top 5, the F-001 definition). Also reported: Recall@10 and Recall@20; Recall@5 per question type; Recall@5 by evidence age, bucketed by the gap between the evidence session's date and the question date (under 1 week, 1 to 4 weeks, 1 to 3 months, over 3 months); and cost: ingest time per question, query latency p50 and p95, store size on disk per question, and peak resident memory. The same breakdowns are reported for the S control.
 
@@ -1750,11 +1762,13 @@ KILL CRITERION, fixed before any compute (verbatim): "Months-scale retrieval is 
 
 Open items, not decided here: (1) The run host and slot are set with the bench-host owners; retrieval is CPU-bound, so it need not hold a GPU. (2) The harness needs a dataset argument, the age buckets and the cost counters; that work lands before the run and does not change the retrieval path.
 
+Amendment 2, 2026-12-15, before any compute (from the PR review). (a) The LongMemEval-S control uses longmemeval_s_full.json, the file behind F-001, so a missed 0.970 cannot come from a dataset difference. (b) A months-scale claim from the primary arm names the F-001 harness. A claim about the shipped retrieval path is made only if the product-path arm also reaches Recall@5 of at least 0.90 on the full 500; otherwise the product-path shortfall is recorded under Negative results and the claim stays harness-only.
+
 ### 6.x E-059: the taOS resident model as the taOSmd reader
 
 Pre-registered 2026-12-15, before any compute.
 
-Why. Inside taOS a strong local model is always loaded. taOSmd's retrieval is already strong (F-001), and the end-to-end answer step is where accuracy is lost (42.8 to 61.4 on LongMemEval oracle with the shipped 9B and 12B readers). Sharing the resident model costs no extra memory, so the question is how much it adds as the reader.
+Why. Inside taOS a strong local model is always loaded. taOSmd's retrieval is already strong (F-001), and the end-to-end answer step is where accuracy is lost (42.8 Qwen judge for the shipped qwen3.5:9b, N-017, up to 54.8 Qwen / 60.4 llama for the shipped granite4.1:8b factual-recall reader, F-016, on LongMemEval oracle full 500). Sharing the resident model costs no extra memory, so the question is how much it adds as the reader.
 
 Reader. On the 3090 tier the taOS resident model is Qwen4-35B-A3B (UD-IQ4_XS, MTP drafting) on the Strata engine, reached through its OpenAI-compatible gateway under the model name "qwen4", context 262144. The endpoint, engine version and model file are recorded from Strata at the start of the slot. Every request carries the same fixed system prompt prefix so the engine's prefix cache applies; temperature, max_tokens and the prompt template are those of the shipped product mode.
 
@@ -1765,7 +1779,7 @@ A. LongMemEval oracle, full 500, the selected combo (500 requests).
 B. LongMemEval oracle, full 500, the runner-up combo (500 requests).
 C. LoCoMo, full 1540, the selected combo (1540 requests).
 Full-run scores are reported over all questions and again excluding the 240 screen questions, so selection on the screen cannot inflate them unseen.
-Control. The 12 GB factual-recall reader (gemma4:12b) on A's and C's questions, at the same commit with the same harness. Without a same-commit control, the comparison is reported as indicative only and no default changes.
+Control. The shipped readers, granite4.1:8b (factual-recall, 12 GB, F-016) and qwen3.5:9b (balanced, the default), on every arm's questions, at the same commit with the same harness. Without a same-commit control, the comparison is reported as indicative only and no default changes.
 
 Amendment, 2026-12-15, before any compute (from the advisor review). (1) Output budget: max_tokens counts reasoning and answer together on this endpoint, so it is 512 at reasoning off, 8192 at low and 16384 at high and xhigh. Every request logs finish_reason, reasoning tokens and answer tokens. Any arm with more than 2 percent of answers empty or cut off by length is void until the budget is fixed. (2) Prompt shape: the fixed guidance moves into a system message, identical on every request, and the retrieved context and question form the user message. The same shape is used for the control. Only the system prefix is expected to hit the prefix cache, so each request is budgeted as a cold prefill. (3) Temperature is set explicitly on every request in both runners, never left to a runner default. (4) The per-category guard applies only where the drop is more than 5 points AND at least 3 questions, so a category of 30 cannot kill on two borderline calls. (5) Abstention is reported two ways: accuracy on the abstention questions, and the false-abstention rate on answerable questions. (6) Before the control runs, gemma4:12b is checked to fit its 34,304-token context on the chosen card with no CPU spill; if it spills, the host or context is changed and recorded.
 
@@ -1776,6 +1790,8 @@ Cost. Wall time, prompt and completion tokens per request, and p50 and p95 laten
 KILL CRITERION, fixed before any compute (verbatim): "The resident model becomes the recommended taOSmd reader inside taOS only if, against the same-commit factual-recall control, it is at least 5 points better on LongMemEval oracle full 500 (arm A or B) under both judges, and at least 3 points better on LoCoMo full 1540 under both judges, with no question type or category more than 5 points worse (per amendment (4), a drop counts only if it is also at least 3 questions). Otherwise the shipped readers stay as the taOS default and the result is recorded under Negative results. Arm B replaces arm A as the recommendation only if it adds at least 2 points under both judges."
 
 Open items, not decided here: (1) The reader backend: the runners need an OpenAI-compatible reader option that passes reasoning_effort and records the endpoint; that harness work lands before the run and does not change retrieval. (2) The slot and host for the judges and the gemma4:12b control are set with Strata-dev and taOS-dev. (3) Extraction, crystallisation and reranking with the resident model are separate follow-up entries, each with its own criterion.
+
+Amendment 2, 2026-12-15, before any compute (from the PR review). (a) Controls: the readers users actually get, granite4.1:8b (factual-recall, F-016) and qwen3.5:9b (balanced default), run at the same commit on every arm's questions. The kill criterion's "same-commit factual-recall control" is granite4.1:8b, and the resident model must also beat qwen3.5:9b by the same margins to be recommended. gemma4:12b, the prior pick (N-017), is not run. The VRAM fit check applies to both controls. (b) Arm D: if arm B beats arm A by at least 2 points under both judges on LongMemEval oracle, the runner-up also runs LoCoMo full 1540, and B replaces A only if it meets the same LoCoMo margin and category guard as A.
 
 ### 6.x E-060: Qwen4-35B-A3B reader framing, Chain-of-Note prompting, and evidence budget on LongMemEval-S and LoCoMo
 
@@ -1801,6 +1817,8 @@ Open items, not decided here: (1) Control C0's reasoning_effort and sampling pre
 
 Below is the full inline markdown of my E-058/E-059 & Strong-Reader Review report (taosmd-e058-e059-reader-review.md):
 
+Amendment, 2026-12-15, before any compute (from the PR review). (a) Arm 2 always runs at the control's reasoning setting and sampling, so the framing change is the only difference from Arm 1. A reasoning-off variant of Arm 2 is optional and descriptive, and never decides adoption. (b) The control reader inherits E-059's amended controls: the reference points are the E-059 winning Qwen4 settings and the shipped readers, not gemma4:12b.
+
 ### 6.x E-061: Query date-window retrieval with hs-date-1 (CPU only, judge-free Recall@5)
 
 Pre-registered 2026-12-15, before any compute.
@@ -1816,7 +1834,7 @@ Arms (all CPU only, judge-free retrieval, pinned taOSmd commit, real product ing
 - Conditional follow-up (E-058 M-scale candidate): ONLY if Arm 1 or Arm 2 passes the kill criterion below on LongMemEval-S and LoCoMo, register the winning arm as a candidate arm on E-058's LongMemEval-M full-500 run.
 
 Data.
-1. LongMemEval-S (`longmemeval_s_cleaned.json`, full 500, with temporal-reasoning subset reported separately and non-temporal subset checked for regressions).
+1. LongMemEval-S (`longmemeval_s_full.json`, the F-001 file, full 500, with temporal-reasoning subset reported separately and non-temporal subset checked for regressions).
 2. LoCoMo full-1540 (temporal category reported separately alongside overall).
 3. Parser sanity set: a frozen local query set of 200 queries (100 explicit/relative temporal queries with ground-truth `DateRange` spans + 100 non-temporal queries from our own benchmark/product prompts) measuring exact date-range match accuracy and false/invented-date rate on non-temporal queries.
 
@@ -1827,6 +1845,8 @@ KILL CRITERION, fixed before any compute (verbatim): "hs-date-1 date-window retr
 Open items, not decided here: (1) The exact soft-boost weight `w` is tuned ONLY on a fixed 50-question dev slice (never the full test set) or fixed at one conservative pre-run value before running full 500 / full 1540. (2) Exact `text2date` wheel/commit SHA is recorded in Step 0. (3) Promotion to LongMemEval-M runs only after S passes.
 
 ---
+
+Amendment, 2026-12-15, before any compute (from the PR review). (a) The soft-boost weight is fixed before any run at w = 0.2, the existing temporal_boost default, and is not tuned, so no scored question is used for selection. (b) The LongMemEval-S file is longmemeval_s_full.json, the F-001 file. (c) The ~1 ms CPU parse latency is the vendor's figure from the hs-date-1 model card at the pinned revision; this run measures it on our hardware and the kill criterion uses the measured value.
 
 ### 6.x E-062: Memory-focused reranker bake-off (ettin-150m-memory, QRRanker, hs-decide-1-flash) and conditional abstention gate
 
@@ -1862,12 +1882,15 @@ KILL CRITERION, fixed before any compute (verbatim): "A candidate reranker in E-
 
 Open items, not decided here: (1) Step 0 licence, `trust_remote_code` audit, and QR-head seed-data check for `QRRanker` plus training-data provenance check for `hs-decide-1-flash`. (2) 3060 GPU bench slot coordinated with taOS-dev (since 3060 hosts Caveling and voice/image services). (3) Conditional Arm 4 remains dormant until E-059 abstention numbers report.
 
+Amendment, 2026-12-15, before any compute (from the PR review). (a) Any-evidence Recall@10 decides both the 2.0-point gain and the 0.5-point non-regression check; all-evidence Recall@10, Recall@5 and nDCG@10 are descriptive. (b) Conditional Arm 4 is decided on the 450 held-out LongMemEval questions only, never on the 50 used for tuning; the all-500 score is descriptive.
+
 ## 7. Revision Log
 
 This log is append-only. History is never rewritten.
 
 | Date | Edition | Changes |
 |---|---|---|
+| 2026-12-15 | 1.95 | Before any compute, folded in the PR review of E-058 to E-062. E-059 controls are now the shipped readers (granite4.1:8b factual-recall and qwen3.5:9b balanced), since the 12 GB factual-recall profile ships granite, not gemma4:12b; a conditional arm D runs the runner-up on LoCoMo before it can replace the winner; the index row describes Stage 0. E-058 uses the F-001 file for the S control and limits a product-path claim to the product arm. E-060 holds reasoning fixed across the framing arms. E-061 fixes w at 0.2 instead of tuning it, and marks the 1 ms latency as vendor-reported. E-062 names any-evidence Recall@10 as deciding and decides arm 4 on held-out questions. The reader-range numbers now cite N-017 and F-016. E-051 to E-062 added to the table of contents. |
 | 2026-12-15 | 1.94 | Index wording only: the E-058 row now names the question-type breakdown that its section already requires. No design, threshold or result changed. |
 | 2026-12-15 | 1.93 | Pre-registered E-061 (hs-date-1 query date windows in retrieval) and E-062 (memory reranker bake-off with a conditional abstention gate), each with a licence and contamination Step 0 and a kill criterion, before any compute. Drafted by the taOSmd research advisor and adopted unchanged. Index rows added in the same edit. |
 | 2026-12-15 | 1.92 | Pre-registered E-060 (reader framing on the taOS resident model: relative-age headers and upgraded guidance, compact Chain-of-Note, evidence-budget sweep, on LongMemEval-S with LoCoMo confirmation) with its kill criterion before any compute. Drafted by the taOSmd research advisor and adopted with one change: the low-effort output budget is aligned with E-059 (8192). Index row added in the same edit. |
