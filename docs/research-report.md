@@ -1753,17 +1753,20 @@ Why. Inside taOS a strong local model is always loaded. taOSmd's retrieval is al
 
 Reader. On the 3090 tier the taOS resident model is Qwen4-35B-A3B (UD-IQ4_XS, MTP drafting) on the Strata engine, reached through its OpenAI-compatible gateway under the model name "qwen4", context 262144. The endpoint, engine version and model file are recorded from Strata at the start of the slot. Every request carries the same fixed system prompt prefix so the engine's prefix cache applies; temperature, max_tokens and the prompt template are those of the shipped product mode.
 
-Arms, all through answer_context (--context product) at one pinned taOSmd commit, with --reader-ctx-tokens 32768:
-A. LongMemEval oracle, full 500, reasoning_effort off (500 requests).
-B. LongMemEval oracle, full 500, reasoning_effort low (500 requests).
-C. LoCoMo, full 1540, reasoning_effort off (1540 requests).
+Stage 0, the config screen (added 2026-12-15, before any compute). Qwen4's sampling and reasoning settings are chosen by a small screen, not assumed. Grid: reasoning_effort off, low, high and xhigh, each at temperature 0 and at the vendor-recommended sampling for that mode (temperature, top_p, top_k as published on the model card, recorded with its source), so 8 combos. Screen set: 120 LongMemEval oracle questions stratified by question type and 120 LoCoMo questions stratified by category, chosen by a fixed seed and listed by id before any run (1,920 requests in all). The prompt, context budget and everything else are as in the full arms. Selection rule, fixed now: rank combos by the mean of the two judges' accuracy over all 240 screen questions; combos within 3 points of the best count as tied, and among tied combos the one with the lowest p50 latency wins. The runner-up is the best combo from a different reasoning level. The screen picks settings only; its scores are not results and are not reported as findings.
+
+Arms, all through answer_context (--context product) at one pinned taOSmd commit, with --reader-ctx-tokens 32768, using the Stage 0 settings:
+A. LongMemEval oracle, full 500, the selected combo (500 requests).
+B. LongMemEval oracle, full 500, the runner-up combo (500 requests).
+C. LoCoMo, full 1540, the selected combo (1540 requests).
+Full-run scores are reported over all questions and again excluding the 240 screen questions, so selection on the screen cannot inflate them unseen.
 Control. The 12 GB factual-recall reader (gemma4:12b) on A's and C's questions, at the same commit with the same harness. Without a same-commit control, the comparison is reported as indicative only and no default changes.
 
 Judges. qwen3:4b-instruct-2507 (primary) and llama3.1:8b, the fixed external judges, run after generation and never on the resident model. The primary judge shares a model family with the reader (Qwen), so every number is reported under both judges and the llama judge is treated as the check on family bias. Abstention is reported first.
 
 Cost. Wall time, prompt and completion tokens per request, and p50 and p95 latency are recorded, so the price of each point is visible.
 
-KILL CRITERION, fixed before any compute (verbatim): "The resident model becomes the recommended taOSmd reader inside taOS only if, against the same-commit factual-recall control, it is at least 5 points better on LongMemEval oracle full 500 (arm A or B) under both judges, and at least 3 points better on LoCoMo full 1540 under both judges, with no question type or category more than 5 points worse. Otherwise the shipped readers stay as the taOS default and the result is recorded under Negative results. Arm B is preferred over arm A only if it adds at least 2 points under both judges."
+KILL CRITERION, fixed before any compute (verbatim): "The resident model becomes the recommended taOSmd reader inside taOS only if, against the same-commit factual-recall control, it is at least 5 points better on LongMemEval oracle full 500 (arm A or B) under both judges, and at least 3 points better on LoCoMo full 1540 under both judges, with no question type or category more than 5 points worse. Otherwise the shipped readers stay as the taOS default and the result is recorded under Negative results. Arm B replaces arm A as the recommendation only if it adds at least 2 points under both judges."
 
 Open items, not decided here: (1) The reader backend: the runners need an OpenAI-compatible reader option that passes reasoning_effort and records the endpoint; that harness work lands before the run and does not change retrieval. (2) The slot and host for the judges and the gemma4:12b control are set with Strata-dev and taOS-dev. (3) Extraction, crystallisation and reranking with the resident model are separate follow-up entries, each with its own criterion.
 
@@ -1773,6 +1776,7 @@ This log is append-only. History is never rewritten.
 
 | Date | Edition | Changes |
 |---|---|---|
+| 2026-12-15 | 1.89 | Amended E-059 before any compute: added Stage 0, a Qwen4 config screen (reasoning off, low, high and xhigh, each at temperature 0 and at the vendor-recommended sampling, on 240 stratified screen questions, with a fixed selection rule), and redefined arms A and B as the selected and runner-up combos. Full-run scores are also reported without the screen questions. The kill criterion thresholds are unchanged. |
 | 2026-12-15 | 1.88 | Pre-registered E-059 (the taOS resident model, Qwen4-35B-A3B on Strata, as the taOSmd reader through answer_context on LongMemEval oracle and LoCoMo, against a same-commit factual-recall control, both external judges) with its kill criterion before any compute. Index row added in the same edit. No result, threshold or default changed. |
 | 2026-12-15 | 1.87 | Pre-registered E-058 (LongMemEval-M at months scale, judge-free Recall@5, full 500, shipped config, with a same-host LongMemEval-S control and breakdowns by question type and evidence age plus ingest, latency, size and memory cost) with its kill criterion before any compute. Index row added in the same edit. No result, threshold or default changed. |
 | 2026-12-08 | 1.86 | Fourth amendment to E-048, before any arm ran. The quality arms (Recall@K) may run on any recorded GPU host, including a Kaggle batch session for public datasets only. Speed, cost and criterion (c) stay on the hosts named in item 16. The own-data arms stay in the lab. No criterion text changed, no arm run, no number recorded. |
