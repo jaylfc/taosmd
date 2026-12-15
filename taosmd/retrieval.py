@@ -95,7 +95,7 @@ def _adapt_kg(results: list[dict]) -> list[dict]:
                 "source": "kg",
                 "source_id": source_id,
                 "rank": rank,
-                "source_score": float(confidence) if confidence is not None else 0.0,
+                "source_score": float(confidence) if confidence is not None else None,
                 "metadata": {**r, "entity": entity},
             }
         )
@@ -183,11 +183,19 @@ def _adapt_archive(results: list[dict]) -> list[dict]:
                     text = raw
             else:
                 text = str(raw)
-        # Fall back to summary only if data_json produced no text
+        # Fall back to summary if data_json produced no text
         if not text:
             summary = r.get("summary")
             if summary:
                 text = summary
+
+        # If data_json produced text and summary is a non-empty prefix of that
+        # text, use the summary instead. This handles the case where the
+        # summary was derived from the same content (ensuring session-joining
+        # correctness) while still allowing independent summaries to be overridden
+        # by data_json content.
+        if text and r.get("summary") and r["summary"] and text.startswith(r["summary"]):
+            text = r["summary"]
 
         if not isinstance(text, str):
             text = "" if text is None else str(text)
