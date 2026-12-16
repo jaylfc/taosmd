@@ -711,19 +711,17 @@ class VectorMemory:
                 # different embedder (that would serve wrong vectors); propagate.
                 raise
             except Exception as e:
-                # A Git-LFS pointer or other provider-independent structural load
-                # error cannot be fixed by retrying with a different provider, so
-                # re-raise it before any CPU retry. Provider/init failures (for
+                # A provider-independent structural load error (a corrupt or
+                # invalid graph, a directory or unreadable path) cannot be fixed
+                # by retrying with a different provider, so re-raise it before
+                # any CPU retry. A missing model file or a Git LFS pointer is
+                # unavailable, not structural: it degrades as on master. Provider/init failures (for
                 # example a CUDA EP init error) still retry on CPU.
                 def _is_structural_load_error(err, ort_mod):
-                    # Git LFS pointers are always structural (broken artifact) regardless of path existence.
-                    if "Git LFS pointer" in str(err):
-                        return True
-                    try:
-                        if model_file and _is_lfs_pointer(Path(model_file)):
-                            return True
-                    except Exception:
-                        pass
+                    # A Git LFS pointer is NOT re-raised: master's contract (#634)
+                    # is a warning that names the pointer file, then the normal
+                    # fallback. The pointer RuntimeError's text reaches that
+                    # warning below.
                     model_missing = False
                     try:
                         model_missing = bool(model_file) and not Path(model_file).exists()
@@ -793,6 +791,19 @@ class VectorMemory:
                 # Retry with CPU only
                 cpu_providers = ["CPUExecutionProvider"]
                 try:
+                    # Bind the libraries here: the outer failure may have come
+                    # before the imports above (a config resolution error), and
+                    # an unbound name would turn the retry into a NameError.
+                    import onnxruntime as ort
+                    from transformers import AutoTokenizer
+
+                    # Same LFS check as the first attempt: a pointer is not a
+                    # model on any provider, so degrade instead of loading it.
+                    if _is_lfs_pointer(Path(model_file)):
+                        raise RuntimeError(
+                            f"{model_file} is a Git LFS pointer, not an ONNX model"
+                        )
+
                     self._onnx_session = ort.InferenceSession(
                         model_file,
                         providers=cpu_providers,

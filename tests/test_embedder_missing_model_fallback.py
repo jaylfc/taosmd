@@ -89,8 +89,11 @@ def test_missing_model_onnx_degrades_without_exception(tmp_path):
         tokenizer_patcher.stop()
 
 
-def test_lfs_pointer_model_still_raises(tmp_path):
-    """An existing but broken (LFS pointer) model file must fail loudly."""
+def test_lfs_pointer_model_degrades_with_warning(tmp_path, caplog):
+    """An LFS pointer model file degrades with a warning naming the pointer,
+    as on master (#634, tests/test_onnx_lfs_pointer.py)."""
+    import logging
+
     from taosmd.vector_memory import VectorMemory
 
     data_dir = tmp_path / "taosmd"
@@ -113,13 +116,11 @@ def test_lfs_pointer_model_still_raises(tmp_path):
             onnx_path=str(model_dir),
             data_dir=str(data_dir),
         )
-        try:
+        with caplog.at_level(logging.WARNING, logger="taosmd.vector_memory"):
             _run(vm.init())
-            raised = None
-        except RuntimeError as e:
-            raised = e
-        assert raised is not None
-        assert "Git LFS pointer" in str(raised)
+        warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        assert any("Git LFS pointer" in m and "model.onnx" in m for m in warnings), warnings
+        assert vm._embed_mode == "qmd"
         _run(vm.close())
     finally:
         ort_patcher.stop()

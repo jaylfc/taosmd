@@ -513,13 +513,11 @@ def test_both_attempts_fail_qmd_fallback_one_warning(tmp_path, caplog):
         _unpatch_tokenizer(original_tokenizer)
 
 
-def test_lfs_pointer_reraised_before_cpu_retry(tmp_path):
-    """A Git-LFS pointer RuntimeError is re-raised before any CPU retry.
+def test_lfs_pointer_degrades_with_warning_naming_it(tmp_path, caplog):
+    """A Git-LFS pointer is not re-raised: it warns, naming the pointer, and
+    degrades, as on master (#634, tests/test_onnx_lfs_pointer.py)."""
+    import logging
 
-    Retrying cannot fix an LFS pointer, so init() must raise rather than fall
-    back through the CPU retry, and InferenceSession must never be called with
-    CPU.
-    """
     from taosmd.vector_memory import VectorMemory
     from taosmd import config as cfg
 
@@ -541,48 +539,12 @@ def test_lfs_pointer_reraised_before_cpu_retry(tmp_path):
                 onnx_path="models/minilm-onnx",
                 data_dir=str(data_dir),
             )
-            with pytest.raises(RuntimeError, match="Git LFS pointer"):
+            mock_ort.InferenceSession.side_effect = RuntimeError("INVALID_PROTOBUF")
+            with caplog.at_level(logging.WARNING, logger="taosmd.vector_memory"):
                 _run(vm.init())
-            # No InferenceSession call was attempted (re-raised before retry)
-            assert mock_ort.last_providers is None
-            assert vm._embed_mode == "onnx"
-    finally:
-        _unpatch_onnxruntime(original_ort)
-        _unpatch_tokenizer(original_tokenizer)
-
-
-def test_lfs_pointer_file_probe_reraised_before_cpu_retry(tmp_path):
-    """When the load error is not an LFS-pointer message but the file is an LFS
-    pointer, the file probe must re-raise before any CPU retry."""
-    from taosmd.vector_memory import VectorMemory
-    from taosmd import config as cfg
-
-    data_dir = tmp_path / "taosmd"
-    data_dir.mkdir()
-
-    cfg.set_model_role("embedder_provider", "CUDAExecutionProvider", data_dir=str(data_dir))
-
-    mock_ort = _ORTMock()
-    mock_ort.set_available_providers(["CPUExecutionProvider", "CUDAExecutionProvider"])
-    mock_ort.InferenceSession.side_effect = RuntimeError("CUDA provider init failed")
-    original_ort = _patch_onnxruntime(mock_ort)
-    original_tokenizer, _ = _patch_tokenizer()
-
-    try:
-        # First call is the early pre-session check (let it pass), second is the
-        # handler's file-probe check (report LFS pointer).
-        with patch("taosmd.vector_memory._is_lfs_pointer", side_effect=[False, True]):
-            vm = VectorMemory(
-                db_path=str(data_dir / "vm.db"),
-                embed_mode="onnx",
-                onnx_path="models/minilm-onnx",
-                data_dir=str(data_dir),
-            )
-            with pytest.raises(RuntimeError, match="CUDA provider init failed"):
-                _run(vm.init())
-            # The file probe identified an LFS pointer: no CPU retry.
-            assert mock_ort.InferenceSession.call_count == 1
-            assert vm._embed_mode == "onnx"
+            warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+            assert any("Git LFS pointer" in m and "model.onnx" in m for m in warnings), warnings
+            assert vm._embed_mode == "qmd"
     finally:
         _unpatch_onnxruntime(original_ort)
         _unpatch_tokenizer(original_tokenizer)
@@ -662,8 +624,8 @@ def test_structural_onnx_runtime_error_reraised_before_cpu_retry(tmp_path):
         _unpatch_tokenizer(original_tokenizer)
 
 
-def test_missing_model_file_reraised_before_cpu_retry(tmp_path):
-    """A missing/unreadable model file error is re-raised before any CPU retry."""
+def test_missing_model_file_degrades_not_raised(tmp_path):
+    """A missing model file is unavailable, not structural: init degrades."""
     from taosmd.vector_memory import VectorMemory
     from taosmd import config as cfg
 
@@ -686,10 +648,8 @@ def test_missing_model_file_reraised_before_cpu_retry(tmp_path):
                 onnx_path="models/minilm-onnx",
                 data_dir=str(data_dir),
             )
-            with pytest.raises(FileNotFoundError, match="No such file"):
-                _run(vm.init())
-            assert mock_ort.InferenceSession.call_count == 1
-            assert vm._embed_mode == "onnx"
+            _run(vm.init())
+            assert vm._embed_mode == "qmd"
     finally:
         _unpatch_onnxruntime(original_ort)
         _unpatch_tokenizer(original_tokenizer)
@@ -815,7 +775,12 @@ def test_cpu_retry_failure_logs_error(tmp_path, caplog):
 
 
 def test_config_resolution_error_falls_back_with_one_warning(tmp_path, caplog):
-    """A config resolution error degrades through the existing fallback with one warning."""
+    """A config resolution error takes the CPU retry with one warning.
+
+    The CPU retry succeeds here (the mock loads), so the embedder stays ONNX.
+    Before tsk-iml2ns this ended in QMD only because the retry hit an unbound
+    name.
+    """
     from taosmd.vector_memory import VectorMemory
 
     data_dir = tmp_path / "taosmd"
@@ -837,12 +802,47 @@ def test_config_resolution_error_falls_back_with_one_warning(tmp_path, caplog):
                 data_dir=str(data_dir),
             )
             _run(vm.init())
-        assert vm._embed_mode == "qmd"
+        assert vm._embed_mode == "onnx"
         warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
         assert len(warnings) == 1, (
             f"Expected 1 warning, got {len(warnings)}: {[w.getMessage() for w in warnings]}"
         )
         assert "bad config" in warnings[0].getMessage()
+        _run(vm.close())
+    finally:
+        _unpatch_onnxruntime(original_ort)
+        _unpatch_tokenizer(original_tokenizer)
+
+
+def test_config_resolution_error_still_gets_a_real_cpu_retry(tmp_path, caplog):
+    """A config error before the imports must not turn the CPU retry into a
+    NameError on unbound ort/AutoTokenizer (tsk-iml2ns): the retry really
+    calls InferenceSession, and no 'is not defined' error is logged."""
+    from taosmd.vector_memory import VectorMemory
+
+    data_dir = tmp_path / "taosmd"
+    data_dir.mkdir()
+
+    mock_ort = _ORTMock()
+    mock_ort.set_available_providers(["CPUExecutionProvider"])
+    original_ort = _patch_onnxruntime(mock_ort)
+    original_tokenizer, _ = _patch_tokenizer()
+
+    try:
+        caplog.set_level(logging.DEBUG)
+        with patch("taosmd.generator_profiles.resolve_model", side_effect=RuntimeError("bad config")):
+            vm = VectorMemory(
+                db_path=str(data_dir / "vm.db"),
+                embed_mode="onnx",
+                onnx_path="models/minilm-onnx",
+                data_dir=str(data_dir),
+            )
+            _run(vm.init())
+        assert mock_ort.InferenceSession.call_count >= 1
+        assert mock_ort.last_providers == ["CPUExecutionProvider"]
+        messages = " ".join(r.getMessage() for r in caplog.records)
+        assert "is not defined" not in messages, messages
+        assert "cannot access local variable" not in messages, messages
         _run(vm.close())
     finally:
         _unpatch_onnxruntime(original_ort)
