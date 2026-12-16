@@ -95,6 +95,22 @@ class TestGpuLeaseClient:
             client = GpuLeaseClient("http://localhost:8000/lease")
             assert client.check() is False
 
+    def test_check_false_on_non_true_ok_string(self):
+        """A 200 with ok as a truthy non-boolean string means no lease (fail closed)."""
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            mock_urlopen.return_value.__enter__.return_value = self._resp(
+                b'{"ok": "true"}'
+            )
+            client = GpuLeaseClient("http://localhost:8000/lease")
+            assert client.check() is False
+
+    def test_check_false_on_non_true_ok_int(self):
+        """A 200 with ok as a truthy non-boolean number means no lease (fail closed)."""
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            mock_urlopen.return_value.__enter__.return_value = self._resp(b'{"ok": 1}')
+            client = GpuLeaseClient("http://localhost:8000/lease")
+            assert client.check() is False
+
 
 class TestResolveDevice:
     """Tests for resolve_device function."""

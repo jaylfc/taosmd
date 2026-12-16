@@ -51,7 +51,7 @@ class GpuLeaseClient:
                     return False
                 if not isinstance(payload, dict):
                     return False
-                return bool(payload.get("ok", False))
+                return payload.get("ok") is True
         except (urllib.error.URLError, OSError, ValueError):
             return False
 

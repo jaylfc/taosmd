@@ -95,7 +95,7 @@ cd "$REPO" || { echo "ERROR: cannot cd to REPO=$REPO"; exit 1; }
 
 log(){ echo "[$(date "+%F %T")] $*" | tee -a "$LOG"; }
 
-# G4 stop value -- real newlines, literal '|||' split delimiter (see NOTE above).
+# G4 stop value — real newlines, literal '|||' split delimiter (see NOTE above).
 STOP4=$'\nQuestion:|||\n\n'
 
 # Unload only the models this chain explicitly loaded (keep_alive=0).
