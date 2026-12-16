@@ -166,9 +166,16 @@ defaults to 120 s, `--reader-timeout` to 600 s) for long reasoning budgets.
 Errors written to the log or the results file have the endpoint host
 replaced by the label too.
 
-Not covered by these flags: E-059 Stage 0 also sends top_p, top_k, min_p and
-the presence and repetition penalties explicitly. The runners do not send
-those yet, so the server's own defaults apply to them.
+Sampling fields: E-059 Stage 0 sends top_p, top_k, min_p and the presence and
+repetition penalties explicitly with `--top-p`, `--top-k`, `--min-p`,
+`--presence-penalty` and `--repetition-penalty`, each sent only when set so an
+unset run's payload is byte-identical. In LoCoMo `--top-k` doubles as the
+sampling top_k on the openai backend (product mode does not use it for
+retrieval); in LongMemEval it exists only on the openai backend. Every returned
+answer is checked for repetition loops (a 20-token window repeated five or more
+times, or a repeating tail cut off by `finish_reason=length`) and
+`reader_summary.loop_rate` reports the share. `--question-ids FILE` runs exactly
+the listed ids in file order and refuses any id not in the dataset.
 
 ## Reproduction log
 

@@ -302,6 +302,23 @@ def sample_dataset(dataset, limit, seed=None):
     return dataset[:limit]
 
 
+def _read_question_ids(path: str) -> list[str]:
+    with open(path, encoding="utf-8") as f:
+        return [line.strip() for line in f if line.strip()]
+
+
+def select_question_ids(dataset: list[dict], ids: list[str]) -> list[dict]:
+    """The dataset items for ``ids``, in file order. Raises ValueError when any
+    id is absent."""
+    by_id = {str(item.get("question_id", "")): item for item in dataset}
+    missing = [qid for qid in ids if qid not in by_id]
+    if missing:
+        raise ValueError("--question-ids lists ids not in the dataset: "
+                         + ", ".join(missing[:10])
+                         + (" ..." if len(missing) > 10 else ""))
+    return [by_id[qid] for qid in ids]
+
+
 def _get_reranker():
     """Lazy-load the cross-encoder reranker once; None if disabled/unavailable."""
     global _reranker
@@ -660,6 +677,8 @@ def _check_reader_args(args, context_mode: str, use_llm: bool) -> openai_reader.
     if gas and context_mode != "product":
         problems.append("--guidance-as-system needs --context product")
     if backend != "openai":
+        if getattr(args, "top_k", None) is not None:
+            problems.append("--top-k needs --llm-backend openai")
         refuse(problems)
         return None
     if context_mode != "product":
@@ -683,6 +702,11 @@ def _check_reader_args(args, context_mode: str, use_llm: bool) -> openai_reader.
                 endpoint_label=getattr(args, "endpoint_label", None),
                 guidance_as_system=gas,
                 taostask_ref=getattr(args, "taostask_ref", None),
+                top_p=getattr(args, "top_p", None),
+                top_k=getattr(args, "top_k", None),
+                min_p=getattr(args, "min_p", None),
+                presence_penalty=getattr(args, "presence_penalty", None),
+                repetition_penalty=getattr(args, "repetition_penalty", None),
             )
         except (OSError, ValueError) as exc:
             problems.append(str(exc))
@@ -1275,12 +1299,22 @@ async def run_benchmark(
     # Load dataset
     dataset = load_dataset()
 
-    if question_type:
-        dataset = [q for q in dataset if q["question_type"] == question_type]
-        print(f"Filtered to type: {question_type} ({len(dataset)} questions)")
+    question_ids = getattr(args, "question_ids", None) if args is not None else None
+    if question_ids:
+        try:
+            ids = _read_question_ids(question_ids)
+            dataset = select_question_ids(dataset, ids)
+        except (OSError, ValueError) as exc:
+            print(f"  ERROR: {exc}", file=sys.stderr)
+            sys.exit(2)
+        print(f"Running {len(dataset)} questions from {question_ids} (file order)")
+    else:
+        if question_type:
+            dataset = [q for q in dataset if q["question_type"] == question_type]
+            print(f"Filtered to type: {question_type} ({len(dataset)} questions)")
 
-    dataset = sample_dataset(dataset, limit, SAMPLE_SEED)
-    print(f"Running {len(dataset)} questions" + (f" (sampled, seed={SAMPLE_SEED})" if SAMPLE_SEED else ""))
+        dataset = sample_dataset(dataset, limit, SAMPLE_SEED)
+        print(f"Running {len(dataset)} questions" + (f" (sampled, seed={SAMPLE_SEED})" if SAMPLE_SEED else ""))
 
     results_by_type = {}
     all_results: list[dict] = []
@@ -1506,6 +1540,8 @@ async def run_benchmark(
                             timeout=reader_timeout)
                         product_meta["prompt_eval_count"] = rmeta["prompt_tokens"]
                         product_meta["reader"] = rmeta
+                        product_meta["loop"] = openai_reader.is_repetition_loop(
+                            answer, rmeta.get("finish_reason"))
                         reader_answers.append(answer)
                         reader_metas.append(rmeta)
                     else:
@@ -1680,7 +1716,8 @@ async def run_benchmark(
             result_doc["reader_summary"] = openai_reader.summarize(reader_answers, reader_metas)
             rs = result_doc["reader_summary"]
             print(f"  reader: {rs['requests']} requests, empty answers {rs['empty_answer_rate']:.1%}, "
-                  f"finish_reason=length {rs['finish_reason_length_rate']:.1%}")
+                  f"finish_reason=length {rs['finish_reason_length_rate']:.1%}, "
+                  f"repetition loops {rs['loop_rate']:.1%}")
         elif guidance_as_system:
             result_doc["guidance_as_system"] = True
         if taostask_ref:
@@ -1804,6 +1841,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gen-temp", type=float, default=0.0,
                         help="openai backend: temperature, always sent explicitly and "
                              "recorded (default 0.0, as the product-mode reader).")
+    parser.add_argument("--top-k", type=int, default=None,
+                        help="openai backend: sent as the top-level sampling top_k only "
+                             "when set; retrieval is untouched.")
+    parser.add_argument("--question-ids", default=None, metavar="FILE",
+                        help="Run exactly the question ids listed in FILE, one per line, "
+                             "in file order. Refuses any id not in the dataset.")
     openai_reader.add_cli_flags(parser)
     return parser
 

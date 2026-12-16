@@ -1,9 +1,10 @@
 """OpenAI-compatible reader backend shared by the LoCoMo and LongMemEval runners.
 
 Opt-in (``--llm-backend openai``). It POSTs ``{base}/v1/chat/completions`` with
-model, messages and temperature (always sent), plus ``max_tokens`` and a
-top-level ``reasoning_effort`` only when they are set. A bearer token is read
-only from the environment variable named by ``--api-key-env``, never from argv.
+model, messages and temperature (always sent), plus ``max_tokens``, a top-level
+``reasoning_effort``, ``top_p``, ``top_k``, ``min_p``, ``presence_penalty`` and
+``repetition_penalty`` only when they are set. A bearer token is read only from
+the environment variable named by ``--api-key-env``, never from argv.
 
 Only ``message.content`` is ever returned as the answer. ``reasoning_content``
 is counted, never scored: the judge sees the answer text alone.
@@ -45,6 +46,15 @@ def add_cli_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max-tokens", type=int, default=None,
                    help="openai backend: sent as max_tokens (reasoning plus answer on "
                         "most gateways). Unset sends no field.")
+    p.add_argument("--top-p", type=float, default=None,
+                   help="openai backend: sent as top_p only when set.")
+    p.add_argument("--min-p", type=float, default=None,
+                   help="openai backend: sent as the top-level min_p only when set.")
+    p.add_argument("--presence-penalty", type=float, default=None,
+                   help="openai backend: sent as presence_penalty only when set.")
+    p.add_argument("--repetition-penalty", type=float, default=None,
+                   help="openai backend: sent as the top-level repetition_penalty only "
+                        "when set. Distinct from the Ollama --repeat-penalty.")
     p.add_argument("--api-key-env", default=None, metavar="VAR",
                    help="openai backend: name of an environment variable holding a bearer "
                         "token. The token itself is never accepted on the command line.")
@@ -69,7 +79,8 @@ def openai_flag_problems(args, backend: str) -> list[str]:
     """Flags that only mean something on the openai backend."""
     if backend == "openai":
         return []
-    names = ("reasoning_effort", "max_tokens", "api_key_env", "system_prefix_file", "endpoint_label")
+    names = ("reasoning_effort", "max_tokens", "api_key_env", "system_prefix_file",
+             "endpoint_label", "top_p", "min_p", "presence_penalty", "repetition_penalty")
     return [f"--{n.replace('_', '-')} needs --llm-backend openai"
             for n in names if getattr(args, n, None) is not None]
 
@@ -187,7 +198,10 @@ def parse_chat_response(body: dict) -> tuple[str, dict]:
 async def openai_chat(client, base_url: str, *, model: str, messages: list[dict],
                       temperature: float, max_tokens: int | None = None,
                       reasoning_effort: str | None = None, headers: dict | None = None,
-                      timeout: float | None = None) -> tuple[str, dict]:
+                      timeout: float | None = None, top_p: float | None = None,
+                      top_k: int | None = None, min_p: float | None = None,
+                      presence_penalty: float | None = None,
+                      repetition_penalty: float | None = None) -> tuple[str, dict]:
     """One reader request; returns ``(answer, meta)``. HTTP errors raise."""
     payload: dict = {
         "model": model,
@@ -195,6 +209,16 @@ async def openai_chat(client, base_url: str, *, model: str, messages: list[dict]
         "temperature": temperature,
         "stream": False,
     }
+    if top_p is not None:
+        payload["top_p"] = top_p
+    if top_k is not None:
+        payload["top_k"] = top_k
+    if min_p is not None:
+        payload["min_p"] = min_p
+    if presence_penalty is not None:
+        payload["presence_penalty"] = presence_penalty
+    if repetition_penalty is not None:
+        payload["repetition_penalty"] = repetition_penalty
     if max_tokens is not None:
         payload["max_tokens"] = max_tokens
     if reasoning_effort is not None:
@@ -225,12 +249,20 @@ class ReaderConfig:
                  max_tokens: int | None, reasoning_effort: str | None,
                  api_key_env: str | None, system_prefix_file: str | None,
                  endpoint_label: str | None, guidance_as_system: bool,
-                 taostask_ref: str | None):
+                 taostask_ref: str | None, top_p: float | None = None,
+                 top_k: int | None = None, min_p: float | None = None,
+                 presence_penalty: float | None = None,
+                 repetition_penalty: float | None = None):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.reasoning_effort = reasoning_effort
+        self.top_p = top_p
+        self.top_k = top_k
+        self.min_p = min_p
+        self.presence_penalty = presence_penalty
+        self.repetition_penalty = repetition_penalty
         self.headers = bearer_headers(api_key_env)
         self.system_prefix, self.system_prefix_sha256 = load_system_prefix(system_prefix_file)
         self.endpoint = redact_url(self.base_url, endpoint_label)
@@ -239,8 +271,17 @@ class ReaderConfig:
         self.guidance_as_system = guidance_as_system
         self.taostask_ref = taostask_ref
 
-    def provenance(self) -> dict:
+    def sampling(self) -> dict:
         return {
+            "top_p": self.top_p,
+            "top_k": self.top_k,
+            "min_p": self.min_p,
+            "presence_penalty": self.presence_penalty,
+            "repetition_penalty": self.repetition_penalty,
+        }
+
+    def provenance(self) -> dict:
+        prov = {
             "backend": "openai",
             "endpoint": self.endpoint,
             "model": self.model,
@@ -251,6 +292,12 @@ class ReaderConfig:
             "guidance_as_system": self.guidance_as_system,
             "taostask_ref": self.taostask_ref,
         }
+        # Sampling keys land only when the run sets one, so an all-unset run's
+        # provenance stays byte-identical to the pre-sampling shape.
+        sampling = self.sampling()
+        if any(v is not None for v in sampling.values()):
+            prov.update(sampling)
+        return prov
 
     def hash_fields(self) -> dict:
         """Provenance that defines the run, for the resume config hash. The
@@ -271,6 +318,9 @@ class ReaderConfig:
                 messages=build_messages(user, system_prefix=self.system_prefix, system=system),
                 temperature=self.temperature, max_tokens=self.max_tokens,
                 reasoning_effort=self.reasoning_effort, headers=self.headers, timeout=timeout,
+                top_p=self.top_p, top_k=self.top_k, min_p=self.min_p,
+                presence_penalty=self.presence_penalty,
+                repetition_penalty=self.repetition_penalty,
             )
         except Exception as exc:
             raise ReaderRequestError(self._scrub(f"{type(exc).__name__}: {exc}")) from None
@@ -287,21 +337,73 @@ def _percentile(values: list[float], q: float) -> float | None:
     return round(v[lo] + (v[hi] - v[lo]) * (pos - lo), 2)
 
 
+#: A repetition loop repeats a 20-token window this many times, or a truncated
+#: answer ends in a self-similar tail of at least this many tokens.
+REPEAT_NGRAM = 20
+REPEAT_MIN_COUNT = 5
+REPEAT_TAIL_MIN_TOKENS = 20
+
+
+def _has_repeating_tail(tokens: list[str], min_tokens: int = REPEAT_TAIL_MIN_TOKENS) -> bool:
+    """True when the end of ``tokens`` is a short block repeated at least twice
+    and spanning at least ``min_tokens`` tokens."""
+    n = len(tokens)
+    if n < min_tokens:
+        return False
+    for period in range(1, min(REPEAT_NGRAM, n // 2) + 1):
+        block = tokens[-period:]
+        i = n
+        while i - period >= 0 and tokens[i - period:i] == block:
+            i -= period
+        span = n - i
+        if span >= min_tokens and span // period >= 2:
+            return True
+    return False
+
+
+def is_repetition_loop(text: str, finish_reason: str | None = None) -> bool:
+    """Flag a reader answer as a repetition loop.
+
+    True when any 20-token sequence appears five or more times, or when a
+    ``finish_reason`` of ``length`` cut off an answer whose tail keeps repeating
+    a short block. Synthetic strings are the test surface; this never scores an
+    answer, it only counts it.
+    """
+    tokens = (text or "").split()
+    if not tokens:
+        return False
+    if len(tokens) >= REPEAT_NGRAM:
+        counts: dict[tuple, int] = {}
+        for i in range(len(tokens) - REPEAT_NGRAM + 1):
+            gram = tuple(tokens[i:i + REPEAT_NGRAM])
+            counts[gram] = counts.get(gram, 0) + 1
+            if counts[gram] >= REPEAT_MIN_COUNT:
+                return True
+    if finish_reason == "length" and _has_repeating_tail(tokens):
+        return True
+    return False
+
+
 def summarize(answers: list[str], metas: list[dict]) -> dict:
     """Empty-answer and finish_reason=length rates over the reader requests,
     plus p50/p95 of the gateway's upstream ms (only requests that sent the
-    header) separately from the client's total wall time."""
+    header) separately from the client's total wall time, and the repetition
+    loop rate."""
     n = len(metas)
     empty = sum(1 for a in answers if not (a or "").strip())
     length = sum(1 for m in metas if m.get("finish_reason") == "length")
+    loops = sum(1 for a, m in zip(answers, metas)
+                if is_repetition_loop(a, m.get("finish_reason")))
     wall = [m["wall_ms"] for m in metas if m.get("wall_ms") is not None]
     upstream = [m["upstream_ms"] for m in metas if m.get("upstream_ms") is not None]
     return {
         "requests": n,
         "empty_answers": empty,
         "finish_reason_length": length,
+        "loop_answers": loops,
         "empty_answer_rate": round(empty / n, 4) if n else 0.0,
         "finish_reason_length_rate": round(length / n, 4) if n else 0.0,
+        "loop_rate": round(loops / n, 4) if n else 0.0,
         "wall_ms_p50": _percentile(wall, 0.5),
         "wall_ms_p95": _percentile(wall, 0.95),
         "upstream_ms_n": len(upstream),

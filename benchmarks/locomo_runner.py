@@ -1241,6 +1241,8 @@ async def _process_qa_product(
     }
     if reader_meta is not None:
         row["reader"] = reader_meta
+        row["loop"] = openai_reader.is_repetition_loop(
+            predicted, reader_meta.get("finish_reason"))
     return row
 
 
@@ -1263,6 +1265,51 @@ class _DefaultStr(str):
     """A parser default that behaves exactly as its string, but lets a check
     tell that the flag was not given (the openai backend needs explicit
     values, not the llama-server and Ollama defaults)."""
+
+
+class _DefaultInt(int):
+    """A parser default that behaves exactly as its int, but lets a check tell
+    that --top-k was not given. It doubles as the openai sampling top_k only
+    when set, so an unset run keeps its payload and retrieval unchanged."""
+
+
+def _read_question_ids(path: str) -> list[str]:
+    with open(path, encoding="utf-8") as f:
+        return [line.strip() for line in f if line.strip()]
+
+
+def locomo_question_id(conv_id: str, index: int) -> str:
+    """Stable id for a QA row: the conversation's sample_id and its qa index."""
+    return f"{conv_id}:{index}"
+
+
+def select_questions(conversations: list[dict], ids: list[str]):
+    """The (conversation, [qa, ...]) pairs for ``ids``, in file order.
+
+    Conversations are ordered by their first listed id and QAs within one by
+    their position in the file. Raises ValueError when any id is absent.
+    """
+    order = {qid: pos for pos, qid in enumerate(ids)}
+    found: set[str] = set()
+    selected = []
+    for conv in conversations:
+        conv_id = conv.get("sample_id", "unknown")
+        chosen = []
+        for index, qa in enumerate(conv.get("qa", []) or []):
+            qid = locomo_question_id(conv_id, index)
+            if qid in order:
+                chosen.append((order[qid], qa))
+                found.add(qid)
+        if chosen:
+            chosen.sort(key=lambda pair: pair[0])
+            selected.append((chosen[0][0], conv, [qa for _, qa in chosen]))
+    missing = [qid for qid in ids if qid not in found]
+    if missing:
+        raise ValueError("--question-ids lists ids not in the dataset: "
+                         + ", ".join(missing[:10])
+                         + (" ..." if len(missing) > 10 else ""))
+    selected.sort(key=lambda row: row[0])
+    return [(conv, qas) for _, conv, qas in selected]
 
 
 def _check_reader_args(args, product: bool) -> openai_reader.ReaderConfig | None:
@@ -1295,6 +1342,11 @@ def _check_reader_args(args, product: bool) -> openai_reader.ReaderConfig | None
                 endpoint_label=args.endpoint_label,
                 guidance_as_system=bool(args.guidance_as_system),
                 taostask_ref=args.taostask_ref,
+                top_p=getattr(args, "top_p", None),
+                top_k=None if isinstance(getattr(args, "top_k", None), _DefaultInt) else args.top_k,
+                min_p=getattr(args, "min_p", None),
+                presence_penalty=getattr(args, "presence_penalty", None),
+                repetition_penalty=getattr(args, "repetition_penalty", None),
             )
         except (OSError, ValueError) as exc:
             problems.append(str(exc))
@@ -1753,6 +1805,17 @@ async def run(args: argparse.Namespace) -> int:
         return 2
     conversations = json.loads(dataset_path.read_text())[: args.conversations]
 
+    forced_questions = None
+    if getattr(args, "question_ids", None):
+        try:
+            ids = _read_question_ids(args.question_ids)
+            selected = select_questions(conversations, ids)
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        conversations = [conv for conv, _ in selected]
+        forced_questions = [qas for _, qas in selected]
+
     context_mode = resolve_context_mode(args)
     product = context_mode == "product"
     reader_ctx_tokens = getattr(args, "reader_ctx_tokens", None)
@@ -1813,7 +1876,7 @@ async def run(args: argparse.Namespace) -> int:
     # same keys plus these excluded fields.
     meta_for_hash: dict = {
         "model": args.model,
-        "top_k": args.top_k,
+        "top_k": int(args.top_k),
         "retrieval_top_k": args.retrieval_top_k if args.retrieval_top_k is not None else args.top_k,
         "llm_backend": args.llm_backend,
         "llm_server_url": (
@@ -1998,7 +2061,7 @@ async def run(args: argparse.Namespace) -> int:
         return outcome
 
     async with httpx.AsyncClient(timeout=args.timeout) as client:
-        for conv in conversations:
+        for conv_index, conv in enumerate(conversations):
             conv_id = conv.get("sample_id", "unknown")
 
             # Skip conversations already recorded in the sidecar.
@@ -2069,14 +2132,17 @@ async def run(args: argparse.Namespace) -> int:
             # Pick eligible QAs up-front. --per-conv-limit caps QAs per
             # conversation (for balanced sampling); --limit is the global cap.
             eligible: list[dict] = []
-            for qa in conv.get("qa", []) or []:
-                cat = int(qa.get("category", 0))
-                if cat not in include_cats:
-                    continue
-                if args.per_conv_limit and len(eligible) >= args.per_conv_limit:
-                    break
-                if args.limit and (total_seen + len(eligible)) >= args.limit:
-                    break
+            qa_source = (forced_questions[conv_index] if forced_questions is not None
+                         else conv.get("qa", []) or [])
+            for qa in qa_source:
+                if forced_questions is None:
+                    cat = int(qa.get("category", 0))
+                    if cat not in include_cats:
+                        continue
+                    if args.per_conv_limit and len(eligible) >= args.per_conv_limit:
+                        break
+                    if args.limit and (total_seen + len(eligible)) >= args.limit:
+                        break
                 eligible.append(qa)
 
             conv_rows: list[dict] = []
@@ -2098,7 +2164,7 @@ async def run(args: argparse.Namespace) -> int:
                 append_conversation(sidecar_path, conv_id, conv_rows)
                 done_conv_ids.add(conv_id)
 
-            if args.limit and total_seen >= args.limit:
+            if forced_questions is None and args.limit and total_seen >= args.limit:
                 break
 
     by_category, overall = _aggregate(results)
@@ -2177,7 +2243,8 @@ async def run(args: argparse.Namespace) -> int:
     if "reader_summary" in meta:
         rs = meta["reader_summary"]
         print(f"Reader: {rs['requests']} requests, empty answers {rs['empty_answer_rate']:.1%}, "
-              f"finish_reason=length {rs['finish_reason_length_rate']:.1%}")
+              f"finish_reason=length {rs['finish_reason_length_rate']:.1%}, "
+              f"repetition loops {rs['loop_rate']:.1%}")
 
     # --empty-retry accounting: how many answers triggered the thinking-on
     # rescue and how many were still empty/abstaining after it. Only printed
@@ -2259,7 +2326,15 @@ def _build_parser() -> argparse.ArgumentParser:
                         "expand_query_llm only speaks Ollama and --model in that case names "
                         "a llama-server-only GGUF.")
     p.add_argument("--model", default=_DefaultStr("qwen3:4b"))
-    p.add_argument("--top-k", type=int, default=10)
+    p.add_argument("--top-k", type=int, default=_DefaultInt(10),
+                   help="Retrieval candidate pool (legacy mode). On the openai "
+                        "backend it is also the top-level sampling top_k, sent only "
+                        "when set; unset leaves both the payload and retrieval "
+                        "unchanged.")
+    p.add_argument("--question-ids", default=None, metavar="FILE",
+                   help="Run exactly the question ids listed in FILE, one per line, "
+                        "in file order. An id is '<sample_id>:<qa index>'. Refuses "
+                        "any id not in the dataset.")
     p.add_argument("--retrieval-top-k", type=int, default=None,
                    help="Override top-K used in retrieval independently from --top-k. "
                         "If not set, falls back to --top-k. Useful for widening the "
