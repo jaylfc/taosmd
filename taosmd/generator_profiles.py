@@ -202,16 +202,22 @@ def select_catalog_model(
 ) -> tuple[int, str | None]:
     """Pick the best catalog enricher model from available Ollama names.
 
-    Master semantics: each available model is checked in list order; the first
-    one whose name starts with a preference entry (case-insensitive) wins.
-    Preference order only breaks tier ties when one available model matches
-    several entries. Tier is 3 for a tier-3 preference match, else 2, else
-    (1, None) when nothing matches.
+    Master semantics, exactly: first scan the whole list for a tier-3 model
+    (a name CONTAINING a tier-3 preference entry, so tag-extended and
+    namespaced names like ``hf.co/x/qwen3.5:9b`` count), then scan it for a
+    tier-2 model (a name STARTING WITH any other preference entry). Within a
+    pass, the first model in list order wins. Ollama's /api/tags order is not
+    a preference order, so a tier-3 model later in the list still wins over
+    a tier-2 model earlier in it. Returns (1, None) when nothing matches.
     """
-    for name in available_models:  # first match in list order wins
+    tier3 = tuple(n.lower() for n in preference if n in CATALOG_TIER3_PREFERENCES)
+    tier2 = tuple(n.lower() for n in preference if n not in CATALOG_TIER3_PREFERENCES)
+    for name in available_models:
         lower = name.lower()
-        for needle in preference:
-            if lower.startswith(needle.lower()):
-                tier = 3 if needle in CATALOG_TIER3_PREFERENCES else 2
-                return (tier, name)
+        if any(needle in lower for needle in tier3):
+            return (3, name)
+    for name in available_models:
+        lower = name.lower()
+        if any(lower.startswith(needle) for needle in tier2):
+            return (2, name)
     return (1, None)

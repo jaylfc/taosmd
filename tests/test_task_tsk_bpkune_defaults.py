@@ -74,12 +74,12 @@ def test_modules_use_resolver_defaults_not_literals(tmp_path):
 
 
 def test_catalog_model_selection_prefers_order():
-    """select_catalog_model uses startswith prefix match, first match in list order."""
+    """select_catalog_model keeps master's two-pass tiering (tier 3 anywhere first)."""
     from taosmd import generator_profiles as gp
 
-    # first available model in list order that matches a preference wins
+    # a tier-3 model anywhere in the list wins, as on master
     tier, model = gp.select_catalog_model(["foo", "qwen3:4b", "qwen3.5:9b"])
-    assert (tier, model) == (2, "qwen3:4b")
+    assert (tier, model) == (3, "qwen3.5:9b")
 
     tier, model = gp.select_catalog_model(["qwen3:4b", "other"])
     assert (tier, model) == (2, "qwen3:4b")
@@ -136,7 +136,7 @@ def test_catalog_pipeline_detect_best_tier_uses_preference_and_configured_npu(tm
 
     monkeypatch.setattr("taosmd.catalog_pipeline.httpx.AsyncClient", FakeClient)
     tier, model = _run(p.detect_best_tier())
-    assert (tier, model) == (2, "qwen3:4b")
+    assert (tier, model) == (3, "qwen3.5:9b")  # tier 3 anywhere wins, as on master
 
     # NPU path uses config, defaulting to today's value
     class NoOllama:
@@ -249,7 +249,7 @@ def test_verify_model_default_respects_config(tmp_path, monkeypatch):
     captured = {}
 
     class FakeVerifier:
-        def __init__(self, client, ollama_url, model, timeout=60.0):
+        def __init__(self, client, ollama_url, model, timeout=60.0, **kwargs):
             captured["model"] = model
 
         def verify(self, claim_text, span_texts):
@@ -302,3 +302,35 @@ def test_no_bare_model_fallback_literals_outside_resolver():
             # allow comments that merely mention historical context? no, be strict
             hits.append(f"{rel}:{i}:{line.strip()}")
     assert not hits, "bare model fallback literals outside resolver table:\n" + "\n".join(hits)
+
+
+class TestSelectCatalogModelMatchesMaster:
+    """select_catalog_model must keep master's Ollama tiering exactly.
+
+    Master scanned the whole list for a tier-3 model first (substring match on
+    qwen3.5:9b / qwen3.5:27b), then for a tier-2 model (name starting with
+    qwen3). Ollama's /api/tags order is not a preference order.
+    """
+
+    def test_tier3_later_in_list_beats_tier2_earlier(self):
+        from taosmd import generator_profiles as gp
+
+        assert gp.select_catalog_model(["qwen3:4b", "qwen3.5:9b"]) == (3, "qwen3.5:9b")
+
+    def test_namespaced_tier3_name_is_tier3(self):
+        from taosmd import generator_profiles as gp
+
+        name = "hf.co/someone/qwen3.5:9b"
+        assert gp.select_catalog_model([name]) == (3, name)
+
+    def test_tag_extended_tier3_name_is_tier3(self):
+        from taosmd import generator_profiles as gp
+
+        name = "qwen3.5:9b-instruct-q4_K_M"
+        assert gp.select_catalog_model([name]) == (3, name)
+
+    def test_tier2_and_none(self):
+        from taosmd import generator_profiles as gp
+
+        assert gp.select_catalog_model(["llama3.1:8b", "qwen3:4b"]) == (2, "qwen3:4b")
+        assert gp.select_catalog_model(["llama3.1:8b"]) == (1, None)
