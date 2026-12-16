@@ -93,7 +93,7 @@ def _strip_inline_comment(line: str) -> str:
 
     '#' inside single or double quotes is not a comment; an escaped character
     inside double quotes does not toggle the quoting state; '#' that is part
-    of a shell expansion (preceded by '{' or '$') is not a comment either.
+    that does not start a word (as in ${VAR##pat} or $#) is not a comment either.
     """
     in_single = False
     in_double = False
@@ -114,9 +114,9 @@ def _strip_inline_comment(line: str) -> str:
             elif char == '"':
                 in_double = True
             elif char == "#":
-                if index > 0 and line[index - 1] in "{$":
-                    pass
-                else:
+                # bash starts a comment only at the beginning of a word, so
+                # '#' inside ${VAR#pat}, ${VAR##pat} or $# is not a comment.
+                if index == 0 or line[index - 1] in " \t;&|()<>":
                     return line[:index]
         index += 1
     return line
@@ -224,3 +224,33 @@ class TestDeletedStop4Assignment:
         rc, undefined = _check_script(tampered)
         assert rc == 0, "bash -n unexpectedly failed for the tampered copy"
         assert undefined == ["STOP4"], f"expected STOP4 to be the only undefined variable, got {undefined}"
+
+
+class TestHashInsideExpansion:
+    """'#' inside ${...} is an expansion operator, not a comment start.
+
+    bash starts a comment only at the beginning of a word, so an unquoted
+    ${SRC##*/} must keep SRC as a reference. Cutting the line there would let
+    a deleted SRC assignment pass the gate.
+    """
+
+    @pytest.mark.parametrize(
+        "line, name",
+        [
+            ("BASE=${SRC##*/}", "SRC"),
+            ("x=${REQUIRED#*}", "REQUIRED"),
+            ("echo ${PATHV%%#*} done", "PATHV"),
+        ],
+    )
+    def test_unquoted_hash_operator_keeps_reference(self, line: str, name: str) -> None:
+        assert name in _references(_strip(line + "\n"))
+
+    def test_word_start_hash_is_still_a_comment(self) -> None:
+        assert _strip("echo hi # $GONE\n").strip() == "echo hi"
+        assert _strip("x=1;# $GONE\n").strip() == "x=1;"
+
+
+def test_benchmark_scripts_exist() -> None:
+    """The parametrized gate must not silently collect zero scripts."""
+    assert BENCHMARKS.is_dir(), f"{BENCHMARKS} is missing"
+    assert _SCRIPTS, f"no *.sh scripts found under {BENCHMARKS}"
