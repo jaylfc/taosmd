@@ -57,6 +57,9 @@ _MODEL_ROLES: tuple[str, ...] = (
     "crystallize",
     "reflect",
     "query_expansion",
+    "enricher",
+    "catalog_npu",
+    "verify",
     "cross_encoder_path",
     "cross_encoder_provider",
 )

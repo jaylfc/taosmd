@@ -20,6 +20,31 @@ TIER_ORDER: tuple[str, ...] = ("gpu-12gb", "gpu-8gb", "gpu-4gb", "pi-npu", "cpu"
 # "provider:model" strings; backends want the bare model name.
 KNOWN_PROVIDERS: tuple[str, ...] = ("ollama",)
 
+# Default model names per role. These are the shipped defaults when no
+# config override is set. Kept in one place so new hardcoded fallbacks
+# are easy to audit (see tests/test_task_tsk_bpkune_defaults.py).
+ROLE_DEFAULTS: dict[str, str] = {
+    "reflect": "qwen3:4b",
+    "crystallize": "qwen3:4b",
+    "query_expansion": "qwen3:4b",
+    "enricher": "qwen3:4b",
+    "catalog_npu": "qwen3:4b",
+    "verify": "qwen3:4b-instruct-2507",
+}
+
+# Ordered preference for picking a catalog enricher from available Ollama
+# model names. Each entry is matched as a case-insensitive substring; first
+# match wins. Order preserves today's selection (prefer 9b/27b, then any
+# qwen3.5/qwen3 family).
+CATALOG_MODEL_PREFERENCE: tuple[str, ...] = (
+    "qwen3.5:9b",
+    "qwen3.5:27b",
+    "qwen3.5",
+    "qwen3",
+)
+
+CATALOG_TIER3_PREFERENCES: tuple[str, ...] = ("qwen3.5:9b", "qwen3.5:27b")
+
 
 def split_provider(resolved: str) -> tuple[str, str]:
     """Split a resolved ``provider:model`` string into ``(provider, model)``.
@@ -163,3 +188,36 @@ def resolve_model(role: str, *, fallback: str | None = None, data_dir=None) -> s
     if configured is not None:
         return configured
     return fallback
+
+
+def resolve_role_default(role: str) -> str | None:
+    """Return the shipped default model name for a role, or None."""
+    return ROLE_DEFAULTS.get(role)
+
+
+def select_catalog_model(
+    available_models: list[str],
+    *,
+    preference: tuple[str, ...] = CATALOG_MODEL_PREFERENCE,
+) -> tuple[int, str | None]:
+    """Pick the best catalog enricher model from available Ollama names.
+
+    Master semantics, exactly: first scan the whole list for a tier-3 model
+    (a name CONTAINING a tier-3 preference entry, so tag-extended and
+    namespaced names like ``hf.co/x/qwen3.5:9b`` count), then scan it for a
+    tier-2 model (a name STARTING WITH any other preference entry). Within a
+    pass, the first model in list order wins. Ollama's /api/tags order is not
+    a preference order, so a tier-3 model later in the list still wins over
+    a tier-2 model earlier in it. Returns (1, None) when nothing matches.
+    """
+    tier3 = tuple(n.lower() for n in preference if n in CATALOG_TIER3_PREFERENCES)
+    tier2 = tuple(n.lower() for n in preference if n not in CATALOG_TIER3_PREFERENCES)
+    for name in available_models:
+        lower = name.lower()
+        if any(needle in lower for needle in tier3):
+            return (3, name)
+    for name in available_models:
+        lower = name.lower()
+        if any(lower.startswith(needle) for needle in tier2):
+            return (2, name)
+    return (1, None)

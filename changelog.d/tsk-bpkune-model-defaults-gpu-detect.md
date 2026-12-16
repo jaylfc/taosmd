@@ -1,0 +1,1 @@
+- Centralized model role defaults in the generator profile resolver (reflect, crystallize, query expansion, enricher, catalog NPU, verify) and made catalog model selection use a configurable preference order; added AMD and Intel VRAM detection in recipe GPU probing.

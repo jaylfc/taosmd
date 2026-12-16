@@ -22,6 +22,7 @@ import httpx
 
 from .agents import run_if_enabled
 from .config import get_llm_endpoint, resolve_memory_model
+from . import generator_profiles as _gp
 from .generator_profiles import split_provider
 from .session_catalog import SessionCatalog
 from .crystallize import CrystalStore
@@ -103,15 +104,9 @@ class CatalogPipeline:
                 data = resp.json()
                 models = [m["name"] for m in data.get("models", [])]
 
-                for name in models:
-                    lower = name.lower()
-                    if "qwen3.5:9b" in lower or "qwen3.5:27b" in lower:
-                        return (3, name)
-
-                for name in models:
-                    lower = name.lower()
-                    if lower.startswith("qwen3") or lower.startswith("qwen3.5"):
-                        return (2, name)
+                tier, model = _gp.select_catalog_model(models)
+                if model is not None:
+                    return (tier, model)
         except Exception as exc:
             logger.debug("Ollama not reachable at %s: %s", self._llm_url, exc)
 
@@ -126,14 +121,19 @@ class CatalogPipeline:
                 return (2, served)
 
         # Check rkllama/qmd (NPU on RK3588), typically on port 7832
+        npu_default = _gp.resolve_model(
+            "catalog_npu",
+            fallback=_gp.resolve_role_default("catalog_npu"),
+            data_dir=self._data_dir,
+        )
         for npu_url in ["http://localhost:7832", "http://localhost:8080"]:
             try:
                 async with httpx.AsyncClient(timeout=3.0) as client:
                     resp = await client.get(f"{npu_url}/health")
                     if resp.status_code == 200:
-                        # rkllama is running, it serves qwen3:4b on NPU
+                        # rkllama is running; model comes from config/default.
                         logger.info("NPU backend detected at %s", npu_url)
-                        return (2, "qwen3:4b")
+                        return (2, npu_default)
             except Exception:
                 continue
 

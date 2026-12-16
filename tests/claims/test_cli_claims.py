@@ -34,7 +34,9 @@ def test_verify_parses_defaults():
     parser = _build_parser()
     args = parser.parse_args(["verify"])
     assert args.cmd == "verify"
-    assert args.model == "qwen3:4b-instruct-2507"
+    # --model resolves at run time from the "verify" role (shipped default
+    # qwen3:4b-instruct-2507), so the parser leaves it unset.
+    assert args.model is None
     assert args.ollama_url == "http://localhost:11434"
     assert args.batch == 100
 

@@ -166,7 +166,11 @@ async def expand_query_llm(
     # Resolve model from config if not explicitly provided
     if model is None:
         from . import generator_profiles as _gp
-        model = _gp.resolve_model("query_expansion", fallback="qwen3:4b", data_dir=data_dir)
+        model = _gp.resolve_model(
+            "query_expansion",
+            fallback=_gp.resolve_role_default("query_expansion"),
+            data_dir=data_dir,
+        )
 
     fast = expand_query_fast(query)
 
