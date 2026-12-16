@@ -408,6 +408,21 @@ class VectorMemory:
     - sentence-transformers CPU embeddings (all-MiniLM-L6-v2, same as MemPalace)
     """
 
+    def _st_device_kwargs(self) -> dict:
+        """Device kwarg for SentenceTransformer, or none to let it choose.
+
+        'auto' is not a torch device string, so it is never passed through:
+        auto (without a lease requirement, or with a lease held) means no
+        device kwarg. Under require_lease with no lease, resolve_device gives
+        'cpu'; an explicit device is passed as is.
+        """
+        if self._embed_device == "auto" and not self._gpu_require_lease:
+            return {}
+        device = resolve_device(
+            self._embed_device, self._gpu_require_lease, self._lease_client
+        )
+        return {} if device in (None, "auto") else {"device": device}
+
     def __init__(
         self,
         db_path: str | Path = "data/vector-memory.db",
@@ -590,16 +605,9 @@ class VectorMemory:
                     try:
                         from sentence_transformers import SentenceTransformer
 
-                        if self._embed_device == "auto" and not self._gpu_require_lease:
-                            self._local_model = SentenceTransformer(self._colbert_model)
-                        else:
-                            self._local_model = SentenceTransformer(
-                                self._colbert_model,
-                                device=resolve_device(
-                                    self._embed_device, self._gpu_require_lease,
-                                    self._lease_client,
-                                ),
-                            )
+                        self._local_model = SentenceTransformer(
+                            self._colbert_model, **self._st_device_kwargs()
+                        )
                         logger.info(
                             "Loaded ColBERT model via sentence-transformers (fallback): %s",
                             self._colbert_model,
@@ -613,16 +621,9 @@ class VectorMemory:
                 try:
                     from sentence_transformers import SentenceTransformer
 
-                    if self._embed_device == "auto" and not self._gpu_require_lease:
-                        self._local_model = SentenceTransformer(self._local_model_name)
-                    else:
-                        self._local_model = SentenceTransformer(
-                            self._local_model_name,
-                            device=resolve_device(
-                                self._embed_device, self._gpu_require_lease,
-                                self._lease_client,
-                            ),
-                        )
+                    self._local_model = SentenceTransformer(
+                        self._local_model_name, **self._st_device_kwargs()
+                    )
                     logger.info(
                         "Loaded local embedding model: %s", self._local_model_name
                     )
