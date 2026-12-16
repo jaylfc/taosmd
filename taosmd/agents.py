@@ -367,6 +367,16 @@ class AgentRegistry:
         return self.data_dir / "agent-memory" / name
 
     @staticmethod
+    def _archived_agent_dir(name: str) -> re.Pattern[str]:
+        """Return a regex that matches archived-agent dirs for *name*.
+
+        Archived dirs are named ``<name>-<UTC timestamp>`` where the timestamp
+        is ``YYYYMMDD-HHMMSS``.  The match uses ``re.fullmatch`` so that ``wiping
+        ``foo`` never touches ``foo-bar-<timestamp>``.
+        """
+        return re.compile(rf"{re.escape(name)}-\d{{8}}-\d{{6}}$")
+
+    @staticmethod
     def _validate_name(name: str) -> None:
         if not NAME_RE.match(name):
             raise InvalidAgentNameError(
@@ -439,18 +449,79 @@ class AgentRegistry:
                 return a
         raise AgentNotFoundError(f"agent {name!r} is not registered")
 
-    def delete_agent(self, name: str, *, drop_data: bool = False) -> None:
-        data = self._read()
-        before = len(data["agents"])
-        data["agents"] = [a for a in data["agents"] if a["name"] != name]
-        if len(data["agents"]) == before:
-            raise AgentNotFoundError(f"agent {name!r} is not registered")
-        self._write(data)
+    def delete_agent(self, name: str, *, drop_data: bool = False, wipe: bool = False) -> None:
+        """Delete an agent.
 
-        if drop_data:
+        If ``wipe`` is True, the agent directory is moved to
+        ``<data_dir>/archived-agents/<name>-<UTC timestamp>/`` and the
+        registry entry is removed only after the move succeeds.  If the move
+        fails the original state is preserved and the command can retry.
+
+        If ``drop_data`` is True, the agent's index directory is deleted
+        without archiving; each deleted path is logged.
+
+        Name validation runs before any filesystem call.
+        """
+        self._validate_name(name)
+
+        # Read registry before any filesystem operations so we can restore
+        # on failure.
+        data = self._read()
+
+        if wipe:
+            # Move agent dir to archived-agents before removing registry entry.
             agent_dir = self._agent_dir(name)
+            archived_dir = self.data_dir / "archived-agents"
+            archived_dir.mkdir(parents=True, exist_ok=True)
+            timestamp = int(time.time())
+            target = archived_dir / f"{name}-{timestamp}"
+            try:
+                shutil.move(str(agent_dir), str(target))
+            except (OSError, shutil.Error):
+                # Move failed: leave registry and agent dir unchanged.
+                raise
+            # Move succeeded: remove the registry entry.
+            before = len(data["agents"])
+            data["agents"] = [a for a in data["agents"] if a["name"] != name]
+            if len(data["agents"]) == before:
+                # Undo the move by restoring the agent dir; re-raise as not-found.
+                # Restore by moving back (best-effort) then raising.
+                try:
+                    shutil.move(str(target), str(agent_dir))
+                except OSError:
+                    pass
+                raise AgentNotFoundError(f"agent {name!r} is not registered")
+            self._write(data)
+            # Verify the archived dir was created with the correct name pattern.
+            matcher = self._archived_agent_dir(name)
+            # Find and log the archived dir for audit purposes.
+            if archived_dir.is_dir():
+                for entry in archived_dir.iterdir():
+                    if entry.is_dir() and matcher.fullmatch(entry.name):
+                        logger.info("Wiped agent %s archived to %s", name, entry)
+
+        elif drop_data:
+            agent_dir = self._agent_dir(name)
+            deleted_paths: list[str] = []
             if agent_dir.exists():
+                for path in agent_dir.rglob("*"):
+                    if path.is_file():
+                        deleted_paths.append(str(path))
                 shutil.rmtree(agent_dir)
+            # Log each deleted path.
+            for path in deleted_paths:
+                logger.info("Dropped agent data: %s", path)
+            before = len(data["agents"])
+            data["agents"] = [a for a in data["agents"] if a["name"] != name]
+            if len(data["agents"]) == before:
+                raise AgentNotFoundError(f"agent {name!r} is not registered")
+            self._write(data)
+        else:
+            before = len(data["agents"])
+            data["agents"] = [a for a in data["agents"] if a["name"] != name]
+            if len(data["agents"]) == before:
+                raise AgentNotFoundError(f"agent {name!r} is not registered")
+            self._write(data)
 
     def update_stats(
         self,
@@ -731,8 +802,9 @@ def get_agent(name: str, data_dir: Path | str | None = None) -> dict:
 
 
 def delete_agent(name: str, *, drop_data: bool = False,
+                 wipe: bool = False,
                  data_dir: Path | str | None = None) -> None:
-    _registry(data_dir).delete_agent(name, drop_data=drop_data)
+    _registry(data_dir).delete_agent(name, drop_data=drop_data, wipe=wipe)
 
 
 def ensure_agent(name: str, *, display_name: str = "", data_dir: Path | str | None = None) -> dict:

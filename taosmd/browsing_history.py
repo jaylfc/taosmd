@@ -14,19 +14,32 @@ from . import _db
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS browsing_history (
-    url TEXT PRIMARY KEY,
+    url TEXT NOT NULL,
     source_type TEXT NOT NULL,
     title TEXT NOT NULL DEFAULT '',
     author TEXT NOT NULL DEFAULT '',
     preview TEXT NOT NULL DEFAULT '',
     extra_json TEXT NOT NULL DEFAULT '{}',
-    viewed_at REAL NOT NULL
+    viewed_at REAL NOT NULL,
+    PRIMARY KEY (url, viewed_at)
+);
+CREATE TABLE IF NOT EXISTS browsing_history_archive (
+    url TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    author TEXT NOT NULL DEFAULT '',
+    preview TEXT NOT NULL DEFAULT '',
+    extra_json TEXT NOT NULL DEFAULT '{}',
+    viewed_at REAL NOT NULL,
+    PRIMARY KEY (url, viewed_at)
 );
 CREATE INDEX IF NOT EXISTS idx_history_source ON browsing_history(source_type);
 CREATE INDEX IF NOT EXISTS idx_history_viewed ON browsing_history(viewed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_archive_source ON browsing_history_archive(source_type);
+CREATE INDEX IF NOT EXISTS idx_archive_viewed ON browsing_history_archive(viewed_at DESC);
 """
 
-DEFAULT_RETENTION_DAYS = 30
+DEFAULT_RETENTION_DAYS: int | None = None
 
 
 class BrowsingHistoryStore:
@@ -60,12 +73,7 @@ class BrowsingHistoryStore:
         self._conn.execute(
             """INSERT INTO browsing_history (url, source_type, title, author, preview, extra_json, viewed_at)
                VALUES (?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(url) DO UPDATE SET
-                 title = excluded.title,
-                 author = excluded.author,
-                 preview = excluded.preview,
-                 extra_json = excluded.extra_json,
-                 viewed_at = excluded.viewed_at""",
+               ON CONFLICT(url, viewed_at) DO NOTHING""",
             (url, source_type, title, author, preview[:200], extra_json, now),
         )
         self._conn.commit()
@@ -100,12 +108,62 @@ class BrowsingHistoryStore:
         self._conn.commit()
         return cursor.rowcount
 
-    async def prune(self, retention_days: int = DEFAULT_RETENTION_DAYS) -> int:
-        """Remove entries older than retention_days. Returns count deleted."""
+    async def prune(self, retention_days: int | None = None) -> int:
+        """Remove/archive entries older than *retention_days*.
+
+        When *retention_days* is ``None`` (the default, keep-forever) no rows
+are moved.  When an explicit positive integer is given, each row older than
+that many days is moved exactly once into the ``browsing_history_archive``
+table in a single ``BEGIN IMMEDIATE`` transaction; ``list_archived`` reads
+those rows back.
+
+        Returns the count of rows moved to the archive table.
+        """
+        if retention_days is None:
+            # keep-forever: nothing is moved.
+            return 0
         cutoff = time.time() - (retention_days * 86400)
-        cursor = self._conn.execute(
-            "DELETE FROM browsing_history WHERE viewed_at < ?",
-            (cutoff,),
-        )
-        self._conn.commit()
-        return cursor.rowcount
+        # Single transaction: begin immediate before selecting rows.
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            rows = self._conn.execute(
+                "SELECT url, source_type, title, author, preview, extra_json, viewed_at "
+                "FROM browsing_history WHERE viewed_at < ?",
+                (cutoff,),
+            ).fetchall()
+            # Move each row exactly once into the archive table.
+            for r in rows:
+                self._conn.execute(
+                    """INSERT INTO browsing_history_archive
+                       (url, source_type, title, author, preview, extra_json, viewed_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    r,
+                )
+                self._conn.execute(
+                    "DELETE FROM browsing_history WHERE url = ? AND viewed_at = ?",
+                    (r[0], r[6]),
+                )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        return len(rows)
+
+    async def list_archived(
+        self,
+        source_type: str | None = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        """List archived (pruned) items, newest first."""
+        if source_type:
+            rows = self._conn.execute(
+                "SELECT * FROM browsing_history_archive WHERE source_type = ? "
+                "ORDER BY viewed_at DESC LIMIT ?",
+                (source_type, limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM browsing_history_archive ORDER BY viewed_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]

@@ -753,13 +753,15 @@ def _setup_prompt_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
-def _agent_rm(registry: AgentRegistry, name: str, drop_data: bool) -> int:
+def _agent_rm(registry: AgentRegistry, name: str, drop_data: bool, wipe: bool) -> int:
     try:
-        registry.delete_agent(name, drop_data=drop_data)
+        registry.delete_agent(name, drop_data=drop_data, wipe=wipe)
     except AgentNotFoundError as exc:
         print(f"error: {exc}", file=sys.stderr, flush=True)
         return 2
-    if drop_data:
+    if wipe:
+        print(f"Removed agent {name!r} and moved to archived-agents.", flush=True)
+    elif drop_data:
         print(f"Removed agent {name!r} and deleted its index files.", flush=True)
     else:
         print(f"Removed agent {name!r}. Index files preserved (use --drop-data to delete).", flush=True)
@@ -1662,6 +1664,7 @@ def _build_parser() -> argparse.ArgumentParser:
     rm_p = agent_sub.add_parser("rm", help="Remove a registered agent")
     rm_p.add_argument("name")
     rm_p.add_argument("--drop-data", action="store_true", help="Also delete the agent's index files")
+    rm_p.add_argument("--wipe", action="store_true", help="Move agent to archived-agents and remove registry entry")
 
     # ----- librarian subcommands -------------------------------------------
     lib_p = sub.add_parser("librarian", help="Per-agent librarian (LLM enrichment) controls")
@@ -2360,7 +2363,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.agent_cmd == "add":
             return _agent_add(registry, args.name, args.display_name, args.clobber)
         if args.agent_cmd == "rm":
-            return _agent_rm(registry, args.name, args.drop_data)
+            return _agent_rm(registry, args.name, args.drop_data, args.wipe)
 
     if args.cmd == "librarian":
         if args.librarian_cmd == "show":

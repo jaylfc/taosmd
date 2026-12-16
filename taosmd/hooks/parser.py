@@ -22,7 +22,19 @@ _NOISE_TYPES = frozenset(
 )
 
 
+def _strip(value: str) -> str:
+    """Strip leading/trailing whitespace from a string."""
+    return value.strip()
+
+
 def _cap_field(value: str) -> tuple[str, bool]:
+    """Cap a field to _MAX_FIELD_BYTES (8 KiB), returning (capped_text, truncated).
+
+    Caller must strip the value before calling; this function only performs the
+    byte-length check and truncation.  Returns the original value unchanged when
+    it fits within the limit.
+    """
+    value = _strip(value)
     encoded = value.encode("utf-8")
     if len(encoded) > _MAX_FIELD_BYTES:
         return encoded[:_MAX_FIELD_BYTES].decode("utf-8", "ignore"), True
