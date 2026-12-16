@@ -565,7 +565,7 @@ class SessionCatalog:
         tier: int = 2,
         *,
         agent_name: str | None = None,
-        llm_backend: str = "ollama",
+        llm_backend: str = "",
         data_dir: str | Path | None = None,
     ) -> dict | None:
         """Enrich a catalog session with LLM-generated topic/description/category.
@@ -584,7 +584,7 @@ class SessionCatalog:
             agent_name: optional agent slug to scope enrichment. When set, only
                 archive rows belonging to this agent are enriched. When None
                 (default), behaves as before, unscoped across all agents.
-            llm_backend: backend type ("ollama" or "openai"). Default "ollama".
+            llm_backend: "ollama", "openai", or "" (default) to auto-detect the server, as before.
 
         Returns:
             Updated session dict, or None if session_id is not found.
@@ -617,7 +617,7 @@ class SessionCatalog:
         content: str,
         llm_url: str,
         model: str,
-        llm_backend: str = "ollama",
+        llm_backend: str = "",
         data_dir: str | Path | None = None,
     ) -> tuple[str, str, str]:
         """Send session content to the LLM API and parse the response.

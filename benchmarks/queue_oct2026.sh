@@ -149,6 +149,8 @@ model_present(){ [ "$(digest_of "$1")" != "absent" ]; }
 
 # Unload only the models this chain explicitly loaded (keep_alive=0).
 # This avoids evicting models that other users of the same Ollama rely on.
+# If taOStask GPU lease is available (tsk-36udw4), wrap the run:
+#   taosctl gpu lease run -- "$0" "$@"
 unload_model(){
     local model="$1"
     curl -s "${OLLAMA}/api/generate" -d "{\"model\":\"${model}\",\"keep_alive\":0}" >/dev/null 2>&1 || true
@@ -375,12 +377,4 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "DRY-RUN: ${ARMS_LISTED} arms listed for phase ${PHASE}"
   exit 0
 fi
-log "final cleanup: unloading models loaded by this chain"
-unload_model "$JUDGE"
-unload_model "$GRANITE"
-unload_model "$QWEN_TAG"
-unload_model "$MELLUM_MODEL"
-unload_model "$CONTROL_TAG"
-sleep 2
-log "final GPU: $(nvidia-smi --query-gpu=memory.used --format=csv,noheader)"
 log "=== CHAIN ${PHASE} COMPLETE: $(grep -c '^ARMRESULT' "$LOG") ARMRESULT lines in ${LOG} ==="

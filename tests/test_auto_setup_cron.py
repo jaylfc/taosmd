@@ -141,6 +141,8 @@ class TestInstallCron:
 
     def test_cron_uses_llm_url_from_config(self, tmp_path, monkeypatch):
         """The generated cron command must include the llm_url from config."""
+        for _v in ("TAOSMD_LLM_URL", "TAOSMD_LLM_BACKEND", "TAOSMD_EMBED_DEVICE"):
+            monkeypatch.delenv(_v, raising=False)
         data_dir = str(tmp_path)
         _write_config(data_dir, llm_url="http://taos-gateway:8000", backend="openai")
 
@@ -163,6 +165,8 @@ class TestInstallCron:
 
     def test_cron_defaults_to_localhost_when_no_config(self, tmp_path, monkeypatch):
         """Without config, the cron should default to http://localhost:11434."""
+        for _v in ("TAOSMD_LLM_URL", "TAOSMD_LLM_BACKEND", "TAOSMD_EMBED_DEVICE"):
+            monkeypatch.delenv(_v, raising=False)
         data_dir = str(tmp_path)
         # No config.json written
 

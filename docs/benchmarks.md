@@ -787,7 +787,7 @@ This is also the LongMemEval-S 97.0% reference stack — same configuration as t
 - **Embedder**: `all-MiniLM-L6-v2` ONNX on CPU (0.3 ms — NPU is slower for small models).
 - **Reranker**: `Qwen3-Reranker-0.6B` on NPU.
 - **Query expansion**: `qmd-query-expansion 1.7B` on NPU.
-- **Expected best LoCoMo config**: `--adjacent-turns 2` (architecturally consistent with the 12 GB measurements; not yet validated on the NPU stack). The LongMemEval 97.0% Recall@5 measurement used the cross-encoder + query expansion retrieval path without an explicit adj flag — that path's per-section Recall@5 scores are in the LongMemEval table above.
+- **Expected best LoCoMo config**: `--adjacent-turns 2` (architecturally consistent with the 12 GB measurements; not yet validated on the NPU stack). The LongMemEval-S 97.0% Recall@5 measurement used the cross-encoder + query expansion retrieval path without an explicit adj flag — that path's per-section Recall@5 scores are in the LongMemEval-S table above.
 - **Don't run the judge on the same Pi.** Offload to a peer (Fedora or another Pi) to avoid dual-loading.
 
 ### 4 GB GPU (GTX 1050 Ti, LXC) — measured
