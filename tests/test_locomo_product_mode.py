@@ -273,9 +273,11 @@ def test_reader_num_ctx_refuses_too_small_window(mod, tmp_path):
     """--reader-num-ctx smaller than --reader-ctx-tokens refuses to start."""
     ds = tmp_path / "ds.json"
     ds.write_text(json.dumps([_conv()]))
+    out = tmp_path / "out.json"
     args = mod._build_parser().parse_args([
         "--dataset", str(ds), "--context", "product",
-        "--reader-ctx-tokens", "100000", "--reader-num-ctx", "50000"])
+        "--reader-ctx-tokens", "100000", "--reader-num-ctx", "50000",
+        "--out", str(out)])
     rc = asyncio.run(mod.run(args))
     assert rc == 2
 
