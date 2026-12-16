@@ -16,6 +16,7 @@ Existing row fields are unchanged.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import importlib.util
 import json
 import sys
@@ -26,12 +27,14 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RUNNER_PATH = REPO_ROOT / "benchmarks" / "longmemeval_runner.py"
-SCHEMA_VERSION = 2
+sys.path.insert(0, str(REPO_ROOT))
+
+from benchmarks import openai_reader  # noqa: E402
 
 
 def _load_runner():
     spec = importlib.util.spec_from_file_location("longmemeval_runner_answer_rows",
-                                                  RUNNER_PATH)
+                                                   RUNNER_PATH)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
@@ -126,7 +129,9 @@ async def _install_stores(mod, monkeypatch):
 
 
 async def _install_judge(mod, monkeypatch, correct=True):
-    monkeypatch.setattr(mod, "score_answer_llm", AsyncMock(return_value=correct))
+    judge = AsyncMock(return_value=correct)
+    monkeypatch.setattr(mod, "score_answer_llm", judge)
+    return judge
 
 
 async def _run(mod, monkeypatch, tmp_path, *, llm=True,
@@ -146,7 +151,7 @@ async def _run(mod, monkeypatch, tmp_path, *, llm=True,
                                 "included": [{"session_id": "s0", "span": "whole",
                                               "tokens": 5,
                                               "turns": [{"session_id": "s0",
-                                                         "turn_index": 0}]}],
+                                                          "turn_index": 0}]}],
                                 "dropped": [],
                                 "tokens_used": 5, "sessions_dropped": 0,
                                 "sessions_included": 1, "sessions_trimmed": 0,
@@ -165,6 +170,9 @@ async def _run(mod, monkeypatch, tmp_path, *, llm=True,
                                                             else None),
                                 "answer_tokens": 7,
                                 "wall_ms": 10.0,
+                                "queue_wait_ms": 1.0,
+                                "upstream_ms": 2.0,
+                                "job_id": "job-1",
                             })))
     else:
         monkeypatch.setattr(mod, "llm_answer", AsyncMock(return_value=answer_text))
@@ -179,6 +187,24 @@ async def _run(mod, monkeypatch, tmp_path, *, llm=True,
     return json.loads((tmp_path / "out.json").read_text())
 
 
+def _fake_client(body):
+    class _Response:
+        status_code = 200
+        headers = {}
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return body
+
+    class _Client:
+        async def post(self, url, **kwargs):
+            return _Response()
+
+    return _Client()
+
+
 @pytest.mark.asyncio
 async def test_row_records_answer_text_and_schema_version(monkeypatch, tmp_path):
     """LLM path: the row stores the scored answer text, no reasoning tokens
@@ -189,7 +215,7 @@ async def test_row_records_answer_text_and_schema_version(monkeypatch, tmp_path)
     row = doc["results"][0]
     assert row["answer"] == "the reader's final answer"
     assert row["reasoning_tokens"] is None
-    assert row["schema_version"] == SCHEMA_VERSION
+    assert row["schema_version"] == mod.SCHEMA_VERSION
     assert row["idx"] == 0
     assert row["question_type"] == "temporal"
     assert row["question"] == _ITEM["question"]
@@ -201,7 +227,7 @@ async def test_row_records_answer_text_and_schema_version(monkeypatch, tmp_path)
 
 @pytest.mark.asyncio
 async def test_non_llm_row_has_empty_answer_and_none_reasoning_tokens(monkeypatch,
-                                                                      tmp_path):
+                                                                       tmp_path):
     """No reader was involved: empty answer text, no reasoning tokens, still
     schema version 2 (distinguishes the row from an old unversioned row)."""
     mod = _load_runner()
@@ -209,7 +235,7 @@ async def test_non_llm_row_has_empty_answer_and_none_reasoning_tokens(monkeypatc
     row = doc["results"][0]
     assert row["answer"] == ""
     assert row["reasoning_tokens"] is None
-    assert row["schema_version"] == SCHEMA_VERSION
+    assert row["schema_version"] == mod.SCHEMA_VERSION
     assert row["correct"] is False
 
 
@@ -223,7 +249,7 @@ async def test_product_openai_row_records_reasoning_tokens(monkeypatch, tmp_path
     row = doc["results"][0]
     assert row["answer"] == "OPENAI ANSWER TEXT"
     assert row["reasoning_tokens"] == 42
-    assert row["schema_version"] == SCHEMA_VERSION
+    assert row["schema_version"] == mod.SCHEMA_VERSION
 
 
 @pytest.mark.asyncio
@@ -237,7 +263,11 @@ async def test_answer_is_content_only_never_reasoning_content(monkeypatch, tmp_p
     assert row["answer"] == "FINAL ANSWER TEXT"
     assert row["answer"] != "reasoning trace text"
     assert row["reasoning_tokens"] == 9
-    assert row["schema_version"] == SCHEMA_VERSION
+    assert row["schema_version"] == mod.SCHEMA_VERSION
+    # The string sent to the judge is the answer text stored on the row.
+    judge = mod.score_answer_llm
+    assert judge.await_args is not None
+    assert judge.await_args.args[1] == row["answer"]
 
 
 @pytest.mark.parametrize("llm,product", [(True, False), (False, False),
@@ -251,6 +281,67 @@ async def test_every_row_has_schema_version_and_answer(monkeypatch, tmp_path,
     doc = await _run(mod, monkeypatch, tmp_path, llm=llm, product=product)
     assert doc["results"], "expected at least one result row"
     for row in doc["results"]:
-        assert row["schema_version"] == SCHEMA_VERSION
+        assert row["schema_version"] == mod.SCHEMA_VERSION
         assert "answer" in row
         assert "reasoning_tokens" in row
+
+
+def test_reader_meta_keys_match_runner_reads():
+    """The meta keys the runner reads (prompt_tokens, reasoning_tokens and
+    friends) are produced by the real llm_answer_product_openai, called
+    through the real function with a fake HTTP client."""
+    mod = _load_runner()
+    reader = openai_reader.ReaderConfig(
+        base_url="http://redacted/v1", model="gpt-4o-mini",
+        temperature=0.0, max_tokens=None, reasoning_effort=None,
+        api_key_env=None, system_prefix_file=None, endpoint_label=None,
+        guidance_as_system=False, taostask_ref=None,
+    )
+    body = {
+        "choices": [{"message": {
+            "content": "the answer",
+            "reasoning_content": "reasoning trace text",
+        }}],
+        "usage": {
+            "prompt_tokens": 11,
+            "completion_tokens": 22,
+            "completion_tokens_details": {"reasoning_tokens": 5},
+        },
+    }
+    answer, meta = asyncio.run(mod.llm_answer_product_openai(
+        _fake_client(body), reader, "CTX", "QUESTION", "GUIDANCE"))
+    assert answer == "the answer"
+    assert {"prompt_tokens", "reasoning_tokens"} <= set(meta)
+    assert meta["prompt_tokens"] == 11
+    assert meta["reasoning_tokens"] == 5
+
+
+DOC_KEYS = [
+    "question_type", "limit", "generator", "judge", "rerank", "decompose",
+    "self_verify", "assemble_tokens", "retrieve_limit", "fts_limit",
+    "context_chars", "num_ctx", "retrieval_path", "graph_expansion",
+    "streams", "date_frame", "context_mode", "reader_ctx_tokens",
+    "reader_overhead_tokens", "reader_num_ctx", "answer_limit",
+    "answer_neighbors", "reader_timeout", "product_environment",
+    "answer_failures", "retrieval_delta", "metrics", "results", "writer",
+    "reader_provenance", "reader_summary",
+]
+
+SUMMARY_KEYS = [
+    "requests", "empty_answers", "finish_reason_length",
+    "empty_answer_rate", "finish_reason_length_rate",
+    "wall_ms_p50", "wall_ms_p95", "upstream_ms_n",
+    "upstream_ms_p50", "upstream_ms_p95",
+]
+
+
+@pytest.mark.asyncio
+async def test_result_document_and_summary_keys_are_unchanged(monkeypatch,
+                                                              tmp_path):
+    """Top-level results document keys and reader summary keys stay pinned to
+    the pre-change list; a silent shape change fails here."""
+    mod = _load_runner()
+    doc = await _run(mod, monkeypatch, tmp_path, llm=True, product=True,
+                     answer_text="OPENAI ANSWER TEXT", reasoning_tokens=42)
+    assert set(doc) == set(DOC_KEYS)
+    assert set(doc["reader_summary"]) == set(SUMMARY_KEYS)

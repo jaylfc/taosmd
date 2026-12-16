@@ -98,6 +98,9 @@ SAMPLE_SEED = os.environ.get("TAOSMD_SAMPLE_SEED")
 # is opt-in rather than silently bumped here.
 VALID_STREAMS = {"assembler", "fts", "vector"}
 
+# First versioned result-row schema is 2: unversioned rows are treated as 1.
+SCHEMA_VERSION = 2
+
 
 def _date_frame_from_env() -> str:
     """Parse TAOSMD_LME_DATE_FRAME, exiting 2 on invalid values.
@@ -1576,7 +1579,7 @@ async def run_benchmark(
             "correct": bool(correct),
             "answer": answer,
             "reasoning_tokens": reasoning_tokens,
-            "schema_version": 2,
+            "schema_version": SCHEMA_VERSION,
             "retrieved_chars": len(full_context),
             "context_chars": len(full_context),
             "retrieval_delta": delta,
