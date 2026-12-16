@@ -1575,8 +1575,7 @@ def _verify_cmd(args: argparse.Namespace) -> int:
             fetch_spans = await _fetch_spans(archive)
             endpoint = get_llm_endpoint(data_dir)
             # Explicit --ollama-url overrides the configured endpoint URL
-            ollama_url_default = "http://localhost:11434"
-            url = args.ollama_url if args.ollama_url != ollama_url_default else endpoint["url"]
+            url = args.ollama_url if getattr(args, "ollama_url_explicit", False) else endpoint["url"]
             with httpx.Client() as client:
                 verifier = LocalEntailmentVerifier(
                     client=client,
@@ -1617,6 +1616,15 @@ async def _fetch_spans(archive):
                 out.append(txt)
         return out
     return fetch
+
+
+class _ExplicitStore(argparse.Action):
+    """Store the value and record that the flag was typed, so an explicit
+    value equal to the default still overrides config."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, self.dest + "_explicit", True)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -2229,7 +2237,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     verify_p.add_argument(
         "--ollama-url", dest="ollama_url", default="http://localhost:11434",
-        help="Ollama base URL (default: http://localhost:11434)",
+        action=_ExplicitStore,
+        help="LLM base URL. When given, overrides the configured llm_endpoint url "
+             "(default: the configured url, else http://localhost:11434)",
     )
     verify_p.add_argument(
         "--batch", type=int, default=100,

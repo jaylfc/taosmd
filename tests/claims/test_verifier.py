@@ -26,95 +26,58 @@ def test_verdicts_constant():
     assert set(VERDICTS) >= {"supported", "partial", "unsupported"}
 
 
-def test_local_entailment_verifier_dispatches_via_llm_complete():
-    """LocalEntailmentVerifier.verify() must call llm_complete with api=backend."""
-    import httpx
-    from unittest.mock import AsyncMock, patch
+def _recording_client(reply_json, calls, fail=False):
+    """A real httpx.Client on a mock transport that records each request."""
+    import json
 
+    import httpx
+
+    def handler(request):
+        calls.append((str(request.url), json.loads(request.content), dict(request.headers)))
+        if fail:
+            raise httpx.ConnectError("network error")
+        return httpx.Response(200, json=reply_json)
+
+    return httpx.Client(transport=httpx.MockTransport(handler), headers={"X-Caller": "kept"})
+
+
+def test_local_entailment_verifier_openai_backend_uses_chat_completions():
+    """backend='openai' posts a chat-completions request through the caller's client."""
     from taosmd.claims.verifier import LocalEntailmentVerifier
 
-    client = httpx.Client()
-    verifier = LocalEntailmentVerifier(
-        client=client,
-        ollama_url="http://test:11434",
-        model="test-model",
-        backend="openai",
-    )
-
-    # Mock llm_complete where it's imported in the verifier module
-    with patch("taosmd.claims.verifier.llm_complete", new_callable=AsyncMock) as mock_llm:
-        mock_llm.return_value = "SUPPORTED"
-
-        # verify() is sync but calls async llm_complete internally
-        import asyncio
-        async def run_verify():
-            return verifier.verify("test claim", ["test span"])
-
-        result = asyncio.run(run_verify())
-
-        # Verify llm_complete was called with api="openai"
-        mock_llm.assert_called_once()
-        call_kwargs = mock_llm.call_args.kwargs
-        assert call_kwargs.get("api") == "openai", f"Expected api='openai', got {call_kwargs.get('api')}"
-        assert result == ("supported", "test-model")
+    calls = []
+    client = _recording_client({"choices": [{"message": {"content": "SUPPORTED"}}]}, calls)
+    v = LocalEntailmentVerifier(client=client, ollama_url="http://gw:9000/", model="m", backend="openai")
+    assert v.verify("claim", ["span"]) == ("supported", "m")
+    url, body, headers = calls[0]
+    assert url == "http://gw:9000/v1/chat/completions"
+    assert body["model"] == "m" and body["messages"][0]["role"] == "user"
+    assert "claim" in body["messages"][0]["content"]
+    assert headers.get("x-caller") == "kept"  # the injected client was used
 
 
 def test_local_entailment_verifier_ollama_backend_unchanged():
-    """With backend='ollama', the request body must be byte-identical to old behaviour."""
-    import httpx
-    from unittest.mock import AsyncMock, patch
+    """backend='ollama' sends exactly the body this verifier always sent."""
+    from taosmd.claims.verifier import _PROMPT, LocalEntailmentVerifier
 
-    from taosmd.claims.verifier import LocalEntailmentVerifier
-
-    client = httpx.Client()
-    verifier = LocalEntailmentVerifier(
-        client=client,
-        ollama_url="http://test:11434",
-        model="test-model",
-        backend="ollama",
-    )
-
-    with patch("taosmd.claims.verifier.llm_complete", new_callable=AsyncMock) as mock_llm:
-        mock_llm.return_value = "SUPPORTED"
-
-        import asyncio
-        async def run_verify():
-            return verifier.verify("test claim", ["test span"])
-
-        result = asyncio.run(run_verify())
-
-        # Verify llm_complete was called with api="ollama"
-        mock_llm.assert_called_once()
-        call_kwargs = mock_llm.call_args.kwargs
-        assert call_kwargs.get("api") == "ollama", f"Expected api='ollama', got {call_kwargs.get('api')}"
-        assert result == ("supported", "test-model")
+    calls = []
+    client = _recording_client({"response": "SUPPORTED"}, calls)
+    v = LocalEntailmentVerifier(client=client, ollama_url="http://test:11434", model="m", backend="ollama")
+    assert v.verify("claim", ["span"]) == ("supported", "m")
+    url, body, headers = calls[0]
+    assert url == "http://test:11434/api/generate"
+    assert body == {"model": "m", "prompt": _PROMPT.format(spans="span", claim="claim"), "stream": False}
+    assert headers.get("x-caller") == "kept"
 
 
 def test_local_entailment_verifier_fail_closed_on_error():
-    """Any error from llm_complete returns ('unverified', model)."""
-    import httpx
-    from unittest.mock import AsyncMock, patch
-
+    """A network error returns ('unverified', model) on both backends."""
     from taosmd.claims.verifier import LocalEntailmentVerifier
 
-    client = httpx.Client()
-    verifier = LocalEntailmentVerifier(
-        client=client,
-        ollama_url="http://test:11434",
-        model="test-model",
-        backend="openai",
-    )
-
-    with patch("taosmd.claims.verifier.llm_complete", new_callable=AsyncMock) as mock_llm:
-        mock_llm.side_effect = Exception("network error")
-
-        import asyncio
-        async def run_verify():
-            return verifier.verify("test claim", ["test span"])
-
-        result = asyncio.run(run_verify())
-
-        assert result == ("unverified", "test-model")
+    for backend in ("openai", "ollama"):
+        client = _recording_client({}, [], fail=True)
+        v = LocalEntailmentVerifier(client=client, ollama_url="http://x", model="m", backend=backend)
+        assert v.verify("claim", ["span"]) == ("unverified", "m")
 
 
 def test_reflect_no_duplicate_except():
