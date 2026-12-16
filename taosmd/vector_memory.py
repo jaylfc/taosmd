@@ -630,7 +630,6 @@ class VectorMemory:
 
                 # Find model.onnx at the dir root or under an onnx/ subdir
                 # (the layout arctic-embed and most HF ONNX exports ship).
-                model_file = f"{model_dir}/model.onnx"
                 if (
                     not Path(model_file).exists()
                     and Path(f"{model_dir}/onnx/model.onnx").exists()
@@ -725,7 +724,19 @@ class VectorMemory:
                             return True
                     except Exception:
                         pass
-                    if isinstance(err, (FileNotFoundError, IsADirectoryError, PermissionError)):
+                    model_missing = False
+                    try:
+                        model_missing = bool(model_file) and not Path(model_file).exists()
+                    except Exception:
+                        model_missing = False
+                    if isinstance(err, (IsADirectoryError, PermissionError)):
+                        return True
+                    if isinstance(err, FileNotFoundError):
+                        # A plain missing-file FileNotFoundError is structural.
+                        # But onnxruntime NoSuchFile (name/type) for a missing
+                        # model file means the model was not downloaded: degrade.
+                        if model_missing and type(err).__name__ == "NoSuchFile":
+                            return False
                         return True
                     structural_names = (
                         "NoSuchFile",
@@ -735,10 +746,12 @@ class VectorMemory:
                     for name in structural_names:
                         exc_type = getattr(ort_mod, name, None) if ort_mod is not None else None
                         if isinstance(exc_type, type) and isinstance(err, exc_type):
-                            return True
+                            return name != "NoSuchFile" or not model_missing
                         if type(err).__name__ == name:
-                            return True
+                            return name != "NoSuchFile" or not model_missing
                     msg = str(err)
+                    if model_missing and ("NoSuchFile" in msg or "File doesn't exist" in msg):
+                        return False
                     structural_markers = (
                         "NoSuchFile",
                         "InvalidProtobuf",
