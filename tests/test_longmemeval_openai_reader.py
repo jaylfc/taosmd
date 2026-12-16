@@ -367,3 +367,17 @@ async def test_gateway_headers_recorded_and_summarised(mod, monkeypatch, tmp_pat
     assert (r["queue_wait_ms"], r["upstream_ms"], r["job_id"]) == (12.0, 800.0, "job-9")
     assert doc["reader_summary"]["upstream_ms_p50"] == 800.0
     assert "wall_ms_p95" in doc["reader_summary"]
+
+
+@pytest.mark.asyncio
+async def test_reader_error_names_the_original_type_once(mod, monkeypatch, tmp_path):
+    class Down(_Client):
+        async def post(self, url, json=None, timeout=30, headers=None):
+            if url.endswith("/v1/chat/completions"):
+                raise httpx.ConnectError("down")
+            return await super().post(url, json=json, timeout=timeout, headers=headers)
+
+    with pytest.raises(SystemExit):
+        await _run(mod, monkeypatch, tmp_path, Down(), OPENAI)
+    err = json.loads((tmp_path / "out.json").read_text())["results"][0]["product"]["answer_error"]
+    assert err == "ConnectError: down"

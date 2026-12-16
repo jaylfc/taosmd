@@ -645,8 +645,9 @@ async def llm_answer_product_openai(client, reader: openai_reader.ReaderConfig, 
         system = None
     try:
         return await reader.answer(client, user, system=system, timeout=timeout)
-    except Exception as exc:
-        raise ReaderError(f"{type(exc).__name__}: {exc}") from exc
+    except openai_reader.ReaderRequestError as exc:
+        # Already "<OriginalType>: <message>" with the host redacted.
+        raise ReaderError(str(exc)) from None
 
 
 def _check_reader_args(args, context_mode: str, use_llm: bool) -> openai_reader.ReaderConfig | None:
