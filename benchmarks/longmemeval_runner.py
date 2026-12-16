@@ -405,7 +405,8 @@ class JudgeError(RuntimeError):
 
 
 async def score_answer_llm(client, predicted: str, gold: str, question: str, question_id: str = "",
-                           timeout: float = 30, raise_on_error: bool = False) -> bool:
+                           timeout: float = 30, raise_on_error: bool = False,
+                           model: str | None = None, url: str | None = None) -> bool:
     """Score using LLM-as-judge (official LongMemEval approach).
 
     For abstention questions (question_id ending in "_abs") the string filter is
@@ -413,15 +414,18 @@ async def score_answer_llm(client, predicted: str, gold: str, question: str, que
     prediction is CORRECT when it says the information is not available / was not
     mentioned / cannot be determined, and INCORRECT when it asserts a specific
     answer. Non-abstention questions use JUDGE_PROMPT, byte-identical to master.
+
+    ``model`` and ``url`` default to JUDGE_MODEL and REMOTE_LLM_URL; the rescore
+    tool (longmemeval_rescore.py) passes its own judge here.
     """
     is_abs = question_id.endswith("_abs")
     template = ABSTENTION_JUDGE_PROMPT if is_abs else JUDGE_PROMPT
     prompt = template.format(question=question, gold=gold, predicted=predicted)
     try:
         resp = await client.post(
-            f"{REMOTE_LLM_URL}/api/chat",
+            f"{url or REMOTE_LLM_URL}/api/chat",
             json={
-                "model": JUDGE_MODEL,
+                "model": model or JUDGE_MODEL,
                 "messages": [{"role": "user", "content": prompt}],
                 "stream": False,
                 "think": False,
@@ -440,6 +444,32 @@ async def score_answer_llm(client, predicted: str, gold: str, question: str, que
         if raise_on_error:
             raise JudgeError(f"{type(exc).__name__}: {exc}") from exc
     return False
+
+
+# Non-answers on a non-abstention question are scored incorrect without a judge
+# call. The rescore tool applies the same gate, so saved answers are judged
+# exactly as an inline run would judge them.
+IDK_PHRASES = ("i don't know", "i do not know", "i'm sorry", "not in the context",
+               "does not contain", "no information")
+
+
+def is_abstention_answer(answer: str) -> bool:
+    """True when the answer is empty or declines (contains an IDK_PHRASES entry)."""
+    return not answer or any(idk in answer.lower() for idk in IDK_PHRASES)
+
+
+def needs_judge(answer: str, question_id: str, answer_error: str | None = None) -> bool:
+    """Whether an answer goes to the judge; False means it is scored incorrect.
+
+    A failed reader call is never judged. Abstention questions are always
+    judged (saying the information is unavailable is the right answer there).
+    Other questions skip the judge for an empty or declining answer.
+    """
+    if answer_error:
+        return False
+    if question_id.endswith("_abs"):
+        return True
+    return not is_abstention_answer(answer)
 
 
 def score_answer(predicted: str, gold: str) -> bool:
@@ -1222,6 +1252,7 @@ async def run_benchmark(
     taostask_ref = None
     reader_answers: list[str] = []
     reader_metas: list[dict] = []
+    no_inline_judge = False
     if args is not None:
         limit = args.limit
         question_type = args.type
@@ -1242,6 +1273,11 @@ async def run_benchmark(
         reader_timeout = float(getattr(args, "reader_timeout", None) or 600.0)
         guidance_as_system = bool(getattr(args, "guidance_as_system", False))
         taostask_ref = getattr(args, "taostask_ref", None)
+        no_inline_judge = bool(getattr(args, "no_inline_judge", False))
+    if no_inline_judge and not use_llm:
+        print("  ERROR: --no-inline-judge needs --llm (without a reader there is no "
+              "answer to judge later).", file=sys.stderr)
+        sys.exit(2)
     reader = _check_reader_args(args, context_mode, use_llm)
 
     # Parse TAOSMD_LME_STREAMS (exits on invalid value)
@@ -1571,23 +1607,21 @@ async def run_benchmark(
                 answer = await llm_answer(llm_client, full_context, question, date_frame=date_frame, question_date=question_date)
                 if self_verify:
                     answer = await self_verify_answer(llm_client, full_context, question, answer)
-            # Step 2: LLM judges whether answer matches gold (official eval method)
-            if answer_error:
-                correct = False
-            elif is_abstention:
-                # Abstention questions: never apply the "I don't know" string
-                # filter, because the correct behaviour IS to say the information
-                # is unavailable. Always send to the judge with the abstention
-                # prompt so a correct abstention is scored correct.
-                correct = await _judge_checked(llm_client, answer, gold_answer, question, question_id)
-            elif answer and not any(idk in answer.lower() for idk in ("i don't know", "i do not know", "i'm sorry", "not in the context", "does not contain", "no information")):
+            # Step 2: LLM judges whether answer matches gold (official eval method).
+            # Abstention questions skip the "I don't know" filter (see
+            # needs_judge). With --no-inline-judge nothing is judged here: the
+            # saved answer is scored later by longmemeval_rescore.py.
+            if no_inline_judge:
+                correct = None
+            elif needs_judge(answer, question_id, answer_error):
                 correct = await _judge_checked(llm_client, answer, gold_answer, question, question_id)
             else:
                 correct = False
             llm_time = time.time() - t_llm
             # Debug
             if i < 5:
-                print(f"      [{llm_time:.1f}s] Answer: {(answer or 'EMPTY')[:80]} → {'✓' if correct else '✗'}")
+                mark = "?" if correct is None else ("✓" if correct else "✗")
+                print(f"      [{llm_time:.1f}s] Answer: {(answer or 'EMPTY')[:80]} → {mark}")
         else:
             correct = score_answer_substring(full_context, gold_answer)
 
@@ -1612,7 +1646,9 @@ async def run_benchmark(
             "idx": i,
             "question_type": qtype,
             "question": question,
-            "correct": bool(correct),
+            "question_id": question_id,
+            "gold_answer": gold_answer,
+            "correct": None if correct is None else bool(correct),
             "answer": answer,
             "reasoning_tokens": reasoning_tokens,
             "schema_version": SCHEMA_VERSION,
@@ -1622,7 +1658,7 @@ async def run_benchmark(
             **({"product": product_meta} if product_meta else {}),
         })
 
-        status = "✓" if correct else "✗"
+        status = "?" if correct is None else ("✓" if correct else "✗")
         print(f"  [{i+1:3d}/{len(dataset)}] {status} {qtype:25s} | ingest:{ingest_time:.1f}s query:{query_time:.3f}s | {question[:50]}")
 
         if context_mode != "product":
@@ -1630,6 +1666,10 @@ async def run_benchmark(
             await kg.close()
             await vmem.close()
             await embed_client.aclose()
+
+    if no_inline_judge:
+        for data in results_by_type.values():
+            data["correct"] = None
 
     # Results
     overall = total_correct / total_questions * 100 if total_questions > 0 else 0
@@ -1648,20 +1688,26 @@ async def run_benchmark(
     print(f"\n{'='*70}")
     print("RESULTS")
     print(f"{'='*70}")
-    print(f"\n  Overall: {total_correct}/{total_questions} ({overall:.1f}%)")
-    print(f"  Total time: {total_time:.1f}s ({per_q:.1f}s per question)")
+    if no_inline_judge:
+        print(f"\n  Answers saved: {total_questions}. Judging pending (--no-inline-judge): "
+              "score them with benchmarks/longmemeval_rescore.py.")
+        print(f"  Total time: {total_time:.1f}s ({per_q:.1f}s per question)")
+        print(f"{'='*70}")
+    else:
+        print(f"\n  Overall: {total_correct}/{total_questions} ({overall:.1f}%)")
+        print(f"  Total time: {total_time:.1f}s ({per_q:.1f}s per question)")
 
-    print("\n  By question type:")
-    for qtype, data in sorted(results_by_type.items()):
-        pct = data["correct"] / data["total"] * 100 if data["total"] > 0 else 0
-        print(f"    {qtype:30s} {data['correct']:3d}/{data['total']:<3d} ({pct:.1f}%)")
+        print("\n  By question type:")
+        for qtype, data in sorted(results_by_type.items()):
+            pct = data["correct"] / data["total"] * 100 if data["total"] > 0 else 0
+            print(f"    {qtype:30s} {data['correct']:3d}/{data['total']:<3d} ({pct:.1f}%)")
 
-    print("\n  Comparison:")
-    print("    MemPalace (raw verbatim):     96.6%")
-    print("    SuperMemory:                  81.6%")
-    print("    GPT-4o (full context):        ~70%")
-    print(f"    taOSmd (Pi NPU, no cloud):    {overall:.1f}%")
-    print(f"{'='*70}")
+        print("\n  Comparison:")
+        print("    MemPalace (raw verbatim):     96.6%")
+        print("    SuperMemory:                  81.6%")
+        print("    GPT-4o (full context):        ~70%")
+        print(f"    taOSmd (Pi NPU, no cloud):    {overall:.1f}%")
+        print(f"{'='*70}")
 
     if llm_client:
         await llm_client.aclose()
@@ -1678,7 +1724,7 @@ async def run_benchmark(
             "question_type": question_type,
             "limit": limit,
             "generator": reader.model if reader is not None else REMOTE_LLM_MODEL,
-            "judge": JUDGE_MODEL,
+            "judge": None if no_inline_judge else JUDGE_MODEL,
             "rerank": RERANK,
             "decompose": DECOMPOSE,
             "self_verify": self_verify,
@@ -1703,10 +1749,10 @@ async def run_benchmark(
             "retrieval_delta": delta_summary,
             "metrics": {
                 "n": total_questions,
-                "correct": total_correct,
-                "accuracy": overall,
+                "correct": None if no_inline_judge else total_correct,
+                "accuracy": None if no_inline_judge else overall,
                 "by_type": results_by_type,
-                "abstention_correct": abstention_correct,
+                "abstention_correct": None if no_inline_judge else abstention_correct,
                 "abstention_total": abstention_total,
             },
             "results": all_results,
@@ -1731,6 +1777,8 @@ async def run_benchmark(
             result_doc["guidance_as_system"] = True
         if taostask_ref:
             result_doc["taostask_ref"] = taostask_ref
+        if no_inline_judge:
+            result_doc["judging"] = "pending"
         with open(out_path, "w") as f:
             json.dump(result_doc, f, indent=2)
         print(f"  results -> {out_path}")
@@ -1744,7 +1792,7 @@ async def run_benchmark(
         )
         sys.exit(1)
 
-    return overall
+    return None if no_inline_judge else overall
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1853,6 +1901,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--top-k", type=int, default=None,
                         help="openai backend: sent as the top-level sampling top_k only "
                              "when set; retrieval is untouched.")
+    parser.add_argument("--no-inline-judge", action="store_true",
+                        help="Generate and save every answer without calling a judge "
+                             "(needs --llm). Correctness fields are null and the summary "
+                             "says judging is pending; score the file afterwards with "
+                             "benchmarks/longmemeval_rescore.py.")
     parser.add_argument("--question-ids", default=None, metavar="FILE",
                         help="Run exactly the question ids listed in FILE, one per line, "
                              "in file order. Refuses any id not in the dataset.")
