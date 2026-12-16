@@ -1649,13 +1649,13 @@ async def run_benchmark(
             "question_id": question_id,
             "gold_answer": gold_answer,
             "correct": None if correct is None else bool(correct),
-            "answer": answer,
-            "reasoning_tokens": reasoning_tokens,
-            "schema_version": SCHEMA_VERSION,
             "retrieved_chars": len(full_context),
             "context_chars": len(full_context),
             "retrieval_delta": delta,
             **({"product": product_meta} if product_meta else {}),
+            "answer": answer,
+            "reasoning_tokens": reasoning_tokens,
+            "schema_version": SCHEMA_VERSION,
         })
 
         status = "?" if correct is None else ("✓" if correct else "✗")

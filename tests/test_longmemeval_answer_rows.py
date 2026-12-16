@@ -27,18 +27,22 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RUNNER_PATH = REPO_ROOT / "benchmarks" / "longmemeval_runner.py"
-sys.path.insert(0, str(REPO_ROOT))
-
-from benchmarks import openai_reader  # noqa: E402
+READER_PATH = REPO_ROOT / "benchmarks" / "openai_reader.py"
 
 
-def _load_runner():
-    spec = importlib.util.spec_from_file_location("longmemeval_runner_answer_rows",
-                                                   RUNNER_PATH)
+def _load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _load_runner():
+    return _load_module("longmemeval_runner_answer_rows", RUNNER_PATH)
+
+
+openai_reader = _load_module("openai_reader_answer_rows", READER_PATH)
 
 
 class _FakeVectorMemory:
@@ -346,3 +350,29 @@ async def test_result_document_and_summary_keys_are_unchanged(monkeypatch,
                      answer_text="OPENAI ANSWER TEXT", reasoning_tokens=42)
     assert set(doc) == set(DOC_KEYS)
     assert set(doc["reader_summary"]) == set(SUMMARY_KEYS)
+
+
+ROW_KEY_ORDER = [
+    "idx", "question_type", "question", "question_id", "gold_answer",
+    "correct", "retrieved_chars", "context_chars", "retrieval_delta",
+    "answer", "reasoning_tokens", "schema_version",
+]
+
+
+@pytest.mark.asyncio
+async def test_result_row_keys_keep_existing_order_with_answer_rows_last(
+        monkeypatch, tmp_path):
+    """answer, reasoning_tokens and schema_version are appended after the
+    existing row keys; existing fields keep their relative order."""
+    mod = _load_runner()
+    doc = await _run(mod, monkeypatch, tmp_path, llm=True)
+    assert list(doc["results"][0]) == ROW_KEY_ORDER
+
+
+def test_schema_version_is_two_and_unversioned_rows_are_schema_one():
+    mod = _load_runner()
+    assert mod.SCHEMA_VERSION == 2
+    # Rows written by older runners lack schema_version and are treated as 1.
+    old_row = {"idx": 0, "answer": "an answer", "correct": False}
+    assert old_row.get("schema_version", 1) == 1
+    assert old_row.get("schema_version") != mod.SCHEMA_VERSION
