@@ -92,7 +92,7 @@ def mod(monkeypatch):
         stores = await orig(data_dir)
 
         async def fake_embed(text, task="search_document"):
-            h = hash(text) & 0xFFFFFFFF
+            h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big")
             return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
 
         stores["vector"].embed = fake_embed

@@ -9,6 +9,7 @@ the expected strings below are exact.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
 import json
 import threading
@@ -58,8 +59,10 @@ def _patch_embedder(stores: dict) -> None:
     vmem = stores["vector"]
 
     async def _fake_embed(text: str, task: str = "search_document") -> list[float]:
-        h = hash(text) & 0xFFFFFFFF
-        return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
+        # Deterministic, and signed: all-positive vectors score so high that the
+        # keyword boost caps many rows at 1.0, and their tie order is CPU-specific.
+        bits = hashlib.sha256(text.encode("utf-8")).digest()
+        return [1.0 if bits[i // 8] >> (i % 8) & 1 else -1.0 for i in range(256)]
 
     vmem.embed = _fake_embed  # type: ignore[assignment]
 
@@ -622,8 +625,35 @@ def _seed_http(live):
             assert status == 200, body
 
 
-def test_http_returns_the_same_dict_as_the_library(live):
+def _pin_search(monkeypatch, text, session_id, turn_index):
+    """Pin ``text`` as the single stored hit: ``fake_search`` returns it only
+    when the query matches the stored text, else [].
+
+    With _patch_embedder installed the embedder is present and top-1 ranking
+    ties break in CPU-specific order; where it is not installed there is no
+    embedder at all. Either way the pin removes tie-breaking from the test.
+    answer_context passes the query to search unmodified, so ``query == text``
+    is an exact match, not a substring or token search. ``session_id``/
+    ``turn_index`` give the hit its session metadata for widening and growing.
+    """
+    hit = {
+        "text": text, "source": "vector", "timestamp": 0,
+        "confidence": 0.9,
+        "metadata": {"role": "assistant", "agent": "a", "session_id": session_id,
+                     "turn_index": turn_index},
+    }
+
+    async def fake_search(query, **kw):
+        # The query reaches search unmodified, so the comparison is exact:
+        # only the stored text pins the hit, anything else is a miss.
+        return [hit] if query == text else []
+
+    monkeypatch.setattr(ac._api, "search", fake_search)
+
+
+def test_http_returns_the_same_dict_as_the_library(live, monkeypatch):
     _seed_http(live)
+    _pin_search(monkeypatch, SESSIONS["s1"][1][1][1], "s1", 1)
     ask = {"query": SESSIONS["s1"][1][1][1], "agent": "a", "budget_tokens": 100_000,
            "now": NOW, "neighbors": 1, "limit": 1}
     status, body = _post(f"{live.url}/answer-context", ask)
@@ -633,6 +663,19 @@ def test_http_returns_the_same_dict_as_the_library(live):
         neighbors=1, limit=1))
     assert body == lib
     assert body["context"] == "Current date: 2023-06-10 (Sat)\n\n" + _block("s1", 0, 4)
+
+
+def test_different_query_pins_nothing(monkeypatch, data_dir):
+    """The pinned fake returns [] for any query other than the stored text, so
+    a different query yields no hits. This test fails if the helper always
+    returns [hit] instead of honouring its else [] branch."""
+    _pin_search(monkeypatch, "stored text", "s1", 1)
+    out = asyncio.run(taosmd.answer_context(
+        "a different query", agent="a", data_dir=data_dir,
+        budget_tokens=100_000, now=NOW, neighbors=1, limit=1))
+    assert out["hits_total"] == 0
+    assert out["sessions_included"] == 0
+    assert out["context"] == ""
 
 
 def test_http_validation(live):
@@ -683,6 +726,7 @@ def test_mcp_returns_the_same_dict_as_the_library(tmp_path, monkeypatch):
     mcp = mcp_server.build_server(data_dir=str(d))
     loop = mcp._taosmd_service_loop
     _patch_embedder(loop.run(taosmd_api._ensure_stores(str(d))))
+    _pin_search(monkeypatch, SESSIONS["s3"][1][1][1], "s3", 1)
 
     async def call(name, args):
         result = await mcp.call_tool(name, args)
@@ -915,7 +959,7 @@ def test_budget_sized_limit_is_not_capped_by_the_recipe_pool(data_dir, monkeypat
         id="pool20", name="pool20", ingest={}, generator={}, librarian={},
         retrieval={"strategy": "thorough", "limit": 5, "candidate_top_k": 20, "fusion": "boost",
                    "reranker": "none", "adjacent_neighbors": 0})
-    monkeypatch.setattr(recipes, "resolve_recipe", lambda agent, data_dir=None: recipe)
+    monkeypatch.setattr(recipes, "resolve_recipe_in_memory", lambda agent, data_dir=None: (recipe, None))
     small = asyncio.run(taosmd_api.search("p3x1", agent="a", data_dir=data_dir, limit=50))
     assert len(small) < 30  # search itself stays capped by the recipe pool (20, plus a kg/archive hit)
     out = asyncio.run(taosmd.answer_context(

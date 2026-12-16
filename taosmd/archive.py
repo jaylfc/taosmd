@@ -12,6 +12,7 @@ Storage: data/archive/YYYY/MM/DD.jsonl (one JSON line per event, gzipped after d
 from __future__ import annotations
 
 import copy
+import errno
 import gzip
 import hashlib
 import json
@@ -176,6 +177,18 @@ CREATE INDEX IF NOT EXISTS idx_a2a_import_dedup_key ON a2a_import_dedup(key);
 
 INDEX_SCHEMA = INDEX_SCHEMA + A2A_ALARM_STATE_SCHEMA + A2A_IMPORT_DEDUP_SCHEMA
 
+# Errnos for which opening or fsyncing a directory is unsupported and must be
+# skipped quietly (None, e.g. ENOTSUP on platforms without it, is filtered out).
+_DIR_FSYNC_SKIP_ERRNOS = tuple(
+    e
+    for e in (
+        errno.EINVAL,
+        errno.EBADF,
+        getattr(errno, "ENOTSUP", None),
+    )
+    if e is not None
+)
+
 
 class ArchiveStore:
     """Append-only event archive with daily JSONL files and SQLite index."""
@@ -207,6 +220,16 @@ class ArchiveStore:
         # re-scanning raw files on every init.
         self._legacy_map_watermark: int = 0
         self._warned_files: set[str] = set()
+        # Rows the last legacy-map pass could not read (see _extend_legacy_map).
+        self._legacy_unreadable: int = 0
+        # Set of directory paths whose fsync failed and must be retried. A newly
+        # created file's parent is added before its first fsync attempt. On each
+        # record we retry every pending directory; a path is removed only when
+        # its fsync succeeds. This survives day, month and year boundaries.
+        self._dir_sync_pending: set[Path] = set()
+        # Track which pending directories we have already warned about, to avoid
+        # log flooding. Cleared when a directory's fsync succeeds.
+        self._dir_sync_warned: set[Path] = set()
 
     async def init(self) -> None:
         self._archive_dir.mkdir(parents=True, exist_ok=True)
@@ -228,9 +251,21 @@ class ArchiveStore:
         # Build the legacy id map for index rows whose raw line has no seq
         # (written by older code). Idempotent; only rows above the stored
         # watermark are examined, so a reopen costs one indexed query.
-        self._load_legacy_map_watermark()
         try:
-            self._extend_legacy_map(only_above_watermark=True)
+            # A store last opened by code that let the watermark pass unmapped
+            # rows needs one full look; after that the watermark and the
+            # pending marker are trustworthy and a reopen is one query.
+            audited = self._read_int_setting(self.LEGACY_MAP_AUDITED_KEY) > 0
+            # Read after the flag, so the watermark is at least as new as it.
+            self._load_legacy_map_watermark()
+            self._extend_legacy_map(only_above_watermark=audited)
+            if not audited:
+                self._conn.execute(
+                    """INSERT INTO archive_settings (key, value) VALUES (?, '1')
+                       ON CONFLICT(key) DO UPDATE SET value = '1'""",
+                    (self.LEGACY_MAP_AUDITED_KEY,),
+                )
+                self._conn.commit()
         except OSError:
             # Read-only directory: rebuild() retries and raises if it still
             # cannot write the map.
@@ -333,6 +368,44 @@ class ArchiveStore:
         dt = datetime.fromtimestamp(ts, tz=timezone.utc)
         return self._archive_dir / f"{dt.year}" / f"{dt.month:02d}" / f"{dt.day:02d}.jsonl"
 
+    @staticmethod
+    def _fsync_dir_once(dir_path: Path) -> bool:
+        """fsync a directory once so a newly created file's entry survives power loss.
+
+        Returns True when the directory fsync is done or safely skippable, False
+        when it failed and must remain pending for a later retry.
+
+        Skips quietly where directory fsync is unsupported (EINVAL, EBADF, or
+        ENOTSUP when present; ENOTSUP is looked up with getattr because not
+        every platform defines it). On Windows os.O_DIRECTORY is absent, so the
+        directory fsync is skipped entirely. Open failures with unsupported
+        errnos are skipped quietly; other failures (open or fsync) return False
+        so the caller can retry and log with its own rate-limiting.
+        """
+        o_directory = getattr(os, "O_DIRECTORY", None)
+        if o_directory is None:
+            # Directory fsync is not supported on this platform (e.g. Windows).
+            return True
+        dir_fd = None
+        try:
+            dir_fd = os.open(dir_path, os.O_RDONLY | o_directory)
+        except OSError as exc:
+            if exc.errno in _DIR_FSYNC_SKIP_ERRNOS:
+                return True
+            return False
+        try:
+            os.fsync(dir_fd)
+        except OSError as exc:
+            if exc.errno in _DIR_FSYNC_SKIP_ERRNOS:
+                return True
+            # Fsync failure with a non-skippable errno: return False so the
+            # caller can retry and log with its own rate-limiting.
+            return False
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
+        return True
+
     def _ensure_file(self, ts: float) -> tuple[Any, str]:
         """Ensure the daily JSONL file is open for writing.
 
@@ -347,9 +420,42 @@ class ArchiveStore:
         if self._current_date != date_str:
             if self._current_file:
                 self._current_file.close()
+            # Queue the containing directory of every directory we are about to
+            # create, so the new directory's entry in its parent survives power
+            # loss (archive root for a new year, the year for a new month).
+            d = path.parent
+            while True:
+                if not d.exists():
+                    self._dir_sync_pending.add(d.parent)
+                if d == self._archive_dir or d.parent == d:
+                    break
+                d = d.parent
             path.parent.mkdir(parents=True, exist_ok=True)
             self._current_file = open(path, "a", encoding="utf-8")
             self._current_date = date_str
+            # New file's parent directory needs an fsync so its entry survives
+            # power loss. Add it to the pending set; we'll attempt it below
+            # along with any other pending directories.
+            self._dir_sync_pending.add(path.parent)
+        # Retry every pending directory fsync. This is cheap and usually the
+        # set is empty or has one entry. Remove a path only when its fsync
+        # succeeds.
+        still_pending: set[Path] = set()
+        for pending_path in self._dir_sync_pending:
+            if self._fsync_dir_once(pending_path):
+                # Success: clear any warning state for this directory.
+                self._dir_sync_warned.discard(pending_path)
+            else:
+                # Still failed: keep it pending.
+                still_pending.add(pending_path)
+                # Log a warning at most once per directory until it succeeds.
+                if pending_path not in self._dir_sync_warned:
+                    logger.warning(
+                        "directory sync failed for %s; will retry on next record",
+                        pending_path,
+                    )
+                    self._dir_sync_warned.add(pending_path)
+        self._dir_sync_pending = still_pending
         return self._current_file, str(path)
 
     async def record(
@@ -441,6 +547,19 @@ class ArchiveStore:
                 raw_written = True
                 self._seq_counter = max(self._seq_counter, seq)
                 f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError as exc:
+                    enotsup = getattr(errno, "ENOTSUP", None)
+                    skip_errnos = (errno.EINVAL, enotsup) if enotsup is not None else (errno.EINVAL,)
+                    if exc.errno not in skip_errnos:
+                        self._line_counts.pop(file_path, None)
+                        raise
+                    logger.warning(
+                        "fsync refused on %s (errno %s); archive write not durable",
+                        file_path,
+                        exc.errno,
+                    )
 
                 # Count lines for line_number. Track in memory rather than re-reading
                 # the whole daily JSONL on every write: seed from disk the first time
@@ -489,7 +608,11 @@ class ArchiveStore:
                 # Counter and legacy-map watermark move in the same transaction
                 # as the row, so they can never disagree with the index.
                 self._raise_setting_to("archive_seq_counter", seq)
-                self._raise_setting_to(self.LEGACY_MAP_WATERMARK_KEY, seq)
+                # The watermark may only pass a row when no earlier legacy row
+                # is still waiting for a map entry.
+                move_watermark = self._read_int_setting(self.LEGACY_MAP_PENDING_KEY) == 0
+                if move_watermark:
+                    self._raise_setting_to(self.LEGACY_MAP_WATERMARK_KEY, seq)
 
                 self._conn.commit()
             except BaseException:
@@ -500,7 +623,7 @@ class ArchiveStore:
                 if raw_written:
                     self._burn_seq(seq)
                 raise
-            if seq > self._legacy_map_watermark:
+            if move_watermark and seq > self._legacy_map_watermark:
                 self._legacy_map_watermark = seq
         return seq
 
@@ -710,7 +833,7 @@ class ArchiveStore:
                 with gzip.open(path, "rt", encoding="utf-8") as fh:
                     for line in fh:
                         lines.append(line)
-            except (OSError, EOFError, zlib.error, UnicodeDecodeError) as exc:
+            except (gzip.BadGzipFile, EOFError, zlib.error, UnicodeDecodeError) as exc:
                 if str(path) not in self._warned_files:
                     self._warned_files.add(str(path))
                     logger.warning(
@@ -737,6 +860,11 @@ class ArchiveStore:
 
     LEGACY_ID_MAP = "legacy-id-map"
     LEGACY_MAP_WATERMARK_KEY = "legacy_id_map_watermark"
+    # Lowest index id whose raw file could not be read in the last pass (0 =
+    # none). While it is set the watermark stays below it.
+    LEGACY_MAP_PENDING_KEY = "legacy_id_map_pending"
+    # Set once a full pass has run under this rule.
+    LEGACY_MAP_AUDITED_KEY = "legacy_id_map_audited"
 
     def _legacy_map_path(self) -> Path:
         return self._archive_dir / self.LEGACY_ID_MAP
@@ -787,37 +915,47 @@ class ArchiveStore:
                 "SELECT id, file_path, line_number FROM archive_index WHERE id > ? ORDER BY file_path, line_number",
                 (self._legacy_map_watermark,),
             ).fetchall()
-            known: dict[tuple[str, int, str], int] = {}
         else:
             rows = self._conn.execute(
                 "SELECT id, file_path, line_number FROM archive_index ORDER BY file_path, line_number"
             ).fetchall()
-            known = self._load_legacy_map()
-        if not rows:
-            return 0
-
+        # Rows above a held-back watermark may already be mapped (only an
+        # unreadable one blocked it); skip those so reopens never re-append.
+        known = self._load_legacy_map() if rows else {}
+        # Rows whose raw file could not be read or stat'ed (an OSError). They
+        # get no map entry and hold the watermark back until a later pass can
+        # read them. A file that is simply gone, or a line number past the end
+        # of a file, is a stable state and is skipped without blocking.
+        pending: list[int] = []
         entries: list[str] = []
         cached_path: str | None = None
         cached_lines: list[str] = []
+        cached_ok = True
         for row in rows:
             if row["file_path"] != cached_path:
                 cached_path = row["file_path"]
-                archive_path = self._archive_file_for(cached_path)
+                cached_ok = True
                 try:
+                    archive_path = self._archive_file_for(cached_path)
                     cached_lines = self._read_archive_lines(archive_path) if archive_path else []
-                except OSError:
+                except (OSError, UnicodeDecodeError):
+                    cached_ok = False
                     cached_lines = []
+            if not cached_ok:
+                pending.append(row["id"])
+                continue
             sha256 = ""
             has_seq = False
             ln = row["line_number"]
-            if 1 <= ln <= len(cached_lines):
-                try:
-                    record = json.loads(cached_lines[ln - 1].strip())
-                    sha256 = record.get("sha256") or ""
-                    seq = record.get("seq")
-                    has_seq = isinstance(seq, int) and not isinstance(seq, bool)
-                except (json.JSONDecodeError, TypeError, AttributeError):
-                    pass
+            if not 1 <= ln <= len(cached_lines):
+                continue
+            try:
+                record = json.loads(cached_lines[ln - 1].strip())
+                sha256 = record.get("sha256") or ""
+                seq = record.get("seq")
+                has_seq = isinstance(seq, int) and not isinstance(seq, bool)
+            except (json.JSONDecodeError, TypeError, AttributeError):
+                pass
             if has_seq:
                 continue
             name = self._index_name(row["file_path"])
@@ -830,6 +968,13 @@ class ArchiveStore:
                 )
             )
         appended = len(entries)
+        if pending:
+            logger.warning(
+                "legacy id map: %d index rows point at archive files that could not be read; "
+                "they stay unmapped and are retried on the next open",
+                len(pending),
+            )
+        self._legacy_unreadable = len(pending)
         if entries:
             path = self._legacy_map_path()
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -839,18 +984,49 @@ class ArchiveStore:
                 fh.write("\n".join(entries) + "\n")
                 fh.flush()
                 os.fsync(fh.fileno())
-        top = max(row["id"] for row in rows)
-        if top > self._legacy_map_watermark:
-            try:
+        scanned_above = self._legacy_map_watermark
+        pending_min = min(pending) if pending else 0
+        top = max((row["id"] for row in rows), default=0)
+        try:
+            if pending:
+                # Never past an unmapped row; a full pass may lower it.
+                new_mark = pending_min - 1
+                self._conn.execute(
+                    """INSERT INTO archive_settings (key, value) VALUES (?, ?)
+                       ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                    (self.LEGACY_MAP_WATERMARK_KEY, str(new_mark)),
+                )
+            elif top > self._legacy_map_watermark:
+                new_mark = top
                 self._raise_setting_to(self.LEGACY_MAP_WATERMARK_KEY, top)
-                self._conn.commit()
-            except BaseException:
-                try:
-                    self._conn.rollback()
-                except sqlite3.Error:
-                    pass
-                raise
-            self._legacy_map_watermark = top
+            else:
+                new_mark = self._legacy_map_watermark
+            # A pass that started above a pending row (another process marked
+            # it after this one read its watermark) never looked at that row,
+            # so it must neither clear the marker nor move the watermark.
+            stored = self._read_int_setting(self.LEGACY_MAP_PENDING_KEY)
+            if only_above_watermark and 0 < stored <= scanned_above:
+                pending_min = stored
+                new_mark = stored - 1
+                self._conn.execute(
+                    """INSERT INTO archive_settings (key, value) VALUES (?, ?)
+                       ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                    (self.LEGACY_MAP_WATERMARK_KEY, str(new_mark)),
+                )
+            elif stored != pending_min:
+                self._conn.execute(
+                    """INSERT INTO archive_settings (key, value) VALUES (?, ?)
+                       ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                    (self.LEGACY_MAP_PENDING_KEY, str(pending_min)),
+                )
+            self._conn.commit()
+        except BaseException:
+            try:
+                self._conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise
+        self._legacy_map_watermark = new_mark
         return appended
 
     async def freeze_legacy_id_map(self) -> int:
@@ -896,6 +1072,12 @@ class ArchiveStore:
             # Make sure every row the old index knows about is in the map
             # before the index is thrown away (no-op when already mapped).
             self._extend_legacy_map(only_above_watermark=False)
+            if self._legacy_unreadable:
+                raise RuntimeError(
+                    f"rebuild refused: {self._legacy_unreadable} index rows point at archive "
+                    "files that cannot be read right now, so their ids cannot be kept. "
+                    "Nothing was changed; make the files readable and run it again."
+                )
             legacy_map = self._load_legacy_map()
             files = self._iter_archive_files()
 

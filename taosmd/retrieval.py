@@ -60,28 +60,35 @@ def _adapt_kg(results: list[dict]) -> list[dict]:
     """
     adapted = []
     for rank, r in enumerate(results):
-        direction = r.get("direction", "outgoing")
+        direction = r.get("direction")
         if direction == "outgoing":
             # Anchor is the subject; predicate points toward the object.
-            # query_entity() for outgoing joins on object_id → object_name.
+            # query_entity() for outgoing joins on object_id -> object_name.
             subject = r.get("subject_name", r.get("subject_id", ""))
             obj = r.get("object_name", r.get("object_id", ""))
-        else:
+            entity = r.get("subject_id", "")
+        elif direction == "incoming":
             # Anchor is the object side of the triple; the far node is the
-            # subject.  query_entity() for incoming joins on subject_id →
+            # subject.  query_entity() for incoming joins on subject_id ->
             # subject_name, so object_name is absent; use object_id (the
             # normalised anchor key) as a readable fallback.
             subject = r.get("subject_name", r.get("subject_id", ""))
             obj = r.get("object_name") or r.get("object_id", "")
+            entity = r.get("object_id", "")
+        else:
+            # Unknown or absent direction: never guess which side is the
+            # anchor. entity is None; never the direction string, never guessed.
+            subject = r.get("subject_name", r.get("subject_id", ""))
+            obj = r.get("object_name") or r.get("object_id", "")
+            entity = None
 
         predicate = r.get("predicate", "")
         text = f"{subject} {predicate} {obj}"
-        # source_id tracks the anchor entity: the subject for outgoing edges,
-        # the object (anchor that was queried) for incoming edges.
-        if direction == "outgoing":
-            source_id = str(r.get("subject_id", ""))
+        row_id = r.get("id")
+        if row_id is not None:
+            source_id = str(row_id)
         else:
-            source_id = str(r.get("object_id", ""))
+            source_id = f"{r.get('subject_id', '')}|{predicate}|{r.get('object_id', '')}"
 
         confidence = r.get("confidence")
         adapted.append(
@@ -91,7 +98,7 @@ def _adapt_kg(results: list[dict]) -> list[dict]:
                 "source_id": source_id,
                 "rank": rank,
                 "source_score": float(confidence) if confidence is not None else None,
-                "metadata": r,
+                "metadata": {**r, "entity": entity},
             }
         )
     return adapted
@@ -742,6 +749,7 @@ async def retrieve(
     temporal: dict | None = None,
     graph_expansion: int = 0,
     data_dir: Path | str | None = None,
+    fanout_k: int | None = None,
 ) -> list[dict]:
     """Retrieve relevant results from available memory sources.
 
@@ -851,6 +859,9 @@ async def retrieve(
             Phase 1 is valid-time only; no ``as_of`` query surface is exposed
             (that is Phase 2). Default 0 (off): EventQA validation (E-025) is
             pending, so enabling it without benchmarking is discouraged.
+        fanout_k: Fan-out K to use instead of the registry lookup for ``agent``.
+            Read paths pass the K of a recipe's librarian block that is not
+            stored; None keeps the stored per-agent value.
 
     Returns:
         List of normalised result dicts, sorted by relevance, length <= limit.
@@ -863,7 +874,10 @@ async def retrieve(
     # Resolve effective K from per-agent fanout config when an agent is given.
     if agent is not None:
         from taosmd.agents import effective_fanout as _effective_fanout  # noqa: PLC0415
-        limit = _effective_fanout(agent, worker_capabilities, data_dir=data_dir)
+        limit = (
+            fanout_k if fanout_k is not None
+            else _effective_fanout(agent, worker_capabilities, data_dir=data_dir)
+        )
 
     fetch_limit = max(limit * 3, result_limit)
 

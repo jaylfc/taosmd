@@ -130,15 +130,166 @@ def test_adapt_kg():
     first = results[0]
     assert first["text"] == "Alice works_at Acme"
     assert first["source"] == "kg"
-    assert first["source_id"] == "person:alice"
+    assert first["source_id"] == "person:alice|works_at|org:acme"
     assert first["rank"] == 0
     assert first["source_score"] == 0.95
-    assert first["metadata"] is raw[0]
+    assert first["metadata"] == {**raw[0], "entity": "person:alice"}
 
     second = results[1]
     assert second["text"] == "Bob knows Alice"
     assert second["rank"] == 1
     assert second["source_score"] == 0.80
+    assert second["source_id"] == "person:bob|knows|person:alice"
+    assert second["metadata"] == {**raw[1], "entity": "person:bob"}
+
+
+def test_adapt_kg_unknown_direction_entity_is_none():
+    """Unknown or absent direction: the row is still returned, and only metadata.entity is None."""
+    raw = [
+        {
+            "subject_id": "person:alice",
+            "subject_name": "Alice",
+            "predicate": "works_at",
+            "object_id": "org:acme",
+            "object_name": "Acme",
+            "direction": "both",
+            "confidence": 0.9,
+        },
+        {
+            "subject_id": "person:bob",
+            "subject_name": "Bob",
+            "predicate": "knows",
+            "object_id": "person:alice",
+            "object_name": "Alice",
+            "direction": "outgoign",
+            "confidence": 0.8,
+        },
+        {
+            "subject_id": "person:carol",
+            "subject_name": "Carol",
+            "predicate": "lives_in",
+            "object_id": "city:lisbon",
+            "object_name": "Lisbon",
+            "confidence": 0.7,
+        },
+    ]
+
+    results = _adapt_kg(raw)
+
+    assert len(results) == 3
+    # 'both' is not folded into incoming: entity is None, not the direction string.
+    assert results[0]["metadata"]["entity"] is None
+    # Misspelled value: entity is None, not the bad direction value.
+    assert results[1]["metadata"]["entity"] is None
+    # Absent direction: entity is None, never guessed from subject/object.
+    assert results[2]["metadata"]["entity"] is None
+
+
+def test_adapt_kg_distinct_ids_same_subject():
+    """Three triples about one anchor entity keep distinct source ids."""
+    raw = [
+        {
+            "id": "t1",
+            "subject_id": "person:caroline",
+            "subject_name": "Caroline",
+            "predicate": "is_a",
+            "object_id": "role:counsellor",
+            "object_name": "counsellor",
+            "direction": "outgoing",
+            "confidence": 1.0,
+        },
+        {
+            "id": "t2",
+            "subject_id": "person:caroline",
+            "subject_name": "Caroline",
+            "predicate": "likes",
+            "object_id": "activity:pottery",
+            "object_name": "pottery",
+            "direction": "outgoing",
+            "confidence": 0.9,
+        },
+        {
+            "id": "t3",
+            "subject_id": "person:caroline",
+            "subject_name": "Caroline",
+            "predicate": "lives_in",
+            "object_id": "city:lisbon",
+            "object_name": "Lisbon",
+            "direction": "outgoing",
+            "confidence": 0.8,
+        },
+    ]
+
+    results = _adapt_kg(raw)
+
+    assert len(results) == 3
+    assert [r["source_id"] for r in results] == ["t1", "t2", "t3"]
+    assert len({r["source_id"] for r in results}) == 3
+
+
+def test_rrf_merge_kg_distinct_ids_no_summing():
+    """Three kg rows with distinct ids yield three hits, one rrf score each."""
+    raw = [
+        {
+            "id": "t1",
+            "subject_id": "person:caroline",
+            "subject_name": "Caroline",
+            "predicate": "is_a",
+            "object_id": "role:counsellor",
+            "object_name": "counsellor",
+            "direction": "outgoing",
+            "confidence": 1.0,
+        },
+        {
+            "id": "t2",
+            "subject_id": "person:caroline",
+            "subject_name": "Caroline",
+            "predicate": "likes",
+            "object_id": "activity:pottery",
+            "object_name": "pottery",
+            "direction": "outgoing",
+            "confidence": 0.9,
+        },
+        {
+            "id": "t3",
+            "subject_id": "person:caroline",
+            "subject_name": "Caroline",
+            "predicate": "lives_in",
+            "object_id": "city:lisbon",
+            "object_name": "Lisbon",
+            "direction": "outgoing",
+            "confidence": 0.8,
+        },
+    ]
+
+    kg_results = _adapt_kg(raw)
+    merged = _rrf_merge([kg_results])
+
+    assert len(merged) == 3
+    for i, r in enumerate(merged):
+        assert r["source_id"] == f"t{i + 1}"
+        assert r["source"] == "kg"
+        assert r["rrf_score"] == 1.0 / (60 + i)
+
+
+def test_rrf_merge_kg_duplicate_id_merges_to_one():
+    """The same row id returned twice merges into a single kg hit."""
+    row = {
+        "id": "t1",
+        "subject_id": "person:caroline",
+        "subject_name": "Caroline",
+        "predicate": "is_a",
+        "object_id": "role:counsellor",
+        "object_name": "counsellor",
+        "direction": "outgoing",
+        "confidence": 1.0,
+    }
+
+    kg_results = _adapt_kg([row, row])
+    merged = _rrf_merge([kg_results])
+
+    assert len(merged) == 1
+    assert merged[0]["source_id"] == "t1"
 
 
 def test_adapt_catalog():

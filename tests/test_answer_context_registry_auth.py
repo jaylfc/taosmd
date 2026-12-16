@@ -3,6 +3,7 @@
 project overrides the body, and an invalid token is refused."""
 
 from __future__ import annotations
+import hashlib
 
 import pytest
 
@@ -18,7 +19,7 @@ from tests.test_http_server_registry_auth import _make_token, _post_json, projec
 def _patch_all_embedders():
     for stores in taosmd_api._stores_cache.values():
         async def fake(text, task="search_document"):
-            h = hash(text) & 0xFFFFFFFF
+            h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big")
             return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
 
         stores["vector"].embed = fake

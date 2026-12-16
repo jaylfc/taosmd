@@ -27,6 +27,7 @@ from benchmarks.product_context import (
     PRODUCT_AGENT,
     DEFAULT_READER_OVERHEAD,
     PRODUCT_PROMPT,
+    PRODUCT_USER_PROMPT,
     count_in,
     check_ingest,
     new_product_dir,
@@ -38,6 +39,7 @@ from benchmarks.product_context import (
     release_product_stores,
     resolve_context_mode as _resolve_context_mode,
 )
+from benchmarks import openai_reader
 from taosmd import api as _api
 from taosmd.answer_context import answer_context as _answer_context
 from taosmd.knowledge_graph import TemporalKnowledgeGraph
@@ -95,6 +97,9 @@ SAMPLE_SEED = os.environ.get("TAOSMD_SAMPLE_SEED")
 # truncates some prompts; raising this changes what is measured, which is why it
 # is opt-in rather than silently bumped here.
 VALID_STREAMS = {"assembler", "fts", "vector"}
+
+# First versioned result-row schema is 2: unversioned rows are treated as 1.
+SCHEMA_VERSION = 2
 
 
 def _date_frame_from_env() -> str:
@@ -300,6 +305,23 @@ def sample_dataset(dataset, limit, seed=None):
     return dataset[:limit]
 
 
+def _read_question_ids(path: str) -> list[str]:
+    with open(path, encoding="utf-8") as f:
+        return [line.strip() for line in f if line.strip()]
+
+
+def select_question_ids(dataset: list[dict], ids: list[str]) -> list[dict]:
+    """The dataset items for ``ids``, in file order. Raises ValueError when any
+    id is absent."""
+    by_id = {str(item.get("question_id", "")): item for item in dataset}
+    missing = [qid for qid in ids if qid not in by_id]
+    if missing:
+        raise ValueError("--question-ids lists ids not in the dataset: "
+                         + ", ".join(missing[:10])
+                         + (" ..." if len(missing) > 10 else ""))
+    return [by_id[qid] for qid in ids]
+
+
 def _get_reranker():
     """Lazy-load the cross-encoder reranker once; None if disabled/unavailable."""
     global _reranker
@@ -383,7 +405,8 @@ class JudgeError(RuntimeError):
 
 
 async def score_answer_llm(client, predicted: str, gold: str, question: str, question_id: str = "",
-                           timeout: float = 30, raise_on_error: bool = False) -> bool:
+                           timeout: float = 30, raise_on_error: bool = False,
+                           model: str | None = None, url: str | None = None) -> bool:
     """Score using LLM-as-judge (official LongMemEval approach).
 
     For abstention questions (question_id ending in "_abs") the string filter is
@@ -391,15 +414,18 @@ async def score_answer_llm(client, predicted: str, gold: str, question: str, que
     prediction is CORRECT when it says the information is not available / was not
     mentioned / cannot be determined, and INCORRECT when it asserts a specific
     answer. Non-abstention questions use JUDGE_PROMPT, byte-identical to master.
+
+    ``model`` and ``url`` default to JUDGE_MODEL and REMOTE_LLM_URL; the rescore
+    tool (longmemeval_rescore.py) passes its own judge here.
     """
     is_abs = question_id.endswith("_abs")
     template = ABSTENTION_JUDGE_PROMPT if is_abs else JUDGE_PROMPT
     prompt = template.format(question=question, gold=gold, predicted=predicted)
     try:
         resp = await client.post(
-            f"{REMOTE_LLM_URL}/api/chat",
+            f"{url or REMOTE_LLM_URL}/api/chat",
             json={
-                "model": JUDGE_MODEL,
+                "model": model or JUDGE_MODEL,
                 "messages": [{"role": "user", "content": prompt}],
                 "stream": False,
                 "think": False,
@@ -418,6 +444,32 @@ async def score_answer_llm(client, predicted: str, gold: str, question: str, que
         if raise_on_error:
             raise JudgeError(f"{type(exc).__name__}: {exc}") from exc
     return False
+
+
+# Non-answers on a non-abstention question are scored incorrect without a judge
+# call. The rescore tool applies the same gate, so saved answers are judged
+# exactly as an inline run would judge them.
+IDK_PHRASES = ("i don't know", "i do not know", "i'm sorry", "not in the context",
+               "does not contain", "no information")
+
+
+def is_abstention_answer(answer: str) -> bool:
+    """True when the answer is empty or declines (contains an IDK_PHRASES entry)."""
+    return not answer or any(idk in answer.lower() for idk in IDK_PHRASES)
+
+
+def needs_judge(answer: str, question_id: str, answer_error: str | None = None) -> bool:
+    """Whether an answer goes to the judge; False means it is scored incorrect.
+
+    A failed reader call is never judged. Abstention questions are always
+    judged (saying the information is unavailable is the right answer there).
+    Other questions skip the judge for an empty or declining answer.
+    """
+    if answer_error:
+        return False
+    if question_id.endswith("_abs"):
+        return True
+    return not is_abstention_answer(answer)
 
 
 def score_answer(predicted: str, gold: str) -> bool:
@@ -586,7 +638,8 @@ class ReaderError(RuntimeError):
 
 
 async def llm_answer_product(client, context: str, question: str, guidance: str,
-                             num_ctx: int, timeout: float = 600.0) -> tuple[str, int | None]:
+                             num_ctx: int, timeout: float = 600.0,
+                             guidance_as_system: bool = False) -> tuple[str, int | None]:
     """Generate the answer from an answer_context result.
 
     The guidance text is the instruction, the context goes in whole (no
@@ -597,14 +650,21 @@ async def llm_answer_product(client, context: str, question: str, guidance: str,
     so a prompt the server truncated or a token estimate that was too low shows
     in the results. A failed call raises :class:`ReaderError` instead of
     returning an empty answer, so a timeout is never scored as a wrong answer.
+    ``guidance_as_system`` sends the guidance as a system message and the
+    context plus question as the user message (default off: unchanged).
     """
-    prompt = PRODUCT_PROMPT.format(guidance=guidance, context=context, question=question)
+    if guidance_as_system:
+        messages = openai_reader.build_messages(
+            PRODUCT_USER_PROMPT.format(context=context, question=question), system=guidance)
+    else:
+        prompt = PRODUCT_PROMPT.format(guidance=guidance, context=context, question=question)
+        messages = [{"role": "user", "content": prompt}]
     try:
         resp = await client.post(
             f"{REMOTE_LLM_URL}/api/chat",
             json={
                 "model": REMOTE_LLM_MODEL,
-                "messages": [{"role": "user", "content": prompt}],
+                "messages": messages,
                 "stream": False,
                 "think": False,
                 "options": _gen_options(num_ctx=num_ctx, temperature=0, num_predict=100),
@@ -617,6 +677,74 @@ async def llm_answer_product(client, context: str, question: str, guidance: str,
     except Exception as exc:
         raise ReaderError(f"{type(exc).__name__}: {exc}") from exc
     return body.get("message", {}).get("content", ""), body.get("prompt_eval_count")
+
+
+async def llm_answer_product_openai(client, reader: openai_reader.ReaderConfig, context: str,
+                                    question: str, guidance: str,
+                                    timeout: float = 600.0) -> tuple[str, dict]:
+    """The product-mode reader on the openai backend: ``(answer, meta)``.
+
+    Same prompt as :func:`llm_answer_product`; the answer is the message
+    content only (never reasoning_content). A failed call raises
+    :class:`ReaderError`.
+    """
+    if reader.guidance_as_system:
+        user, system = PRODUCT_USER_PROMPT.format(context=context, question=question), guidance
+    else:
+        user = PRODUCT_PROMPT.format(guidance=guidance, context=context, question=question)
+        system = None
+    try:
+        return await reader.answer(client, user, system=system, timeout=timeout)
+    except openai_reader.ReaderRequestError as exc:
+        # Already "<OriginalType>: <message>" with the host redacted.
+        raise ReaderError(str(exc)) from None
+
+
+def _check_reader_args(args, context_mode: str, use_llm: bool) -> openai_reader.ReaderConfig | None:
+    """Refuse reader flags that would be ignored; build the openai reader."""
+    if args is None:
+        return None
+    backend = getattr(args, "llm_backend", "ollama") or "ollama"
+    problems = openai_reader.openai_flag_problems(args, backend)
+    gas = bool(getattr(args, "guidance_as_system", False))
+    if gas and context_mode != "product":
+        problems.append("--guidance-as-system needs --context product")
+    if backend != "openai":
+        if getattr(args, "top_k", None) is not None:
+            problems.append("--top-k needs --llm-backend openai")
+        refuse(problems)
+        return None
+    if context_mode != "product":
+        problems.append("--llm-backend openai needs --context product")
+    if not use_llm:
+        problems.append("--llm-backend openai needs --llm")
+    if not getattr(args, "llm_server_url", None):
+        problems.append("--llm-backend openai needs --llm-server-url")
+    if not getattr(args, "model", None):
+        problems.append("--llm-backend openai needs --model")
+    reader = None
+    if not problems:
+        try:
+            reader = openai_reader.ReaderConfig(
+                base_url=args.llm_server_url, model=args.model,
+                temperature=float(getattr(args, "gen_temp", 0.0)),
+                max_tokens=getattr(args, "max_tokens", None),
+                reasoning_effort=getattr(args, "reasoning_effort", None),
+                api_key_env=getattr(args, "api_key_env", None),
+                system_prefix_file=getattr(args, "system_prefix_file", None),
+                endpoint_label=getattr(args, "endpoint_label", None),
+                guidance_as_system=gas,
+                taostask_ref=getattr(args, "taostask_ref", None),
+                top_p=getattr(args, "top_p", None),
+                top_k=getattr(args, "top_k", None),
+                min_p=getattr(args, "min_p", None),
+                presence_penalty=getattr(args, "presence_penalty", None),
+                repetition_penalty=getattr(args, "repetition_penalty", None),
+            )
+        except (OSError, ValueError) as exc:
+            problems.append(str(exc))
+    refuse(problems)
+    return reader
 
 
 MULTIHOP_PROMPT = """Split this question into 2 or 3 shorter, focused sub-queries that together cover everything needed to answer it. Respond with one sub-query per line. No numbering, no explanation.
@@ -1120,6 +1248,11 @@ async def run_benchmark(
     reader_timeout = 600.0
     product_env = None
     answer_failures = 0
+    guidance_as_system = False
+    taostask_ref = None
+    reader_answers: list[str] = []
+    reader_metas: list[dict] = []
+    no_inline_judge = False
     if args is not None:
         limit = args.limit
         question_type = args.type
@@ -1138,6 +1271,14 @@ async def run_benchmark(
         answer_limit = getattr(args, "answer_limit", None)
         answer_neighbors = getattr(args, "answer_neighbors", None)
         reader_timeout = float(getattr(args, "reader_timeout", None) or 600.0)
+        guidance_as_system = bool(getattr(args, "guidance_as_system", False))
+        taostask_ref = getattr(args, "taostask_ref", None)
+        no_inline_judge = bool(getattr(args, "no_inline_judge", False))
+    if no_inline_judge and not use_llm:
+        print("  ERROR: --no-inline-judge needs --llm (without a reader there is no "
+              "answer to judge later).", file=sys.stderr)
+        sys.exit(2)
+    reader = _check_reader_args(args, context_mode, use_llm)
 
     # Parse TAOSMD_LME_STREAMS (exits on invalid value)
     streams = _parse_streams_env()
@@ -1197,12 +1338,22 @@ async def run_benchmark(
     # Load dataset
     dataset = load_dataset()
 
-    if question_type:
-        dataset = [q for q in dataset if q["question_type"] == question_type]
-        print(f"Filtered to type: {question_type} ({len(dataset)} questions)")
+    question_ids = getattr(args, "question_ids", None) if args is not None else None
+    if question_ids:
+        try:
+            ids = _read_question_ids(question_ids)
+            dataset = select_question_ids(dataset, ids)
+        except (OSError, ValueError) as exc:
+            print(f"  ERROR: {exc}", file=sys.stderr)
+            sys.exit(2)
+        print(f"Running {len(dataset)} questions from {question_ids} (file order)")
+    else:
+        if question_type:
+            dataset = [q for q in dataset if q["question_type"] == question_type]
+            print(f"Filtered to type: {question_type} ({len(dataset)} questions)")
 
-    dataset = sample_dataset(dataset, limit, SAMPLE_SEED)
-    print(f"Running {len(dataset)} questions" + (f" (sampled, seed={SAMPLE_SEED})" if SAMPLE_SEED else ""))
+        dataset = sample_dataset(dataset, limit, SAMPLE_SEED)
+        print(f"Running {len(dataset)} questions" + (f" (sampled, seed={SAMPLE_SEED})" if SAMPLE_SEED else ""))
 
     results_by_type = {}
     all_results: list[dict] = []
@@ -1417,16 +1568,33 @@ async def run_benchmark(
                 print(f"    [JUDGE FAILED] q={i}: {exc}", file=sys.stderr)
                 return False
 
+        answer = ""
+        reasoning_tokens = None
         if use_llm and llm_client is not None:
             t_llm = time.time()
             # Step 1: LLM generates answer from recalled context
             if context_mode == "product":
                 try:
-                    answer, prompt_tokens = await llm_answer_product(
-                        llm_client, full_context, question, prod["guidance"],
-                        reader_ctx_tokens + reader_overhead, timeout=reader_timeout)
-                    product_meta["prompt_eval_count"] = prompt_tokens
-                    if prompt_tokens is not None and prompt_tokens >= reader_ctx_tokens + reader_overhead:
+                    if reader is not None:
+                        answer, rmeta = await llm_answer_product_openai(
+                            llm_client, reader, full_context, question, prod["guidance"],
+                            timeout=reader_timeout)
+                        product_meta["prompt_eval_count"] = rmeta["prompt_tokens"]
+                        product_meta["reader"] = rmeta
+                        product_meta["loop"] = openai_reader.is_repetition_loop(
+                            answer, rmeta.get("finish_reason"))
+                        reader_answers.append(answer)
+                        reader_metas.append(rmeta)
+                        reasoning_tokens = rmeta.get("reasoning_tokens")
+                    else:
+                        answer, prompt_tokens = await llm_answer_product(
+                            llm_client, full_context, question, prod["guidance"],
+                            reader_ctx_tokens + reader_overhead, timeout=reader_timeout,
+                            guidance_as_system=guidance_as_system)
+                        product_meta["prompt_eval_count"] = prompt_tokens
+                    # The openai gateway's window is its own, not num_ctx.
+                    if (reader is None and prompt_tokens is not None
+                            and prompt_tokens >= reader_ctx_tokens + reader_overhead):
                         product_meta["prompt_truncated"] = True
                         print(f"    [PROMPT TRUNCATED] q={i}: server read {prompt_tokens} tokens, "
                               f"window {reader_ctx_tokens + reader_overhead}", file=sys.stderr)
@@ -1439,23 +1607,21 @@ async def run_benchmark(
                 answer = await llm_answer(llm_client, full_context, question, date_frame=date_frame, question_date=question_date)
                 if self_verify:
                     answer = await self_verify_answer(llm_client, full_context, question, answer)
-            # Step 2: LLM judges whether answer matches gold (official eval method)
-            if answer_error:
-                correct = False
-            elif is_abstention:
-                # Abstention questions: never apply the "I don't know" string
-                # filter, because the correct behaviour IS to say the information
-                # is unavailable. Always send to the judge with the abstention
-                # prompt so a correct abstention is scored correct.
-                correct = await _judge_checked(llm_client, answer, gold_answer, question, question_id)
-            elif answer and not any(idk in answer.lower() for idk in ("i don't know", "i do not know", "i'm sorry", "not in the context", "does not contain", "no information")):
+            # Step 2: LLM judges whether answer matches gold (official eval method).
+            # Abstention questions skip the "I don't know" filter (see
+            # needs_judge). With --no-inline-judge nothing is judged here: the
+            # saved answer is scored later by longmemeval_rescore.py.
+            if no_inline_judge:
+                correct = None
+            elif needs_judge(answer, question_id, answer_error):
                 correct = await _judge_checked(llm_client, answer, gold_answer, question, question_id)
             else:
                 correct = False
             llm_time = time.time() - t_llm
             # Debug
             if i < 5:
-                print(f"      [{llm_time:.1f}s] Answer: {(answer or 'EMPTY')[:80]} → {'✓' if correct else '✗'}")
+                mark = "?" if correct is None else ("✓" if correct else "✗")
+                print(f"      [{llm_time:.1f}s] Answer: {(answer or 'EMPTY')[:80]} → {mark}")
         else:
             correct = score_answer_substring(full_context, gold_answer)
 
@@ -1480,14 +1646,19 @@ async def run_benchmark(
             "idx": i,
             "question_type": qtype,
             "question": question,
-            "correct": bool(correct),
+            "question_id": question_id,
+            "gold_answer": gold_answer,
+            "correct": None if correct is None else bool(correct),
+            "answer": answer,
+            "reasoning_tokens": reasoning_tokens,
+            "schema_version": SCHEMA_VERSION,
             "retrieved_chars": len(full_context),
             "context_chars": len(full_context),
             "retrieval_delta": delta,
             **({"product": product_meta} if product_meta else {}),
         })
 
-        status = "✓" if correct else "✗"
+        status = "?" if correct is None else ("✓" if correct else "✗")
         print(f"  [{i+1:3d}/{len(dataset)}] {status} {qtype:25s} | ingest:{ingest_time:.1f}s query:{query_time:.3f}s | {question[:50]}")
 
         if context_mode != "product":
@@ -1495,6 +1666,10 @@ async def run_benchmark(
             await kg.close()
             await vmem.close()
             await embed_client.aclose()
+
+    if no_inline_judge:
+        for data in results_by_type.values():
+            data["correct"] = None
 
     # Results
     overall = total_correct / total_questions * 100 if total_questions > 0 else 0
@@ -1513,20 +1688,26 @@ async def run_benchmark(
     print(f"\n{'='*70}")
     print("RESULTS")
     print(f"{'='*70}")
-    print(f"\n  Overall: {total_correct}/{total_questions} ({overall:.1f}%)")
-    print(f"  Total time: {total_time:.1f}s ({per_q:.1f}s per question)")
+    if no_inline_judge:
+        print(f"\n  Answers saved: {total_questions}. Judging pending (--no-inline-judge): "
+              "score them with benchmarks/longmemeval_rescore.py.")
+        print(f"  Total time: {total_time:.1f}s ({per_q:.1f}s per question)")
+        print(f"{'='*70}")
+    else:
+        print(f"\n  Overall: {total_correct}/{total_questions} ({overall:.1f}%)")
+        print(f"  Total time: {total_time:.1f}s ({per_q:.1f}s per question)")
 
-    print("\n  By question type:")
-    for qtype, data in sorted(results_by_type.items()):
-        pct = data["correct"] / data["total"] * 100 if data["total"] > 0 else 0
-        print(f"    {qtype:30s} {data['correct']:3d}/{data['total']:<3d} ({pct:.1f}%)")
+        print("\n  By question type:")
+        for qtype, data in sorted(results_by_type.items()):
+            pct = data["correct"] / data["total"] * 100 if data["total"] > 0 else 0
+            print(f"    {qtype:30s} {data['correct']:3d}/{data['total']:<3d} ({pct:.1f}%)")
 
-    print("\n  Comparison:")
-    print("    MemPalace (raw verbatim):     96.6%")
-    print("    SuperMemory:                  81.6%")
-    print("    GPT-4o (full context):        ~70%")
-    print(f"    taOSmd (Pi NPU, no cloud):    {overall:.1f}%")
-    print(f"{'='*70}")
+        print("\n  Comparison:")
+        print("    MemPalace (raw verbatim):     96.6%")
+        print("    SuperMemory:                  81.6%")
+        print("    GPT-4o (full context):        ~70%")
+        print(f"    taOSmd (Pi NPU, no cloud):    {overall:.1f}%")
+        print(f"{'='*70}")
 
     if llm_client:
         await llm_client.aclose()
@@ -1542,8 +1723,8 @@ async def run_benchmark(
         result_doc = {
             "question_type": question_type,
             "limit": limit,
-            "generator": REMOTE_LLM_MODEL,
-            "judge": JUDGE_MODEL,
+            "generator": reader.model if reader is not None else REMOTE_LLM_MODEL,
+            "judge": None if no_inline_judge else JUDGE_MODEL,
             "rerank": RERANK,
             "decompose": DECOMPOSE,
             "self_verify": self_verify,
@@ -1568,10 +1749,10 @@ async def run_benchmark(
             "retrieval_delta": delta_summary,
             "metrics": {
                 "n": total_questions,
-                "correct": total_correct,
-                "accuracy": overall,
+                "correct": None if no_inline_judge else total_correct,
+                "accuracy": None if no_inline_judge else overall,
                 "by_type": results_by_type,
-                "abstention_correct": abstention_correct,
+                "abstention_correct": None if no_inline_judge else abstention_correct,
                 "abstention_total": abstention_total,
             },
             "results": all_results,
@@ -1583,6 +1764,21 @@ async def run_benchmark(
                 "method_regex": method_regex_count,
             },
         }
+        # New keys only when their flag is set, so default result files keep
+        # their shape.
+        if reader is not None:
+            result_doc["reader_provenance"] = reader.provenance()
+            result_doc["reader_summary"] = openai_reader.summarize(reader_answers, reader_metas)
+            rs = result_doc["reader_summary"]
+            print(f"  reader: {rs['requests']} requests, empty answers {rs['empty_answer_rate']:.1%}, "
+                  f"finish_reason=length {rs['finish_reason_length_rate']:.1%}, "
+                  f"repetition loops {rs['loop_rate']:.1%}")
+        elif guidance_as_system:
+            result_doc["guidance_as_system"] = True
+        if taostask_ref:
+            result_doc["taostask_ref"] = taostask_ref
+        if no_inline_judge:
+            result_doc["judging"] = "pending"
         with open(out_path, "w") as f:
             json.dump(result_doc, f, indent=2)
         print(f"  results -> {out_path}")
@@ -1596,10 +1792,10 @@ async def run_benchmark(
         )
         sys.exit(1)
 
-    return overall
+    return None if no_inline_judge else overall
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Evaluate taOSmd on LongMemEval")
     parser.add_argument("--limit", type=int, default=50, help="Number of questions to run")
     parser.add_argument("--type", type=str, default=None, help="Filter by question type")
@@ -1686,7 +1882,39 @@ def main() -> None:
         default=None,
         help="Product mode: neighbouring turns either side of each hit (default: the product default).",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--llm-backend",
+        default="ollama",
+        choices=("ollama", "openai"),
+        help="Product-mode reader backend. 'ollama' (default) is the reader at "
+             "TAOSMD_OLLAMA_URL. 'openai' POSTs /v1/chat/completions on an "
+             "OpenAI-compatible gateway (--llm-server-url, --model) and records "
+             "per-request usage. The judge always stays on the Ollama judge path.",
+    )
+    parser.add_argument("--llm-server-url", default=None,
+                        help="openai backend: base URL of the gateway (host redacted in "
+                             "the results, see --endpoint-label).")
+    parser.add_argument("--model", default=None, help="openai backend: model name sent per request.")
+    parser.add_argument("--gen-temp", type=float, default=0.0,
+                        help="openai backend: temperature, always sent explicitly and "
+                             "recorded (default 0.0, as the product-mode reader).")
+    parser.add_argument("--top-k", type=int, default=None,
+                        help="openai backend: sent as the top-level sampling top_k only "
+                             "when set; retrieval is untouched.")
+    parser.add_argument("--no-inline-judge", action="store_true",
+                        help="Generate and save every answer without calling a judge "
+                             "(needs --llm). Correctness fields are null and the summary "
+                             "says judging is pending; score the file afterwards with "
+                             "benchmarks/longmemeval_rescore.py.")
+    parser.add_argument("--question-ids", default=None, metavar="FILE",
+                        help="Run exactly the question ids listed in FILE, one per line, "
+                             "in file order. Refuses any id not in the dataset.")
+    openai_reader.add_cli_flags(parser)
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
 
     asyncio.run(run_benchmark(args=args))
 

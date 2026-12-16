@@ -49,6 +49,7 @@ __all__ = [
     "KNOWN_MARKER_KEYS",
     "open_readonly",
     "probe_store",
+    "vector_conversion",
 ]
 
 
@@ -87,6 +88,19 @@ _JSON_NOTE = (
     "and is not run on open)"
 )
 _NOT_CREATED = "not created yet"
+#: Unparseable marker text is capped at this many characters in reasons and
+#: reports, with the total length shown, so a huge BLOB never ends up in
+#: output.
+_MARKER_REASON_CAP = 80
+
+
+def _marker_text(marker: object) -> str:
+    """Render an unparseable marker for user output, capped so a huge BLOB
+    never ends up in a reason or report; the total length is still shown."""
+    text = repr(marker)
+    if len(text) > _MARKER_REASON_CAP:
+        return f"{text[:_MARKER_REASON_CAP]} ... ({len(text)} chars)"
+    return text
 
 
 class WalPresent(Exception):
@@ -183,16 +197,19 @@ def _probe_vector_rows(conn: sqlite3.Connection, user_version: int) -> tuple[Pro
             return ProbeState.UNKNOWN, "rows without a marker include non-JSON embeddings", detail
         return ProbeState.OLD, _JSON_NOTE.format(what="legacy JSON vectors with no marker"), detail
 
+    if not isinstance(marker, str):
+        return ProbeState.UNKNOWN, f"unparseable marker {_marker_text(marker)}", detail
+
     parsed: dict[str, str] = {}
     for part in marker.split(";"):
         if not part:
             continue
         if "=" not in part:
-            return ProbeState.UNKNOWN, f"unparseable marker {marker!r}", detail
+            return ProbeState.UNKNOWN, f"unparseable marker {_marker_text(marker)}", detail
         k, v = part.split("=", 1)
         parsed[k] = v
     if not parsed:
-        return ProbeState.UNKNOWN, f"unparseable marker {marker!r}", detail
+        return ProbeState.UNKNOWN, f"unparseable marker {_marker_text(marker)}", detail
 
     unknown_keys = sorted(set(parsed) - KNOWN_MARKER_KEYS)
     if unknown_keys:
@@ -218,6 +235,22 @@ def _probe_vector_rows(conn: sqlite3.Connection, user_version: int) -> tuple[Pro
             f"marker says dense_format=f32 but {json_rows} of {total} rows are JSON"
         ), detail
     return ProbeState.CURRENT, "", detail
+
+
+def vector_conversion(conn: sqlite3.Connection) -> tuple[ProbeState, str]:
+    """The probe's verdict on the vector store's float32 conversion.
+
+    ``migrate --check`` and ``--status`` call this so they use the same
+    detection as ``--probe`` instead of a second detector. ``OLD`` means JSON
+    vectors remain (conversion pending), ``UNKNOWN`` means the marker and the
+    rows disagree, or the store could not be read (never reported as current).
+    """
+    try:
+        uv = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        state, reason, _detail = _probe_vector_rows(conn, uv)
+    except sqlite3.Error as exc:
+        return ProbeState.UNKNOWN, f"unreadable: {exc}"
+    return state, reason
 
 
 def _probe_one(db: str, path: Path) -> DbProbe:

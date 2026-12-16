@@ -9,6 +9,7 @@ identity, with three-way behaviour:
 """
 
 from __future__ import annotations
+import hashlib
 
 import json
 import threading
@@ -103,7 +104,7 @@ def authed_server(tmp_path, monkeypatch):
     stores = httpd.service_loop.run(taosmd_api._ensure_stores(str(data_dir)))
 
     async def _fake_embed(text, task="search_document"):
-        h = hash(text) & 0xFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big")
         return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
     stores["vector"].embed = _fake_embed  # type: ignore[assignment]
 
@@ -131,7 +132,7 @@ def standalone_server(tmp_path, monkeypatch):
     stores = httpd.service_loop.run(taosmd_api._ensure_stores(str(data_dir)))
 
     async def _fake_embed(text, task="search_document"):
-        h = hash(text) & 0xFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big")
         return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
     stores["vector"].embed = _fake_embed  # type: ignore[assignment]
 
@@ -178,11 +179,11 @@ class TestReceiptReadAuth:
         assert status == 401, body
         assert "error" in body
 
-    def test_forged_token_returns_401(self, authed_server, route, make_url):
-        """A forged (badly signed) token is rejected with 401."""
+    def test_forged_token_returns_403(self, authed_server, route, make_url):
+        """A forged (badly signed) token is rejected with 403."""
         forged = _make_token("alice", priv_pem=FORGED_PRIV_PEM, iss=REGISTRY_ISS)
         status, body = _get(make_url(authed_server), token=forged)
-        assert status == 401, body
+        assert status == 403, body
         assert "error" in body
 
     def test_valid_token_returns_200(self, authed_server, route, make_url):

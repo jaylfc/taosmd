@@ -1,0 +1,327 @@
+"""benchmarks/longmemeval_rescore.py: score saved LongMemEval answers afterwards.
+
+All judge traffic goes through a fake client (no network). The strict protocol
+must send exactly the runner's JUDGE_PROMPT / ABSTENTION_JUDGE_PROMPT, apply the
+runner's no-judge gate, write a new file (never the input), resume after an
+interruption, and record judge provenance.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from benchmarks import longmemeval_rescore as rescore  # noqa: E402
+from benchmarks import longmemeval_runner as runner  # noqa: E402
+
+
+class _Resp:
+    def __init__(self, status_code, body):
+        self.status_code = status_code
+        self._body = body
+
+    def json(self):
+        return self._body
+
+
+class _FakeClient:
+    """Fake httpx.AsyncClient for the judge.
+
+    ``verdicts`` are served in order; the entry "FAIL" answers HTTP 500.
+    ``tags`` is what GET /api/tags returns.
+    """
+
+    def __init__(self, verdicts, tags=None):
+        self.verdicts = list(verdicts)
+        self.posts = []
+        self.gets = []
+        self.tags = tags if tags is not None else {"models": []}
+
+    async def post(self, url, json=None, timeout=30):
+        self.posts.append((url, json))
+        v = self.verdicts.pop(0) if self.verdicts else "INCORRECT"
+        if v == "FAIL":
+            return _Resp(500, {})
+        return _Resp(200, {"message": {"content": v}})
+
+    async def get(self, url, timeout=30):
+        self.gets.append(url)
+        return _Resp(200, self.tags)
+
+    async def aclose(self):
+        return None
+
+
+def _row(idx, qid, qtype, question, gold, answer, **extra):
+    row = {"idx": idx, "question_type": qtype, "question": question,
+           "question_id": qid, "gold_answer": gold, "correct": None,
+           "answer": answer, "reasoning_tokens": None, "schema_version": 2,
+           "retrieved_chars": 10, "context_chars": 10, "retrieval_delta": None}
+    row.update(extra)
+    return row
+
+
+ROWS = [
+    _row(0, "q1", "temporal", "When did I move?", "in May", "You moved in May."),
+    _row(1, "q2", "temporal", "Where do I live?", "Leeds", "I don't know."),
+    _row(2, "q3_abs", "single-session-user", "Cat name?", "not mentioned",
+         "You never mentioned a cat."),
+    _row(3, "q4", "multi-session", "How many bikes?", "3", "Two bikes."),
+    _row(4, "q5", "multi-session", "Which city?", "Paris", "",
+         product={"answer_error": "timeout"}),
+]
+
+
+def _write_input(tmp_path, rows=None, name="run.json"):
+    doc = {"judge": None, "judging": "pending", "generator": "qwen4",
+           "metrics": {"n": len(rows or ROWS), "correct": None},
+           "results": [dict(r) for r in (rows or ROWS)]}
+    path = tmp_path / name
+    path.write_text(json.dumps(doc, indent=2))
+    return path
+
+
+async def _rescore(path, client, **kw):
+    kw.setdefault("model", "judge-a:latest")
+    kw.setdefault("url", "http://judge.invalid")
+    kw.setdefault("protocol", "strict")
+    return await rescore.rescore(path, client=client, **kw)
+
+
+def _prompts(client):
+    return [p["messages"][-1]["content"] for _, p in client.posts]
+
+
+@pytest.mark.asyncio
+async def test_strict_sends_runner_prompts_and_applies_the_gate(tmp_path):
+    src = _write_input(tmp_path)
+    before = src.read_bytes()
+    client = _FakeClient(["CORRECT", "CORRECT", "INCORRECT"])
+    code = await _rescore(src, client)
+    assert code == 0
+    assert src.read_bytes() == before, "input must never be modified"
+
+    # Judge calls only for q1, q3_abs, q4: the IDK answer and the failed
+    # reader call are scored incorrect without a call, as the runner does.
+    assert _prompts(client) == [
+        runner.JUDGE_PROMPT.format(question="When did I move?", gold="in May",
+                                   predicted="You moved in May."),
+        runner.ABSTENTION_JUDGE_PROMPT.format(question="Cat name?", gold="not mentioned",
+                                              predicted="You never mentioned a cat."),
+        runner.JUDGE_PROMPT.format(question="How many bikes?", gold="3",
+                                   predicted="Two bikes."),
+    ]
+    for url, payload in client.posts:
+        assert url == "http://judge.invalid/api/chat"
+        assert payload["model"] == "judge-a:latest"
+
+    out = rescore.default_out_path(src, "judge-a:latest", "strict")
+    doc = json.loads(out.read_text())
+    got = [r["rejudge"]["judge-a:latest"]["correct"] for r in doc["results"]]
+    assert got == [True, False, True, False, False]
+    # the saved answers and the original fields are carried through untouched
+    assert [r["answer"] for r in doc["results"]] == [r["answer"] for r in ROWS]
+
+    s = doc["rejudge"]["judge-a:latest"]["summary"]
+    assert s["complete"] is True
+    assert s["n"] == 5 and s["correct"] == 2
+    assert s["accuracy"] == pytest.approx(40.0)
+    assert s["by_type"]["temporal"] == {"correct": 1, "total": 2, "accuracy": 50.0}
+    assert s["by_type"]["multi-session"]["correct"] == 0
+    assert s["abstention"] == {"correct": 1, "total": 1, "accuracy": 100.0}
+    # answerable = 4 non-_abs rows; q2 (IDK) and q5 (empty) declined
+    fa = s["false_abstention"]
+    assert fa["count"] == 2 and fa["answerable"] == 4
+    assert fa["rate"] == pytest.approx(0.5)
+
+
+@pytest.mark.asyncio
+async def test_provenance_records_model_digest_protocol_and_prompt_sha(tmp_path):
+    src = _write_input(tmp_path)
+    tags = {"models": [{"name": "judge-a:latest", "digest": "abc123"},
+                       {"name": "other:1b", "digest": "zzz"}]}
+    client = _FakeClient(["CORRECT"] * 3, tags=tags)
+    assert await _rescore(src, client) == 0
+    doc = json.loads(rescore.default_out_path(src, "judge-a:latest", "strict").read_text())
+    prov = doc["rejudge"]["judge-a:latest"]["provenance"]
+    assert prov["model"] == "judge-a:latest"
+    assert prov["digest"] == "abc123"
+    assert prov["protocol"] == "strict"
+    want = {
+        "judge": hashlib.sha256(runner.JUDGE_PROMPT.encode()).hexdigest(),
+        "abstention": hashlib.sha256(runner.ABSTENTION_JUDGE_PROMPT.encode()).hexdigest(),
+    }
+    assert prov["prompt_sha256"] == want
+    assert prov["source_sha256"] == hashlib.sha256(src.read_bytes()).hexdigest()
+    assert "judge.invalid" not in json.dumps(prov), "judge host must not be recorded"
+
+
+@pytest.mark.asyncio
+async def test_digest_is_null_when_ollama_does_not_report_one(tmp_path):
+    src = _write_input(tmp_path)
+    client = _FakeClient(["CORRECT"] * 3, tags={"models": []})
+    assert await _rescore(src, client) == 0
+    doc = json.loads(rescore.default_out_path(src, "judge-a:latest", "strict").read_text())
+    assert doc["rejudge"]["judge-a:latest"]["provenance"]["digest"] is None
+
+
+@pytest.mark.asyncio
+async def test_resume_continues_where_it_stopped(tmp_path):
+    src = _write_input(tmp_path)
+    # q1 judged, then the judge fails on q3_abs: stop, keep progress, exit 1.
+    first = _FakeClient(["CORRECT", "FAIL"])
+    assert await _rescore(src, first) == 1
+    out = rescore.default_out_path(src, "judge-a:latest", "strict")
+    partial = json.loads(out.read_text())
+    assert partial["rejudge"]["judge-a:latest"]["summary"]["complete"] is False
+
+    second = _FakeClient(["CORRECT", "INCORRECT"])
+    assert await _rescore(src, second) == 0
+    # only q3_abs and q4 are judged on the second run
+    assert len(second.posts) == 2
+    assert second.posts[0][1]["messages"][-1]["content"].startswith(
+        runner.ABSTENTION_JUDGE_PROMPT.split("\n", 1)[0])
+    doc = json.loads(out.read_text())
+    got = [r["rejudge"]["judge-a:latest"]["correct"] for r in doc["results"]]
+    assert got == [True, False, True, False, False]
+    assert doc["rejudge"]["judge-a:latest"]["summary"]["complete"] is True
+
+    # a third run over a complete output makes no judge calls at all
+    third = _FakeClient([])
+    assert await _rescore(src, third) == 0
+    assert third.posts == []
+
+
+@pytest.mark.asyncio
+async def test_resume_refuses_a_different_source(tmp_path):
+    src = _write_input(tmp_path)
+    assert await _rescore(src, _FakeClient(["FAIL"])) == 1
+    changed = [dict(r) for r in ROWS]
+    changed[0]["answer"] = "Something else."
+    _write_input(tmp_path, rows=changed)
+    with pytest.raises(SystemExit) as exc:
+        await _rescore(src, _FakeClient([]))
+    assert exc.value.code == 2
+
+
+@pytest.mark.asyncio
+async def test_two_judges_get_two_files(tmp_path):
+    src = _write_input(tmp_path)
+    assert await _rescore(src, _FakeClient(["CORRECT"] * 3), model="qwen3:4b-instruct-2507") == 0
+    assert await _rescore(src, _FakeClient(["INCORRECT"] * 3), model="llama3.1:8b") == 0
+    a = rescore.default_out_path(src, "qwen3:4b-instruct-2507", "strict")
+    b = rescore.default_out_path(src, "llama3.1:8b", "strict")
+    assert a != b and a.exists() and b.exists()
+    assert json.loads(a.read_text())["rejudge"]["qwen3:4b-instruct-2507"]["summary"]["correct"] == 3
+    assert json.loads(b.read_text())["rejudge"]["llama3.1:8b"]["summary"]["correct"] == 0
+
+
+@pytest.mark.asyncio
+async def test_refuses_to_write_over_the_input(tmp_path):
+    src = _write_input(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        await _rescore(src, _FakeClient([]), out=src)
+    assert exc.value.code == 2
+
+
+@pytest.mark.asyncio
+async def test_refuses_schema_1_rows(tmp_path, capsys):
+    old = [{k: v for k, v in r.items()
+            if k not in ("answer", "reasoning_tokens", "schema_version")} for r in ROWS]
+    src = _write_input(tmp_path, rows=old)
+    client = _FakeClient([])
+    with pytest.raises(SystemExit) as exc:
+        await _rescore(src, client)
+    assert exc.value.code == 2
+    assert "schema" in capsys.readouterr().err.lower()
+    assert client.posts == []
+
+
+@pytest.mark.asyncio
+async def test_refuses_rows_without_question_id_or_gold(tmp_path, capsys):
+    rows = [{k: v for k, v in r.items() if k not in ("question_id", "gold_answer")}
+            for r in ROWS]
+    src = _write_input(tmp_path, rows=rows)
+    with pytest.raises(SystemExit) as exc:
+        await _rescore(src, _FakeClient([]))
+    assert exc.value.code == 2
+    assert "gold_answer" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_official_protocol_needs_the_official_judge_module(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(rescore, "OFFICIAL_JUDGE_PATH", tmp_path / "absent" / "longmemeval_official_judge.py")
+    src = _write_input(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        await _rescore(src, _FakeClient([]), protocol="official")
+    assert exc.value.code == 2
+    assert "longmemeval_official_judge.py" in capsys.readouterr().err
+
+
+def test_cli_parses_the_card_flags():
+    a = rescore.build_parser().parse_args(
+        ["r.json", "--rejudge-model", "m", "--judge-url", "http://u",
+         "--judge-protocol", "official", "--out", "o.json"])
+    assert (a.results, a.rejudge_model, a.judge_url, a.judge_protocol, a.out) == (
+        "r.json", "m", "http://u", "official", "o.json")
+    d = rescore.build_parser().parse_args(["r.json", "--rejudge-model", "m"])
+    assert d.judge_protocol == "strict" and d.out is None
+
+
+@pytest.mark.asyncio
+async def test_resume_refuses_a_changed_judge_digest(tmp_path):
+    """Verdicts from two different model builds must not share one file."""
+    src = _write_input(tmp_path)
+    tags_a = {"models": [{"name": "judge-a:latest", "digest": "aaa"}]}
+    assert await _rescore(src, _FakeClient(["CORRECT", "FAIL"], tags=tags_a)) == 1
+    tags_b = {"models": [{"name": "judge-a:latest", "digest": "bbb"}]}
+    client = _FakeClient([], tags=tags_b)
+    with pytest.raises(SystemExit) as exc:
+        await _rescore(src, client)
+    assert exc.value.code == 2
+    assert client.posts == []
+
+
+@pytest.mark.asyncio
+async def test_corrupt_existing_output_is_refused_with_a_hint(tmp_path, capsys):
+    src = _write_input(tmp_path)
+    out = rescore.default_out_path(src, "judge-a:latest", "strict")
+    out.write_text("{not json")
+    with pytest.raises(SystemExit) as exc:
+        await _rescore(src, _FakeClient([]))
+    assert exc.value.code == 2
+    assert "--out" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_resume_keeps_the_first_run_digest(tmp_path):
+    src = _write_input(tmp_path)
+    tags = {"models": [{"name": "judge-a:latest", "digest": "aaa"}]}
+    assert await _rescore(src, _FakeClient(["CORRECT", "FAIL"], tags=tags)) == 1
+    # Ollama no longer reports a digest: allowed, the first digest is kept.
+    assert await _rescore(src, _FakeClient(["CORRECT", "CORRECT"], tags={"models": []})) == 0
+    doc = json.loads(rescore.default_out_path(src, "judge-a:latest", "strict").read_text())
+    prov = doc["rejudge"]["judge-a:latest"]["provenance"]
+    assert prov["digest"] == "aaa"
+    assert prov["digest_current"] is None
+
+
+def test_main_with_an_unreachable_judge_keeps_progress(tmp_path):
+    """Real httpx client, nothing listening: exit 1, a partial file, input untouched."""
+    src = _write_input(tmp_path)
+    before = src.read_bytes()
+    code = rescore.main([str(src), "--rejudge-model", "judge-a:latest",
+                         "--judge-url", "http://127.0.0.1:9", "--timeout", "2"])
+    assert code == 1
+    assert src.read_bytes() == before
+    doc = json.loads(rescore.default_out_path(src, "judge-a:latest", "strict").read_text())
+    s = doc["rejudge"]["judge-a:latest"]["summary"]
+    assert s["complete"] is False
+    assert doc["rejudge"]["judge-a:latest"]["provenance"]["digest"] is None

@@ -9,13 +9,37 @@ from pathlib import Path
 _PYPROJECT_PATH = Path(__file__).resolve().parent.parent / "pyproject.toml"
 
 
+# git-derived version per checkout directory; computed at most once per process.
+_GIT_VERSION_CACHE: dict[str, str | None] = {}
+
+
+def _git_version(checkout_dir: Path) -> str | None:
+    """The release version of a git checkout, or None when it cannot be told.
+
+    pyproject.toml at a release tag still carries the stale committed value
+    (the real one is stamped only in the publish build), so a checkout of a
+    tag would otherwise report it. Never raises, and gives up after 2 s.
+    """
+    key = str(checkout_dir)
+    if key not in _GIT_VERSION_CACHE:
+        try:
+            from ._release_rule import version_for_checkout
+
+            _GIT_VERSION_CACHE[key] = version_for_checkout(checkout_dir, timeout=2.0)
+        except Exception:
+            _GIT_VERSION_CACHE[key] = None
+    return _GIT_VERSION_CACHE[key]
+
+
 def _resolve_version() -> str:
     """Resolve the package version at import time.
 
     Priority:
     1. pyproject.toml next to the package (editable checkout) -- describes the
        code that is actually running; wins over stale metadata. Only honoured
-       when the [project] name is taosmd.
+       when the [project] name is taosmd. When that directory is a git
+       checkout with the v0.5.0 anchor tag, the version scripts/release_version.py
+       computes for HEAD is reported instead (see _release_rule).
     2. importlib.metadata.version("taosmd") -- installed distribution metadata
     3. "0+unknown" -- neither source available
 
@@ -69,7 +93,7 @@ def _resolve_version() -> str:
             and version
             and name.strip().lower().replace("_", "").replace("-", "") == "taosmd"
         ):
-            return version
+            return _git_version(pyproject_path.parent) or version
 
     # Fall back to installed package metadata
     try:

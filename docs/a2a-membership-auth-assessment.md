@@ -2,6 +2,8 @@
 
 ## Finding 1: ownership is self-asserted, not bound to the caller's token
 
+Status: addressed. The write routes now take the actor from the verified token `sub` and require a token in every mode. The text below describes the earlier behaviour.
+
 The three membership write endpoints (`POST /a2a/threads`,
 `POST /a2a/threads/{thread}/members`, `DELETE /a2a/threads/{thread}/members/{principal}`)
 derive the caller's identity from the `agent` field in the request body. Nothing

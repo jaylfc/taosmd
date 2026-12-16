@@ -7,6 +7,7 @@ nothing superseded, behaviour is identical to before.
 """
 
 from __future__ import annotations
+import hashlib
 
 import asyncio
 import sqlite3
@@ -20,7 +21,7 @@ def _deterministic_embedder(vmem: VectorMemory) -> None:
     """Patch embed() with a deterministic 16-dim hash vector (no ONNX/QMD)."""
 
     async def _fake_embed(text: str, task: str = "search_document") -> list[float]:
-        h = hash(text) & 0xFFFFFFFFFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:8], "big")
         return [((h >> (i * 3)) & 0xFF) / 255.0 - 0.5 for i in range(16)]
 
     vmem.embed = _fake_embed  # type: ignore[assignment]

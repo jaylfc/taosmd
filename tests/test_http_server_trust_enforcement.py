@@ -380,7 +380,7 @@ def _make_human_verifier():
     return registry_auth.verifier_from_url(
         "http://reg.test", opener=fake_opener,
         expected_iss=registry_auth.REGISTRY_ISS,
-        human_principal_ids={_HUMAN_ID},
+        human_principal_ids={_HUMAN_ID}, bus_id="test-bus",
     )
 
 
@@ -431,8 +431,11 @@ def human_enforced_server(tmp_path, monkeypatch):
 
 
 def _mint_human(sub):
+    # A human assertion: trusted issuer, short-lived, audience = this bus.
+    now = int(__import__("time").time())
     return pyjwt.encode(
-        {"sub": sub, "iss": registry_auth.REGISTRY_ISS},
+        {"sub": sub, "iss": registry_auth.REGISTRY_ISS, "principal_type": "human",
+         "iat": now - 5, "exp": now + 295, "aud": "test-bus"},
         PRIV_PEM, algorithm="EdDSA",
     )
 

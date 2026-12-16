@@ -226,10 +226,10 @@ def test_vector_confidence_same_on_every_path():
         ),
     ],
 )
-def test_scoreless_adapter_hit_reports_null_confidence(source_name, fake_kwargs, query):
+def test_scoreless_adapter_hit_reports_0_confidence(source_name, fake_kwargs, query):
     """A score-less row from any of the four adapters must produce a hit with
     source_score == None through the real retrieve(), and _format_hit must emit
-    confidence: null.
+    confidence: 0.0 (not null).
     """
     vec = _FakeVector(return_hits=[])
     kg = _FakeKG(**(fake_kwargs if source_name == "kg" else {}))
@@ -253,8 +253,8 @@ def test_scoreless_adapter_hit_reports_null_confidence(source_name, fake_kwargs,
             f"{source_name}: expected source_score None, got {hit['source_score']!r}"
         )
         formatted = taosmd_api._format_hit(hit)
-        assert formatted["confidence"] is None, (
-            f"{source_name}: _format_hit should emit confidence null, got {formatted['confidence']!r}"
+        assert formatted["confidence"] == 0.0, (
+            f"{source_name}: _format_hit should emit confidence 0.0, got {formatted['confidence']!r}"
         )
 
 
@@ -337,7 +337,7 @@ def test_real_scores_unchanged():
 # ---------------------------------------------------------------------------
 
 def test_format_hit_none_source_score():
-    """_format_hit must emit confidence: null when source_score is None."""
+    """_format_hit must emit confidence: 0.0 when source_score is None (not null)."""
     hit = {
         "text": "test",
         "source": "kg",
@@ -347,7 +347,7 @@ def test_format_hit_none_source_score():
         "metadata": {},
     }
     formatted = taosmd_api._format_hit(hit)
-    assert formatted["confidence"] is None
+    assert formatted["confidence"] == 0.0
     assert formatted["source"] == "kg"
 
 

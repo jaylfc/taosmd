@@ -7,6 +7,7 @@ needed. Requests go over the loopback via urllib.
 """
 
 from __future__ import annotations
+import hashlib
 
 import json
 import os
@@ -28,7 +29,7 @@ def _patch_embedder(stores: dict) -> None:
     vmem = stores["vector"]
 
     async def _fake_embed(text: str, task: str = "search_document") -> list[float]:
-        h = hash(text) & 0xFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big")
         return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
 
     vmem.embed = _fake_embed  # type: ignore[assignment]
@@ -167,6 +168,30 @@ def test_missing_field_returns_400(live_server):
     status, body = _post(f"{live_server}/ingest", {"text": "no agent here"})
     assert status == 400
     assert "agent" in body["error"]
+
+
+def test_ingest_bad_timestamp_type_returns_400(live_server):
+    status, body = _post(
+        f"{live_server}/ingest",
+        {"text": "bad timestamp must be refused", "agent": "http-ts", "timestamp": {"not": "a number"}},
+    )
+    assert status == 400
+    assert "timestamp" in body["error"]
+
+
+def test_ingest_bad_timestamp_value_returns_400(live_server):
+    """A well-typed timestamp that cannot be coerced is a 400, not a 500.
+
+    Covers an unparseable string, a naive ISO string (no UTC offset), and a
+    negative epoch value -- each has a valid JSON type but fails coercion.
+    """
+    for timestamp in ("not-a-timestamp", "2023-05-08T00:00:00", -5):
+        status, body = _post(
+            f"{live_server}/ingest",
+            {"text": "bad timestamp value must be refused", "agent": "http-ts-value", "timestamp": timestamp},
+        )
+        assert status == 400, body
+        assert "timestamp" in body["error"].lower(), body
 
 
 def test_unknown_route_serves_spa_or_404(live_server):
@@ -1508,3 +1533,123 @@ def test_memories_limit_at_cap(memories_server):
     status, body = _get(f"{memories_server}/memories?limit=500")
     assert status == 200, body
     assert len(body["memories"]) == 500
+
+
+# ----- POST /ingest timestamp coercion and error mapping (tsk-7bribr) -----
+
+
+def test_ingest_bool_timestamp_returns_400(live_server):
+    """A bool timestamp is rejected by the type gate (400)."""
+    status, body = _post(
+        f"{live_server}/ingest",
+        {"text": "bool timestamp", "agent": "http-ts-bool", "timestamp": True},
+    )
+    assert status == 400, body
+    assert "timestamp" in body["error"].lower(), body
+
+
+def test_ingest_non_scalar_timestamp_returns_400(live_server):
+    """A list or object timestamp is rejected by the type gate (400)."""
+    for timestamp in ([], {"x": 1}):
+        status, body = _post(
+            f"{live_server}/ingest",
+            {
+                "text": "bad typed timestamp",
+                "agent": "http-ts-typed",
+                "timestamp": timestamp,
+            },
+        )
+        assert status == 400, (timestamp, body)
+        assert "timestamp" in body["error"].lower(), body
+
+
+def test_ingest_uncoercible_timestamp_returns_400(live_server):
+    """A well-typed timestamp that cannot be coerced is a 400, not a 500.
+
+    Coercion happens in the HTTP handler before service.ingest is called, so
+    the service never sees a bad timestamp.
+    """
+    for timestamp in ("not-a-timestamp", -5):
+        status, body = _post(
+            f"{live_server}/ingest",
+            {
+                "text": "uncoercible timestamp",
+                "agent": "http-ts-value",
+                "timestamp": timestamp,
+            },
+        )
+        assert status == 400, (timestamp, body)
+        assert "timestamp" in body["error"].lower(), body
+
+
+def test_ingest_coerced_timestamp_reaches_service(live_server, monkeypatch):
+    """The timestamp is coerced before service.ingest is called.
+
+    service.ingest receives the coerced epoch float, never the raw string.
+    """
+    captured: dict = {}
+
+    async def fake_ingest(transcript, *, agent, data_dir, **opts):
+        captured["timestamp"] = opts.get("timestamp")
+        return {"archived": 1, "agent": agent}
+
+    monkeypatch.setattr("taosmd.service.ingest", fake_ingest)
+
+    expected = 1683504000.0  # 2023-05-08T00:00:00+00:00
+    for timestamp in (1683504000, "2023-05-08T00:00:00+00:00"):
+        status, body = _post(
+            f"{live_server}/ingest",
+            {
+                "text": "coerced timestamp",
+                "agent": "http-ts-coerce",
+                "timestamp": timestamp,
+            },
+        )
+        assert status == 200, (timestamp, body)
+        assert captured["timestamp"] == expected, (timestamp, captured)
+
+
+def test_ingest_service_value_error_returns_500_without_leak(live_server, monkeypatch):
+    """A ValueError raised inside service.ingest is a 500 with no internal message."""
+
+    async def failing_ingest(transcript, *, agent, data_dir, **opts):
+        raise ValueError("internal leak message: something broke inside")
+
+    monkeypatch.setattr("taosmd.service.ingest", failing_ingest)
+
+    internal = "internal leak message: something broke inside"
+    status, body = _post(
+        f"{live_server}/ingest",
+        {"text": "service error", "agent": "http-ts-500"},
+    )
+    assert status == 500, body
+    assert internal not in json.dumps(body), body
+    assert "error" in body
+
+
+def test_ingest_naive_iso_timestamp_returns_400(live_server):
+    """A naive ISO-8601 timestamp (no UTC offset) is refused over HTTP.
+
+    Pins the library's naive-string rejection over POST /ingest, as the
+    changelog claims (#870 nits).
+    """
+    status, body = _post(
+        f"{live_server}/ingest",
+        {"text": "naive timestamp must be refused over HTTP", "agent": "http-ts-naive", "timestamp": "2023-05-08T00:00:00"},
+    )
+    assert status == 400, body
+    assert "timestamp" in body["error"].lower(), body
+
+
+def test_ingest_bad_timestamp_400_omits_raw_value(live_server):
+    """The bad-timestamp 400 body names the type only, never the raw value.
+
+    The client value must not be echoed back in the error body.
+    """
+    status, body = _post(
+        f"{live_server}/ingest",
+        {"text": "raw value must not be echoed", "agent": "http-ts-noecho", "timestamp": "2023-05-08T00:00:00"},
+    )
+    assert status == 400, body
+    assert body["error"] == "invalid timestamp: str", body
+    assert "2023-05-08T00:00:00" not in json.dumps(body), body

@@ -18,7 +18,7 @@ def _deterministic_embedder(vmem: VectorMemory) -> None:
     """Patch embed() with a deterministic 16-dim hash vector (no ONNX/QMD)."""
 
     async def _fake_embed(text: str, task: str = "search_document") -> list[float]:
-        h = hash(text) & 0xFFFFFFFFFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:8], "big")
         return [((h >> (i * 3)) & 0xFF) / 255.0 - 0.5 for i in range(16)]
 
     vmem.embed = _fake_embed  # type: ignore[assignment]
@@ -671,6 +671,74 @@ def test_merge_vectors_valid_to_convergence_both_directions(tmp_path):
     assert valid_to_a4 == valid_to_b4 == 150.0, f"Expected 150.0, got A={valid_to_a4}, B={valid_to_b4}"
 
 
+def test_merge_vectors_hide_versus_hide_take_min_valid_to(tmp_path):
+    """Both sides have the row hidden: merge takes min(local valid_to, peer
+    valid_to) for convergence, writes no extra hide audit row (no visible
+    -> hidden transition), and converges to the same valid_to in either merge
+    order."""
+    from taosmd.sync_merge import merge_vectors
+
+    base_local = tmp_path / "base_local.db"
+    base_peer = tmp_path / "base_peer.db"
+
+    vmem_local = _make_store(str(base_local))
+    try:
+        rid = asyncio.run(vmem_local.add("shared fact", metadata={"agent": "test"}))
+    finally:
+        asyncio.run(vmem_local.close())
+    # Local row hidden at 300 with a local hide audit at 300
+    _set_valid_to(str(base_local), "shared fact", 300.0)
+    _audit_row(str(base_local), rid, "hide", 300.0)
+
+    vmem_peer = _make_store(str(base_peer))
+    try:
+        asyncio.run(vmem_peer.add("shared fact", metadata={"agent": "test"}))
+    finally:
+        asyncio.run(vmem_peer.close())
+    _set_valid_to(str(base_peer), "shared fact", 150.0)
+
+    def snapshot(db_path: str) -> tuple[float | None, list[tuple[str, str]]]:
+        con = sqlite3.connect(db_path)
+        try:
+            row = con.execute(
+                "SELECT id, valid_to FROM vector_memory WHERE text = ?",
+                ("shared fact",),
+            ).fetchone()
+            if row is None:
+                return None, []
+            row_id, valid_to = row
+            audit_rows = con.execute(
+                "SELECT reason, ref FROM supersede_audit WHERE row_id = ? ORDER BY id",
+                (row_id,),
+            ).fetchall()
+        finally:
+            con.close()
+        return valid_to, audit_rows
+
+    # Local <- peer: local 300, peer 150 -> min = 150, no new audit row
+    copy_local = tmp_path / "copy_local.db"
+    copy_peer = tmp_path / "copy_peer.db"
+    import shutil
+    shutil.copy2(base_local, copy_local)
+    shutil.copy2(base_peer, copy_peer)
+    result = merge_vectors(str(copy_local), str(copy_peer), peer_id="device-b")
+    valid_to_lp, audit_lp = snapshot(str(copy_local))
+    assert valid_to_lp == 150.0
+    assert result["hid"] == 0
+    assert audit_lp == [("hide", "")]
+
+    # Peer <- local: must converge to the same valid_to
+    copy_local2 = tmp_path / "copy_local2.db"
+    copy_peer2 = tmp_path / "copy_peer2.db"
+    shutil.copy2(base_local, copy_local2)
+    shutil.copy2(base_peer, copy_peer2)
+    result2 = merge_vectors(str(copy_peer2), str(copy_local2), peer_id="device-b")
+    valid_to_pl, audit_pl = snapshot(str(copy_peer2))
+    assert valid_to_pl == 150.0
+    assert result2["hid"] == 0
+    assert audit_pl == []
+
+
 def _make_legacy_store(db_path: str) -> VectorMemory:
     """Create a store with rows but no store_meta 'mode' marker (legacy dense)."""
     vmem = _make_store(db_path)
@@ -770,6 +838,7 @@ def test_merge_vectors_empty_no_marker_local_vs_any_peer_merges(tmp_path):
     # Should merge without error
     result = merge_vectors(str(local_db), str(peer_db))
     assert result["added"] == 1
+    assert result["deduped"] == 0
 
 
 def test_merge_vectors_missing_store_meta_table_treated_as_no_marker(tmp_path):
@@ -804,3 +873,123 @@ def test_merge_vectors_missing_store_meta_table_treated_as_no_marker(tmp_path):
     result = merge_vectors(str(local_db), str(peer_db))
     assert result["added"] == 1
     assert result["deduped"] == 0
+
+
+def _audit_row(db_path: str, row_id: int, reason: str, at: float, ref: str = "", caller: str = "") -> None:
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute(
+            "INSERT INTO supersede_audit (row_id, at, reason, ref, caller) VALUES (?, ?, ?, ?, ?)",
+            (row_id, at, reason, ref, caller),
+        )
+        con.commit()
+    finally:
+        con.close()
+
+
+def _get_audit_rows(db_path: str, row_id: int) -> list[tuple[str, str]]:
+    con = sqlite3.connect(db_path)
+    try:
+        return con.execute(
+            "SELECT reason, ref FROM supersede_audit WHERE row_id = ? ORDER BY id",
+            (row_id,),
+        ).fetchall()
+    finally:
+        con.close()
+
+
+def test_merge_vectors_restored_then_merged_stays_visible(tmp_path):
+    """A row restored locally (valid_to cleared, 'restored' audit) must not be re-hidden
+    by a peer whose hide is older than the restore."""
+    from taosmd.sync_merge import merge_vectors
+
+    local_db = tmp_path / "local.db"
+    peer_db = tmp_path / "peer.db"
+
+    vmem_local = _make_store(str(local_db))
+    try:
+        rid = asyncio.run(vmem_local.add("shared fact", metadata={"agent": "test"}))
+    finally:
+        asyncio.run(vmem_local.close())
+
+    # Hide locally at 100.0, then restore at 200.0 (restore is newer than peer's hide).
+    _set_valid_to(str(local_db), "shared fact", 100.0)
+    _audit_row(str(local_db), rid, "hide", 100.0)
+    _set_valid_to(str(local_db), "shared fact", None)
+    _audit_row(str(local_db), rid, "restored", 200.0)
+
+    vmem_peer = _make_store(str(peer_db))
+    try:
+        asyncio.run(vmem_peer.add("shared fact", metadata={"agent": "test"}))
+    finally:
+        asyncio.run(vmem_peer.close())
+    _set_valid_to(str(peer_db), "shared fact", 150.0)
+
+    result = merge_vectors(str(local_db), str(peer_db))
+
+    assert _get_valid_to(str(local_db), "shared fact") is None
+    assert result["hid"] == 0
+    assert _get_audit_rows(str(local_db), rid) == [("hide", ""), ("restored", "")]
+
+
+def test_merge_vectors_peer_hide_newer_than_local_restore_hides_and_audits(tmp_path):
+    """A peer hide newer than the local restore hides the row and writes a 'sync' audit row."""
+    from taosmd.sync_merge import merge_vectors
+
+    local_db = tmp_path / "local.db"
+    peer_db = tmp_path / "peer.db"
+
+    vmem_local = _make_store(str(local_db))
+    try:
+        rid = asyncio.run(vmem_local.add("shared fact", metadata={"agent": "test"}))
+    finally:
+        asyncio.run(vmem_local.close())
+
+    _set_valid_to(str(local_db), "shared fact", 100.0)
+    _audit_row(str(local_db), rid, "hide", 100.0)
+    _set_valid_to(str(local_db), "shared fact", None)
+    _audit_row(str(local_db), rid, "restored", 200.0)
+
+    vmem_peer = _make_store(str(peer_db))
+    try:
+        asyncio.run(vmem_peer.add("shared fact", metadata={"agent": "test"}))
+    finally:
+        asyncio.run(vmem_peer.close())
+    _set_valid_to(str(peer_db), "shared fact", 300.0)
+
+    result = merge_vectors(str(local_db), str(peer_db), peer_id="device-b")
+
+    assert _get_valid_to(str(local_db), "shared fact") == 300.0
+    assert result["hid"] == 1
+    sync = [row for row in _get_audit_rows(str(local_db), rid) if row[0] == "sync"]
+    assert len(sync) == 1
+    assert sync[0][1] == "device-b"
+
+
+def test_merge_vectors_never_touched_locally_follows_peer_and_is_audited(tmp_path):
+    """A row never touched locally follows the peer's hidden state and is audited 'sync'."""
+    from taosmd.sync_merge import merge_vectors
+
+    local_db = tmp_path / "local.db"
+    peer_db = tmp_path / "peer.db"
+
+    vmem_local = _make_store(str(local_db))
+    try:
+        rid = asyncio.run(vmem_local.add("shared fact", metadata={"agent": "test"}))
+    finally:
+        asyncio.run(vmem_local.close())
+
+    vmem_peer = _make_store(str(peer_db))
+    try:
+        asyncio.run(vmem_peer.add("shared fact", metadata={"agent": "test"}))
+    finally:
+        asyncio.run(vmem_peer.close())
+    _set_valid_to(str(peer_db), "shared fact", 150.0)
+
+    result = merge_vectors(str(local_db), str(peer_db), peer_id="device-b")
+
+    assert _get_valid_to(str(local_db), "shared fact") == 150.0
+    assert result["hid"] == 1
+    sync = [row for row in _get_audit_rows(str(local_db), rid) if row[0] == "sync"]
+    assert len(sync) == 1
+    assert sync[0][1] == "device-b"
