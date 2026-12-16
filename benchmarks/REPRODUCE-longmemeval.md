@@ -108,10 +108,11 @@ environment variable and is never typed on the command line):
 ```bash
 export READER_TOKEN=...          # only if the gateway needs a bearer token
 
-# LongMemEval oracle, full 500. The judge stays on the Ollama judge path
-# (TAOSMD_OLLAMA_URL + TAOSMD_JUDGE_MODEL), never on the reader.
-TAOSMD_JUDGE_MODEL=qwen3:4b-instruct-2507 \
-python benchmarks/longmemeval_runner.py --limit 500 --llm \
+# LongMemEval oracle, full 500. No judge shares the GPU with the resident
+# reader: generation runs with --no-inline-judge (answers saved, correctness
+# null, judging pending), then the two external judges score the saved answers
+# in a separate slot. Each rescore writes its own file next to the input.
+python benchmarks/longmemeval_runner.py --limit 500 --llm --no-inline-judge \
   --context product --reader-ctx-tokens 32768 \
   --llm-backend openai --llm-server-url http://<gateway-host>:<port> \
   --model qwen4 --reasoning-effort low --max-tokens 8192 --gen-temp 1.0 \
@@ -119,6 +120,10 @@ python benchmarks/longmemeval_runner.py --limit 500 --llm \
   --api-key-env READER_TOKEN --endpoint-label <label> \
   --reader-timeout 1800 \
   --taostask-ref <job-or-lease-id> --out benchmarks/results/e059_lme_<arm>.json
+python benchmarks/longmemeval_rescore.py benchmarks/results/e059_lme_<arm>.json \
+  --rejudge-model qwen3:4b-instruct-2507
+python benchmarks/longmemeval_rescore.py benchmarks/results/e059_lme_<arm>.json \
+  --rejudge-model llama3.1:8b
 
 # LoCoMo, full 1540 (product mode only; the inline self-judge is refused on
 # this backend, so the two external judges run afterwards).
@@ -134,6 +139,18 @@ python benchmarks/locomo_rescore.py benchmarks/results/e059_locomo_<arm>.json \
 python benchmarks/locomo_rescore.py benchmarks/results/e059_locomo_<arm>.json \
   --rejudge-model llama3.1:8b
 ```
+
+`longmemeval_rescore.py` judges with the runner's own prompts and gate by
+default (`--judge-protocol strict`; `official` needs
+`benchmarks/longmemeval_official_judge.py`), points at the Ollama judge with
+`--judge-url` (default `TAOSMD_OLLAMA_URL`), and never writes over its input:
+the output is `<input>.rejudge.<model>.strict.json` unless `--out` is given. It
+records the judge model, the Ollama digest when one is reported, the protocol
+and the sha256 of each judge prompt, and a summary with overall and per-type
+accuracy, abstention accuracy and the false-abstention rate on answerable
+questions. If a judge call fails it stops with exit 1; the same command
+continues from the first unjudged row. Only rows with `schema_version` 2 and a
+saved `question_id` and `gold_answer` can be rescored.
 
 `--reasoning-effort` takes `off`, `low`, `high` or `xhigh` and is sent as the
 top-level `reasoning_effort` field only when given. Per the E-059 amendment,
