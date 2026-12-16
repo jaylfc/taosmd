@@ -55,6 +55,18 @@ def test_agents_headline_splits_retrieval_and_judge_variants() -> None:
     assert "on the same LongMemEval oracle set" in text
 
 
+def test_agents_headline_names_the_shipped_factual_recall_reader() -> None:
+    """AGENTS.md must name the reader the factual-recall profile ships
+    (granite4.1:8b at 12/8 GB, F-016), as README and generator_profiles do."""
+    from taosmd import generator_profiles as gp
+
+    shipped = gp.get_profile("factual-recall").models["gpu-12gb"].split(":", 1)[1]
+    assert shipped == "granite4.1:8b"
+    text = read("AGENTS.md")
+    assert f"`factual-recall` generator profile ({shipped}" in text
+    assert "profile (gemma4:12b at 12 GB)" not in text
+
+
 def test_readme_headline_splits_retrieval_and_judge_variants() -> None:
     text = read("README.md")
     assert "97.0% Recall@5 on LongMemEval-S" in text

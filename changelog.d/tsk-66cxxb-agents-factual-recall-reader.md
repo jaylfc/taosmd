@@ -1,0 +1,1 @@
+- AGENTS.md: name granite4.1:8b as the shipped factual-recall reader profile (matching README and generator profiles).
