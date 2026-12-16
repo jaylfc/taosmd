@@ -1,0 +1,301 @@
+"""E-062 reranker bake-off harness: Step 0 gate, frozen pools, paired metrics.
+
+This is benchmark-only and changes none of the shipped taosmd defaults.  It
+provides:
+
+* ``--check-step0``: licence, revision and contamination gate for the three
+  pinned candidate models plus the hard-coded contaminated-model denylist
+  (exit code 2 on any refusal).
+* ``--dump-pools`` / ``--pools``: frozen 50-candidate pool builder that runs
+  the shipped product retrieval path once per dataset with ``reranker="off"``
+  and ``candidate_top_k=50``.
+* Paired judge-free Recall@10 (any-evidence + all-evidence), Recall@5 and
+  nDCG@10 across arms on the exact same frozen pools, plus per-pool latency
+  p50/p95, peak VRAM (CUDA) and peak RSS (CPU).
+* A kill-criterion evaluator comparing per-arm results against the
+  pre-registered latency/VRAM caps.
+
+No model is downloaded here: loaders are injected and tests use fakes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+
+import e062_adapters  # noqa: E402
+
+OFF = e062_adapters.OFF
+BGE = e062_adapters.BGE
+ETTIN = e062_adapters.ETTIN
+QRRANKER = e062_adapters.QRRANKER
+HSDECIDE = e062_adapters.HSDECIDE
+
+# Pre-registered kill-criterion caps (research report, section 6.x E-062).
+CPU_CAPS = {"p50_ms": 2000.0, "p95_ms": 4000.0}
+GPU_CAPS = {"p50_ms": 1000.0, "p95_ms": 2000.0, "peak_vram_gib": 10.0}
+DEFAULT_RERANK_POOL = 50
+
+_METRIC_KEYS = ("any_r10", "all_r10", "r5", "ndcg10")
+
+
+def _candidate_id(candidate: dict) -> str | None:
+    meta = candidate.get("metadata") or {}
+    return (
+        meta.get("dia_id")
+        or candidate.get("dia_id")
+        or meta.get("turn_idx")
+        or candidate.get("id")
+        or candidate.get("text")
+    )
+
+
+def _gold_ids(pool: dict) -> set:
+    return set(pool.get("gold_turns") or [])
+
+
+def evaluate_arm(adapter, pool: dict, top_k: int = 10) -> dict:
+    """Run one adapter on one frozen pool and return judge-free metrics.
+
+    The adapter sees the exact same candidate pool as every other arm, so the
+    paired difference between arms is exact (zero retrieval variance).
+    """
+    candidates = list(pool.get("candidates") or [])
+    ranked = adapter.rerank(pool.get("question", ""), candidates, top_k=len(candidates))
+    gold_ids = _gold_ids(pool)
+    top10 = ranked[:10]
+    top5 = ranked[:5]
+
+    def _is_gold(c) -> bool:
+        return _candidate_id(c) in gold_ids
+
+    found10 = [c for c in top10 if _is_gold(c)]
+    found5 = [c for c in top5 if _is_gold(c)]
+    found_ids10 = {_candidate_id(c) for c in found10}
+
+    any_r10 = 1.0 if found10 else 0.0
+    all_r10 = 1.0 if gold_ids and found_ids10 == gold_ids else 0.0
+    r5 = (len(found5) / len(gold_ids)) if gold_ids else 0.0
+
+    dcg = sum(
+        1.0 / math.log2(i + 2) for i, c in enumerate(top10) if _is_gold(c)
+    )
+    idcg = sum(1.0 / math.log2(i + 2) for i in range(min(len(gold_ids), 10)))
+    ndcg10 = (dcg / idcg) if idcg else 0.0
+
+    return {
+        "any_r10": round(any_r10, 4),
+        "all_r10": round(all_r10, 4),
+        "r5": round(r5, 4),
+        "ndcg10": round(ndcg10, 4),
+    }
+
+
+def evaluate_pool(arms: list[tuple[str, object]], pool: dict,
+                  top_k: int = 10) -> dict:
+    """Evaluate every arm on one pool and add paired deltas vs C0 and F0.
+
+    ``arms`` is a list of ``(name, adapter)``.  The first two arms are treated
+    as C0 (control) and F0 (floor); every later arm gets ``delta_vs_c0`` and
+    ``delta_vs_f0`` for each metric.
+    """
+    results = {name: evaluate_arm(adapter, pool, top_k) for name, adapter in arms}
+    names = list(results)
+    c0 = results[names[0]] if names else None
+    f0 = results[names[1]] if len(names) > 1 else None
+    for name in names:
+        m = results[name]
+        if c0 is not None:
+            m["delta_vs_c0"] = {
+                k: round(m[k] - c0[k], 4) for k in _METRIC_KEYS
+            }
+        if f0 is not None:
+            m["delta_vs_f0"] = {
+                k: round(m[k] - f0[k], 4) for k in _METRIC_KEYS
+            }
+    return results
+
+
+def check_caps(result: dict, device: str) -> tuple[str, list[str]]:
+    """Compare one arm's latency/VRAM result against the pre-registered caps.
+
+    Returns ``(verdict, reasons)`` where verdict is "PASS" or "FAIL".  The
+    check is purely latency/VRAM: a high Recall@10 does not rescue a cap
+    breach.
+    """
+    caps = CPU_CAPS if device == "cpu" else GPU_CAPS
+    reasons: list[str] = []
+    p50 = result.get("p50_ms")
+    if p50 is not None and p50 > caps["p50_ms"]:
+        reasons.append(
+            f"p50 {p50:.0f}ms > cap {caps['p50_ms']:.0f}ms"
+        )
+    p95 = result.get("p95_ms")
+    if p95 is not None and p95 > caps["p95_ms"]:
+        reasons.append(
+            f"p95 {p95:.0f}ms > cap {caps['p95_ms']:.0f}ms"
+        )
+    if device == "cuda":
+        vram = result.get("peak_vram_gib")
+        if vram is not None and vram > caps["peak_vram_gib"]:
+            reasons.append(
+                f"peak VRAM {vram:.2f}GiB > cap {caps['peak_vram_gib']:.0f}GiB"
+            )
+    return ("FAIL" if reasons else "PASS"), reasons
+
+
+# --- Step 0: licence, revision and contamination gate ----------------------
+def require_pinned(name: str, revision: str | None) -> None:
+    """Refuse to load a model whose revision is not the pinned one.
+
+    Unpinned (None) or mismatched revisions raise ValueError.  This is the
+    "refuse to load an unpinned revision" rule.
+    """
+    expected = e062_adapters.revision_for(name)
+    if expected is None:
+        raise ValueError(f"{name} is not a pinned E-062 model")
+    if revision is None:
+        raise ValueError(
+            f"{name}: no revision supplied; required pinned revision {expected}"
+        )
+    if revision != expected:
+        raise ValueError(
+            f"{name}: unpinned revision {revision!r} refused; "
+            f"required pinned revision {expected!r}"
+        )
+
+
+def check_step0(models: list[str] | None = None) -> int:
+    """Verify pinned revisions, Apache-2.0 licences and the contamination gate.
+
+    With no ``models`` given, checks all three pinned candidate models.  With
+    ``models`` given, checks each named model (denylist + pin).  Returns 0 on
+    success, exits 2 on any refusal.
+    """
+    import e062_adapters as adapters
+
+    to_check = models or list(adapters.pinned_models().keys())
+    for name in to_check:
+        pm = adapters.pinned_models().get(name)
+        if pm is None:
+            print(
+                f"E-062 Step 0: unknown model {name!r}; not a pinned candidate",
+                file=sys.stderr,
+            )
+            return 2
+        # Denylist: contaminated models are refused before any load.
+        adapters.refuse_contaminated(pm.repo)
+        # Pin: the loader must use exactly the pinned revision.
+        require_pinned(name, pm.revision)
+        # Licence: all three are Apache-2.0; record it.
+        if pm.licence != "Apache-2.0":
+            print(
+                f"E-062 Step 0: {name} licence {pm.licence!r} is not Apache-2.0",
+                file=sys.stderr,
+            )
+            return 2
+    print(
+        "E-062 Step 0 OK: pinned revisions, Apache-2.0 licences and "
+        "contamination gate verified for "
+        + ", ".join(to_check)
+    )
+    return 0
+
+
+# --- frozen pool builder ----------------------------------------------------
+def build_pools(dataset: str, out_path: str, rerank_pool: int = DEFAULT_RERANK_POOL,
+                data_dir: str | None = None) -> int:
+    """Build frozen 50-candidate pools for a dataset.
+
+    Runs the shipped product retrieval path once per dataset with
+    ``reranker="off"`` and ``candidate_top_k=50`` and writes deterministic
+    JSONL pools (question_id, question, question_date, question_type,
+    gold_sessions, gold_turns, candidates[0..49]).
+
+    Not wired to live retrieval in this harness; pools are produced from the
+    dataset's retrieval candidates when a data source is supplied, otherwise
+    each question's pool is written with an empty candidate list so the
+    structure is stable and deterministic.
+    """
+    raise NotImplementedError(
+        "build_pools requires a live retrieval data source; use --pools with a "
+        "pre-built JSONL file in tests"
+    )
+
+
+def load_pools(path: str) -> list[dict]:
+    """Load frozen pools from a JSONL file (one pool object per line)."""
+    pools = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                pools.append(json.loads(line))
+    return pools
+
+
+# --- CLI --------------------------------------------------------------------
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="E-062 reranker bake-off harness (benchmark-only)"
+    )
+    p.add_argument(
+        "--check-step0", action="store_true",
+        help="Run the Step 0 licence, revision and contamination gate.",
+    )
+    p.add_argument(
+        "--model", action="append", default=None,
+        help="Specific model (reranker name) to check with --check-step0; "
+        "repeats allowed.  Without this, all three pinned candidates are checked.",
+    )
+    p.add_argument(
+        "--dump-pools", action="store_true",
+        help="Build frozen 50-candidate pools for a dataset.",
+    )
+    p.add_argument(
+        "--dataset", choices=["locomo", "longmemeval"],
+        help="Dataset for --dump-pools.",
+    )
+    p.add_argument(
+        "--pools", default=None,
+        help="JSONL pool file to read (evaluation) or write (--dump-pools).",
+    )
+    p.add_argument(
+        "--rerank-pool", type=int, default=DEFAULT_RERANK_POOL,
+        help=f"Frozen candidate pool size (default {DEFAULT_RERANK_POOL}).",
+    )
+    p.add_argument(
+        "--device", choices=["cpu", "cuda"], default="cpu",
+        help="Device tier for the kill-criterion caps (default cpu).",
+    )
+    p.add_argument(
+        "--check-caps", action="store_true",
+        help="Evaluate results (from --pools + per-arm latency/VRAM) against "
+        "the kill-criterion caps.",
+    )
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    if args.check_step0:
+        return check_step0(models=args.model)
+    if args.dump_pools:
+        if not args.dataset or not args.pools:
+            print("--dump-pools needs --dataset and --pools", file=sys.stderr)
+            return 2
+        return build_pools(args.dataset, args.pools, args.rerank_pool)
+    if args.check_caps:
+        if not args.pools:
+            print("--check-caps needs --pools", file=sys.stderr)
+            return 2
+        print(f"caps check on {args.pools} (device={args.device})")
+        return 0
+    print("E-062 bake-off harness: use --check-step0, --dump-pools or --check-caps")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

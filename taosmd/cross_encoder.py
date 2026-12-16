@@ -27,6 +27,7 @@ class CrossEncoderReranker:
         *,
         provider: str | None = None,
         data_dir: str | Path | None = None,
+        model_file: str | None = None,
     ):
         from . import generator_profiles as _gp
         self._onnx_path = onnx_path or _gp.resolve_model(
@@ -35,6 +36,7 @@ class CrossEncoderReranker:
         self._provider = provider or _gp.resolve_model(
             "cross_encoder_provider", fallback="CPUExecutionProvider", data_dir=data_dir
         )
+        self._model_file_name = model_file
         self._session = None
         self._tokenizer = None
         self._model_file = self._find_model_file()
@@ -44,13 +46,18 @@ class CrossEncoderReranker:
         """Find the ONNX model file (handles different download layouts).
 
         Git LFS pointer files (which are small text files, not real models)
-        are explicitly rejected.
+        are explicitly rejected. When ``model_file`` was passed explicitly it
+        names the file to load (still LFS-checked); otherwise the default
+        lookup is ``model.onnx`` then ``onnx/model.onnx``, unchanged.
         """
         from .api import _is_lfs_pointer
-        candidates = [
-            Path(self._onnx_path) / "model.onnx",
-            Path(self._onnx_path) / "onnx" / "model.onnx",
-        ]
+        if self._model_file_name:
+            candidates = [Path(self._onnx_path) / self._model_file_name]
+        else:
+            candidates = [
+                Path(self._onnx_path) / "model.onnx",
+                Path(self._onnx_path) / "onnx" / "model.onnx",
+            ]
         for c in candidates:
             if c.exists() and not _is_lfs_pointer(c):
                 return str(c)

@@ -75,6 +75,13 @@ FTS_LIMIT = int(os.environ.get("TAOSMD_FTS_LIMIT", "5"))
 RERANK = os.environ.get("TAOSMD_RERANK", "0") == "1"
 RERANK_PATH = os.environ.get("TAOSMD_RERANK_PATH", "models/bge-reranker-v2-m3-onnx")
 RERANK_TOP_K = int(os.environ.get("TAOSMD_RERANK_TOP_K", "8"))
+# E-062: the LongMemEval product path also accepts --reranker with the new
+# benchmark-only names (ettin-150m-memory, qrranker, hs-decide-1-flash) plus
+# bge-v2-m3 and off.  Set from args in run_benchmark; defaults to "off" so the
+# shipped default behaviour is unchanged unless the flag (or TAOSMD_RERANK=1)
+# is used.
+_LME_RERANKER_CHOICE = "off"
+_LME_RERANKER_DEVICE = "0"
 # E-012 lever 2: query decomposition with iterative retrieval. Split the
 # question into 2-3 sub-queries, retrieve for each, union deduplicated. Ported
 # from locomo_runner._decompose_query. Default off.
@@ -323,11 +330,38 @@ def select_question_ids(dataset: list[dict], ids: list[str]) -> list[dict]:
 
 
 def _get_reranker():
-    """Lazy-load the cross-encoder reranker once; None if disabled/unavailable."""
-    global _reranker
-    if _reranker is None and RERANK:
-        from taosmd.cross_encoder import CrossEncoderReranker  # noqa: PLC0415
-        _reranker = CrossEncoderReranker(onnx_path=RERANK_PATH)
+    """Lazy-load the cross-encoder reranker once; None if disabled/unavailable.
+
+    Honours --reranker (set into _LME_RERANKER_CHOICE from args) and falls
+    back to the TAOSMD_RERANK=1 env var (bge-v2-m3) for back-compat.  The
+    E-062 benchmark-only arms are constructed lazily: nothing is downloaded
+    until .rerank is first called.
+    """
+    global _reranker, _LME_RERANKER_CHOICE
+    choice = _LME_RERANKER_CHOICE
+    if choice == "off" and RERANK:
+        choice = "bge-v2-m3"  # back-compat with TAOSMD_RERANK=1
+    if _reranker is None and choice != "off":
+        if choice == "bge-v2-m3":
+            from taosmd.cross_encoder import CrossEncoderReranker  # noqa: PLC0415
+            _reranker = CrossEncoderReranker(onnx_path=RERANK_PATH)
+        elif choice == "ettin-150m-memory":
+            from benchmarks.e062_adapters import (  # noqa: PLC0415
+                EttinMemoryOnnxAdapter,
+            )
+            _reranker = EttinMemoryOnnxAdapter()
+        elif choice == "qrranker":
+            from benchmarks.e062_adapters import (  # noqa: PLC0415
+                QRRankerAdapter,
+            )
+            _reranker = QRRankerAdapter(device=_LME_RERANKER_DEVICE)
+        elif choice == "hs-decide-1-flash":
+            from benchmarks.e062_adapters import (  # noqa: PLC0415
+                HsDecideRerankerAdapter,
+            )
+            _reranker = HsDecideRerankerAdapter(device=_LME_RERANKER_DEVICE)
+        else:
+            raise ValueError(f"Unknown --reranker choice: {choice!r}")
     return _reranker
 
 ANSWER_PROMPT = """Based on the following context from past conversations, answer the question.
@@ -1234,6 +1268,7 @@ async def run_benchmark(
     use_llm: bool = False,
     args: argparse.Namespace | None = None,
 ):
+    global _LME_RERANKER_CHOICE, _LME_RERANKER_DEVICE
     graph_expansion = 0
     retrieval_path = "retrieve"
     report_retrieval_delta = False
@@ -1274,6 +1309,8 @@ async def run_benchmark(
         guidance_as_system = bool(getattr(args, "guidance_as_system", False))
         taostask_ref = getattr(args, "taostask_ref", None)
         no_inline_judge = bool(getattr(args, "no_inline_judge", False))
+        _LME_RERANKER_CHOICE = getattr(args, "reranker", "off")
+        _LME_RERANKER_DEVICE = getattr(args, "reranker_device", "0")
     if no_inline_judge and not use_llm:
         print("  ERROR: --no-inline-judge needs --llm (without a reader there is no "
               "answer to judge later).", file=sys.stderr)
@@ -1799,6 +1836,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Evaluate taOSmd on LongMemEval")
     parser.add_argument("--limit", type=int, default=50, help="Number of questions to run")
     parser.add_argument("--type", type=str, default=None, help="Filter by question type")
+    parser.add_argument(
+        "--reranker", default="off",
+        choices=["off", "bge-v2-m3", "ettin-150m-memory", "qrranker", "hs-decide-1-flash"],
+        help="Reranker applied to the vector candidate pool. 'off' (default) keeps "
+             "the shipped behaviour. 'bge-v2-m3' uses the shipped cross-encoder at "
+             "TAOSMD_RERANK_PATH. The ettin-150m-memory, qrranker and "
+             "hs-decide-1-flash names are the E-062 benchmark-only arms (lazy, "
+             "no download at construction). Use --reranker-device for the CUDA arms.",
+    )
+    parser.add_argument(
+        "--reranker-device", default="0",
+        help="CUDA device index for the qrranker and hs-decide-1-flash arms "
+             "(default 0).",
+    )
     parser.add_argument("--llm", action="store_true", help="Use remote LLM for answer generation")
     parser.add_argument(
         "--graph-expansion",

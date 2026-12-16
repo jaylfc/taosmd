@@ -937,8 +937,14 @@ def _evidence_hits(hits: list[dict], evidence: list[str]) -> int:
     return sum(1 for e in evidence if e in retrieved)
 
 
-def _load_reranker(reranker_choice: str) -> object | None:
-    """Return a reranker instance or None, based on --reranker choice."""
+def _load_reranker(reranker_choice: str, device: str = "cpu") -> object | None:
+    """Return a reranker instance or None, based on --reranker choice.
+
+    The E-062 benchmark-only rerankers (ettin-150m-memory, qrranker,
+    hs-decide-1-flash) are constructed lazily: nothing is downloaded and no
+    model is loaded until ``.rerank`` is first called, so constructing them
+    offline is safe.
+    """
     if reranker_choice == "off":
         return None
 
@@ -959,6 +965,19 @@ def _load_reranker(reranker_choice: str) -> object | None:
         _validate_bge_reranker_path(bge_path)
         return CrossEncoderReranker(onnx_path=bge_path)
 
+    # E-062 benchmark-only rerankers. Not part of the shipped library; zero
+    # change to shipped defaults. Lazy construction (no download here).
+    if reranker_choice in ("ettin-150m-memory", "qrranker", "hs-decide-1-flash"):
+        from benchmarks.e062_adapters import (  # noqa: PLC0415
+            EttinMemoryOnnxAdapter, QRRankerAdapter, HsDecideRerankerAdapter,
+        )
+        if reranker_choice == "ettin-150m-memory":
+            return EttinMemoryOnnxAdapter()
+        if reranker_choice == "qrranker":
+            return QRRankerAdapter(device=device)
+        if reranker_choice == "hs-decide-1-flash":
+            return HsDecideRerankerAdapter(device=device)
+
     raise ValueError(f"Unknown reranker choice: {reranker_choice!r}")
 
 
@@ -975,6 +994,21 @@ def _validate_bge_reranker_path(bge_path: str) -> None:
             "Export it with:\n"
             f"  bash scripts/export_reranker_onnx.sh {bge_path}"
         )
+
+
+def _peak_vram_mib() -> float | None:
+    """Peak GPU memory allocated so far (MiB), or None when CUDA is unavailable.
+
+    Best-effort: torch is an optional dependency and is imported lazily so the
+    runner stays importable on hosts without it.
+    """
+    try:
+        import torch  # noqa: PLC0415
+    except ImportError:
+        return None
+    if not torch.cuda.is_available():
+        return None
+    return torch.cuda.max_memory_allocated() / (1024 * 1024)
 
 
 def _apply_temporal_recency_boost(
@@ -1073,7 +1107,11 @@ async def _retrieve(
         hits = [{"text": r["text"], "metadata": r.get("metadata", {}),
                  "score": r.get("similarity", 0.0)} for r in raw]
         if reranker is not None and getattr(reranker, "available", False):
+            t0 = time.time()
             hits = reranker.rerank(query, hits, rerank_top_k or top_k)
+            rerank_ms = (time.time() - t0) * 1000.0
+            for h in hits:
+                h.setdefault("rerank_ms", rerank_ms)
         return hits
     # TODO: wire cross-encoder reranker for strategy="full"; for now reuse retrieve() with vector source only.
     hits = await retrieve(query, strategy="thorough", sources={"vector": vmem},
@@ -1682,6 +1720,7 @@ async def _process_qa(
         "retrieval_ms": round(retrieval_ms, 2),
         "gen_ms": round(gen_ms, 2),
         "context_chars": len(context),
+        "rerank_ms": round((hits[0].get("rerank_ms", 0.0) if hits else 0.0), 2),
         "evidence_hits": _evidence_hits(hits, evidence),
         "evidence_total": len(evidence),
         "empty_retry_fired": 1 if retry_fired else 0,
@@ -1836,8 +1875,16 @@ async def run(args: argparse.Namespace) -> int:
     else:
         include_cats = {int(args.category)}
 
-    # Resolve retrieval_top_k: falls back to top_k if not explicitly set.
-    retrieval_top_k = args.retrieval_top_k if args.retrieval_top_k is not None else args.top_k
+    # Resolve retrieval_top_k: falls back to top_k if not explicitly set. When
+    # a reranker (not off) is used and --retrieval-top-k is not set, the
+    # --rerank-pool (default 50) becomes the candidate pool so the reranker
+    # works over a wide coarse-to-fine pool.
+    if args.retrieval_top_k is not None:
+        retrieval_top_k = args.retrieval_top_k
+    elif args.reranker != "off":
+        retrieval_top_k = args.rerank_pool
+    else:
+        retrieval_top_k = args.top_k
 
     # Parse --stop "s1|||s2" into a list once; None (flag absent) leaves the
     # backend's default stop behaviour untouched. '|||' is the literal
@@ -1848,7 +1895,8 @@ async def run(args: argparse.Namespace) -> int:
     try:
         # Product mode retrieves through search (recipe + controls), so the
         # runner's own reranker is never used.
-        reranker = None if product else _load_reranker(args.reranker)
+        reranker = None if product else _load_reranker(args.reranker,
+                                                        device=args.reranker_device)
     except (FileNotFoundError, NotImplementedError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -1877,7 +1925,7 @@ async def run(args: argparse.Namespace) -> int:
     meta_for_hash: dict = {
         "model": args.model,
         "top_k": int(args.top_k),
-        "retrieval_top_k": args.retrieval_top_k if args.retrieval_top_k is not None else args.top_k,
+        "retrieval_top_k": retrieval_top_k,
         "llm_backend": args.llm_backend,
         "llm_server_url": (
             args.llm_server_url if args.llm_backend == "llama-server"
@@ -1888,6 +1936,8 @@ async def run(args: argparse.Namespace) -> int:
         "adjacent_turns": args.adjacent_turns,
         "llm_query_expansion": args.llm_query_expansion,
         "reranker": args.reranker,
+        "reranker_device": args.reranker_device,
+        "rerank_pool": args.rerank_pool,
         "multihop_decompose": args.multihop_decompose,
         "full_context": args.full_context,
         "thinking_mode": args.thinking_mode,
@@ -2167,6 +2217,21 @@ async def run(args: argparse.Namespace) -> int:
             if forced_questions is None and args.limit and total_seen >= args.limit:
                 break
 
+    # Per-query rerank latency (p50 / p95) and peak VRAM recorded in the
+    # results file. rerank_ms is 0.0 when no reranker ran, so it does not
+    # distort the percentiles for off runs.
+    rerank_latencies = sorted(
+        r.get("rerank_ms", 0.0) for r in results if r.get("rerank_ms", 0.0) > 0
+    )
+    if rerank_latencies:
+        n = len(rerank_latencies)
+        rerank_p50 = rerank_latencies[int(math.floor(0.50 * n)) if n > 1 else 0]
+        rerank_p95 = rerank_latencies[min(int(math.floor(0.95 * n)), n - 1)]
+    else:
+        rerank_p50 = 0.0
+        rerank_p95 = 0.0
+    peak_rerank_vram_mib = _peak_vram_mib()
+
     by_category, overall = _aggregate(results)
     timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
     # Assemble final meta using the already-computed meta_for_hash base plus
@@ -2185,6 +2250,8 @@ async def run(args: argparse.Namespace) -> int:
         "adjacent_turns": meta_for_hash["adjacent_turns"],
         "llm_query_expansion": meta_for_hash["llm_query_expansion"],
         "reranker": meta_for_hash["reranker"],
+        "reranker_device": meta_for_hash["reranker_device"],
+        "rerank_pool": meta_for_hash["rerank_pool"],
         "multihop_decompose": meta_for_hash["multihop_decompose"],
         "full_context": meta_for_hash["full_context"],
         "thinking_mode": meta_for_hash["thinking_mode"],
@@ -2213,6 +2280,12 @@ async def run(args: argparse.Namespace) -> int:
         "dataset": meta_for_hash["dataset"],
         "concurrency": meta_for_hash["concurrency"],
         "failed_qa": failed_qa,
+        "rerank_latency_p50_ms": round(rerank_p50, 2),
+        "rerank_latency_p95_ms": round(rerank_p95, 2),
+        "peak_rerank_vram_mib": (
+            round(peak_rerank_vram_mib, 2) if peak_rerank_vram_mib is not None
+            else None
+        ),
     }
     if product:
         meta.update({k: meta_for_hash[k] for k in (
@@ -2353,14 +2426,28 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Before retrieval, expand the query via taosmd.query_expansion."
                         "expand_query_llm and use the first reformulation as the "
                         "retrieval query. Default off (uses original question).")
-    p.add_argument("--reranker", choices=["ms-marco", "bge-v2-m3", "off"],
+    p.add_argument("--reranker", choices=["ms-marco", "bge-v2-m3", "off",
+                     "ettin-150m-memory", "qrranker", "hs-decide-1-flash"],
                    default="ms-marco",
                    help="Cross-encoder reranker applied after vector retrieval. "
                         "ms-marco: ms-marco-MiniLM-L-6-v2 ONNX (default). "
                         "bge-v2-m3: BAAI/bge-reranker-v2-m3 ONNX (exported via "
                         "scripts/export_reranker_onnx.sh to "
                         "models/bge-reranker-v2-m3-onnx/). "
+                        "ettin-150m-memory: E-062 Arm 1 CPU ONNX cross-encoder "
+                        "(benchmark-only, loads model.vulkan.onnx). "
+                        "qrranker: E-062 Arm 2 listwise QR-head on CUDA "
+                        "(benchmark-only). "
+                        "hs-decide-1-flash: E-062 Arm 3 single-forward-pass "
+                        "scorer on CUDA (benchmark-only). "
                         "off: skip reranking (pure vector).")
+    p.add_argument("--reranker-device", default="0",
+                   help="CUDA device index for the qrranker and hs-decide-1-flash "
+                        "arms (default 0). Ignored by CPU arms.")
+    p.add_argument("--rerank-pool", type=int, default=50,
+                   help="Candidate pool size used when a reranker (not off) is "
+                        "selected and --retrieval-top-k is not set (default 50). "
+                        "Coarse-to-fine: retrieve a wide pool, then rerank.")
     p.add_argument("--multihop-decompose", action="store_true",
                    help="Before retrieval, ask an LLM (gemma4:e2b) to split the "
                         "question into 2-3 sub-queries, run retrieval for each, "
