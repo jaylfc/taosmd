@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from datetime import datetime
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -727,6 +728,96 @@ def _filter_project_scope(
     return filtered
 
 
+def _resolve_hit_session_date(hit: dict) -> datetime | None:
+    """Best-effort parse of a hit's ``session_date`` metadata as a naive datetime.
+
+    Checks the nested user-metadata layer first (LoCoMo session dates are
+    stored there), then the outer metadata dict.  Never raises.
+    """
+    from taosmd.temporal import parse_hit_datetime  # noqa: PLC0415
+
+    meta = hit.get("metadata", {}) or {}
+    inner = meta.get("metadata") if isinstance(meta, dict) else None
+    candidates = [inner, meta] if isinstance(inner, dict) else [meta]
+    for cand in candidates:
+        raw = cand.get("session_date")
+        if raw is None:
+            continue
+        dt = parse_hit_datetime(raw)
+        if dt is not None:
+            return dt
+    return None
+
+
+def _apply_resolver_stage(
+    hits: list[dict],
+    temporal_resolver: str | None,
+    temporal_mode: str,
+    temporal_boost: float,
+    query: str,
+    now: datetime | None,
+    logger: logging.Logger | None = None,
+) -> list[dict]:
+    """Apply an opt-in date-window resolver stage to ranked hits.
+
+    Resolves ``query`` into a window via ``temporal_resolver``; when a window
+    resolves, in-window hits (by ``session_date``) receive the temporal boost
+    or are kept by a window filter.  ``None``/``"off"`` or an unresolvable
+    window leaves hits unchanged (fail-open).  Undated hits are never dropped.
+    """
+    if temporal_resolver in (None, "off"):
+        return hits
+    from taosmd.temporal import resolve_query_window  # noqa: PLC0415
+
+    ref = now if now is not None else datetime.now()
+    try:
+        window = resolve_query_window(query, ref, resolver=temporal_resolver)
+    except Exception as exc:  # noqa: BLE001
+        if logger:
+            logger.debug("temporal_resolver: window resolution failed: %s", exc)
+        return hits
+    if window is None:
+        return hits
+
+    start, end = window
+    start_n = start.replace(tzinfo=None) if getattr(start, "tzinfo", None) else start
+    end_n = end.replace(tzinfo=None) if getattr(end, "tzinfo", None) else end
+
+    if temporal_mode == "filter":
+        filtered = []
+        for hit in hits:
+            dt = _resolve_hit_session_date(hit)
+            if dt is None:
+                filtered.append(hit)
+                continue
+            dtn = dt.replace(tzinfo=None) if getattr(dt, "tzinfo", None) else dt
+            if start_n <= dtn <= end_n:
+                filtered.append(hit)
+        if not filtered:
+            if logger:
+                logger.debug(
+                    "temporal_resolver: filter would leave 0 hits, returning original list"
+                )
+            return hits
+        return filtered
+
+    # Boost mode: multiply in-window scores by (1 + temporal_boost).
+    modified = list(hits)
+    factor = 1.0 + float(temporal_boost)
+    for hit in modified:
+        dt = _resolve_hit_session_date(hit)
+        if dt is None:
+            continue
+        dtn = dt.replace(tzinfo=None) if getattr(dt, "tzinfo", None) else dt
+        if start_n <= dtn <= end_n:
+            if "rrf_score" in hit:
+                hit["rrf_score"] = hit["rrf_score"] * factor
+            elif "score" in hit:
+                hit["score"] = hit["score"] * factor
+    modified.sort(key=lambda h: h.get("rrf_score", h.get("score", 0.0)), reverse=True)
+    return modified
+
+
 async def retrieve(
     query: str,
     strategy: str = "thorough",
@@ -750,6 +841,9 @@ async def retrieve(
     graph_expansion: int = 0,
     data_dir: Path | str | None = None,
     fanout_k: int | None = None,
+    temporal_resolver: str | None = None,
+    temporal_mode: str = "boost",
+    temporal_boost: float = 0.25,
 ) -> list[dict]:
     """Retrieve relevant results from available memory sources.
 
@@ -862,6 +956,19 @@ async def retrieve(
         fanout_k: Fan-out K to use instead of the registry lookup for ``agent``.
             Read paths pass the K of a recipe's librarian block that is not
             stored; None keeps the stored per-agent value.
+        temporal_resolver: Optional date-window resolver name.  ``"regex"`` uses
+            the existing temporal expression parser; ``"hs-date-1`` calls
+            :mod:`text2date` lazily; ``None`` or ``"off"`` disables the stage
+            entirely (the default, so shipped behaviour is byte-identical).
+            When a resolver is configured and a window resolves for ``query``,
+            each candidate whose ``session_date`` falls inside the window
+            receives the temporal boost (``temporal_mode="boost"``) or is kept
+            by a window filter (``temporal_mode="filter"``).  Hits without a
+            parseable ``session_date`` are never dropped.
+        temporal_mode: ``"boost"`` (default) multiplies in-window hit scores by
+            ``1 + temporal_boost``; ``"filter"`` drops out-of-window hits
+            (fail-open: undated hits kept, original list returned if empty).
+        temporal_boost: Score multiplier applied in boost mode (default 0.25).
 
     Returns:
         List of normalised result dicts, sorted by relevance, length <= limit.
@@ -921,6 +1028,17 @@ async def retrieve(
         if temporal:
             from taosmd.temporal import apply_temporal_stage  # noqa: PLC0415
             results = apply_temporal_stage(results, temporal, query, logger=logger)
+
+        if temporal_resolver:
+            results = _apply_resolver_stage(
+                results,
+                temporal_resolver,
+                temporal_mode,
+                temporal_boost,
+                query,
+                None,
+                logger=logger,
+            )
 
         results = results[:result_limit]
         if adjacent_neighbors > 0:
@@ -984,6 +1102,17 @@ async def retrieve(
             from taosmd.temporal import apply_temporal_stage  # noqa: PLC0415
             results = apply_temporal_stage(results, temporal, query, logger=logger)
 
+        if temporal_resolver:
+            results = _apply_resolver_stage(
+                results,
+                temporal_resolver,
+                temporal_mode,
+                temporal_boost,
+                query,
+                None,
+                logger=logger,
+            )
+
         results = results[:result_limit]
         if adjacent_neighbors > 0:
             results = await _attach_neighbors(
@@ -1022,6 +1151,17 @@ async def retrieve(
         if temporal:
             from taosmd.temporal import apply_temporal_stage  # noqa: PLC0415
             results = apply_temporal_stage(results, temporal, query, logger=logger)
+
+        if temporal_resolver:
+            results = _apply_resolver_stage(
+                results,
+                temporal_resolver,
+                temporal_mode,
+                temporal_boost,
+                query,
+                None,
+                logger=logger,
+            )
 
         results = results[:result_limit]
         if adjacent_neighbors > 0:
@@ -1071,6 +1211,17 @@ async def retrieve(
         if temporal:
             from taosmd.temporal import apply_temporal_stage  # noqa: PLC0415
             results = apply_temporal_stage(results, temporal, query, logger=logger)
+
+        if temporal_resolver:
+            results = _apply_resolver_stage(
+                results,
+                temporal_resolver,
+                temporal_mode,
+                temporal_boost,
+                query,
+                None,
+                logger=logger,
+            )
 
         results = results[:result_limit]
         if adjacent_neighbors > 0:

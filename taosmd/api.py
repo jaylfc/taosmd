@@ -1048,6 +1048,9 @@ async def search(
     collections_only: bool = False,
     min_candidates: int | None = None,
     data_dir=None,
+    temporal_resolver: str | None = None,
+    temporal_mode: str = "boost",
+    temporal_boost: float = 0.25,
 ) -> list[dict]:
     """Search the librarian's shelves for passages relevant to ``query``.
 
@@ -1210,6 +1213,9 @@ async def search(
         search_agents=search_agents,
         data_dir=data_dir,
         fanout_k=fanout_k,
+        temporal_resolver=temporal_resolver,
+        temporal_mode=temporal_mode,
+        temporal_boost=temporal_boost,
     )
     hits = [_format_hit(hit) for hit in raw]
     if degraded and hits:

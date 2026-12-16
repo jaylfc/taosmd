@@ -554,3 +554,88 @@ def _apply_temporal_stage_inner(
         key=lambda h: h.get("score", h.get("rrf_score", 0.0)), reverse=True
     )
     return modified
+
+
+# ---------------------------------------------------------------------------
+# Date-window resolver interface (E-061, opt-in, default off)
+# ---------------------------------------------------------------------------
+
+_HS_DATE_1_COMMIT = "00c3bf0f66f442f6391a888af345f6698bc8d050"
+
+
+class Resolver:
+    """Resolve a query into a date window ``(start, end)`` or ``None``.
+
+    Concrete resolvers ship here so benchmark code and retrieval can share one
+    injection point.  The default resolver is ``"regex"`` (the existing
+    ``parse_temporal_expression`` behaviour, unchanged).  ``"hs-date-1"`` calls
+    :mod:`text2date` lazily and is unavailable unless the opt-on dependency is
+    installed.  ``"off"`` (or ``None``) always returns ``None``.
+    """
+
+    def resolve(self, query: str, now: datetime) -> tuple[datetime, datetime] | None:
+        raise NotImplementedError
+
+
+class RegexResolver(Resolver):
+    """Current behaviour: scan the query for a temporal expression and parse it."""
+
+    def resolve(self, query: str, now: datetime) -> tuple[datetime, datetime] | None:
+        expression = extract_temporal_expression(query)
+        if not expression:
+            return None
+        return parse_temporal_expression(expression, now)
+
+
+class HsDate1Resolver(Resolver):
+    """Optional hs-date-1 / text2date resolver, imported lazily.
+
+    ``text2date.parse(query, anchor=now.date())`` returns
+    ``list[tuple[date, date]]``; the first resolved range is used and an empty
+    list means no window.  Raises :class:`ImportError` with a clear message
+    when text2date is not installed.
+    """
+
+    def resolve(self, query: str, now: datetime) -> tuple[datetime, datetime] | None:
+        try:
+            import text2date  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError(
+                "hs-date-1 / text2date is not installed. Install the opt-in "
+                f"dependency (hindsight-ai/hs-date-1 @ {_HS_DATE_1_COMMIT}) to "
+                "use the 'hs-date-1' temporal resolver."
+            ) from exc
+        ranges = text2date.parse(query, anchor=now.date())
+        if not ranges:
+            return None
+        start, end = ranges[0]
+        return (
+            datetime(start.year, start.month, start.day),
+            datetime(end.year, end.month, end.day, 23, 59, 59, 999999),
+        )
+
+
+RESOLVERS: dict[str, Resolver] = {
+    "regex": RegexResolver(),
+    "hs-date-1": HsDate1Resolver(),
+}
+
+
+def resolve_query_window(
+    query: str,
+    now: datetime,
+    resolver: str | Resolver = "regex",
+) -> tuple[datetime, datetime] | None:
+    """Resolve ``query`` into a date window using ``resolver``.
+
+    ``resolver`` may be ``"regex"``, ``"hs-date-1"``, ``"off"``/``None``
+    (always ``None``), or a :class:`Resolver` instance (for test injection).
+    """
+    if isinstance(resolver, Resolver):
+        return resolver.resolve(query, now)
+    if resolver in (None, "off"):
+        return None
+    try:
+        return RESOLVERS[resolver].resolve(query, now)
+    except KeyError:
+        raise ValueError(f"unknown temporal resolver: {resolver!r}") from None

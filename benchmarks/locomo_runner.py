@@ -1045,6 +1045,8 @@ async def _retrieve(
     reranker: object | None = None,
     fusion: str = "boost",
     rerank_top_k: int | None = None,
+    temporal_resolver: str | None = None,
+    temporal_mode: str = "boost",
 ) -> list[dict]:
     if strategy == "vector-only":
         # fusion: "boost" (default, legacy additive keyword boost) | "rrf"
@@ -1064,7 +1066,8 @@ async def _retrieve(
         return hits
     # TODO: wire cross-encoder reranker for strategy="full"; for now reuse retrieve() with vector source only.
     hits = await retrieve(query, strategy="thorough", sources={"vector": vmem},
-                          limit=top_k, reranker=reranker, agent_name="locomo_eval")
+                          limit=top_k, reranker=reranker, agent_name="locomo_eval",
+                          temporal_resolver=temporal_resolver, temporal_mode=temporal_mode)
     return [{"text": h.get("text", ""),
              "metadata": h.get("metadata", {}).get("metadata", h.get("metadata", {})),
              "score": h.get("rrf_score", h.get("source_score", 0.0))} for h in hits]
@@ -1271,6 +1274,8 @@ async def _process_qa(
     empty_retry: bool = False,
     force_empty_think: bool = False,
     timeline_format: bool = False,
+    temporal_resolver: str | None = None,
+    temporal_mode: str = "boost",
 ) -> dict | None:
     if "answer" not in qa:
         return None
@@ -1359,7 +1364,8 @@ async def _process_qa(
             seen_texts: set[str] = set()
             all_hits: list[dict] = []
             for sq in sub_queries:
-                sq_hits = await _retrieve(strategy, sq, vmem, retrieval_top_k, reranker, fusion=fusion, rerank_top_k=top_k)
+                sq_hits = await _retrieve(strategy, sq, vmem, retrieval_top_k, reranker, fusion=fusion, rerank_top_k=top_k,
+                                          temporal_resolver=temporal_resolver, temporal_mode=temporal_mode)
                 for h in sq_hits:
                     t = h.get("text", "")
                     if t not in seen_texts:
@@ -1368,7 +1374,8 @@ async def _process_qa(
             # Cap at retrieval_top_k, preserving order
             hits = all_hits[:retrieval_top_k]
         else:
-            hits = await _retrieve(strategy, retrieval_query, vmem, retrieval_top_k, reranker, fusion=fusion, rerank_top_k=top_k)
+            hits = await _retrieve(strategy, retrieval_query, vmem, retrieval_top_k, reranker, fusion=fusion, rerank_top_k=top_k,
+                                   temporal_resolver=temporal_resolver, temporal_mode=temporal_mode)
 
         # Optional LLM listwise rerank — runs AFTER the cross-encoder narrows.
         # Single LLM call per QA scores all candidates as a list, returns
@@ -1881,6 +1888,8 @@ async def run(args: argparse.Namespace) -> int:
                         empty_retry=args.empty_retry,
                         force_empty_think=args.force_empty_think,
                         timeline_format=args.timeline_format,
+                        temporal_resolver=args.temporal_resolver,
+                        temporal_mode=args.temporal_mode,
                     )
             except Exception as e:
                 async with progress_lock:
@@ -2193,10 +2202,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--temporal-boost", type=float, default=0.0,
                    metavar="LAMBDA",
                    help="Apply exponential recency decay to retrieval scores "
-                        "after vector + cross-encoder ranking. LAMBDA is the "
-                        "decay rate per turn-index age (0.0 disables, 0.02 "
-                        "down-weights the oldest turn in a 600-turn convo by "
-                        "~6e-6, 0.005 by ~0.05). Default 0.0.")
+                   "after vector + cross-encoder ranking. LAMBDA is the "
+                   "decay rate per turn-index age (0.0 disables, 0.02 "
+                   "down-weights the oldest turn in a 600-turn convo by "
+                   "~6e-6, 0.005 by ~0.05). Default 0.0.")
+    p.add_argument("--temporal-resolver", choices=["off", "regex", "hs-date-1"], default="off",
+                   help="Opt-in date-window resolver for E-061. 'off' (default) "
+                   "leaves retrieval unchanged; 'regex' uses the built-in "
+                   "temporal expression parser; 'hs-date-1' calls text2date "
+                   "lazily (fails closed if not installed).")
+    p.add_argument("--temporal-mode", choices=["boost", "filter"], default="boost",
+                   help="With --temporal-resolver, either boost in-window hit "
+                   "scores ('boost', default) or filter to the window "
+                   "('filter', fail-open).")
     p.add_argument("--fusion", choices=["boost", "rrf", "bm25_rrf", "bm25_lemma_rrf", "mem0_additive", "none"], default="boost",
                    help="Vector + keyword fusion mode (vector-only strategy):\n"
                         "  boost: legacy additive keyword boost (0.3 * overlap, our "

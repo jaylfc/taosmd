@@ -379,7 +379,9 @@ async def run_question(item, top_k, config_name, config, reranker=None):
     return recall_hit, distractor_in_topk
 
 
-async def run_benchmark(limit: int = 500, top_k: int = 5):
+async def run_benchmark(limit: int = 500, top_k: int = 5,
+                        temporal_resolver: str | None = None,
+                        temporal_mode: str = "boost"):
     # Read arm configuration from environment
     cfg = arm_config_from_env(os.environ)
     onnx_path_base = os.path.basename(cfg['onnx_path'])
@@ -528,5 +530,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=500)
     parser.add_argument("--top-k", type=int, default=5)
+    parser.add_argument("--temporal-resolver", choices=["off", "regex", "hs-date-1"], default="off",
+                        help="Opt-in date-window resolver for E-061 (default off).")
+    parser.add_argument("--temporal-mode", choices=["boost", "filter"], default="boost",
+                        help="With --temporal-resolver: boost in-window hits or filter to the window.")
     args = parser.parse_args()
-    asyncio.run(run_benchmark(limit=args.limit, top_k=args.top_k))
+    asyncio.run(run_benchmark(limit=args.limit, top_k=args.top_k,
+                              temporal_resolver=args.temporal_resolver, temporal_mode=args.temporal_mode))
