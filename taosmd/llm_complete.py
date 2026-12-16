@@ -113,6 +113,7 @@ async def llm_complete(
         )
         resp.raise_for_status()
         data = resp.json()
+        choice = data
         if thinking_fallback:
             text = data.get("response") or data.get("thinking") or ""
         else:
