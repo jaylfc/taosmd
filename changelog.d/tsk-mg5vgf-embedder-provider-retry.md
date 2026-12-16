@@ -1,0 +1,5 @@
+### Fixed
+- ONNX embedder load failure now emits a single warning that names the configured provider (with the setup.sh remediation guidance and the store-tied-embedders sentence) before retrying with CPUExecutionProvider, instead of two warnings that named neither provider.
+- A provider-independent ONNX load error (an unreadable model path, or an invalid protobuf or graph, including onnxruntime InvalidProtobuf/InvalidGraph or equivalent messages) is re-raised before any CPU retry. A missing model file or a Git LFS pointer is not re-raised: it warns and falls back, as before. A provider failure (CUDA or other EP init) still retries on CPU.
+- Config resolution for the ONNX embedder now runs inside the load fallback path, so a config resolution error degrades through the existing fallback with one warning instead of propagating.
+- The load-time probe check is robust for numpy output (`probe_vec is None or (hasattr(probe_vec, "size") and probe_vec.size == 0) or (not hasattr(probe_vec, "size") and len(probe_vec) == 0)`) instead of `if not probe_vec`.

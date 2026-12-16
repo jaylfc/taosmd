@@ -448,6 +448,7 @@ class VectorMemory:
             qmd_url = get_embed_route(data_dir)
         self._qmd_url = qmd_url
         self._onnx_path = onnx_path
+        self._data_dir = str(data_dir) if data_dir is not None else None
         # When a ColBERT model is specified, route through the local (sentence-
         # transformers) embed path and enable late-interaction MaxSim scoring.
         self._colbert_model = colbert_model
@@ -633,29 +634,77 @@ class VectorMemory:
                     )
                     self._embed_mode = "qmd"
         elif self._embed_mode == "onnx":
-            # Resolved before the try so the failure path can name it.
             model_dir = self._onnx_path or "models/minilm-onnx"
+            provider = "CPUExecutionProvider"
+            gpu_mem_mb = None
+            # Resolve model file once: prefer <model_dir>/onnx/model.onnx if present, else <model_dir>/model.onnx
+            root_model = Path(model_dir) / "model.onnx"
+            alt_model = Path(model_dir) / "onnx" / "model.onnx"
+            if not root_model.exists() and alt_model.exists():
+                model_file = str(alt_model)
+            else:
+                model_file = str(root_model)
+            ort_mod = None
             try:
+                # Resolve embedder provider and GPU memory limit from config inside
+                # the try so a config resolution error degrades through the existing
+                # fallback (with one warning) instead of propagating.
+                from . import generator_profiles as _gp
+                provider = _gp.resolve_model(
+                    "embedder_provider", fallback="CPUExecutionProvider", data_dir=self._data_dir
+                )
+                gpu_mem_mb = _gp.resolve_model(
+                    "embedder_gpu_mem_mb", fallback=None, data_dir=self._data_dir
+                )
+                if gpu_mem_mb is not None:
+                    try:
+                        gpu_mem_mb = int(gpu_mem_mb)
+                    except (TypeError, ValueError):
+                        logger.warning(
+                            "Invalid embedder_gpu_mem_mb value %r, ignoring", gpu_mem_mb
+                        )
+                        gpu_mem_mb = None
+
+                if gpu_mem_mb is not None and gpu_mem_mb <= 0:
+                    logger.warning(
+                        "Invalid embedder_gpu_mem_mb value %r, ignoring", gpu_mem_mb
+                    )
+                    gpu_mem_mb = None
+
                 import onnxruntime as ort
                 from transformers import AutoTokenizer
 
-                # Find model.onnx at the dir root or under an onnx/ subdir
-                # (the layout arctic-embed and most HF ONNX exports ship).
-                model_file = f"{model_dir}/model.onnx"
-                if (
-                    not Path(model_file).exists()
-                    and Path(f"{model_dir}/onnx/model.onnx").exists()
-                ):
-                    model_file = f"{model_dir}/onnx/model.onnx"
+                ort_mod = ort
+
                 # Reject Git LFS pointer files early with an actionable message.
                 if _is_lfs_pointer(Path(model_file)):
                     raise RuntimeError(
                         f"{model_file} is a Git LFS pointer, not an ONNX model: "
                         "re-download the real file (hf download <repo> onnx/model.onnx, without --include)"
                     )
+                # Build providers list: if provider is not CPU and is available,
+                # use it with GPU memory limit (if set) and fall back to CPU.
+                # Otherwise use CPU only. Never raise for unavailable provider.
+                if provider != "CPUExecutionProvider":
+                    available = ort.get_available_providers()
+                    if provider in available:
+                        providers = [provider]
+                        if gpu_mem_mb is not None:
+                            providers[0] = (provider, {"gpu_mem_limit": gpu_mem_mb * 1024 * 1024})
+                        providers.append("CPUExecutionProvider")
+                    else:
+                        logger.warning(
+                            "Configured ONNX provider %r not available (available: %s). "
+                            "Falling back to CPUExecutionProvider.",
+                            provider, available,
+                        )
+                        providers = ["CPUExecutionProvider"]
+                else:
+                    providers = ["CPUExecutionProvider"]
+
                 self._onnx_session = ort.InferenceSession(
                     model_file,
-                    providers=["CPUExecutionProvider"],
+                    providers=providers,
                 )
                 self._onnx_tokenizer = AutoTokenizer.from_pretrained(model_dir)
                 # Refuse an export that drops a sentence_transformers Dense
@@ -669,7 +718,7 @@ class VectorMemory:
                 # here and fall back to QMD via the handler below, rather than
                 # silently returning [] for every embed afterwards.
                 probe_vec = self._embed_onnx("taosmd embedder probe", "search_document")
-                if not probe_vec:
+                if probe_vec is None or (hasattr(probe_vec, "size") and probe_vec.size == 0) or (not hasattr(probe_vec, "size") and len(probe_vec) == 0):
                     probe_inputs = self._onnx_tokenizer(
                         "taosmd embedder probe",
                         return_tensors="np",
@@ -704,21 +753,145 @@ class VectorMemory:
                 # different embedder (that would serve wrong vectors); propagate.
                 raise
             except Exception as e:
-                # Loud and actionable: a silent embedder swap corrupts retrieval.
-                # The store's vectors are tied to the embedder that wrote them, so
-                # falling back to a different embedder than the store was built
-                # with returns meaningless results. Name the dir and the fix.
+                # A provider-independent structural load error (a corrupt or
+                # invalid graph, a directory or unreadable path) cannot be fixed
+                # by retrying with a different provider, so re-raise it before
+                # any CPU retry. A missing model file or a Git LFS pointer is
+                # unavailable, not structural: it degrades as on master. Provider/init failures (for
+                # example a CUDA EP init error) still retry on CPU.
+                def _is_structural_load_error(err, ort_mod):
+                    # A Git LFS pointer is NOT re-raised: master's contract (#634)
+                    # is a warning that names the pointer file, then the normal
+                    # fallback. The pointer RuntimeError's text reaches that
+                    # warning below.
+                    model_missing = False
+                    try:
+                        model_missing = bool(model_file) and not Path(model_file).exists()
+                    except Exception:
+                        model_missing = False
+                    if isinstance(err, (IsADirectoryError, PermissionError)):
+                        return True
+                    if isinstance(err, FileNotFoundError):
+                        # onnxruntime often raises NoSuchFile (not a FileNotFoundError subclass) for
+                        # missing model files; a missing model should degrade, not hard-fail.
+                        if model_missing and type(err).__name__ == "NoSuchFile":
+                            return False
+                        # A plain FileNotFoundError for a missing model is also unavailable: degrade.
+                        if model_missing:
+                            return False
+                        return True
+                    structural_names = (
+                        "NoSuchFile",
+                        "InvalidProtobuf",
+                        "InvalidGraph",
+                    )
+                    for name in structural_names:
+                        exc_type = getattr(ort_mod, name, None) if ort_mod is not None else None
+                        if isinstance(exc_type, type) and isinstance(err, exc_type):
+                            return name != "NoSuchFile" or not model_missing
+                        if type(err).__name__ == name:
+                            return name != "NoSuchFile" or not model_missing
+                    msg = str(err)
+                    # Defensive: some runtimes surface missing-file text without a specific type.
+                    if model_missing and ("NoSuchFile" in msg or "File doesn't exist" in msg or "does not exist" in msg.lower()):
+                        return False
+                    structural_markers = (
+                        "NoSuchFile",
+                        "InvalidProtobuf",
+                        "INVALID_PROTOBUF",
+                        "InvalidGraph",
+                        "INVALID_GRAPH",
+                        "not a valid ONNX model",
+                        "Protobuf parsing failed",
+                    )
+                    return any(marker in msg for marker in structural_markers)
+
+                resolved_ort = ort_mod
+                if resolved_ort is None:
+                    try:
+                        import onnxruntime as resolved_ort
+                    except Exception:
+                        resolved_ort = None
+                if _is_structural_load_error(e, resolved_ort):
+                    raise
+                # The configured provider failed. Retry once with CPU only.
+                # A single warning names the configured provider, keeps the
+                # store-tied-embedders sentence and the setup.sh guidance, and
+                # covers both the CPU retry and the QMD fallback below.
                 logger.warning(
-                    "ONNX embedder failed to load from %s (%s). Falling back to QMD "
-                    "remote embeddings. If a local embedder was expected, its ONNX "
-                    "files are missing or unreadable; run scripts/setup.sh to fetch "
-                    "them. NOTE: a store's vectors are tied to the embedder that "
-                    "wrote them, so serving a different embedder than the store was "
-                    "built with returns meaningless retrieval.",
-                    model_dir,
-                    e,
+                    "ONNX embedder failed to load from %s with provider %r (%s). "
+                    "Retrying with CPUExecutionProvider only. The store's vectors "
+                    "are tied to the embedder that wrote them, so a silent "
+                    "embedder swap corrupts retrieval. If a local embedder was "
+                    "expected, its ONNX files are missing or unreadable; "
+                    "run scripts/setup.sh to fetch them.",
+                    model_dir, provider, e,
                 )
-                self._embed_mode = "qmd"
+                # Reset session and tokenizer for retry
+                self._onnx_session = None
+                self._onnx_tokenizer = None
+                # Retry with CPU only
+                cpu_providers = ["CPUExecutionProvider"]
+                try:
+                    # Bind the libraries here: the outer failure may have come
+                    # before the imports above (a config resolution error), and
+                    # an unbound name would turn the retry into a NameError.
+                    import onnxruntime as ort
+                    from transformers import AutoTokenizer
+
+                    # Same LFS check as the first attempt: a pointer is not a
+                    # model on any provider, so degrade instead of loading it.
+                    if _is_lfs_pointer(Path(model_file)):
+                        raise RuntimeError(
+                            f"{model_file} is a Git LFS pointer, not an ONNX model"
+                        )
+
+                    self._onnx_session = ort.InferenceSession(
+                        model_file,
+                        providers=cpu_providers,
+                    )
+                    self._onnx_tokenizer = AutoTokenizer.from_pretrained(model_dir)
+                    _onnx_require_sentence_embedding(model_dir, self._onnx_session)
+                    # Load-time probe: drive the graph once with an empty media
+                    # input.
+                    probe_vec = self._embed_onnx("taosmd embedder probe", "search_document")
+                    if probe_vec is None or (hasattr(probe_vec, "size") and probe_vec.size == 0) or (not hasattr(probe_vec, "size") and len(probe_vec) == 0):
+                        probe_inputs = self._onnx_tokenizer(
+                            "taosmd embedder probe",
+                            return_tensors="np",
+                            padding=True,
+                            truncation=True,
+                        )
+                        probe_feed = _onnx_feed(self._onnx_session, probe_inputs)
+                        fed_names = set(probe_feed)
+                        unfed = [
+                            inp.name
+                            for inp in self._onnx_session.get_inputs()
+                            if inp.name not in fed_names
+                        ]
+                        raise RuntimeError(
+                            f"ONNX embedder {model_file} cannot be driven; "
+                            f"unfed graph inputs: {unfed}"
+                        )
+                    declared_dim = _onnx_declared_output_dim(model_dir)
+                    if declared_dim is not None and len(probe_vec) != declared_dim:
+                        raise _OnnxEmbedderConfigError(
+                            f"ONNX embedder at {model_dir} declares a {declared_dim}-dim "
+                            f"output but its first embedding is {len(probe_vec)}-dim. "
+                            f"The exported graph does not match the model's Dense/"
+                            f"Normalize head; re-export with the full pipeline "
+                            f"exposing 'sentence_embedding'."
+                        )
+                    logger.info("Loaded ONNX embedding model from %s (CPU only)", model_file)
+                except Exception as e2:
+                    # Even CPU fallback failed; fall back to QMD
+                    logger.info(
+                        "ONNX embedder failed even with CPU fallback from %s (%s); "
+                        "falling back to QMD remote embeddings.",
+                        model_dir,
+                        e2,
+                    )
+                    self._embed_mode = "qmd"
 
     def _store_mode_signature(self) -> str:
         """The storage-format and vector-space mode of this instance.
@@ -1051,7 +1224,7 @@ class VectorMemory:
 
         import numpy as np
 
-        # Add task prefix for models that use it (nomic-embed) — same convention
+        # Add task prefix for models that use it (nomic-embed) -- same convention
         # as _embed_onnx.
         embed_text = text[:512]
         if self._onnx_path and "nomic" in str(self._onnx_path).lower():
@@ -1102,7 +1275,7 @@ class VectorMemory:
         """Per-token embeddings via a sentence-transformers model.
 
         NOTE: ST's output_value="token_embeddings" returns the TRANSFORMER
-        module's token output, BEFORE any Pooling/Dense module — a ColBERT
+        module's token output, BEFORE any Pooling/Dense module -- a ColBERT
         projection head is NOT applied on this path. What you get is
         backbone-token MaxSim, which is empirically strong but is not the
         model's trained ColBERT space; loading via pylate is required for
@@ -1208,7 +1381,7 @@ class VectorMemory:
 
         if self.late_interaction:
             # Late-interaction mode stores the full token matrix (seq_len x dim)
-            # as a base64 float16 blob — large (a matrix per memory, not one
+            # as a base64 float16 blob -- large (a matrix per memory, not one
             # vector), but that's the point of the MaxSim probe. The shape is
             # recovered on read as nbytes/(self._token_dim*2) tokens x self._token_dim.
 
@@ -1222,7 +1395,7 @@ class VectorMemory:
             if not embedding:
                 return -1
             # In binary-quant mode store only the packed sign bits (1 bit/dim,
-            # 32x smaller) — the full-precision floats are intentionally
+            # 32x smaller) -- the full-precision floats are intentionally
             # discarded, that footprint saving is the point of the mode.
             # Dense mode stores the float vector as base64 little-endian float32.
             if self.binary_quant:
