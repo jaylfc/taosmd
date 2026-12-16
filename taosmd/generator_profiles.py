@@ -1,3 +1,5 @@
+from __future__ import annotations
+import os
 """Task-aware generator profiles.
 
 A GeneratorProfile maps a workload to the best answer/memory generator PER
@@ -165,7 +167,7 @@ def resolve_model(role: str, *, fallback: str | None = None, data_dir=None) -> s
     return fallback
 
 
-def resolve_reranker_path(data_dir: str | None = None) -> str:
+def resolve_reranker_path(data_dir: str | os.PathLike[str] | None = None) -> str:
     """Resolve the reranker ONNX model directory shared by the loader and setup.
 
     One path is resolved once and reused by both :class:`CrossEncoderReranker`
