@@ -608,3 +608,52 @@ def test_a_malformed_timing_header_is_recorded_as_null():
     assert meta == {"queue_wait_ms": None, "upstream_ms": None, "job_id": "j1"}
     assert openai_reader.gateway_headers(None) == {"queue_wait_ms": None, "upstream_ms": None,
                                                    "job_id": None}
+
+
+def test_a_failed_reader_request_is_counted_and_the_run_continues(mod, tmp_path, capsys):
+    import httpx
+
+    orig = _Client.post
+    state = {"n": 0}
+
+    async def post(self, url, json=None, headers=None, **kw):
+        if "reader.invalid" in url:
+            state["n"] += 1
+            if state["n"] == 1:
+                return httpx.Response(500, request=httpx.Request("POST", url))
+        return await orig(self, url, json=json, headers=headers, **kw)
+
+    _Client.post = post
+    try:
+        rc, out = _run(mod, tmp_path, OPENAI, n_qa=2)
+    finally:
+        _Client.post = orig
+    doc = json.loads(out.read_text())
+    assert rc == 0
+    assert doc["meta"]["failed_qa"] == 1
+    assert len(doc["results"]) == 1
+    assert doc["meta"]["reader_summary"]["requests"] == 1
+    assert "reader.invalid" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("drop", ["--llm-server-url", "--model"])
+def test_openai_needs_an_explicit_server_url_and_model(mod, tmp_path, drop):
+    argv = list(OPENAI)
+    i = argv.index(drop)
+    del argv[i:i + 2]
+    with pytest.raises(SystemExit) as exc:
+        _run(mod, tmp_path, argv)
+    assert exc.value.code == 2
+    assert not _Client.calls
+
+
+def test_explicit_default_looking_values_are_accepted(mod, tmp_path):
+    rc, _ = _run(mod, tmp_path, ["--llm-backend", "openai", "--llm-server-url",
+                                 "http://localhost:8085", "--model", "qwen3:4b"])
+    assert rc == 0
+
+
+def test_default_url_and_model_values_are_unchanged(mod):
+    args = mod._build_parser().parse_args([])
+    assert args.llm_server_url == "http://localhost:8085" and args.model == "qwen3:4b"
+    assert json.dumps({"u": args.llm_server_url}) == '{"u": "http://localhost:8085"}'
