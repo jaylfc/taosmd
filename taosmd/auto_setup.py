@@ -231,15 +231,17 @@ def _install_cron(data_dir: str):
     # quoted dir is assigned to a shell variable once and the Python snippet
     # reads it from the TAOSMD_DATA_DIR environment variable, so the path is
     # never re-interpolated inside the Python string literals.
+    # Use repr() for llm_url so the generated Python contains a valid string
+    # literal (e.g., 'http://taos-gateway:8000') instead of an unquoted URL.
     q_dir = shlex.quote(data_dir)
-    q_llm_url = shlex.quote(llm_url)
+    llm_url_repr = repr(llm_url)
     py_snippet = (
         "import asyncio, os; "
         "from os.path import join as j; "
         "from taosmd.archive import ArchiveStore; "
         "from taosmd.catalog_pipeline import CatalogPipeline; "
         "d = os.environ['TAOSMD_DATA_DIR']; "
-        f"llm_url = {q_llm_url}; "
+        f"llm_url = {llm_url_repr}; "
         "a = ArchiveStore(archive_dir=j(d, 'archive'), index_path=j(d, 'archive-index.db')); "
         "asyncio.run(a.init()); asyncio.run(a.compress_old_files()); asyncio.run(a.close()); "
         "p = CatalogPipeline(archive_dir=j(d, 'archive'), sessions_dir=j(d, 'sessions'), "
