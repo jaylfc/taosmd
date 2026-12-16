@@ -1495,6 +1495,8 @@ async def run_benchmark(
                 print(f"    [JUDGE FAILED] q={i}: {exc}", file=sys.stderr)
                 return False
 
+        answer = ""
+        reasoning_tokens = None
         if use_llm and llm_client is not None:
             t_llm = time.time()
             # Step 1: LLM generates answer from recalled context
@@ -1508,6 +1510,7 @@ async def run_benchmark(
                         product_meta["reader"] = rmeta
                         reader_answers.append(answer)
                         reader_metas.append(rmeta)
+                        reasoning_tokens = rmeta.get("reasoning_tokens")
                     else:
                         answer, prompt_tokens = await llm_answer_product(
                             llm_client, full_context, question, prod["guidance"],
@@ -1571,6 +1574,9 @@ async def run_benchmark(
             "question_type": qtype,
             "question": question,
             "correct": bool(correct),
+            "answer": answer,
+            "reasoning_tokens": reasoning_tokens,
+            "schema_version": 2,
             "retrieved_chars": len(full_context),
             "context_chars": len(full_context),
             "retrieval_delta": delta,
