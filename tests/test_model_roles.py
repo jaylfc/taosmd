@@ -460,8 +460,10 @@ def test_reranker_uses_served_data_dir_path(tmp_path, monkeypatch):
         f"Expected data_dir={served_data_dir}, got {captured_path['data_dir']}"
 
 
-def test_llm_endpoint_config(tmp_path):
+def test_llm_endpoint_config(tmp_path, monkeypatch):
     """Test get_llm_endpoint and set_llm_endpoint config functions."""
+    for _v in ("TAOSMD_LLM_URL", "TAOSMD_LLM_BACKEND", "TAOSMD_EMBED_DEVICE"):
+        monkeypatch.delenv(_v, raising=False)
     from taosmd import config as cfg
 
     data_dir = tmp_path / "taosmd"
@@ -507,8 +509,10 @@ def test_llm_endpoint_config(tmp_path):
         cfg.set_llm_endpoint(data_dir=str(data_dir))
 
 
-def test_embed_device_config(tmp_path):
+def test_embed_device_config(tmp_path, monkeypatch):
     """Test get_embed_device and set_embed_device config functions."""
+    for _v in ("TAOSMD_LLM_URL", "TAOSMD_LLM_BACKEND", "TAOSMD_EMBED_DEVICE"):
+        monkeypatch.delenv(_v, raising=False)
     from taosmd import config as cfg
 
     data_dir = tmp_path / "taosmd"
