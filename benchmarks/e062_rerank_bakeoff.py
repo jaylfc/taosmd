@@ -35,7 +35,7 @@ HSDECIDE = e062_adapters.HSDECIDE
 
 # Pre-registered kill-criterion caps (research report, section 6.x E-062).
 CPU_CAPS = {"p50_ms": 2000.0, "p95_ms": 4000.0}
-GPU_CAPS = {"p50_ms": 1000.0, "p95_ms": 2000.0, "peak_vram_gib": 10.0}
+GPU_CAPS = {"p50_ms": 1000.0, "p95_ms": 2000.0, "peak_vram_mib": 10.0 * 1024.0}
 DEFAULT_RERANK_POOL = 50
 
 _METRIC_KEYS = ("any_r10", "all_r10", "r5", "ndcg10")
@@ -124,24 +124,35 @@ def check_caps(result: dict, device: str) -> tuple[str, list[str]]:
     Returns ``(verdict, reasons)`` where verdict is "PASS" or "FAIL".  The
     check is purely latency/VRAM: a high Recall@10 does not rescue a cap
     breach.
+
+    Missing required metrics never PASS: a missing p50/p95 (any device) or a
+    missing peak VRAM (cuda) yields FAIL with an "incomplete" reason.
+    VRAM is recorded and compared in MiB (the 10 GiB cap is 10240 MiB).
     """
     caps = CPU_CAPS if device == "cpu" else GPU_CAPS
     reasons: list[str] = []
     p50 = result.get("p50_ms")
-    if p50 is not None and p50 > caps["p50_ms"]:
+    if p50 is None:
+        reasons.append("incomplete: p50_ms missing")
+    elif p50 > caps["p50_ms"]:
         reasons.append(
             f"p50 {p50:.0f}ms > cap {caps['p50_ms']:.0f}ms"
         )
     p95 = result.get("p95_ms")
-    if p95 is not None and p95 > caps["p95_ms"]:
+    if p95 is None:
+        reasons.append("incomplete: p95_ms missing")
+    elif p95 > caps["p95_ms"]:
         reasons.append(
             f"p95 {p95:.0f}ms > cap {caps['p95_ms']:.0f}ms"
         )
     if device == "cuda":
-        vram = result.get("peak_vram_gib")
-        if vram is not None and vram > caps["peak_vram_gib"]:
+        vram = result.get("peak_vram_mib")
+        cap_mib = caps["peak_vram_mib"]
+        if vram is None:
+            reasons.append("incomplete: peak VRAM missing")
+        elif vram > cap_mib:
             reasons.append(
-                f"peak VRAM {vram:.2f}GiB > cap {caps['peak_vram_gib']:.0f}GiB"
+                f"peak VRAM {vram / 1024:.2f}GiB > cap {cap_mib / 1024:.0f}GiB"
             )
     return ("FAIL" if reasons else "PASS"), reasons
 

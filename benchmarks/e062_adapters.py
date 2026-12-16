@@ -138,6 +138,49 @@ def pinned_models() -> dict[str, PinnedModel]:
     }
 
 
+def require_pinned(name: str, revision: str | None) -> None:
+    """Refuse to load a model whose revision is not the pinned one.
+
+    Unpinned (None) or mismatched revisions raise ValueError.  This is the
+    "refuse to load an unpinned revision" rule, enforced inside every adapter
+    constructor so an unpinned revision is refused before any load.
+    """
+    expected = revision_for(name)
+    if expected is None:
+        raise ValueError(f"{name} is not a pinned E-062 model")
+    if revision is None:
+        raise ValueError(
+            f"{name}: no revision supplied; required pinned revision {expected}"
+        )
+    if revision != expected:
+        raise ValueError(
+            f"{name}: unpinned revision {revision!r} refused; "
+            f"required pinned revision {expected!r}"
+        )
+
+
+def normalize_device(device) -> object:
+    """Normalise a device spec to a ``torch.device``.
+
+    Accepts an int ``N``, a string ``"N"``, ``"cuda:N"`` or ``"cpu"`` and
+    returns the corresponding ``torch.device``.  ``"0"`` / ``0`` become
+    ``cuda:0`` (the bare string ``"0"`` is not a valid torch device).
+    Torch is imported lazily so the module stays importable without it.
+    """
+    import torch  # noqa: PLC0415
+
+    if isinstance(device, bool):
+        raise ValueError(f"invalid device {device!r}")
+    if isinstance(device, int):
+        return torch.device(f"cuda:{device}")
+    text = str(device)
+    if text.isdigit():
+        return torch.device(f"cuda:{text}")
+    if text == "cpu":
+        return torch.device("cpu")
+    return torch.device(text)
+
+
 # --- base adapter -----------------------------------------------------------
 class RerankerAdapter:
     """Duck-typed reranker: .rerank(query, candidates, top_k=None).
@@ -229,7 +272,9 @@ class EttinMemoryOnnxAdapter(RerankerAdapter):
         self._model_dir = model_dir
         self._model_file = model_file
         self._revision = revision
+        require_pinned(ETTIN, revision)
         self._reranker = None
+        self._available = False
 
     def _rerank(self, query: str, candidates: list[dict]) -> list[dict]:
         from taosmd.cross_encoder import CrossEncoderReranker
@@ -238,11 +283,16 @@ class EttinMemoryOnnxAdapter(RerankerAdapter):
             self._reranker = CrossEncoderReranker(
                 onnx_path=self._model_dir, model_file=self._model_file
             )
-        if not self._reranker.available:
+        self._available = bool(getattr(self._reranker, "available", False))
+        if not self._available:
             return list(candidates)
         return self._reranker.rerank(
             query, list(candidates), limit=len(candidates)
         )
+
+    @property
+    def available(self) -> bool:
+        return self._available
 
 
 # --- Arm 2: QRRanker --------------------------------------------------------
@@ -269,14 +319,18 @@ class QRRankerAdapter(RerankerAdapter):
         # The QRRanker arm requires an explicit --qrranker-audit-ok
         # acknowledgement after Step 0 verifies zero LoCoMo/LongMemEval
         # training or QR-head seed leakage and reviews trust_remote_code.
+        # Loading is refused until the acknowledgement is provided.
         self._audit_ok = use_audit_ok
         self._repo = repo
+        require_pinned(QRRANKER, revision)
         self._revision = revision
-        self._device = device
+        self._device = normalize_device(device)
         self._dtype = dtype
         self._model = None
         self._tokenizer = None
+        self._device_obj = self._device
         self._peak_vram_mib = 0.0
+        self._available = False
 
     def _rerank(self, query: str, candidates: list[dict]) -> list[dict]:
 
@@ -287,17 +341,26 @@ class QRRankerAdapter(RerankerAdapter):
         order = sorted(range(len(candidates)), key=lambda i: scores[i], reverse=True)
         ranked = [candidates[i] for i in order]
         self._record_vram()
+        self._available = True
         return ranked
 
+    @property
+    def available(self) -> bool:
+        return self._available
+
     def _load(self):
+        if not self._audit_ok:
+            raise ValueError(
+                "QRRanker refuses to load without the explicit audit "
+                "acknowledgement: pass --qrranker-audit-ok (or use_audit_ok=True) "
+                "after Step 0 verifies zero LoCoMo/LongMemEval training or "
+                "QR-head seed leakage and reviews trust_remote_code."
+            )
+        # Denylist: contaminated models are refused before any load.
+        refuse_contaminated(self._repo)
         import torch
         from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
-        device = (
-            torch.device(f"cuda:{self._device}")
-            if isinstance(self._device, int)
-            else torch.device(self._device)
-        )
         dtype = torch.bfloat16 if self._dtype == "bf16" else torch.float16
         self._tokenizer = AutoTokenizer.from_pretrained(
             self._repo, revision=self._revision, trust_remote_code=False
@@ -305,16 +368,37 @@ class QRRankerAdapter(RerankerAdapter):
         self._model = AutoModelForSeq2SeqLM.from_pretrained(
             self._repo, revision=self._revision, torch_dtype=dtype,
             trust_remote_code=False,
-        ).to(device).eval()
-        self._device_obj = device
+        ).to(self._device).eval()
 
     def _score_listwise(self, query: str, texts: list[str]) -> list[float]:
-        raise NotImplementedError("QRRanker listwise scoring is GPU-only")
+        """Listwise score: one forward pass per (query, text) candidate.
+
+        Returns one score per text (higher = more relevant).  Requires a
+        successful load first.
+        """
+        import torch
+
+        if self._model is None or self._tokenizer is None:
+            self._load()
+        scores: list[float] = []
+        for text in texts:
+            inputs = self._tokenizer(
+                query, text, return_tensors="pt", truncation=True, max_length=512
+            )
+            inputs = {k: v.to(self._device) for k, v in inputs.items()}
+            with torch.no_grad():
+                outputs = self._model(**inputs)
+            logits = outputs.logits
+            # Seq2Seq QR-head: score from the first token's logits.
+            score = float(logits[0, 0].detach().cpu())
+            scores.append(score)
+        return scores
 
     def _record_vram(self):
         import torch
 
         if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
             self._peak_vram_mib = torch.cuda.max_memory_allocated() / (1024 * 1024)
 
     def peak_vram_mib(self) -> float:
@@ -340,12 +424,15 @@ class HsDecideRerankerAdapter(RerankerAdapter):
         **kwargs,
     ):
         self._repo = repo
+        require_pinned(HSDECIDE, revision)
         self._revision = revision
-        self._device = device
+        self._device = normalize_device(device)
         self._dtype = dtype
         self._model = None
         self._tokenizer = None
+        self._device_obj = self._device
         self._peak_vram_mib = 0.0
+        self._available = False
 
     def _rerank(self, query: str, candidates: list[dict]) -> list[dict]:
 
@@ -356,17 +443,19 @@ class HsDecideRerankerAdapter(RerankerAdapter):
         order = sorted(range(len(candidates)), key=lambda i: scores[i], reverse=True)
         ranked = [candidates[i] for i in order]
         self._record_vram()
+        self._available = True
         return ranked
 
+    @property
+    def available(self) -> bool:
+        return self._available
+
     def _load(self):
+        # Denylist: contaminated models are refused before any load.
+        refuse_contaminated(self._repo)
         import torch
         from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-        device = (
-            torch.device(f"cuda:{self._device}")
-            if isinstance(self._device, int)
-            else torch.device(self._device)
-        )
         dtype = torch.bfloat16 if self._dtype == "bf16" else torch.float16
         self._tokenizer = AutoTokenizer.from_pretrained(
             self._repo, revision=self._revision, trust_remote_code=False
@@ -374,16 +463,36 @@ class HsDecideRerankerAdapter(RerankerAdapter):
         self._model = AutoModelForSequenceClassification.from_pretrained(
             self._repo, revision=self._revision, torch_dtype=dtype,
             trust_remote_code=False,
-        ).to(device).eval()
-        self._device_obj = device
+        ).to(self._device).eval()
 
     def _score_pairs(self, pairs: list[tuple[str, str]]) -> list[float]:
-        raise NotImplementedError("hs-decide-1-flash scoring is GPU-only")
+        """Single-forward-pass scoring of (query, text) pairs.
+
+        Returns one score per pair (higher = more relevant).  Requires a
+        successful load first.
+        """
+        import torch
+
+        if self._model is None or self._tokenizer is None:
+            self._load()
+        scores: list[float] = []
+        for q, t in pairs:
+            inputs = self._tokenizer(
+                q, t, return_tensors="pt", truncation=True, max_length=512
+            )
+            inputs = {k: v.to(self._device) for k, v in inputs.items()}
+            with torch.no_grad():
+                outputs = self._model(**inputs)
+            logits = outputs.logits
+            score = float(logits[0, 0].detach().cpu())
+            scores.append(score)
+        return scores
 
     def _record_vram(self):
         import torch
 
         if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
             self._peak_vram_mib = torch.cuda.max_memory_allocated() / (1024 * 1024)
 
     def peak_vram_mib(self) -> float:
