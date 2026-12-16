@@ -91,8 +91,11 @@ def _load_protocol(protocol: str):
         async def judge(client, row, model, url, timeout):
             return await runner.score_answer_llm(
                 client, row["answer"], row["gold_answer"], row["question"],
-                question_id=row["question_id"], question_type=row["question_type"],
-                timeout=timeout, raise_on_error=True, model=model, url=url)
+                # No question_type here: the strict judge picks the abstention
+                # prompt from the question_id "_abs" suffix, and the rest of its
+                # prompt does not depend on the question type.
+                question_id=row["question_id"], timeout=timeout,
+                raise_on_error=True, model=model, url=url)
 
         return prompts, judge
 
@@ -195,14 +198,23 @@ def summarize(rows: list, model: str) -> dict:
 
 
 def _write_atomic(path: Path, doc: dict) -> None:
-    # Use a unique temp file in the output's directory to avoid aliasing the input
-    # (e.g. input run.json.tmp with --out run.json must not overwrite the input).
-    with tempfile.NamedTemporaryFile(
-        mode="w", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
-    ) as tmp:
-        json.dump(doc, tmp, indent=2)
-        tmp_name = tmp.name
-    os.replace(tmp_name, path)
+    # A unique temp file in the output's directory, so it can never alias the
+    # input (input run.json.tmp with --out run.json must leave the input intact).
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        # mkstemp makes the file 0600; give it the mode a plain open() would.
+        umask = os.umask(0)
+        os.umask(umask)
+        os.fchmod(fd, 0o666 & ~umask)
+        with os.fdopen(fd, "w") as f:
+            json.dump(doc, f, indent=2)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 async def rescore(src, *, model: str, url: str | None = None, protocol: str = "strict",
@@ -234,13 +246,6 @@ async def rescore(src, *, model: str, url: str | None = None, protocol: str = "s
     safe_model = re.sub(r"[^A-Za-z0-9._-]+", "_", model)
 
     prev: dict = {}
-    # Check if the INPUT file is itself a rescore output (has rejudge records for this model).
-    # If so, we'll drop those records when creating a fresh output, so verdicts are never
-    # carried over unchecked from a previous rescore run.
-    input_has_rejudge = False
-    if "rejudge" in source and model in source.get("rejudge", {}):
-        input_has_rejudge = True
-
     if out.exists():
         try:
             doc = json.loads(out.read_text())
@@ -273,12 +278,15 @@ async def rescore(src, *, model: str, url: str | None = None, protocol: str = "s
     else:
         doc = dict(source)
         doc["rescore_source"] = {"file": src.name, "sha256": source_sha}
-        # If input is a rescore output, drop any existing rejudge records for the
-        # selected model so verdicts are never carried over unchecked.
-        if input_has_rejudge:
-            for r in doc["results"]:
-                r.get("rejudge", {}).pop(model, None)
-            doc["rejudge"].pop(model, None)
+        # The input may itself be a rescore output: drop every rejudge record for
+        # the selected model, per row and at the top level, so verdicts are never
+        # carried over unchecked. Copies only: the input document is left alone.
+        doc["results"] = [dict(r) for r in doc["results"]]
+        for r in doc["results"]:
+            if isinstance(r.get("rejudge"), dict):
+                r["rejudge"] = {k: v for k, v in r["rejudge"].items() if k != model}
+        if isinstance(doc.get("rejudge"), dict):
+            doc["rejudge"] = {k: v for k, v in doc["rejudge"].items() if k != model}
 
     own_client = client is None
     if own_client:

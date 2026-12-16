@@ -363,22 +363,39 @@ async def test_rescore_input_with_existing_rejudge_drops_old_verdicts(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_strict_judge_receives_question_type(tmp_path):
-    """Strict judge closure must pass question_type to score_answer_llm."""
-    src = _write_input(tmp_path)
-    client = _FakeClient(["CORRECT"])
+async def test_row_verdicts_without_a_top_level_entry_are_rejudged(tmp_path):
+    """Row verdicts for the model are dropped even when the top-level entry is gone."""
+    stale = {"judge-a:latest": {"correct": True}, "other:latest": {"correct": True}}
+    src = _write_input(tmp_path, rows=[dict(r, rejudge=dict(stale)) for r in ROWS])
+    before = src.read_bytes()
+    client = _FakeClient(["INCORRECT", "INCORRECT", "INCORRECT"])
     await _rescore(src, client)
-    # Check that the judge call payload includes question_type in the prompt context
-    # The strict judge uses runner.score_answer_llm which receives question_id
-    # and uses it to detect _abs. But the official judge receives question_type directly.
-    # This test verifies the strict path now passes question_type through.
-    # We verify by checking the call was made with the right row data.
-    assert len(client.posts) >= 1
-    # The prompt should be formatted with the question, gold, predicted
-    # question_type is used internally by score_answer_llm via question_id suffix
-    # This test ensures the closure signature accepts question_type (for parity)
-    payload = client.posts[0][1]
-    assert payload["model"] == "judge-a:latest"
+    out = rescore.default_out_path(src, "judge-a:latest", "strict")
+    doc = json.loads(out.read_text())
+    got = [r["rejudge"]["judge-a:latest"]["correct"] for r in doc["results"]]
+    assert got == [False, False, False, False, False]
+    assert len(client.posts) == 3
+    assert all(r["rejudge"]["other:latest"] == {"correct": True} for r in doc["results"])
+    assert src.read_bytes() == before
+
+
+def test_write_atomic_gives_the_umask_mode(tmp_path):
+    import os
+    old = os.umask(0o022)
+    try:
+        rescore._write_atomic(tmp_path / "out.json", {"a": 1})
+    finally:
+        os.umask(old)
+    assert (tmp_path / "out.json").stat().st_mode & 0o777 == 0o644
+
+
+def test_write_atomic_failure_leaves_no_temp_file(tmp_path):
+    out = tmp_path / "out.json"
+    out.write_text("{}")
+    with pytest.raises(TypeError):
+        rescore._write_atomic(out, {"a": object()})
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["out.json"]
+    assert out.read_text() == "{}"
 
 
 @pytest.mark.asyncio

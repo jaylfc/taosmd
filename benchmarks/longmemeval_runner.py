@@ -405,7 +405,7 @@ class JudgeError(RuntimeError):
 
 
 async def score_answer_llm(client, predicted: str, gold: str, question: str, question_id: str = "",
-                           question_type: str = "", timeout: float = 30, raise_on_error: bool = False,
+                           timeout: float = 30, raise_on_error: bool = False,
                            model: str | None = None, url: str | None = None) -> bool:
     """Score using LLM-as-judge (official LongMemEval approach).
 
