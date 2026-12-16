@@ -88,3 +88,35 @@ def test_claims_status_output_includes_by_extractor(tmp_path):
     assert "regex:1" in output
     assert "llm:1" in output
     assert "unknown:1" in output
+
+
+def test_verify_uses_configured_llm_endpoint(tmp_path, monkeypatch):
+    """A configured llm_endpoint url/backend reaches the verify cli path."""
+    import json
+    import os
+
+    import taosmd.cli as cli
+    from taosmd.claims import verifier as verifier_mod
+
+    data_dir = str(tmp_path)
+    with open(os.path.join(data_dir, "config.json"), "w") as f:
+        json.dump({"llm_endpoint": {"url": "http://custom-gateway:9000", "backend": "openai"}}, f)
+
+    captured = {}
+
+    class FakeVerifier:
+        def __init__(self, client, ollama_url, model, timeout=60.0, backend="ollama"):
+            captured["url"] = ollama_url
+            captured["backend"] = backend
+            captured["model"] = model
+
+        def verify(self, claim_text, span_texts):
+            return ("unverified", "fake")
+
+    monkeypatch.setattr(verifier_mod, "LocalEntailmentVerifier", FakeVerifier)
+
+    rc = cli.main(["--data-dir", data_dir, "verify"])
+    assert rc == 0
+    assert captured["url"] == "http://custom-gateway:9000"
+    assert captured["backend"] == "openai"
+    assert captured["model"] == "qwen3:4b-instruct-2507"

@@ -561,7 +561,10 @@ class VectorMemory:
                     try:
                         from sentence_transformers import SentenceTransformer
 
-                        self._local_model = SentenceTransformer(self._colbert_model, device=self._embed_device)
+                        if self._embed_device == "auto":
+                            self._local_model = SentenceTransformer(self._colbert_model)
+                        else:
+                            self._local_model = SentenceTransformer(self._colbert_model, device=self._embed_device)
                         logger.info(
                             "Loaded ColBERT model via sentence-transformers (fallback): %s",
                             self._colbert_model,
@@ -575,7 +578,10 @@ class VectorMemory:
                 try:
                     from sentence_transformers import SentenceTransformer
 
-                    self._local_model = SentenceTransformer(self._local_model_name, device=self._embed_device)
+                    if self._embed_device == "auto":
+                        self._local_model = SentenceTransformer(self._local_model_name)
+                    else:
+                        self._local_model = SentenceTransformer(self._local_model_name, device=self._embed_device)
                     logger.info(
                         "Loaded local embedding model: %s", self._local_model_name
                     )

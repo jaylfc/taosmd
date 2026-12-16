@@ -51,11 +51,12 @@ class LocalEntailmentVerifier:
     claim is never promoted on failure.
     """
 
-    def __init__(self, client, ollama_url: str, model: str, timeout: float = 60.0):
+    def __init__(self, client, ollama_url: str, model: str, timeout: float = 60.0, backend: str = "ollama"):
         self._client = client
         self._url = ollama_url.rstrip("/")
         self._model = model
         self._timeout = timeout
+        self._backend = backend
 
     def verify(self, claim_text: str, span_texts: list[str]) -> tuple[str, str]:
         prompt = _PROMPT.format(spans="\n".join(span_texts), claim=claim_text)

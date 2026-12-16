@@ -52,7 +52,7 @@ class TestVectorMemoryEmbedDevice:
     """Tests for embed_device parameter in VectorMemory."""
 
     def test_embed_device_auto_default(self, tmp_path, monkeypatch):
-        """Default embed_device should be 'auto'."""
+        """Default embed_device is 'auto' and passes no device kwarg to ST."""
         from taosmd.vector_memory import VectorMemory
 
         device_capture = {}
@@ -66,8 +66,7 @@ class TestVectorMemoryEmbedDevice:
         import asyncio
         asyncio.run(vmem.init())
 
-        # Device should be "auto" by default
-        assert device_capture["device"] == "auto"
+        assert device_capture["device"] is None
 
     def test_embed_device_cpu_explicit(self, tmp_path, monkeypatch):
         """Explicit embed_device='cpu' should be passed to SentenceTransformer."""

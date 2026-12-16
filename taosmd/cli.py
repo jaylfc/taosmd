@@ -1559,6 +1559,7 @@ def _verify_cmd(args: argparse.Namespace) -> int:
     from .claims.store import ClaimStore  # noqa: PLC0415
     from .claims.verifier import LocalEntailmentVerifier  # noqa: PLC0415
     from .claims.verify_pass import verify_pass  # noqa: PLC0415
+    from .config import get_llm_endpoint  # noqa: PLC0415
 
     data_dir = Path(args.data_dir)
 
@@ -1572,11 +1573,13 @@ def _verify_cmd(args: argparse.Namespace) -> int:
         await archive.init()
         try:
             fetch_spans = await _fetch_spans(archive)
+            endpoint = get_llm_endpoint(data_dir)
             with httpx.Client() as client:
                 verifier = LocalEntailmentVerifier(
                     client=client,
-                    ollama_url=args.ollama_url,
+                    ollama_url=endpoint["url"],
                     model=args.model,
+                    backend=endpoint["backend"],
                 )
                 n = await verify_pass(store, verifier, fetch_spans, batch=args.batch)
             rate = await store.rate()

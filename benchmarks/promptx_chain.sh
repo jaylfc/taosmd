@@ -105,6 +105,9 @@ unload_model(){
     sleep 2
 }
 
+# G4 stop value — real newlines, literal '|||' split delimiter (see NOTE above).
+STOP4=$'\nQuestion:|||\n\n'
+
 run_arm(){
   local TAG="$1"; shift
   local ARM_FLAGS="$*"
