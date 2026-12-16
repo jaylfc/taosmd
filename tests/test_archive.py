@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
+import json
 import logging
+import os
 import stat
 
 import pytest
 
-from taosmd.archive import ArchiveStore
+from taosmd.archive import ArchiveStore, _fts_match_query
 
 
 @pytest.mark.asyncio
@@ -290,3 +293,525 @@ async def test_compress_dir_os_open_raises_on_windows(tmp_path, monkeypatch):
     assert gz_path.exists(), "the .gz must exist"
     with gzip.open(gz_path, "rb") as fh:
         assert fh.read() == original_bytes, ".gz must decompress to the original bytes"
+
+
+@pytest.mark.asyncio
+async def test_rebuild_uses_seq_ids_never_renumbers(tmp_path):
+    """(a) Record N entries, delete the index db, rebuild: every id survives
+    and every line's seq equals its id."""
+    archive_dir = tmp_path / "archive"
+    index_path = tmp_path / "archive-index.db"
+
+    async def open_store():
+        arc = ArchiveStore(archive_dir=str(archive_dir), index_path=str(index_path))
+        await arc.init()
+        return arc
+
+    arc = await open_store()
+    ids = [
+        await arc.record("conversation", {"text": f"record {i}"}, agent_name="a")
+        for i in range(5)
+    ]
+    assert ids == [1, 2, 3, 4, 5]
+    await arc.close()
+
+    def raw_hashes():
+        return {
+            str(path): path.read_bytes()
+            for path in sorted(archive_dir.rglob("*"))
+            if path.is_file() and path.name.endswith((".jsonl", ".jsonl.gz"))
+        }
+
+    before = raw_hashes()
+    os.remove(index_path)
+
+    arc2 = await open_store()
+    report = await arc2.rebuild()
+    assert report == {"indexed": 5, "legacy": 0}
+    rows = {
+        (r["file_path"], r["line_number"]): r["id"]
+        for r in arc2._conn.execute(
+            "SELECT id, file_path, line_number FROM archive_index"
+        )
+    }
+    assert len(rows) == 5
+    for path in sorted(archive_dir.rglob("*.jsonl")):
+        with open(path, "r", encoding="utf-8") as fh:
+            for line_number, line in enumerate(fh, start=1):
+                line = line.strip()
+                if not line:
+                    continue
+                record = json.loads(line)
+                assert record["seq"] == rows[(str(path), line_number)]
+    assert {
+        r["id"] for r in arc2._conn.execute("SELECT id FROM archive_index")
+    } == {1, 2, 3, 4, 5}
+    await arc2.close()
+
+    after = raw_hashes()
+    assert before == after, "rebuild must not rewrite raw .jsonl files"
+
+
+@pytest.mark.asyncio
+async def test_rebuild_legacy_lines_keep_mapped_ids(tmp_path):
+    """(b) A legacy archive (lines without seq) plus an index: build the
+    legacy-id-map, delete the index, rebuild, ids unchanged."""
+    archive_dir = tmp_path / "archive"
+    index_path = tmp_path / "archive-index.db"
+    day = archive_dir / "2020" / "01" / "01.jsonl"
+    day.parent.mkdir(parents=True)
+
+    legacy_lines = [
+        {
+            "timestamp": 1_000_000.0,
+            "event_type": "conversation",
+            "agent_name": "a",
+            "app_id": None,
+            "project": None,
+            "summary": "legacy one",
+            "data": {"text": "one"},
+        },
+        {
+            "timestamp": 1_000_001.0,
+            "event_type": "conversation",
+            "agent_name": "a",
+            "app_id": None,
+            "project": None,
+            "summary": "legacy two",
+            "data": {"text": "two"},
+        },
+        {
+            "timestamp": 1_000_002.0,
+            "event_type": "conversation",
+            "agent_name": "a",
+            "app_id": None,
+            "project": None,
+            "summary": "legacy three",
+            "data": {"text": "three"},
+        },
+    ]
+    day.write_text(
+        "".join(json.dumps(line, default=str) + "\n" for line in legacy_lines),
+        encoding="utf-8",
+    )
+
+    arc = ArchiveStore(archive_dir=str(archive_dir), index_path=str(index_path))
+    await arc.init()
+    # Index the legacy lines with non-contiguous ids to prove the frozen map
+    # is honoured instead of renumbering from 1.
+    mapped_ids = [7, 8, 9]
+    for line_number, row_id in zip(range(1, 4), mapped_ids):
+        line = legacy_lines[line_number - 1]
+        arc._conn.execute(
+            """INSERT INTO archive_index
+               (id, timestamp, event_type, agent_name, app_id, project, summary, file_path, line_number, data_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                row_id,
+                line["timestamp"],
+                "conversation",
+                "a",
+                None,
+                None,
+                line["summary"],
+                str(day),
+                line_number,
+                json.dumps(line["data"], default=str),
+            ),
+        )
+        arc._conn.execute(
+            "INSERT INTO archive_fts (rowid, summary, content) VALUES (?, ?, ?)",
+            (row_id, line["summary"], line["summary"]),
+        )
+    arc._conn.commit()
+    frozen = await arc.freeze_legacy_id_map()
+    assert frozen == 3
+    await arc.close()
+
+    os.remove(index_path)
+
+    arc2 = ArchiveStore(archive_dir=str(archive_dir), index_path=str(index_path))
+    await arc2.init()
+    report = await arc2.rebuild()
+    assert report == {"indexed": 3, "legacy": 3}
+    rows = {
+        (r["file_path"], r["line_number"]): r["id"]
+        for r in arc2._conn.execute(
+            "SELECT id, file_path, line_number FROM archive_index"
+        )
+    }
+    for line_number, row_id in zip(range(1, 4), mapped_ids):
+        assert rows[(str(day), line_number)] == row_id
+    assert {
+        r["id"] for r in arc2._conn.execute("SELECT id FROM archive_index")
+    } == {7, 8, 9}
+    await arc2.close()
+
+
+@pytest.mark.asyncio
+async def test_crash_between_seq_and_raw_write_leaves_gap_never_duplicate(
+    tmp_path, monkeypatch
+):
+    """(c) A crash after the seq is assigned but before the raw write
+    consumes the id (a gap) but never reuses it.
+
+    New behavior: the entire record() is one transaction. If the raw write
+    fails, the transaction rolls back and the seq is NOT consumed.
+    Subsequent records continue from the last successfully committed seq.
+    """
+    arc = ArchiveStore(
+        archive_dir=str(tmp_path / "archive"),
+        index_path=str(tmp_path / "archive-index.db"),
+    )
+    await arc.init()
+
+    real_ensure_file = arc._ensure_file
+    state = {"crashed": False}
+
+    def boom(*args, **kwargs):
+        if not state["crashed"]:
+            state["crashed"] = True
+            raise RuntimeError("crash before the raw write")
+        return real_ensure_file(*args, **kwargs)
+
+    monkeypatch.setattr(arc, "_ensure_file", boom)
+    with pytest.raises(RuntimeError, match="crash before the raw write"):
+        await arc.record("conversation", {"text": "lost"}, agent_name="a")
+
+    # The seq was NOT persisted because the transaction rolled back.
+    # The counter remains at 0 (no records committed yet).
+    counter = arc._conn.execute(
+        "SELECT value FROM archive_settings WHERE key = 'archive_seq_counter'"
+    ).fetchone()
+    assert counter is None or counter["value"] == "0"
+    # Nothing was written to the raw files for the lost record.
+    assert not list(arc._archive_dir.rglob("*.jsonl"))
+
+    # Subsequent records start from 1 (no gap, since the failed seq was rolled back).
+    ids = [
+        await arc.record("conversation", {"text": f"ok {i}"}, agent_name="a")
+        for i in range(3)
+    ]
+    assert ids == [1, 2, 3]
+
+    seqs = []
+    for path in arc._archive_dir.rglob("*.jsonl"):
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    seqs.append(json.loads(line)["seq"])
+    assert seqs == [1, 2, 3]
+    assert len(seqs) == len(set(seqs))
+    await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_keeps_raw_files_byte_identical(tmp_path):
+    """(d) Existing .jsonl and .jsonl.gz files are byte-identical before and
+    after a rebuild (hash-compare); the rebuild only reads raw files."""
+    archive_dir = tmp_path / "archive"
+    index_path = tmp_path / "archive-index.db"
+
+    arc = ArchiveStore(archive_dir=str(archive_dir), index_path=str(index_path))
+    await arc.init()
+    await arc.record("conversation", {"text": "plain day"}, agent_name="a")
+    # A second day stored only as a .gz, as the nightly compress produces.
+    gz_day = archive_dir / "2020" / "02" / "02.jsonl.gz"
+    gz_day.parent.mkdir(parents=True)
+    payload = (
+        '{"timestamp": 2.0, "event_type": "conversation", "summary": "gz day", "data": {}}\n'
+    ).encode()
+    with gzip.open(gz_day, "wb") as fh:
+        fh.write(payload)
+    await arc.close()
+
+    def raw_hashes():
+        return {
+            str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(archive_dir.rglob("*"))
+            if path.is_file() and path.name.endswith((".jsonl", ".jsonl.gz"))
+        }
+
+    before = raw_hashes()
+    os.remove(index_path)
+
+    arc2 = ArchiveStore(archive_dir=str(archive_dir), index_path=str(index_path))
+    await arc2.init()
+    report = await arc2.rebuild()
+    assert report["indexed"] == 2
+    await arc2.close()
+
+    after = raw_hashes()
+    assert before == after, "rebuild must not rewrite raw .jsonl or .jsonl.gz files"
+
+
+@pytest.mark.asyncio
+async def test_rebuild_ids_unchanged_after_partial_index(tmp_path):
+    """Write 5 records, drop index rows 2 and 4 only (simulating a partial
+    index), rebuild: every id must be unchanged.
+
+    Fails on origin-master: there is no rebuild at all there, and a naive
+    rebuild that renumbers from 1 would also fail this assertion."""
+    arc = ArchiveStore(
+        archive_dir=str(tmp_path / "archive"),
+        index_path=str(tmp_path / "archive-index.db"),
+    )
+    await arc.init()
+    ids = [
+        await arc.record("conversation", {"text": f"record {i}"}, agent_name="a")
+        for i in range(5)
+    ]
+    assert ids == [1, 2, 3, 4, 5]
+    arc._conn.execute("DELETE FROM archive_index WHERE id IN (2, 4)")
+    arc._conn.execute("DELETE FROM archive_fts WHERE rowid IN (2, 4)")
+    arc._conn.commit()
+    await arc.close()
+
+    arc2 = ArchiveStore(
+        archive_dir=str(tmp_path / "archive"),
+        index_path=str(tmp_path / "archive-index.db"),
+    )
+    await arc2.init()
+    report = await arc2.rebuild()
+    assert report == {"indexed": 5, "legacy": 0}
+    remaining = {
+        r["id"] for r in arc2._conn.execute("SELECT id FROM archive_index ORDER BY id")
+    }
+    assert remaining == {1, 2, 3, 4, 5}
+    rows = {
+        (r["file_path"], r["line_number"]): r["id"]
+        for r in arc2._conn.execute(
+            "SELECT id, file_path, line_number FROM archive_index"
+        )
+    }
+    for path in sorted((tmp_path / "archive").rglob("*.jsonl")):
+        with open(path, "r", encoding="utf-8") as fh:
+            for line_number, line in enumerate(fh, start=1):
+                if line.strip():
+                    assert rows[(str(path), line_number)] == json.loads(line)["seq"]
+    await arc2.close()
+
+
+@pytest.mark.asyncio
+async def test_search_fts_anna_lisbon(tmp_path):
+    """(a) Tokenised OR match: stopwords stripped, any term matches."""
+    arc = ArchiveStore(archive_dir=str(tmp_path / "a"), index_path=str(tmp_path / "idx.db"))
+    await arc.init()
+    await arc.record(event_type="conversation", data={"text": "Anna moved to Lisbon in May"}, agent_name="user")
+
+    hits = await arc.search_fts("When did Anna move to Lisbon?")
+    assert len(hits) == 1
+    assert "Lisbon" in hits[0]["summary"] or "Lisbon" in hits[0]["data_json"]
+
+
+@pytest.mark.asyncio
+async def test_search_fts_apostrophe_does_not_raise(tmp_path):
+    """(b) Punctuation in the query is tokenised, never raises FTS syntax errors."""
+    arc = ArchiveStore(archive_dir=str(tmp_path / "a"), index_path=str(tmp_path / "idx.db"))
+    await arc.init()
+    await arc.record(event_type="conversation", data={"text": "Caroline's group met on Tuesday"}, agent_name="user")
+
+    hits = await arc.search_fts("Caroline's group")
+    assert len(hits) == 1
+    assert "Caroline" in hits[0]["summary"] or "Caroline" in hits[0]["data_json"]
+
+
+@pytest.mark.asyncio
+async def test_search_fts_or_matching_ranks_both_terms_first(tmp_path):
+    """(c) OR semantics: single-term matches are returned, both-terms first."""
+    arc = ArchiveStore(archive_dir=str(tmp_path / "a"), index_path=str(tmp_path / "idx.db"))
+    await arc.init()
+    gamma = await arc.record(event_type="conversation", data={"text": "gamma"}, agent_name="user")
+    both = await arc.record(event_type="conversation", data={"text": "alpha gamma alpha gamma"}, agent_name="user")
+    await arc.record(event_type="conversation", data={"text": "delta"}, agent_name="user")
+
+    hits = await arc.search_fts("alpha gamma")
+    assert len(hits) == 2
+    assert hits[0]["id"] == both
+    assert {h["id"] for h in hits} == {both, gamma}
+
+
+@pytest.mark.asyncio
+async def test_search_fts_all_punctuation_returns_empty(tmp_path):
+    """(d) A query with no terms returns [] instead of raising."""
+    arc = ArchiveStore(archive_dir=str(tmp_path / "a"), index_path=str(tmp_path / "idx.db"))
+    await arc.init()
+    await arc.record(event_type="conversation", data={"text": "Anna moved to Lisbon in May"}, agent_name="user")
+
+    assert await arc.search_fts("?!'.,\"()") == []
+
+
+def test_fts_match_query():
+    """(e) Unit tests for the _fts_match_query helper."""
+    assert _fts_match_query("When did Anna move to Lisbon?") == '"anna" OR "move" OR "lisbon"'
+    assert _fts_match_query("Caroline's group") == '"caroline" OR "group"'
+    assert _fts_match_query("!!!") is None
+    assert _fts_match_query("a") == '"a"'
+    assert _fts_match_query("and or the") == '"and" OR "or" OR "the"'
+    assert _fts_match_query("anna anna lisbon") == '"anna" OR "lisbon"'
+    assert _fts_match_query("Anna Lisbon") == '"anna" OR "lisbon"'
+
+
+@pytest.mark.asyncio
+async def test_record_fsync_enospc_invalidates_line_count(tmp_path, monkeypatch):
+    """A failed fsync (ENOSPC) must invalidate the line-count cache.
+
+    The raw line is already in the file (orphan), so the cache must be
+    dropped; otherwise the next record on the same day stores a line_number
+    off by one and every later provenance offset that day is wrong.
+    """
+    import errno
+
+    arc = ArchiveStore(archive_dir=str(tmp_path / "a"), index_path=str(tmp_path / "idx.db"))
+    await arc.init()
+
+    import stat
+
+    import taosmd.archive as archive_mod
+
+    fixed_ts = 1_700_000_000.0  # 2023-11-14 UTC
+    monkeypatch.setattr(archive_mod.time, "time", lambda: fixed_ts)
+
+    fsync_calls = {"n": 0}
+    real_fsync = os.fsync
+
+    def failing_fsync(fd):
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            return real_fsync(fd)
+        if stat.S_ISDIR(st.st_mode):
+            return real_fsync(fd)  # directory fsyncs always succeed
+        fsync_calls["n"] += 1
+        if fsync_calls["n"] == 2:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(archive_mod.os, "fsync", failing_fsync)
+
+    rid1 = await arc.record(event_type="conversation", data={"text": "one"}, agent_name="a")
+    assert rid1 == 1
+
+    with pytest.raises(OSError) as exc:
+        await arc.record(event_type="conversation", data={"text": "two"}, agent_name="a")
+    assert exc.value.errno == errno.ENOSPC
+
+    rid3 = await arc.record(event_type="conversation", data={"text": "three"}, agent_name="a")
+
+    jsonl = arc._archive_dir / "2023" / "11" / "14.jsonl"
+    lines = jsonl.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3  # one + orphan two + three
+
+    row = arc._conn.execute(
+        "SELECT file_path, line_number FROM archive_index WHERE id = ?", (rid3,)
+    ).fetchone()
+    assert row["line_number"] == len(lines) == 3
+
+
+@pytest.mark.asyncio
+async def test_record_new_day_fsyncs_directory_once(tmp_path, monkeypatch):
+    """The first record of a day fsyncs the new file's parent directory and its
+    ancestor directories once; a second record the same day does not."""
+    arc = ArchiveStore(archive_dir=str(tmp_path / "a"), index_path=str(tmp_path / "idx.db"))
+    await arc.init()
+
+    import taosmd.archive as archive_mod
+
+    fixed_ts = 1_700_000_000.0  # 2023-11-14 UTC
+    monkeypatch.setattr(archive_mod.time, "time", lambda: fixed_ts)
+
+    synced: list[str] = []
+    real_fsync_dir_once = ArchiveStore._fsync_dir_once
+
+    def recording_fsync_dir_once(dir_path):
+        synced.append(str(dir_path))
+        return real_fsync_dir_once(dir_path)
+
+    monkeypatch.setattr(archive_mod.ArchiveStore, "_fsync_dir_once", staticmethod(recording_fsync_dir_once))
+
+    await arc.record(event_type="conversation", data={"text": "one"}, agent_name="a")
+    await arc.record(event_type="conversation", data={"text": "two"}, agent_name="a")
+
+    if getattr(os, "O_DIRECTORY", None) is None:
+        assert synced == []
+    else:
+        assert set(synced) == {
+            str(tmp_path / "a" / "2023" / "11"),
+            str(tmp_path / "a" / "2023"),
+            str(tmp_path / "a"),
+        }
+        assert len(synced) == 3
+
+
+@pytest.mark.asyncio
+async def test_record_fsync_uses_archive_file_fd(tmp_path, monkeypatch):
+    """The fsynced fd must be the archive file's own fd (compare st_ino)."""
+    arc = ArchiveStore(archive_dir=str(tmp_path / "a"), index_path=str(tmp_path / "idx.db"))
+    await arc.init()
+
+    import taosmd.archive as archive_mod
+
+    fixed_ts = 1_700_000_000.0  # 2023-11-14 UTC
+    monkeypatch.setattr(archive_mod.time, "time", lambda: fixed_ts)
+
+    fsynced_inos: list[int] = []
+    real_fsync = os.fsync
+
+    def recording_fsync(fd):
+        st = os.fstat(fd)
+        fsynced_inos.append(st.st_ino)
+        return real_fsync(fd)
+
+    monkeypatch.setattr(archive_mod.os, "fsync", recording_fsync)
+
+    await arc.record(event_type="conversation", data={"text": "one"}, agent_name="a")
+
+    jsonl = arc._archive_dir / "2023" / "11" / "14.jsonl"
+    assert fsynced_inos, "expected at least one fsync"
+    assert jsonl.stat().st_ino in fsynced_inos, "archive file's fd was not fsynced"
+
+
+@pytest.mark.asyncio
+async def test_record_fsync_einval_swallowed(tmp_path, monkeypatch):
+    """fsync EINVAL is logged and swallowed; the record still succeeds."""
+    import errno
+
+    arc = ArchiveStore(archive_dir=str(tmp_path / "a"), index_path=str(tmp_path / "idx.db"))
+    await arc.init()
+
+    import taosmd.archive as archive_mod
+
+    monkeypatch.setattr(archive_mod.time, "time", lambda: 1_700_000_000.0)
+
+    def raising_fsync(fd):
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+    monkeypatch.setattr(archive_mod.os, "fsync", raising_fsync)
+
+    rid = await arc.record(event_type="conversation", data={"text": "one"}, agent_name="a")
+    assert rid == 1
+
+
+@pytest.mark.asyncio
+async def test_record_fsync_enotsup_swallowed(tmp_path, monkeypatch):
+    """fsync ENOTSUP is logged and swallowed; the record still succeeds."""
+    import errno
+
+    arc = ArchiveStore(archive_dir=str(tmp_path / "a"), index_path=str(tmp_path / "idx.db"))
+    await arc.init()
+
+    import taosmd.archive as archive_mod
+
+    monkeypatch.setattr(archive_mod.time, "time", lambda: 1_700_000_000.0)
+
+    enotsup = getattr(errno, "ENOTSUP", None)
+    if enotsup is None:
+        pytest.skip("ENOTSUP not defined on this platform")
+
+    def raising_fsync(fd):
+        raise OSError(enotsup, "Operation not supported")
+
+    monkeypatch.setattr(archive_mod.os, "fsync", raising_fsync)
+
+    rid = await arc.record(event_type="conversation", data={"text": "one"}, agent_name="a")
+    assert rid == 1

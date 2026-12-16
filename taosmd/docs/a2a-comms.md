@@ -476,14 +476,38 @@ is touched, so no driver error or schema detail reaches the caller. Listing the
 same principal twice yields one membership row and one `membership_created`
 archive event, never a second write over the first row's `created_at`.
 
-**Ownership is self-asserted** -- the owner check compares the request body's
-`agent` field against the membership store, not the caller's verified token.
-The sibling A2A read path (`/a2a/mentions`) binds the `reader` query parameter
-to the token's `sub` claim and returns 403 on mismatch; the membership write
-path does not yet do this. Additionally, `a2a_create_thread` only checks for
-existing membership rows, not for an existing conversation archive, so a
-principal who has never posted can claim ownership of a live channel name.
-These are tracked as open design questions (see `docs/a2a-membership-auth-assessment.md`).
+**Verified token required.** The three write routes (create, add, remove)
+require a verified registry token in every mode, warn included. The acting
+principal is the token's `sub`. Without a token, or with no registry verifier
+configured, they return `401` (`a2a thread membership requires a verified
+token`). A token that fails verification, or lacks an active `a2a_send` grant
+when grants are configured, returns `403`. The body `agent` field is optional;
+when present it must equal the token `sub` (`403 agent does not match token`)
+and it is never used for authorization. Separately, `a2a_create_thread` only
+checks for existing membership rows, not for an existing conversation archive,
+so a principal who has never posted can claim ownership of a live channel name
+(see `docs/a2a-membership-auth-assessment.md`).
+
+**Posting to a thread with membership rows.** `POST /a2a/send` and `POST /a2a/import`
+(per envelope thread; one failing envelope refuses the whole batch) require the
+verified token `sub` to be an active member of such a thread. No verified token is
+`401` (`thread posts require a verified token`) in every mode, warn included; a
+verified non-member or removed member is `403` (`not a member of this thread`).
+Threads with no membership rows are open and behave as before. The check follows
+renames: a post is also gated by the thread's canonical name and every alias that
+resolves to it, a non-string or empty `thread` on send is `400`, and a rename that
+involves a members-only thread (any name in the source or target group has membership rows) is
+refused with `409` (`members-only threads cannot be renamed`); membership rows never move on
+rename. Aliases already on disk resolve to one canonical name per group of linked names, and
+add, remove, list, the post check and the read gate all use that group's single member set.
+Renaming an open thread back to a name that points at it drops that alias instead of making
+a cycle. The check and the write run
+under one lock, so a member removed mid-request cannot land a post.
+
+`POST /a2a/threads` on a thread that already has messages or membership rows returns
+`409` (`thread already exists`), so an existing open thread such as `general` cannot be
+claimed. A caller that also sends the configured admin token in `X-Taosmd-Admin-Token`
+(alongside its registry token) may convert an existing thread.
 
 **No read path is gated by membership yet** -- the four endpoints above (create,
 list, add, remove) are the only code paths that read or write the membership
@@ -499,7 +523,7 @@ gating read endpoints on membership are tracked separately.
 | Method | Path | Parameters | Response |
 |--------|------|------------|----------|
 | `POST` | `/a2a/send` | body JSON `{"from", "body", "thread"?, "reply_to"?}` | `{"id", "from", "thread", "reply_to"}` |
-| `POST` | `/a2a/import` | body JSON `{"envelopes": [{"from", "body", "thread"?, "kind"?, "reply_to"?}]}` | `{"imported", "deduped", "total"}`; idempotent batch import with dedup; each envelope's `from` must match the verified registry token `sub`; grant check mirrors `/a2a/send` |
+| `POST` | `/a2a/import` | body JSON `{"envelopes": [{"from", "body", "thread"?, "kind"?, "reply_to"?}]}` | `{"imported", "deduped", "total"}`; idempotent batch import with dedup; each envelope's `from` must match the verified registry token `sub`; grant check mirrors `/a2a/send`; a verified token is required in every mode (no token, or no registry verifier configured, returns `401`) |
 | `GET`  | `/a2a/messages` | `?thread=&since=&limit=&fields=&format=` | `{"messages": [...]}`; `fields=id,sender,body` projects each message down to those keys; `format=ndjson` emits one message per line (`application/x-ndjson`) |
 
 `limit` on `GET /a2a/messages` is bounded below as well as parsed. A negative
@@ -632,6 +656,26 @@ still accepted, so a deployment can observe violations before flipping
 enforcement. In enforce mode a missing token returns `401` and a bad token or
 missing grant returns `403`, and the message is dropped.
 
+Read routes follow the same mode. When a registry verifier is configured and
+`a2a_auth_enforce` is on, every `GET /a2a/...` route (messages, stream,
+threads, receipts, channels, members, census, mentions, inbox) needs a verified
+token, checked once before routing: no Bearer token is `401`
+(`a2a read: missing Bearer token`), a token that fails verification or an agent
+without an active `a2a_receive` grant (when a grants verifier is configured) is
+`403`, and a human assertion that fails its checks is `401`. A verified human
+assertion is accepted without the grant, the same as on send. Trailing-slash and
+URL-encoded variants of these paths are gated too. `/a2a/admin/...` keeps its own
+admin-token gate. In enforce mode agents need an `a2a_receive` grant to read. In verify-and-warn
+mode a missing token (or missing grant) is logged as a warning and the read goes
+on, while a presented token that fails verification is still refused (`403`, or
+`401` for a failed human assertion), as on send. With no verifier (standalone) reads stay open. The
+read-only viewer served at `/ui` sends no token, so it needs verify-and-warn or a
+standalone server. A Bearer equal to the configured `server_token` is not a registry token and counts as a missing one (open with a warning in verify-and-warn mode, `401` in enforce mode). If the grants feed has never loaded, a presented token is refused. Once a grants list has loaded, a failed refresh keeps the last good list, the same as on send, so a grant revoked during a registry outage still reads until a refresh succeeds. Do not combine enforce mode with `server_token`: the server-token check runs first and accepts only the server Bearer, and the read gate does not count that Bearer as a registry token, so every bus read is refused. The `a2a-watch` and `a2a-bridge` commands cannot send a registry token yet, so deployments that use them must keep enforce mode off until they can. Refusal bodies are fixed text; the detail goes to the server log. The verified identity feeds the thread membership read gate.
+
+`POST /a2a/import` writes history, so it does not follow verify-and-warn: it
+requires a verified token in both modes and when no verifier is configured,
+and returns `401` otherwise.
+
 Registry auth requires the `pyjwt` and `cryptography` packages, which are not
 installed by default. If you set `registry_url`, install the `[registry]` extra:
 `pip install "taosmd[registry]"`. The server will fail loudly at startup if the
@@ -650,6 +694,38 @@ stored in `a2a_alarm_state` and survives restarts. Use
 
 Each channel in `/a2a/channels` has shape:
 `{"channel", "members", "message_count", "created_ts", "last_ts"}`
+
+### Human principals
+
+A verified registry token with `principal_type="human"` from the trusted issuer is a
+human principal. Its `sub` is spelled `human:<user_id>` and a message `from` must equal it.
+A human `from` (a `human:` prefix, or an id in the static `human_principal_ids` list) needs
+that human's verified assertion in every mode, warn included: no token or no verifier is
+`401` and nothing is written; an agent token, or a token for another subject, is `403`.
+This applies to `/a2a/send`, `/a2a/import` and the task `created_by` field.
+
+Humans skip the grants check and the revocation feed, so the bus bounds the assertion:
+`exp`, `iat` and `aud` are all required, `exp - iat` must be at most 900 seconds, and
+`aud` must equal this bus's id (`bus_id` in the config file, or `TAOSMD_BUS_ID`). With no
+bus id configured every human assertion is refused. An over-long, wrong-audience or
+malformed assertion is `401`. A `principal_type="human"` claim from any issuer other than
+the trusted one never counts. The static list stays as an override and still needs the
+matching assertion with `sub` equal to that id: a static-list id written without the
+`human:` prefix is a human only when the token carries the human claim, and its `sub` must
+equal the `from` value.
+
+The bus checks `iat`, `exp` and `nbf` itself with a 60 second clock leeway, so a minting
+host whose clock is slightly ahead or behind still works. A human assertion is accepted from
+`iat` minus 60 seconds until `exp` plus 60 seconds on the bus clock; an `iat` more than 60
+seconds in the future, or an `exp` more than 60 seconds in the past, is `401`. `iat`, `exp`
+and `nbf` must be finite numbers (not booleans, strings, NaN or Infinity), otherwise `401`.
+An assertion is not single-use: it can be replayed until then, which with the 900 second
+cap is up to about 960 seconds after it was issued, so keep the lifetime short.
+
+An id that reads as `human:` after Unicode NFKC normalisation and case folding but is not
+spelled exactly `human:<id>` (for example `HUMAN:jay` or a full-width form) is refused with
+`400` in `from`, `created_by` and token `sub`. The task edge `created_by` field is gated the
+same way as task create.
 
 ### Read receipts
 

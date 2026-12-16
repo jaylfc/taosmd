@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -59,37 +60,45 @@ def _adapt_kg(results: list[dict]) -> list[dict]:
     """
     adapted = []
     for rank, r in enumerate(results):
-        direction = r.get("direction", "outgoing")
+        direction = r.get("direction")
         if direction == "outgoing":
             # Anchor is the subject; predicate points toward the object.
-            # query_entity() for outgoing joins on object_id → object_name.
+            # query_entity() for outgoing joins on object_id -> object_name.
             subject = r.get("subject_name", r.get("subject_id", ""))
             obj = r.get("object_name", r.get("object_id", ""))
-        else:
+            entity = r.get("subject_id", "")
+        elif direction == "incoming":
             # Anchor is the object side of the triple; the far node is the
-            # subject.  query_entity() for incoming joins on subject_id →
+            # subject.  query_entity() for incoming joins on subject_id ->
             # subject_name, so object_name is absent; use object_id (the
             # normalised anchor key) as a readable fallback.
             subject = r.get("subject_name", r.get("subject_id", ""))
             obj = r.get("object_name") or r.get("object_id", "")
+            entity = r.get("object_id", "")
+        else:
+            # Unknown or absent direction: never guess which side is the
+            # anchor. entity is None; never the direction string, never guessed.
+            subject = r.get("subject_name", r.get("subject_id", ""))
+            obj = r.get("object_name") or r.get("object_id", "")
+            entity = None
 
         predicate = r.get("predicate", "")
         text = f"{subject} {predicate} {obj}"
-        # source_id tracks the anchor entity: the subject for outgoing edges,
-        # the object (anchor that was queried) for incoming edges.
-        if direction == "outgoing":
-            source_id = str(r.get("subject_id", ""))
+        row_id = r.get("id")
+        if row_id is not None:
+            source_id = str(row_id)
         else:
-            source_id = str(r.get("object_id", ""))
+            source_id = f"{r.get('subject_id', '')}|{predicate}|{r.get('object_id', '')}"
 
+        confidence = r.get("confidence")
         adapted.append(
             {
                 "text": text,
                 "source": "kg",
                 "source_id": source_id,
                 "rank": rank,
-                "source_score": float(r.get("confidence", 1.0)),
-                "metadata": r,
+                "source_score": float(confidence) if confidence is not None else None,
+                "metadata": {**r, "entity": entity},
             }
         )
     return adapted
@@ -111,13 +120,14 @@ def _adapt_catalog(results: list[dict]) -> list[dict]:
         description = r.get("description", "")
         text = f"[{date} {start_str}-{end_str}] {topic}: {description}"
 
+        score = r.get("score")
         adapted.append(
             {
                 "text": text,
                 "source": "catalog",
                 "source_id": str(r["id"]),
                 "rank": rank,
-                "source_score": float(r.get("score", 1.0)),
+                "source_score": float(score) if score is not None else None,
                 "metadata": r,
             }
         )
@@ -148,13 +158,14 @@ def _adapt_archive(results: list[dict]) -> list[dict]:
             else:
                 text = ""
 
+        score = r.get("score")
         adapted.append(
             {
                 "text": text,
                 "source": "archive",
                 "source_id": str(r["id"]),
                 "rank": rank,
-                "source_score": float(r.get("score", 1.0)),
+                "source_score": float(score) if score is not None else None,
                 "metadata": r,
             }
         )
@@ -178,7 +189,7 @@ def _adapt_crystals(results: list[dict]) -> list[dict]:
                 "source": "crystals",
                 "source_id": str(r["id"]),
                 "rank": rank,
-                "source_score": float(r.get("score", 1.0)),
+                "source_score": float(r["score"]) if r.get("score") is not None else None,
                 "metadata": r,
             }
         )
@@ -343,6 +354,7 @@ def plan_retrieval(
     query: str,
     agent_name: str = "",
     llm_route_fn=None,
+    data_dir: Path | str | None = None,
 ) -> dict:
     """Choose which holdings to search and in what order.
 
@@ -362,7 +374,7 @@ def plan_retrieval(
     use_llm = (
         intent == EXPLORATORY
         or llm_route_fn is not None
-    ) and is_task_enabled(agent_name, "query_expansion")
+    ) and is_task_enabled(agent_name, "query_expansion", data_dir=data_dir)
 
     if use_llm and llm_route_fn is not None:
         try:
@@ -467,25 +479,6 @@ def _user_metadata(hit: dict) -> dict:
     meta = hit.get("metadata", {}) or {}
     inner = meta.get("metadata") if isinstance(meta, dict) else None
     return inner if isinstance(inner, dict) else meta
-
-
-def _hit_session_date(hit: dict) -> str | None:
-    """Extract session_date from a hit, tolerating flat or nested metadata.
-
-    The normalised hit wraps the source row under "metadata", and the vector
-    source row in turn carries its user metadata under a nested "metadata" key.
-    This helper checks both levels and returns the first session_date found.
-    """
-    meta = hit.get("metadata", {}) or {}
-    # Try flat level first (non-vector sources)
-    sd = meta.get("session_date")
-    if sd:
-        return sd
-    # Try nested level (vector source)
-    inner = meta.get("metadata")
-    if isinstance(inner, dict):
-        return inner.get("session_date")
-    return None
 
 
 async def _apply_llm_rerank(
@@ -755,6 +748,8 @@ async def retrieve(
     search_agents: list[str] | None = None,
     temporal: dict | None = None,
     graph_expansion: int = 0,
+    data_dir: Path | str | None = None,
+    fanout_k: int | None = None,
 ) -> list[dict]:
     """Retrieve relevant results from available memory sources.
 
@@ -864,6 +859,9 @@ async def retrieve(
             Phase 1 is valid-time only; no ``as_of`` query surface is exposed
             (that is Phase 2). Default 0 (off): EventQA validation (E-025) is
             pending, so enabling it without benchmarking is discouraged.
+        fanout_k: Fan-out K to use instead of the registry lookup for ``agent``.
+            Read paths pass the K of a recipe's librarian block that is not
+            stored; None keeps the stored per-agent value.
 
     Returns:
         List of normalised result dicts, sorted by relevance, length <= limit.
@@ -872,12 +870,14 @@ async def retrieve(
 
     if sources is None:
         sources = {}
-
     result_limit = limit
     # Resolve effective K from per-agent fanout config when an agent is given.
     if agent is not None:
         from taosmd.agents import effective_fanout as _effective_fanout  # noqa: PLC0415
-        limit = _effective_fanout(agent, worker_capabilities)
+        limit = (
+            fanout_k if fanout_k is not None
+            else _effective_fanout(agent, worker_capabilities, data_dir=data_dir)
+        )
 
     fetch_limit = max(limit * 3, result_limit)
 
@@ -915,7 +915,7 @@ async def retrieve(
         if llm_reranker is not None:
             results = await _apply_llm_rerank(query, results, llm_reranker, result_limit)
 
-        if verify and is_task_enabled(agent_name, "verification"):
+        if verify and is_task_enabled(agent_name, "verification", data_dir=data_dir):
             results = await _apply_verification(query, results, agent_name)
 
         if temporal:
@@ -959,6 +959,26 @@ async def retrieve(
             secondary_results = _filter_project_scope(secondary_results, project, search_agents)
             merged = _rrf_merge([results, secondary_results])
             results = _filter_project_scope(_deduplicate(merged), project, search_agents)
+        # Always query vector if it's in sources but neither primary nor secondary
+        if "vector" in sources and (primary != "vector" and secondary != "vector"):
+            vector_results = await _query_source("vector", sources["vector"], query, fetch_limit,
+                                               project=project, search_agents=search_agents,
+                                               fusion=fusion, candidate_limit=candidate_top_k)
+            vector_results = _filter_project_scope(vector_results, project, search_agents)
+            merged = _rrf_merge([results, vector_results])
+            results = _filter_project_scope(_deduplicate(merged), project, search_agents)
+
+        # Always query archive if it's in sources but neither primary nor
+        # secondary: archive-only turns (never embedded) are otherwise invisible
+        # on the lite-pi / fast path. One cheap lexical call, no reranker,
+        # no LLM. Scoped and merged the same way as the vector block above.
+        if "archive" in sources and (primary != "archive" and secondary != "archive"):
+            archive_results = await _query_source("archive", sources["archive"], query, fetch_limit,
+                                                  project=project, search_agents=search_agents,
+                                                  fusion=fusion, candidate_limit=candidate_top_k)
+            archive_results = _filter_project_scope(archive_results, project, search_agents)
+            merged = _rrf_merge([results, archive_results])
+            results = _filter_project_scope(_deduplicate(merged), project, search_agents)
 
         if temporal:
             from taosmd.temporal import apply_temporal_stage  # noqa: PLC0415
@@ -992,6 +1012,13 @@ async def retrieve(
                                           fusion=fusion, candidate_limit=candidate_top_k)
 
         results = _filter_project_scope(results, project, search_agents)
+        # Fall back to vector only when primary returned no results after filtering
+        if not results and "vector" in sources and primary != "vector":
+            results = await _query_source("vector", sources["vector"], query, fetch_limit,
+                                          project=project, search_agents=search_agents,
+                                          fusion=fusion, candidate_limit=candidate_top_k)
+            results = _filter_project_scope(results, project, search_agents)
+
         if temporal:
             from taosmd.temporal import apply_temporal_stage  # noqa: PLC0415
             results = apply_temporal_stage(results, temporal, query, logger=logger)

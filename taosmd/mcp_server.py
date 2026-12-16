@@ -35,6 +35,8 @@ cross-thread result so FastMCP's loop is never blocked.
 
 from __future__ import annotations
 
+import json
+
 from . import service
 from .http_server import _ServiceLoop
 
@@ -53,13 +55,81 @@ class MissingMCPDependencyError(RuntimeError):
         )
 
 
-def _require_fastmcp():
-    """Import :class:`FastMCP` lazily, with a clear error if mcp is absent."""
+def _require_mcp_server():
+    """Import the MCP server class lazily, preferring mcp 2.x.
+
+    Imports :class:`MCPServer` from ``mcp.server.mcpserver`` (mcp 2.x) first
+    and falls back to :class:`FastMCP` from ``mcp.server.fastmcp`` (mcp 1.x).
+    Raises :class:`MissingMCPDependencyError` only when neither import works.
+    Returns ``(server_class, backend)`` where backend is ``"2"`` or ``"1"``.
+    """
+    try:
+        from mcp.server.mcpserver import MCPServer  # noqa: PLC0415
+        return MCPServer, "2"
+    except ImportError:
+        pass
     try:
         from mcp.server.fastmcp import FastMCP  # noqa: PLC0415
+        return FastMCP, "1"
     except ImportError as exc:  # pragma: no cover - exercised when mcp absent
         raise MissingMCPDependencyError() from exc
-    return FastMCP
+
+
+class _ContentBlock:
+    """A minimal content block with a ``.text`` attribute.
+
+    Mirrors the shape mcp 1.x FastMCP returns from ``call_tool`` so callers
+    (and the tests) decode results identically on both major versions.
+    """
+
+    def __init__(self, text: str):
+        self.text = text
+
+
+class _MCPServer:
+    """Compatibility shim over MCPServer (mcp 2.x) and FastMCP (mcp 1.x).
+
+    Presents one async interface (``list_tools``, ``call_tool``) and
+    normalises ``call_tool``'s return value to a list of content blocks with a
+    ``.text`` attribute, which is the shape mcp 1.x returns. Exposes
+    ``tool()`` for decorator registration and ``run()`` for the stdio
+    transport. Works identically whichever major version of ``mcp`` is
+    installed.
+    """
+
+    def __init__(self, server, backend: str):
+        self._server = server
+        self._backend = backend
+        self._taosmd_service_loop = None
+
+    def tool(self, *args, **kwargs):
+        return self._server.tool(*args, **kwargs)
+
+    async def list_tools(self):
+        return await self._server.list_tools()
+
+    async def call_tool(self, name: str, args: dict):
+        result = await self._server.call_tool(name, args)
+        if self._backend == "2":
+            # Reconstruct the full tool result value. mcp 2.x splits list
+            # returns into one content block per element (and may leave
+            # structured_content None for plain dict returns), so neither
+            # result.content[0].text nor the blocks alone reliably carry the
+            # whole value. structured_content carries the complete result,
+            # mirroring the mcp 1.x shape where block 0's text is the full
+            # serialised value.
+            if result.structured_content is not None:
+                value = result.structured_content.get("result", result.structured_content)
+            else:
+                blocks = result.content or []
+                value = json.loads(blocks[0].text) if blocks else None
+            if value is None:
+                return []
+            return [_ContentBlock(json.dumps(value))]
+        return result
+
+    def run(self, transport: str = "stdio", **kwargs):
+        return self._server.run(transport=transport, **kwargs)
 
 
 def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
@@ -67,7 +137,7 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
 
     Registers the memory tools and A2A bus tools, each routing to
     :mod:`taosmd.service` on the shared service-loop thread. Returns the
-    configured ``FastMCP`` instance
+    configured MCP server instance
     (its ``_taosmd_service_loop`` attribute holds the :class:`_ServiceLoop` so
     callers/tests can close it on teardown). ``runner`` lets a caller supply an
     existing loop (e.g. tests); otherwise one is created here.
@@ -75,10 +145,10 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
     Raises :class:`MissingMCPDependencyError` if the ``mcp`` SDK is not
     installed.
     """
-    FastMCP = _require_fastmcp()
+    ServerClass, backend = _require_mcp_server()
 
     loop = runner if runner is not None else _ServiceLoop()
-    mcp = FastMCP("taosmd")
+    mcp = _MCPServer(ServerClass("taosmd"), backend)
     mcp._taosmd_service_loop = loop  # for teardown / introspection
 
     async def _dispatch(coro):
@@ -90,17 +160,45 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         )
 
     @mcp.tool()
-    async def memory_ingest(text: str, agent: str, project: str | None = None) -> dict:
+    async def memory_ingest(
+        text: str,
+        agent: str,
+        project: str | None = None,
+        role: str | None = None,
+        timestamp: float | str | None = None,
+        session_id: str | None = None,
+        turn_index: int | None = None,
+        session_date: str | None = None,
+    ) -> dict:
         """Store a transcript or note in an agent's long-term memory.
 
         Shelves ``text`` and embeds it so it can be retrieved later with
         ``memory_search``. ``agent`` scopes the write to one agent's memory.
         Optional ``project`` tags the memory with a project id so agents
         working on the same project can share it (see ``memory_search``).
+        Optional ``role`` defaults the turn's role when the text is a bare
+        note. Optional ``timestamp`` (epoch seconds or an offset-aware
+        ISO-8601 string; a trailing "Z" is accepted, naive strings are
+        rejected) sets the turn's event time, stored next to the archive's
+        own ingestion time and exposed to later searches. ``session_id``,
+        ``turn_index`` and ``session_date`` place the turn in its session so
+        ``memory_answer_context`` can show it with its neighbours and date.
+        A retried turn is idempotent: repeating it reports ``duplicate`` and
+        writes nothing new, and a superseded turn is never resurrected --
+        supersede hides a turn but never deletes it (zero-loss).
         Returns ``{"archived", "agent", "project", "data_dir"}``.
         """
         opts = {"project": project} if project else {}
-        return await _dispatch(service.ingest(text, agent=agent, data_dir=data_dir, **opts))
+        fields = {k: v for k, v in (("role", role), ("session_id", session_id),
+                                    ("turn_index", turn_index), ("session_date", session_date))
+                  if v is not None}
+        call_kwargs: dict = {}
+        if timestamp is not None:
+            call_kwargs["timestamp"] = timestamp
+        if role is not None:
+            call_kwargs["role"] = role
+        transcript = {"role": "unknown", "content": text, **fields} if fields else text
+        return await _dispatch(service.ingest(transcript, agent=agent, data_dir=data_dir, **opts, **call_kwargs))
 
     @mcp.tool()
     async def memory_search(
@@ -114,13 +212,16 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         """Search an agent's memory for passages relevant to ``query``.
 
         Returns up to ``limit`` ranked hits, each with
-        ``text``/``source``/``timestamp``/``confidence``/``metadata``. Scoped
-        to ``agent``. Optional ``project`` scopes the search to one project;
-        ``also_include`` (a list of agent names, only honoured with ``project``)
-        adds those agents' memories within the project (cross-agent reads).
-        Optional ``collection`` (an id from ``memory_list_collections``) adds
-        that collection's indexed content when the agent holds a grant for
-        it; collection hits carry ``file_path`` metadata.
+        ``text``/``source``/``timestamp``/``confidence``/``metadata``/``score_kind``.
+        ``score_kind`` is one of ``"graph"`` (KG confidence), ``"cosine"``
+        (vector similarity), ``"bm25-rank"`` (BM25 rank), or ``"none"``
+        (unknown/absent). Scoped to ``agent``. Optional ``project`` scopes the
+        search to one project; ``also_include`` (a list of agent names, only
+        honoured with ``project``) adds those agents' memories within the
+        project (cross-agent reads). Optional ``collection`` (an id from
+        ``memory_list_collections``) adds that collection's indexed content when
+        the agent holds a grant for it; collection hits carry ``file_path``
+        metadata.
         """
         opts: dict = {}
         if project:
@@ -132,6 +233,60 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         return await _dispatch(
             service.search(query, agent=agent, data_dir=data_dir, limit=limit, **opts)
         )
+
+    @mcp.tool()
+    async def memory_answer_context(
+        query: str,
+        agent: str,
+        budget_tokens: int,
+        project: str | None = None,
+        also_include: list[str] | None = None,
+        collection: str | None = None,
+        limit: int | None = None,
+        neighbors: int = 2,
+        now: str | None = None,
+        include_facts: bool = False,
+        grow: bool = True,
+    ) -> dict:
+        """Build the context to answer ``query`` from, inside a token budget.
+
+        Like ``memory_search`` (same scoping and grants) but returns one
+        answer-ready string: ``Current date:`` then dated session blocks,
+        oldest first, each turn whole and in order. Every candidate session
+        first gets its matching turns with ``neighbors`` turns either side;
+        budget left over then grows sessions to the whole session, best
+        match first. ``budget_tokens`` is the evidence budget for the returned
+        string (see ``default_budget_tokens``). A session that does not fit whole
+        is trimmed to the hits that fit, never cut mid-turn. Returns ``{"context", "guidance",
+        "sessions_included", "sessions_trimmed", "sessions_dropped", "hits_total", "tokens_used",
+        "budget_available", "expanded"}``; answer from ``context`` following
+        ``guidance``.
+        """
+        opts: dict = {}
+        if project:
+            opts["project"] = project
+        if also_include:
+            opts["also_include"] = also_include
+        if collection:
+            opts["collections"] = [collection]
+        if limit is not None:
+            from .answer_context import MAX_LIMIT  # noqa: PLC0415
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+                raise ValueError("limit must be a positive integer")
+            if limit > MAX_LIMIT:
+                raise ValueError(f"limit must be <= {MAX_LIMIT}")
+            opts["limit"] = limit
+        if now is not None:
+            opts["now"] = now
+        if isinstance(budget_tokens, bool) or not isinstance(budget_tokens, int) or budget_tokens < 0:
+            raise ValueError("budget_tokens must be a non-negative integer")
+        # Library calls impose no upper bound on budget_tokens; the MCP
+        # server caps it at 1,000,000.
+        if budget_tokens > 1_000_000:
+            raise ValueError("budget_tokens must be <= 1000000")
+        return await _dispatch(service.answer_context(
+            query, agent=agent, data_dir=data_dir, budget_tokens=budget_tokens,
+            neighbors=neighbors, include_facts=include_facts, grow=grow, **opts))
 
     @mcp.tool()
     async def memory_list_projects() -> list[dict]:

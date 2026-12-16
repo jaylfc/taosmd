@@ -9,6 +9,7 @@ deterministic fake embedder so ONNX/QMD are never required.
 """
 
 from __future__ import annotations
+import hashlib
 
 import asyncio
 import sqlite3
@@ -28,7 +29,7 @@ def _patch_embedder(stores: dict) -> None:
     vmem = stores["vector"]
 
     async def _fake_embed(text: str, task: str = "search_document") -> list[float]:
-        h = hash(text) & 0xFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big")
         return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
 
     vmem.embed = _fake_embed  # type: ignore[assignment]
@@ -201,7 +202,8 @@ def test_reconcile_does_not_resurrect_superseded_entry(isolated):
 
     # Supersede the vector copy of the first turn (correction path).
     superseded = asyncio.run(
-        taosmd_api.supersede_vectors("old fact about jay", data_dir=str(data_dir))
+        taosmd_api.supersede_vectors(
+            "old fact about jay", agent=agent, data_dir=str(data_dir))
     )
     assert superseded == 1
 

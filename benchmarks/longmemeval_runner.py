@@ -22,12 +22,31 @@ from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from benchmarks.product_context import (
+    CONTEXT_MODES,
+    PRODUCT_AGENT,
+    DEFAULT_READER_OVERHEAD,
+    PRODUCT_PROMPT,
+    PRODUCT_USER_PROMPT,
+    count_in,
+    check_ingest,
+    new_product_dir,
+    product_environment,
+    require_healthy,
+    product_meta as _product_meta,
+    reader_ctx_problem,
+    refuse,
+    release_product_stores,
+    resolve_context_mode as _resolve_context_mode,
+)
+from benchmarks import openai_reader
+from taosmd import api as _api
+from taosmd.answer_context import answer_context as _answer_context
 from taosmd.knowledge_graph import TemporalKnowledgeGraph
 from taosmd.archive import ArchiveStore
 from taosmd.memory_extractor import process_conversation_turn
 from taosmd.context_assembler import ContextAssembler
 from taosmd.retrieval import retrieve as _retrieve
-from taosmd.retrieval import _hit_session_date
 from taosmd.vector_memory import VectorMemory
 
 
@@ -79,6 +98,9 @@ SAMPLE_SEED = os.environ.get("TAOSMD_SAMPLE_SEED")
 # is opt-in rather than silently bumped here.
 VALID_STREAMS = {"assembler", "fts", "vector"}
 
+# First versioned result-row schema is 2: unversioned rows are treated as 1.
+SCHEMA_VERSION = 2
+
 
 def _date_frame_from_env() -> str:
     """Parse TAOSMD_LME_DATE_FRAME, exiting 2 on invalid values.
@@ -112,6 +134,18 @@ def _parse_haystack_date(value: str):
     return datetime.strptime(value, "%Y/%m/%d (%a) %H:%M")
 
 
+def _hit_session_date(hit: dict) -> str | None:
+    """Extract session_date from a hit, tolerating flat or nested metadata."""
+    meta = hit.get("metadata", {}) or {}
+    sd = meta.get("session_date")
+    if sd:
+        return sd
+    inner = meta.get("metadata")
+    if isinstance(inner, dict):
+        return inner.get("session_date")
+    return None
+
+
 def _validate_dates(item: dict, date_frame: str, question_id: str | None = None):
     """Validate that required dates are present and parseable for non-off arms.
 
@@ -120,7 +154,9 @@ def _validate_dates(item: dict, date_frame: str, question_id: str | None = None)
     if date_frame == "off":
         return
 
-    qid = question_id or item.get("question_id") or item.get("question", "unknown")[:50]
+    qid = question_id or item.get("question_id")
+    if not qid:
+        qid = f"<no question_id> {item.get('question', 'unknown')[:50]}"
 
     # question_date required for question/both/labelled
     if date_frame in ("question", "both", "labelled"):
@@ -249,7 +285,7 @@ _reranker = None
 def _gen_options(**extra):
     """Ollama options dict, carrying num_ctx only when it was explicitly set."""
     opts = dict(extra)
-    if NUM_CTX:
+    if NUM_CTX and "num_ctx" not in opts:
         opts["num_ctx"] = NUM_CTX
     return opts
 
@@ -267,6 +303,23 @@ def sample_dataset(dataset, limit, seed=None):
         random.Random(int(seed)).shuffle(ds)
         return ds[:limit]
     return dataset[:limit]
+
+
+def _read_question_ids(path: str) -> list[str]:
+    with open(path, encoding="utf-8") as f:
+        return [line.strip() for line in f if line.strip()]
+
+
+def select_question_ids(dataset: list[dict], ids: list[str]) -> list[dict]:
+    """The dataset items for ``ids``, in file order. Raises ValueError when any
+    id is absent."""
+    by_id = {str(item.get("question_id", "")): item for item in dataset}
+    missing = [qid for qid in ids if qid not in by_id]
+    if missing:
+        raise ValueError("--question-ids lists ids not in the dataset: "
+                         + ", ".join(missing[:10])
+                         + (" ..." if len(missing) > 10 else ""))
+    return [by_id[qid] for qid in ids]
 
 
 def _get_reranker():
@@ -347,7 +400,13 @@ def _parse_verdict(content: str) -> bool:
     return "CORRECT" in j
 
 
-async def score_answer_llm(client, predicted: str, gold: str, question: str, question_id: str = "") -> bool:
+class JudgeError(RuntimeError):
+    """The judge call failed (timeout, HTTP error): not a verdict."""
+
+
+async def score_answer_llm(client, predicted: str, gold: str, question: str, question_id: str = "",
+                           timeout: float = 30, raise_on_error: bool = False,
+                           model: str | None = None, url: str | None = None) -> bool:
     """Score using LLM-as-judge (official LongMemEval approach).
 
     For abstention questions (question_id ending in "_abs") the string filter is
@@ -355,28 +414,62 @@ async def score_answer_llm(client, predicted: str, gold: str, question: str, que
     prediction is CORRECT when it says the information is not available / was not
     mentioned / cannot be determined, and INCORRECT when it asserts a specific
     answer. Non-abstention questions use JUDGE_PROMPT, byte-identical to master.
+
+    ``model`` and ``url`` default to JUDGE_MODEL and REMOTE_LLM_URL; the rescore
+    tool (longmemeval_rescore.py) passes its own judge here.
     """
     is_abs = question_id.endswith("_abs")
     template = ABSTENTION_JUDGE_PROMPT if is_abs else JUDGE_PROMPT
     prompt = template.format(question=question, gold=gold, predicted=predicted)
     try:
         resp = await client.post(
-            f"{REMOTE_LLM_URL}/api/chat",
+            f"{url or REMOTE_LLM_URL}/api/chat",
             json={
-                "model": JUDGE_MODEL,
+                "model": model or JUDGE_MODEL,
                 "messages": [{"role": "user", "content": prompt}],
                 "stream": False,
                 "think": False,
                 "options": {"temperature": 0, "num_predict": 16},
             },
-            timeout=30,
+            timeout=timeout,
         )
         if resp.status_code == 200:
             content = resp.json().get("message", {}).get("content", "")
             return _parse_verdict(content)
-    except Exception:
-        pass
+        if raise_on_error:
+            raise JudgeError(f"HTTP {resp.status_code}")
+    except JudgeError:
+        raise
+    except Exception as exc:
+        if raise_on_error:
+            raise JudgeError(f"{type(exc).__name__}: {exc}") from exc
     return False
+
+
+# Non-answers on a non-abstention question are scored incorrect without a judge
+# call. The rescore tool applies the same gate, so saved answers are judged
+# exactly as an inline run would judge them.
+IDK_PHRASES = ("i don't know", "i do not know", "i'm sorry", "not in the context",
+               "does not contain", "no information")
+
+
+def is_abstention_answer(answer: str) -> bool:
+    """True when the answer is empty or declines (contains an IDK_PHRASES entry)."""
+    return not answer or any(idk in answer.lower() for idk in IDK_PHRASES)
+
+
+def needs_judge(answer: str, question_id: str, answer_error: str | None = None) -> bool:
+    """Whether an answer goes to the judge; False means it is scored incorrect.
+
+    A failed reader call is never judged. Abstention questions are always
+    judged (saying the information is unavailable is the right answer there).
+    Other questions skip the judge for an empty or declining answer.
+    """
+    if answer_error:
+        return False
+    if question_id.endswith("_abs"):
+        return True
+    return not is_abstention_answer(answer)
 
 
 def score_answer(predicted: str, gold: str) -> bool:
@@ -412,6 +505,246 @@ async def llm_answer(client, context: str, question: str, date_frame: str = "off
     except Exception:
         pass
     return ""
+
+
+def _check_product_mode(args, reader_ctx_tokens, date_frame: str) -> None:
+    """Refuse product-mode runs that would silently ignore a setting.
+
+    Product mode builds the context only through taosmd.answer_context, so the
+    legacy levers do not apply. A flag that is set but ignored would make two
+    arms look different when they are the same run. Self-verify is the one
+    exception: production has no verify pass, so it is forced off (see
+    run_benchmark) rather than refused.
+    """
+    problems = reader_ctx_problem(reader_ctx_tokens)
+    if getattr(args, "graph_expansion", 0):
+        problems.append("--graph-expansion does not apply")
+    if getattr(args, "retrieval_path", "retrieve") != "retrieve":
+        problems.append("--retrieval-path does not apply")
+    if getattr(args, "report_retrieval_delta", False):
+        problems.append("--report-retrieval-delta does not apply")
+    if date_frame != "off":
+        problems.append("TAOSMD_LME_DATE_FRAME does not apply (the context always carries session dates)")
+    if "TAOSMD_LME_STREAMS" in os.environ:
+        problems.append("TAOSMD_LME_STREAMS does not apply")
+    for flag, name in ((RERANK, "TAOSMD_RERANK"), (DECOMPOSE, "TAOSMD_DECOMPOSE")):
+        if flag:
+            problems.append(f"{name} does not apply")
+    refuse(problems)
+
+
+def _haystack_session_ids(item: dict) -> list[str]:
+    """Neutral ids stored with the haystack: ``s<index>``.
+
+    The dataset's own ids are NOT stored: evidence sessions are named
+    ``answer_...``, and a stored id is searchable text (the archive line and
+    full-text index hold it), so ingesting it could let a question about an
+    "answer" retrieve the gold session. They are mapped back only when
+    results are written (:func:`_dataset_ids`).
+    """
+    return [f"s{si}" for si in range(len(item.get("haystack_sessions", [])))]
+
+
+def _dataset_ids(item: dict) -> dict[str, str]:
+    """``s<index>`` -> the dataset's own session id (identity when it has none)."""
+    given = item.get("haystack_session_ids")
+    sessions = item.get("haystack_sessions", [])
+    neutral = _haystack_session_ids(item)
+    if isinstance(given, list) and len(given) == len(sessions):
+        return {n: str(g) for n, g in zip(neutral, given)}
+    return {n: n for n in neutral}
+
+
+def gold_evidence(item: dict) -> dict:
+    """What the dataset marks as the evidence: ``turns`` (a set of
+    ``(session_id, turn_index)`` from ``has_answer``) and ``sessions``
+    (``answer_session_ids``). Either may be empty when the item lacks it."""
+    ids = _haystack_session_ids(item)
+    turns = set()
+    for si, session in enumerate(item.get("haystack_sessions", [])):
+        for ti, turn in enumerate(session):
+            if turn.get("has_answer"):
+                turns.add((ids[si], ti))
+    gold_names = {str(x) for x in item.get("answer_session_ids") or []}
+    sessions = {n for n, d in _dataset_ids(item).items() if d in gold_names}
+    return {"turns": turns, "sessions": sessions}
+
+
+def haystack_turns(item: dict) -> list[dict]:
+    """The haystack as normal ingest turns: one dict per turn, in order.
+
+    Each carries the session id, its position in the session and the session's
+    own date, so a real ``taosmd.ingest`` call stores everything answer_context
+    needs; the runner holds nothing the product does not.
+    """
+    dates = item.get("haystack_dates") or []
+    ids = _haystack_session_ids(item)
+    turns = []
+    for si, session in enumerate(item.get("haystack_sessions", [])):
+        for ti, turn in enumerate(session):
+            content = turn.get("content", "")
+            if not content:
+                continue
+            row = {
+                "role": turn.get("role", "user"),
+                "content": content,
+                "session_id": ids[si],
+                "turn_index": ti,
+            }
+            if si < len(dates) and dates[si]:
+                row["session_date"] = dates[si]
+            turns.append(row)
+    return turns
+
+
+async def ingest_haystack_product(item: dict, data_dir: str) -> dict:
+    """Ingest one question's haystack through the normal product ingest path."""
+    result = await _api.ingest(haystack_turns(item), agent=PRODUCT_AGENT, data_dir=data_dir)
+    check_ingest(result, f"question {item.get('question_id', '')!r}")
+    return result
+
+
+async def build_product_context(
+    item: dict,
+    data_dir: str,
+    reader_ctx_tokens: int,
+    *,
+    limit: int | None = None,
+    neighbors: int | None = None,
+) -> dict:
+    """The context for one question, built only by taosmd.answer_context.
+
+    ``limit`` / ``neighbors`` left as None use the product defaults. No
+    character cut is applied anywhere on this path: the token budget in
+    answer_context is the only limit.
+    """
+    opts = {}
+    if limit is not None:
+        opts["limit"] = limit
+    if neighbors is not None:
+        opts["neighbors"] = neighbors
+    return await _answer_context(
+        item["question"],
+        agent=PRODUCT_AGENT,
+        data_dir=data_dir,
+        budget_tokens=reader_ctx_tokens,
+        now=item.get("question_date"),
+        **opts,
+    )
+
+
+class ReaderError(RuntimeError):
+    """The reader call failed (timeout, HTTP error). Never scored as an answer."""
+
+
+async def llm_answer_product(client, context: str, question: str, guidance: str,
+                             num_ctx: int, timeout: float = 600.0,
+                             guidance_as_system: bool = False) -> tuple[str, int | None]:
+    """Generate the answer from an answer_context result.
+
+    The guidance text is the instruction, the context goes in whole (no
+    character cut), and ``num_ctx`` is the Ollama window to use: the evidence
+    budget plus the reader overhead (the budget bounds only the context string).
+    Returns ``(answer, prompt_tokens)``; ``prompt_tokens`` is the
+    server's own count of the prompt it read (Ollama's ``prompt_eval_count``)
+    so a prompt the server truncated or a token estimate that was too low shows
+    in the results. A failed call raises :class:`ReaderError` instead of
+    returning an empty answer, so a timeout is never scored as a wrong answer.
+    ``guidance_as_system`` sends the guidance as a system message and the
+    context plus question as the user message (default off: unchanged).
+    """
+    if guidance_as_system:
+        messages = openai_reader.build_messages(
+            PRODUCT_USER_PROMPT.format(context=context, question=question), system=guidance)
+    else:
+        prompt = PRODUCT_PROMPT.format(guidance=guidance, context=context, question=question)
+        messages = [{"role": "user", "content": prompt}]
+    try:
+        resp = await client.post(
+            f"{REMOTE_LLM_URL}/api/chat",
+            json={
+                "model": REMOTE_LLM_MODEL,
+                "messages": messages,
+                "stream": False,
+                "think": False,
+                "options": _gen_options(num_ctx=num_ctx, temperature=0, num_predict=100),
+            },
+            timeout=timeout,
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"HTTP {resp.status_code}")
+        body = resp.json()
+    except Exception as exc:
+        raise ReaderError(f"{type(exc).__name__}: {exc}") from exc
+    return body.get("message", {}).get("content", ""), body.get("prompt_eval_count")
+
+
+async def llm_answer_product_openai(client, reader: openai_reader.ReaderConfig, context: str,
+                                    question: str, guidance: str,
+                                    timeout: float = 600.0) -> tuple[str, dict]:
+    """The product-mode reader on the openai backend: ``(answer, meta)``.
+
+    Same prompt as :func:`llm_answer_product`; the answer is the message
+    content only (never reasoning_content). A failed call raises
+    :class:`ReaderError`.
+    """
+    if reader.guidance_as_system:
+        user, system = PRODUCT_USER_PROMPT.format(context=context, question=question), guidance
+    else:
+        user = PRODUCT_PROMPT.format(guidance=guidance, context=context, question=question)
+        system = None
+    try:
+        return await reader.answer(client, user, system=system, timeout=timeout)
+    except openai_reader.ReaderRequestError as exc:
+        # Already "<OriginalType>: <message>" with the host redacted.
+        raise ReaderError(str(exc)) from None
+
+
+def _check_reader_args(args, context_mode: str, use_llm: bool) -> openai_reader.ReaderConfig | None:
+    """Refuse reader flags that would be ignored; build the openai reader."""
+    if args is None:
+        return None
+    backend = getattr(args, "llm_backend", "ollama") or "ollama"
+    problems = openai_reader.openai_flag_problems(args, backend)
+    gas = bool(getattr(args, "guidance_as_system", False))
+    if gas and context_mode != "product":
+        problems.append("--guidance-as-system needs --context product")
+    if backend != "openai":
+        if getattr(args, "top_k", None) is not None:
+            problems.append("--top-k needs --llm-backend openai")
+        refuse(problems)
+        return None
+    if context_mode != "product":
+        problems.append("--llm-backend openai needs --context product")
+    if not use_llm:
+        problems.append("--llm-backend openai needs --llm")
+    if not getattr(args, "llm_server_url", None):
+        problems.append("--llm-backend openai needs --llm-server-url")
+    if not getattr(args, "model", None):
+        problems.append("--llm-backend openai needs --model")
+    reader = None
+    if not problems:
+        try:
+            reader = openai_reader.ReaderConfig(
+                base_url=args.llm_server_url, model=args.model,
+                temperature=float(getattr(args, "gen_temp", 0.0)),
+                max_tokens=getattr(args, "max_tokens", None),
+                reasoning_effort=getattr(args, "reasoning_effort", None),
+                api_key_env=getattr(args, "api_key_env", None),
+                system_prefix_file=getattr(args, "system_prefix_file", None),
+                endpoint_label=getattr(args, "endpoint_label", None),
+                guidance_as_system=gas,
+                taostask_ref=getattr(args, "taostask_ref", None),
+                top_p=getattr(args, "top_p", None),
+                top_k=getattr(args, "top_k", None),
+                min_p=getattr(args, "min_p", None),
+                presence_penalty=getattr(args, "presence_penalty", None),
+                repetition_penalty=getattr(args, "repetition_penalty", None),
+            )
+        except (OSError, ValueError) as exc:
+            problems.append(str(exc))
+    refuse(problems)
+    return reader
 
 
 MULTIHOP_PROMPT = """Split this question into 2 or 3 shorter, focused sub-queries that together cover everything needed to answer it. Respond with one sub-query per line. No numbering, no explanation.
@@ -681,12 +1014,18 @@ def _apply_date_framing(
                     pass
         if served_dates:
             latest_dt = max(served_dates)
-            latest_str = latest_dt.strftime("%Y/%m/%d (%a) %H:%M")
             new_results = []
             for _, _, r in dated_results:
                 text = r.get("text", "")
                 sd = _hit_session_date(r)
-                if sd == latest_str:
+                is_latest = False
+                if sd:
+                    try:
+                        if datetime.strptime(sd, "%Y/%m/%d (%a) %H:%M") == latest_dt:
+                            is_latest = True
+                    except ValueError:
+                        pass
+                if sd and is_latest:
                     text = text.replace(
                         f"[Session date: {sd}]",
                         f"[Session date: {sd}, most recent]",
@@ -901,6 +1240,19 @@ async def run_benchmark(
     out_path = ""
     writer_url = None
     writer_model = "default"
+    context_mode = "legacy"
+    reader_ctx_tokens = None
+    reader_overhead = DEFAULT_READER_OVERHEAD
+    answer_limit = None
+    answer_neighbors = None
+    reader_timeout = 600.0
+    product_env = None
+    answer_failures = 0
+    guidance_as_system = False
+    taostask_ref = None
+    reader_answers: list[str] = []
+    reader_metas: list[dict] = []
+    no_inline_judge = False
     if args is not None:
         limit = args.limit
         question_type = args.type
@@ -911,12 +1263,34 @@ async def run_benchmark(
         out_path = args.out
         writer_url = getattr(args, "writer_url", None)
         writer_model = getattr(args, "writer_model", None)
+        context_mode = _resolve_context_mode(args)
+        reader_ctx_tokens = getattr(args, "reader_ctx_tokens", None)
+        reader_overhead = getattr(args, "reader_overhead_tokens", None)
+        if reader_overhead is None:
+            reader_overhead = DEFAULT_READER_OVERHEAD
+        answer_limit = getattr(args, "answer_limit", None)
+        answer_neighbors = getattr(args, "answer_neighbors", None)
+        reader_timeout = float(getattr(args, "reader_timeout", None) or 600.0)
+        guidance_as_system = bool(getattr(args, "guidance_as_system", False))
+        taostask_ref = getattr(args, "taostask_ref", None)
+        no_inline_judge = bool(getattr(args, "no_inline_judge", False))
+    if no_inline_judge and not use_llm:
+        print("  ERROR: --no-inline-judge needs --llm (without a reader there is no "
+              "answer to judge later).", file=sys.stderr)
+        sys.exit(2)
+    reader = _check_reader_args(args, context_mode, use_llm)
 
     # Parse TAOSMD_LME_STREAMS (exits on invalid value)
     streams = _parse_streams_env()
 
     # Date framing arm (E-036)
     date_frame = _date_frame_from_env()
+    self_verify = SELF_VERIFY
+    if context_mode == "product":
+        _check_product_mode(args, reader_ctx_tokens, date_frame)
+        if self_verify:
+            print("  NOTE: TAOSMD_SELF_VERIFY is ignored in product mode (production has no verify pass).")
+            self_verify = False
 
     print("=" * 70)
     print("LongMemEval Benchmark -- taOSmd")
@@ -925,6 +1299,9 @@ async def run_benchmark(
         f"  retrieval_path={retrieval_path}  graph_expansion={graph_expansion}  "
         f"num_ctx={NUM_CTX or 'ollama-default'}  streams={streams}  date_frame={date_frame}"
     )
+    if context_mode == "product":
+        print(f"  context=product  reader_ctx_tokens={reader_ctx_tokens}  "
+              f"answer_limit={answer_limit or 'default'}  neighbors={answer_neighbors if answer_neighbors is not None else 'default'}")
 
     # Refuse rather than silently run two identical arms. Exits non-zero on
     # purpose so an automated chain checking $? reads a refusal as a failure.
@@ -961,12 +1338,22 @@ async def run_benchmark(
     # Load dataset
     dataset = load_dataset()
 
-    if question_type:
-        dataset = [q for q in dataset if q["question_type"] == question_type]
-        print(f"Filtered to type: {question_type} ({len(dataset)} questions)")
+    question_ids = getattr(args, "question_ids", None) if args is not None else None
+    if question_ids:
+        try:
+            ids = _read_question_ids(question_ids)
+            dataset = select_question_ids(dataset, ids)
+        except (OSError, ValueError) as exc:
+            print(f"  ERROR: {exc}", file=sys.stderr)
+            sys.exit(2)
+        print(f"Running {len(dataset)} questions from {question_ids} (file order)")
+    else:
+        if question_type:
+            dataset = [q for q in dataset if q["question_type"] == question_type]
+            print(f"Filtered to type: {question_type} ({len(dataset)} questions)")
 
-    dataset = sample_dataset(dataset, limit, SAMPLE_SEED)
-    print(f"Running {len(dataset)} questions" + (f" (sampled, seed={SAMPLE_SEED})" if SAMPLE_SEED else ""))
+        dataset = sample_dataset(dataset, limit, SAMPLE_SEED)
+        print(f"Running {len(dataset)} questions" + (f" (sampled, seed={SAMPLE_SEED})" if SAMPLE_SEED else ""))
 
     results_by_type = {}
     all_results: list[dict] = []
@@ -1000,151 +1387,241 @@ async def run_benchmark(
         question_date = item.get("question_date")
 
         # Validate dates for non-off arms (exits 1 on failure)
-        _validate_dates(item, date_frame, question_id=item.get("question_id") or question[:50])
-
-        # Create fresh KG + archive + vector memory per question (isolated test)
-        tmp = tempfile.mkdtemp()
-        kg = TemporalKnowledgeGraph(db_path=os.path.join(tmp, "kg.db"))
-        archive = ArchiveStore(archive_dir=os.path.join(tmp, "archive"), index_path=os.path.join(tmp, "idx.db"))
-        vmem = VectorMemory(
-            db_path=os.path.join(tmp, "vectors.db"),
-            embed_mode=os.environ.get("TAOSMD_EMBED_MODE", "onnx"),
-            onnx_path=os.environ.get(
-                "TAOSMD_ONNX_PATH",
-                os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models", "minilm-onnx"),
-            ),
+        _validate_dates(
+            item, "both" if context_mode == "product" else date_frame,
+            question_id=item.get("question_id"),
         )
-        await kg.init()
-        await archive.init()
+        product_meta = None
+        answer_error = None
 
-        import httpx as _httpx
-        embed_client = _httpx.AsyncClient(timeout=15)
-        await vmem.init(http_client=embed_client)
+        if context_mode == "product":
+            product_dir = new_product_dir()
+            try:
+                t0 = time.time()
+                await ingest_haystack_product(item, product_dir)
+                if product_env is None:
+                    product_env = await product_environment(product_dir)
+                    print(f"  product environment: {product_env}")
+                    require_healthy(product_env)
+                ingest_time = time.time() - t0
+                t1 = time.time()
+                prod = await build_product_context(
+                    item, product_dir, reader_ctx_tokens,
+                    limit=answer_limit, neighbors=answer_neighbors,
+                )
+                query_time = time.time() - t1
+            finally:
+                await release_product_stores(product_dir)
+            full_context = prod["context"]
+            delta = None
+            gold = gold_evidence(item)
+            names = _dataset_ids(item)
+            product_meta = _product_meta(prod)
+            for key in ("included", "dropped"):
+                for block in product_meta[key]:
+                    block["session_id"] = names.get(block["session_id"], block["session_id"])
+            in_ctx = {b["session_id"] for b in prod["included"]}
+            out_ctx = {b["session_id"] for b in prod["dropped"]}
+            product_meta["evidence"] = {
+                "turns_included": count_in(prod["included"], gold["turns"]),
+                "turns_dropped": count_in(prod["dropped"], gold["turns"]),
+                "turns_total": len(gold["turns"]),
+                "sessions_included": len(gold["sessions"] & in_ctx),
+                "sessions_trimmed": len(gold["sessions"] & in_ctx & out_ctx),
+                "sessions_dropped": len(gold["sessions"] & (out_ctx - in_ctx)),
+                "sessions_total": len(gold["sessions"]),
+            }
+        else:
+            # Create fresh KG + archive + vector memory per question (isolated test)
+            tmp = tempfile.mkdtemp()
+            kg = TemporalKnowledgeGraph(db_path=os.path.join(tmp, "kg.db"))
+            archive = ArchiveStore(archive_dir=os.path.join(tmp, "archive"), index_path=os.path.join(tmp, "idx.db"))
+            vmem = VectorMemory(
+                db_path=os.path.join(tmp, "vectors.db"),
+                embed_mode=os.environ.get("TAOSMD_EMBED_MODE", "onnx"),
+                onnx_path=os.environ.get(
+                    "TAOSMD_ONNX_PATH",
+                    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models", "minilm-onnx"),
+                ),
+            )
+            await kg.init()
+            await archive.init()
 
-        # Ingest conversation sessions
-        t0 = time.time()
-        for si, session in enumerate(sessions):
-            session_date = haystack_dates[si] if si < len(haystack_dates) else ""
-            date_prefix = f"[Session date: {session_date}]\n" if (date_frame in ("sessions", "both", "labelled") and session_date) else ""
-            # Build session-level text blocks for embedding
-            session_text = ""
-            for turn in session:
-                content = turn.get("content", "")
-                role = turn.get("role", "user")
-                if content:
-                    # Extract facts into KG
-                    if writer_url:
-                        result = await process_conversation_turn(
-                            content, agent_name="assistant" if role == "assistant" else None,
-                            kg=kg, archive=archive, source="longmemeval",
-                            llm_url=writer_url,
-                            http_client=writer_client,
-                            extraction_model=writer_model,
-                        )
-                        method = result.get("method", "regex")
-                        if method == "llm":
-                            method_llm_count += 1
+            import httpx as _httpx
+            embed_client = _httpx.AsyncClient(timeout=15)
+            await vmem.init(http_client=embed_client)
+
+            # Ingest conversation sessions
+            t0 = time.time()
+            for si, session in enumerate(sessions):
+                session_date = haystack_dates[si] if si < len(haystack_dates) else ""
+                date_prefix = f"[Session date: {session_date}]\n" if (date_frame in ("sessions", "both", "labelled") and session_date) else ""
+                # Build session-level text blocks for embedding
+                session_text = ""
+                for turn in session:
+                    content = turn.get("content", "")
+                    role = turn.get("role", "user")
+                    if content:
+                        # Extract facts into KG
+                        if writer_url:
+                            result = await process_conversation_turn(
+                                content, agent_name="assistant" if role == "assistant" else None,
+                                kg=kg, archive=archive, source="longmemeval",
+                                llm_url=writer_url,
+                                http_client=writer_client,
+                                extraction_model=writer_model,
+                            )
+                            method = result.get("method", "regex")
+                            if method == "llm":
+                                method_llm_count += 1
+                            else:
+                                method_regex_count += 1
+                            total_turns += 1
                         else:
+                            result = await process_conversation_turn(
+                                content, agent_name="assistant" if role == "assistant" else None,
+                                kg=kg, archive=archive, source="longmemeval",
+                            )
+                            total_turns += 1
                             method_regex_count += 1
-                        total_turns += 1
-                    else:
-                        result = await process_conversation_turn(
-                            content, agent_name="assistant" if role == "assistant" else None,
-                            kg=kg, archive=archive, source="longmemeval",
+                        # Archive raw content (with date prefix for sessions/both/labelled)
+                        archived_content = date_prefix + content if date_prefix else content
+                        await archive.record(
+                            "conversation",
+                            {"role": role, "content": archived_content},
+                            summary=archived_content[:80],
                         )
-                        total_turns += 1
-                        method_regex_count += 1
-                    # Archive raw content (with date prefix for sessions/both/labelled)
-                    archived_content = date_prefix + content if date_prefix else content
-                    await archive.record(
-                        "conversation",
-                        {"role": role, "content": archived_content},
-                        summary=archived_content[:80],
-                    )
-                    session_text += f"\n[{role}]: {content}"
+                        session_text += f"\n[{role}]: {content}"
 
-            # Embed the full session as one block (better for multi-turn recall)
-            if session_text:
-                # Split into ~500 char chunks with overlap for embedding
-                chunks = []
-                words = session_text.split()
-                chunk_size = 100  # words per chunk
-                overlap = 20
-                for start in range(0, len(words), chunk_size - overlap):
-                    chunk = " ".join(words[start:start + chunk_size])
-                    if chunk.strip():
-                        chunks.append(chunk)
-                for chunk in chunks:
-                    # Add date prefix to each chunk for sessions/both/labelled
-                    prefixed_chunk = date_prefix + chunk if date_prefix else chunk
-                    metadata = {"session": si}
-                    if date_frame in ("sessions", "both", "labelled") and session_date:
-                        metadata["session_date"] = session_date
-                    await vmem.add(prefixed_chunk, metadata=metadata)
+                # Embed the full session as one block (better for multi-turn recall)
+                if session_text:
+                    # Split into ~500 char chunks with overlap for embedding
+                    chunks = []
+                    words = session_text.split()
+                    chunk_size = 100  # words per chunk
+                    overlap = 20
+                    for start in range(0, len(words), chunk_size - overlap):
+                        chunk = " ".join(words[start:start + chunk_size])
+                        if chunk.strip():
+                            chunks.append(chunk)
+                    for chunk in chunks:
+                        # Add date prefix to each chunk for sessions/both/labelled
+                        prefixed_chunk = date_prefix + chunk if date_prefix else chunk
+                        metadata = {"session": si}
+                        if date_frame in ("sessions", "both", "labelled") and session_date:
+                            metadata["session_date"] = session_date
+                        await vmem.add(prefixed_chunk, metadata=metadata)
 
-        ingest_time = time.time() - t0
+            ingest_time = time.time() - t0
 
-        # Query taOSmd: assembled context + raw archive FTS + the vector stage,
-        # the last of which now runs through taosmd.retrieval.retrieve().
-        t1 = time.time()
-        full_context = await retrieve_context(
-            question, kg, archive, vmem,
-            llm_client=llm_client,
-            graph_expansion=graph_expansion,
-            retrieval_path=retrieval_path,
-            streams=streams,
-            date_frame=date_frame,
-            haystack_dates=haystack_dates,
-        )
-        query_time = time.time() - t1
-
-        # Anchor evidence: with the flag on, also build the pre-wiring context
-        # and record how far the two diverge, so "does the default path still
-        # reproduce the published numbers?" is answered with a measurement.
-        delta = None
-        if report_retrieval_delta:
-            legacy_ctx = await retrieve_context(
+            # Query taOSmd: assembled context + raw archive FTS + the vector stage,
+            # the last of which now runs through taosmd.retrieval.retrieve().
+            t1 = time.time()
+            full_context = await retrieve_context(
                 question, kg, archive, vmem,
                 llm_client=llm_client,
-                retrieval_path="legacy",
+                graph_expansion=graph_expansion,
+                retrieval_path=retrieval_path,
                 streams=streams,
                 date_frame=date_frame,
                 haystack_dates=haystack_dates,
             )
-            delta = {
-                "legacy_chars": len(legacy_ctx),
-                "wired_chars": len(full_context),
-                "identical": legacy_ctx == full_context,
-            }
-            print(
-                f"    [DELTA] q={i} legacy={delta['legacy_chars']} "
-                f"wired={delta['wired_chars']} identical={delta['identical']}"
-            )
+            query_time = time.time() - t1
+
+            # Anchor evidence: with the flag on, also build the pre-wiring context
+            # and record how far the two diverge, so "does the default path still
+            # reproduce the published numbers?" is answered with a measurement.
+            delta = None
+            if report_retrieval_delta:
+                legacy_ctx = await retrieve_context(
+                    question, kg, archive, vmem,
+                    llm_client=llm_client,
+                    retrieval_path="legacy",
+                    streams=streams,
+                    date_frame=date_frame,
+                    haystack_dates=haystack_dates,
+                )
+                delta = {
+                    "legacy_chars": len(legacy_ctx),
+                    "wired_chars": len(full_context),
+                    "identical": legacy_ctx == full_context,
+                }
+                print(
+                    f"    [DELTA] q={i} legacy={delta['legacy_chars']} "
+                    f"wired={delta['wired_chars']} identical={delta['identical']}"
+                )
 
         question_id = item.get("question_id", "")
         is_abstention = question_id.endswith("_abs")
 
+        async def _judge_checked(client, ans, gold, q, qid):
+            """Judge call; in product mode a failed call is counted, not scored."""
+            nonlocal answer_failures
+            if context_mode != "product":
+                return await score_answer_llm(client, ans, gold, q, question_id=qid)
+            try:
+                return await score_answer_llm(client, ans, gold, q, question_id=qid,
+                                              timeout=reader_timeout, raise_on_error=True)
+            except JudgeError as exc:
+                answer_failures += 1
+                product_meta["judge_error"] = str(exc)
+                print(f"    [JUDGE FAILED] q={i}: {exc}", file=sys.stderr)
+                return False
+
+        answer = ""
+        reasoning_tokens = None
         if use_llm and llm_client is not None:
             t_llm = time.time()
             # Step 1: LLM generates answer from recalled context
-            answer = await llm_answer(llm_client, full_context, question, date_frame=date_frame, question_date=question_date)
-            if SELF_VERIFY:
-                answer = await self_verify_answer(llm_client, full_context, question, answer)
-            # Step 2: LLM judges whether answer matches gold (official eval method)
-            if is_abstention:
-                # Abstention questions: never apply the "I don't know" string
-                # filter, because the correct behaviour IS to say the information
-                # is unavailable. Always send to the judge with the abstention
-                # prompt so a correct abstention is scored correct.
-                correct = await score_answer_llm(llm_client, answer, gold_answer, question, question_id=question_id)
-            elif answer and not any(idk in answer.lower() for idk in ("i don't know", "i do not know", "i'm sorry", "not in the context", "does not contain", "no information")):
-                correct = await score_answer_llm(llm_client, answer, gold_answer, question, question_id=question_id)
+            if context_mode == "product":
+                try:
+                    if reader is not None:
+                        answer, rmeta = await llm_answer_product_openai(
+                            llm_client, reader, full_context, question, prod["guidance"],
+                            timeout=reader_timeout)
+                        product_meta["prompt_eval_count"] = rmeta["prompt_tokens"]
+                        product_meta["reader"] = rmeta
+                        product_meta["loop"] = openai_reader.is_repetition_loop(
+                            answer, rmeta.get("finish_reason"))
+                        reader_answers.append(answer)
+                        reader_metas.append(rmeta)
+                        reasoning_tokens = rmeta.get("reasoning_tokens")
+                    else:
+                        answer, prompt_tokens = await llm_answer_product(
+                            llm_client, full_context, question, prod["guidance"],
+                            reader_ctx_tokens + reader_overhead, timeout=reader_timeout,
+                            guidance_as_system=guidance_as_system)
+                        product_meta["prompt_eval_count"] = prompt_tokens
+                    # The openai gateway's window is its own, not num_ctx.
+                    if (reader is None and prompt_tokens is not None
+                            and prompt_tokens >= reader_ctx_tokens + reader_overhead):
+                        product_meta["prompt_truncated"] = True
+                        print(f"    [PROMPT TRUNCATED] q={i}: server read {prompt_tokens} tokens, "
+                              f"window {reader_ctx_tokens + reader_overhead}", file=sys.stderr)
+                except ReaderError as exc:
+                    answer, answer_error = "", str(exc)
+                    product_meta["answer_error"] = answer_error
+                    answer_failures += 1
+                    print(f"    [READER FAILED] q={i}: {answer_error}", file=sys.stderr)
+            else:
+                answer = await llm_answer(llm_client, full_context, question, date_frame=date_frame, question_date=question_date)
+                if self_verify:
+                    answer = await self_verify_answer(llm_client, full_context, question, answer)
+            # Step 2: LLM judges whether answer matches gold (official eval method).
+            # Abstention questions skip the "I don't know" filter (see
+            # needs_judge). With --no-inline-judge nothing is judged here: the
+            # saved answer is scored later by longmemeval_rescore.py.
+            if no_inline_judge:
+                correct = None
+            elif needs_judge(answer, question_id, answer_error):
+                correct = await _judge_checked(llm_client, answer, gold_answer, question, question_id)
             else:
                 correct = False
             llm_time = time.time() - t_llm
             # Debug
             if i < 5:
-                print(f"      [{llm_time:.1f}s] Answer: {(answer or 'EMPTY')[:80]} → {'✓' if correct else '✗'}")
+                mark = "?" if correct is None else ("✓" if correct else "✗")
+                print(f"      [{llm_time:.1f}s] Answer: {(answer or 'EMPTY')[:80]} → {mark}")
         else:
             correct = score_answer_substring(full_context, gold_answer)
 
@@ -1169,19 +1646,30 @@ async def run_benchmark(
             "idx": i,
             "question_type": qtype,
             "question": question,
-            "correct": bool(correct),
+            "question_id": question_id,
+            "gold_answer": gold_answer,
+            "correct": None if correct is None else bool(correct),
+            "answer": answer,
+            "reasoning_tokens": reasoning_tokens,
+            "schema_version": SCHEMA_VERSION,
             "retrieved_chars": len(full_context),
             "context_chars": len(full_context),
             "retrieval_delta": delta,
+            **({"product": product_meta} if product_meta else {}),
         })
 
-        status = "✓" if correct else "✗"
+        status = "?" if correct is None else ("✓" if correct else "✗")
         print(f"  [{i+1:3d}/{len(dataset)}] {status} {qtype:25s} | ingest:{ingest_time:.1f}s query:{query_time:.3f}s | {question[:50]}")
 
-        await archive.close()
-        await kg.close()
-        await vmem.close()
-        await embed_client.aclose()
+        if context_mode != "product":
+            await archive.close()
+            await kg.close()
+            await vmem.close()
+            await embed_client.aclose()
+
+    if no_inline_judge:
+        for data in results_by_type.values():
+            data["correct"] = None
 
     # Results
     overall = total_correct / total_questions * 100 if total_questions > 0 else 0
@@ -1200,20 +1688,26 @@ async def run_benchmark(
     print(f"\n{'='*70}")
     print("RESULTS")
     print(f"{'='*70}")
-    print(f"\n  Overall: {total_correct}/{total_questions} ({overall:.1f}%)")
-    print(f"  Total time: {total_time:.1f}s ({per_q:.1f}s per question)")
+    if no_inline_judge:
+        print(f"\n  Answers saved: {total_questions}. Judging pending (--no-inline-judge): "
+              "score them with benchmarks/longmemeval_rescore.py.")
+        print(f"  Total time: {total_time:.1f}s ({per_q:.1f}s per question)")
+        print(f"{'='*70}")
+    else:
+        print(f"\n  Overall: {total_correct}/{total_questions} ({overall:.1f}%)")
+        print(f"  Total time: {total_time:.1f}s ({per_q:.1f}s per question)")
 
-    print("\n  By question type:")
-    for qtype, data in sorted(results_by_type.items()):
-        pct = data["correct"] / data["total"] * 100 if data["total"] > 0 else 0
-        print(f"    {qtype:30s} {data['correct']:3d}/{data['total']:<3d} ({pct:.1f}%)")
+        print("\n  By question type:")
+        for qtype, data in sorted(results_by_type.items()):
+            pct = data["correct"] / data["total"] * 100 if data["total"] > 0 else 0
+            print(f"    {qtype:30s} {data['correct']:3d}/{data['total']:<3d} ({pct:.1f}%)")
 
-    print("\n  Comparison:")
-    print("    MemPalace (raw verbatim):     96.6%")
-    print("    SuperMemory:                  81.6%")
-    print("    GPT-4o (full context):        ~70%")
-    print(f"    taOSmd (Pi NPU, no cloud):    {overall:.1f}%")
-    print(f"{'='*70}")
+        print("\n  Comparison:")
+        print("    MemPalace (raw verbatim):     96.6%")
+        print("    SuperMemory:                  81.6%")
+        print("    GPT-4o (full context):        ~70%")
+        print(f"    taOSmd (Pi NPU, no cloud):    {overall:.1f}%")
+        print(f"{'='*70}")
 
     if llm_client:
         await llm_client.aclose()
@@ -1229,11 +1723,11 @@ async def run_benchmark(
         result_doc = {
             "question_type": question_type,
             "limit": limit,
-            "generator": REMOTE_LLM_MODEL,
-            "judge": JUDGE_MODEL,
+            "generator": reader.model if reader is not None else REMOTE_LLM_MODEL,
+            "judge": None if no_inline_judge else JUDGE_MODEL,
             "rerank": RERANK,
             "decompose": DECOMPOSE,
-            "self_verify": SELF_VERIFY,
+            "self_verify": self_verify,
             "assemble_tokens": ASSEMBLE_TOKENS,
             "retrieve_limit": RETRIEVE_LIMIT,
             "fts_limit": FTS_LIMIT,
@@ -1243,13 +1737,22 @@ async def run_benchmark(
             "graph_expansion": graph_expansion,
             "streams": streams,
             "date_frame": date_frame,
+            "context_mode": context_mode,
+            "reader_ctx_tokens": reader_ctx_tokens,
+            "reader_overhead_tokens": reader_overhead,
+            "reader_num_ctx": (reader_ctx_tokens or 0) + reader_overhead if context_mode == "product" else None,
+            "answer_limit": answer_limit,
+            "answer_neighbors": answer_neighbors,
+            "reader_timeout": reader_timeout,
+            "product_environment": product_env,
+            "answer_failures": answer_failures,
             "retrieval_delta": delta_summary,
             "metrics": {
                 "n": total_questions,
-                "correct": total_correct,
-                "accuracy": overall,
+                "correct": None if no_inline_judge else total_correct,
+                "accuracy": None if no_inline_judge else overall,
                 "by_type": results_by_type,
-                "abstention_correct": abstention_correct,
+                "abstention_correct": None if no_inline_judge else abstention_correct,
                 "abstention_total": abstention_total,
             },
             "results": all_results,
@@ -1261,15 +1764,38 @@ async def run_benchmark(
                 "method_regex": method_regex_count,
             },
         }
+        # New keys only when their flag is set, so default result files keep
+        # their shape.
+        if reader is not None:
+            result_doc["reader_provenance"] = reader.provenance()
+            result_doc["reader_summary"] = openai_reader.summarize(reader_answers, reader_metas)
+            rs = result_doc["reader_summary"]
+            print(f"  reader: {rs['requests']} requests, empty answers {rs['empty_answer_rate']:.1%}, "
+                  f"finish_reason=length {rs['finish_reason_length_rate']:.1%}, "
+                  f"repetition loops {rs['loop_rate']:.1%}")
+        elif guidance_as_system:
+            result_doc["guidance_as_system"] = True
+        if taostask_ref:
+            result_doc["taostask_ref"] = taostask_ref
+        if no_inline_judge:
+            result_doc["judging"] = "pending"
         with open(out_path, "w") as f:
             json.dump(result_doc, f, indent=2)
         print(f"  results -> {out_path}")
     print(f"  writer: model={writer_model or 'default'} llm={method_llm_count} regex={method_regex_count}")
 
-    return overall
+    if answer_failures:
+        print(
+            f"  ERROR: {answer_failures} reader calls failed (timeout or HTTP error) and were "
+            "scored incorrect; the run is not a valid measurement. See answer_error per question.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    return None if no_inline_judge else overall
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Evaluate taOSmd on LongMemEval")
     parser.add_argument("--limit", type=int, default=50, help="Number of questions to run")
     parser.add_argument("--type", type=str, default=None, help="Filter by question type")
@@ -1311,7 +1837,84 @@ def main() -> None:
         default="default",
         help="Model name for ingest-time fact extraction; used with --writer-url.",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--context",
+        default=None,
+        choices=CONTEXT_MODES,
+        help="'legacy' (default; or env TAOSMD_CONTEXT_MODE) builds the context "
+             "the runner always built. 'product' ingests the haystack through "
+             "taosmd.ingest and builds the context only with "
+             "taosmd.answer_context: no character cut, the guidance text is "
+             "the instruction. Needs --reader-ctx-tokens.",
+    )
+    parser.add_argument(
+        "--reader-ctx-tokens",
+        type=int,
+        default=None,
+        help="Evidence budget in tokens: passed as budget_tokens to answer_context "
+             "(the most the context string may take, headers included). The Ollama "
+             "num_ctx is this plus --reader-overhead-tokens. Required with --context product.",
+    )
+    parser.add_argument(
+        "--reader-overhead-tokens",
+        type=int,
+        default=None,
+        help="Product mode: tokens added to --reader-ctx-tokens for the guidance, "
+             "question, answer and template when sizing num_ctx (default 1536).",
+    )
+    parser.add_argument(
+        "--reader-timeout",
+        type=float,
+        default=None,
+        help="Product mode: seconds to wait for the reader per question (default 600). "
+             "A failed or timed-out call is counted in answer_failures and the run "
+             "exits 1; it is never scored as a wrong answer.",
+    )
+    parser.add_argument(
+        "--answer-limit",
+        type=int,
+        default=None,
+        help="Product mode: hits fetched per question (default: the product default).",
+    )
+    parser.add_argument(
+        "--answer-neighbors",
+        type=int,
+        default=None,
+        help="Product mode: neighbouring turns either side of each hit (default: the product default).",
+    )
+    parser.add_argument(
+        "--llm-backend",
+        default="ollama",
+        choices=("ollama", "openai"),
+        help="Product-mode reader backend. 'ollama' (default) is the reader at "
+             "TAOSMD_OLLAMA_URL. 'openai' POSTs /v1/chat/completions on an "
+             "OpenAI-compatible gateway (--llm-server-url, --model) and records "
+             "per-request usage. The judge always stays on the Ollama judge path.",
+    )
+    parser.add_argument("--llm-server-url", default=None,
+                        help="openai backend: base URL of the gateway (host redacted in "
+                             "the results, see --endpoint-label).")
+    parser.add_argument("--model", default=None, help="openai backend: model name sent per request.")
+    parser.add_argument("--gen-temp", type=float, default=0.0,
+                        help="openai backend: temperature, always sent explicitly and "
+                             "recorded (default 0.0, as the product-mode reader).")
+    parser.add_argument("--top-k", type=int, default=None,
+                        help="openai backend: sent as the top-level sampling top_k only "
+                             "when set; retrieval is untouched.")
+    parser.add_argument("--no-inline-judge", action="store_true",
+                        help="Generate and save every answer without calling a judge "
+                             "(needs --llm). Correctness fields are null and the summary "
+                             "says judging is pending; score the file afterwards with "
+                             "benchmarks/longmemeval_rescore.py.")
+    parser.add_argument("--question-ids", default=None, metavar="FILE",
+                        help="Run exactly the question ids listed in FILE, one per line, "
+                             "in file order. Refuses any id not in the dataset.")
+    openai_reader.add_cli_flags(parser)
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
 
     asyncio.run(run_benchmark(args=args))
 

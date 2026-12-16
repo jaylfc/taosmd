@@ -11,6 +11,7 @@ lives.
 """
 
 from __future__ import annotations
+import hashlib
 
 import asyncio
 import json
@@ -28,7 +29,7 @@ def _patch_embedder(stores: dict) -> None:
     vmem = stores["vector"]
 
     async def _fake_embed(text: str, task: str = "search_document") -> list[float]:
-        h = hash(text) & 0xFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big")
         return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
 
     vmem.embed = _fake_embed  # type: ignore[assignment]
@@ -101,6 +102,34 @@ def test_registers_expected_tools(server):
         "memory_pending_resolve",
         "memory_stats",
     } <= names
+
+
+def test_registers_full_tool_set(server):
+    """Every tool build_server registers must be present; a silently dropped
+    tool fails this test."""
+    tools = asyncio.run(server.list_tools())
+    names = {t.name for t in tools}
+    assert names == {
+        "memory_ingest",
+        "memory_search",
+        "memory_answer_context",
+        "memory_list_projects",
+        "memory_list_collections",
+        "memory_list_shelves",
+        "memory_pending_list",
+        "memory_pending_resolve",
+        "memory_stats",
+        "a2a_channels",
+        "a2a_members",
+        "a2a_send",
+        "a2a_read",
+        "a2a_join",
+        "task_add",
+        "task_ready",
+        "task_prime",
+        "task_update",
+        "task_edge",
+    }
 
 
 def test_ingest_then_search_roundtrip(server):

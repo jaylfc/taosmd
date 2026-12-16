@@ -13,62 +13,33 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import importlib.util
 import re
-import subprocess
 import sys
 from pathlib import Path
 
-DEFAULT_ANCHOR = "v0.5.0"
-DEFAULT_REV = "HEAD"
+
+def _load_rule():
+    """Load the shared rule by path: importing the taosmd package would pull
+    in its dependencies, and this script must run from a bare checkout."""
+    path = Path(__file__).resolve().parent.parent / "taosmd" / "_release_rule.py"
+    spec = importlib.util.spec_from_file_location("_taosmd_release_rule", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_rule = _load_rule()
+DEFAULT_ANCHOR = _rule.DEFAULT_ANCHOR
+DEFAULT_REV = _rule.DEFAULT_REV
+ReleaseVersionError = _rule.ReleaseVersionError
+_run = _rule._run
+_resolve_repo_root = _rule._resolve_repo_root
+compute_version = _rule.compute_version
 
 _SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
 _VERSION_LINE_RE = re.compile(r'^(\s*version\s*=\s*)"[^"]*"(\s*)$')
-
-
-class ReleaseVersionError(Exception):
-    """Raised when the version cannot be computed or stamped."""
-
-
-def _run(repo_dir, *args):
-    """Run a git command in *repo_dir* and return the CompletedProcess."""
-    return subprocess.run(
-        ["git", "-C", str(repo_dir), *args],
-        capture_output=True,
-        text=True,
-    )
-
-
-def compute_version(repo_dir, anchor=DEFAULT_ANCHOR, rev=DEFAULT_REV):
-    """Return the 0.5.N version for *rev* relative to *anchor* in *repo_dir*."""
-    repo_dir = Path(repo_dir)
-
-    # Anchor tag must exist.
-    if _run(repo_dir, "rev-parse", "--verify", "--quiet", anchor).returncode != 0:
-        raise ReleaseVersionError(
-            f"anchor tag {anchor!r} not found in {repo_dir}"
-        )
-
-    # rev must be a descendant of the anchor.
-    if _run(repo_dir, "merge-base", "--is-ancestor", anchor, rev).returncode != 0:
-        raise ReleaseVersionError(
-            f"rev {rev!r} is not a descendant of anchor {anchor!r}"
-        )
-
-    count = int(
-        _run(
-            repo_dir,
-            "rev-list",
-            "--count",
-            "--first-parent",
-            f"{anchor}..{rev}",
-        ).stdout.strip()
-    )
-    if count == 0:
-        raise ReleaseVersionError(
-            f"rev {rev!r} is the anchor itself ({anchor}); that commit is "
-            "0.5.0 itself and is released by hand"
-        )
-    return f"0.5.{count}"
 
 
 def _project_version_indices(lines):
@@ -87,9 +58,12 @@ def _project_version_indices(lines):
 
 def stamp(repo_dir, version, commit, built_at):
     """Rewrite the [project] version line and write taosmd/_build_info.py."""
-    repo_dir = Path(repo_dir)
+    repo_dir = _resolve_repo_root(repo_dir)
     pyproject = repo_dir / "pyproject.toml"
-    lines = pyproject.read_text(encoding="utf-8").split("\n")
+    try:
+        lines = pyproject.read_text(encoding="utf-8").split("\n")
+    except OSError as exc:
+        raise ReleaseVersionError(f"cannot read {pyproject}: {exc}")
 
     indices = _project_version_indices(lines)
     if len(indices) != 1:
@@ -101,13 +75,19 @@ def stamp(repo_dir, version, commit, built_at):
     index = indices[0]
     match = _VERSION_LINE_RE.match(lines[index])
     lines[index] = f'{match.group(1)}"{version}"{match.group(2)}'
-    pyproject.write_text("\n".join(lines), encoding="utf-8")
+    try:
+        pyproject.write_text("\n".join(lines), encoding="utf-8")
+    except OSError as exc:
+        raise ReleaseVersionError(f"cannot write {pyproject}: {exc}")
 
     build_info = repo_dir / "taosmd" / "_build_info.py"
-    build_info.parent.mkdir(parents=True, exist_ok=True)
-    build_info.write_text(
-        f"COMMIT = '{commit}'\nBUILT_AT = '{built_at}'\n", encoding="utf-8"
-    )
+    try:
+        build_info.parent.mkdir(parents=True, exist_ok=True)
+        build_info.write_text(
+            f"COMMIT = '{commit}'\nBUILT_AT = '{built_at}'\n", encoding="utf-8"
+        )
+    except OSError as exc:
+        raise ReleaseVersionError(f"cannot write {build_info}: {exc}")
 
 
 def _utc_now():

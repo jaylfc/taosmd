@@ -9,6 +9,7 @@ variant that sets a server token via env or config.
 """
 
 from __future__ import annotations
+import hashlib
 
 import json
 import threading
@@ -33,7 +34,7 @@ def _patch_embedder(stores: dict) -> None:
     vmem = stores["vector"]
 
     async def _fake_embed(text: str, task: str = "search_document") -> list[float]:
-        h = hash(text) & 0xFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big")
         return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
 
     vmem.embed = _fake_embed  # type: ignore[assignment]
@@ -346,7 +347,8 @@ def test_unarchive_does_not_resurrect_non_shelf_superseded_rows(
     vmem = stores["vector"]
 
     async def _do_supersede():
-        await vmem.supersede_matching("Row superseded for contradiction reason")
+        await vmem.supersede_matching(
+            "Row superseded for contradiction reason", agent=shelf)
 
     httpd.service_loop.run(_do_supersede())
 

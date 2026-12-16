@@ -9,22 +9,51 @@ from pathlib import Path
 _PYPROJECT_PATH = Path(__file__).resolve().parent.parent / "pyproject.toml"
 
 
+# git-derived version per checkout directory; computed at most once per process.
+_GIT_VERSION_CACHE: dict[str, str | None] = {}
+
+
+def _git_version(checkout_dir: Path) -> str | None:
+    """The release version of a git checkout, or None when it cannot be told.
+
+    pyproject.toml at a release tag still carries the stale committed value
+    (the real one is stamped only in the publish build), so a checkout of a
+    tag would otherwise report it. Never raises, and gives up after 2 s.
+    """
+    key = str(checkout_dir)
+    if key not in _GIT_VERSION_CACHE:
+        try:
+            from ._release_rule import version_for_checkout
+
+            _GIT_VERSION_CACHE[key] = version_for_checkout(checkout_dir, timeout=2.0)
+        except Exception:
+            _GIT_VERSION_CACHE[key] = None
+    return _GIT_VERSION_CACHE[key]
+
+
 def _resolve_version() -> str:
     """Resolve the package version at import time.
 
     Priority:
     1. pyproject.toml next to the package (editable checkout) -- describes the
        code that is actually running; wins over stale metadata. Only honoured
-       when the [project] name is taosmd.
+       when the [project] name is taosmd. When that directory is a git
+       checkout with the v0.5.0 anchor tag, the version scripts/release_version.py
+       computes for HEAD is reported instead (see _release_rule).
     2. importlib.metadata.version("taosmd") -- installed distribution metadata
     3. "0+unknown" -- neither source available
 
     Never raises.
     """
     pyproject_path = _PYPROJECT_PATH
+    text = ""
     if pyproject_path.is_file():
-        text = pyproject_path.read_text(encoding="utf-8")
-        project: dict = {}
+        try:
+            text = pyproject_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            text = ""
+    project: dict = {}
+    if text:
         try:
             import tomllib
         except ImportError:
@@ -62,9 +91,9 @@ def _resolve_version() -> str:
             isinstance(name, str)
             and isinstance(version, str)
             and version
-            and name.strip().lower().replace("_", "-") == "taosmd"
+            and name.strip().lower().replace("_", "").replace("-", "") == "taosmd"
         ):
-            return version
+            return _git_version(pyproject_path.parent) or version
 
     # Fall back to installed package metadata
     try:
@@ -109,6 +138,8 @@ from .api import (
     list_pending_decisions,
     resolve_pending_decision,
 )
+
+from .answer_context import answer_context, default_budget_tokens, is_abstention
 
 # Project identity: git-remote-derived fingerprint for cross-agent memory
 # sharing (the project= / also_include= args on ingest/search).
@@ -256,6 +287,9 @@ __all__ = [
     "ingest",
     "ingest_batch",
     "search",
+    "answer_context",
+    "default_budget_tokens",
+    "is_abstention",
     # Project identity + cross-agent discovery
     "project",
     "get_project_id",

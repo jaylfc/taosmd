@@ -61,6 +61,25 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from taosmd.vector_memory import VectorMemory  # noqa: E402
 from taosmd.retrieval import retrieve  # noqa: E402
 from taosmd.llm_rerank import llm_listwise_rerank  # noqa: E402
+from taosmd import api as _api  # noqa: E402
+from taosmd.answer_context import answer_context as _answer_context  # noqa: E402
+from benchmarks.product_context import (  # noqa: E402
+    PRODUCT_AGENT,
+    DEFAULT_READER_OVERHEAD,
+    PRODUCT_PROMPT,
+    PRODUCT_USER_PROMPT,
+    check_ingest,
+    count_in,
+    new_product_dir,
+    product_environment,
+    require_healthy,
+    product_meta as _product_meta,
+    reader_ctx_problem,
+    refuse,
+    release_product_stores,
+    resolve_context_mode,
+)
+from benchmarks import openai_reader  # noqa: E402
 from bench_checkpoint import (  # noqa: E402
     append_conversation,
     config_hash,
@@ -271,7 +290,12 @@ async def _ollama_generate(client: httpx.AsyncClient, url: str, model: str,
                            force_empty_think: bool = False,
                            repeat_penalty: float | None = None,
                            num_predict: int | None = None,
-                           stop: list[str] | None = None) -> str:
+                           stop: list[str] | None = None,
+                           num_ctx: int | None = None,
+                           system: str | None = None) -> str:
+    # ``system`` (--guidance-as-system) goes in Ollama's top-level system
+    # field; None leaves the payload byte-identical.
+    #
     # Four thinking-suppression modes — choose one per generator:
     #
     #   default (no flag): passes think=false in JSON. Works on qwen3.5:9b
@@ -311,10 +335,14 @@ async def _ollama_generate(client: httpx.AsyncClient, url: str, model: str,
         options["num_predict"] = num_predict
     if stop:
         options["stop"] = stop
+    if num_ctx:
+        options["num_ctx"] = num_ctx
     payload = {"model": model, "prompt": payload_prompt, "stream": False,
                "options": options}
     if force_empty_think or (not thinking_mode and not no_think_prefix):
         payload["think"] = False
+    if system is not None:
+        payload["system"] = system
     resp = await client.post(f"{url}/api/generate", json=payload)
     resp.raise_for_status()
     return (resp.json().get("response") or "").strip()
@@ -327,7 +355,8 @@ async def _llama_server_generate(client: httpx.AsyncClient, url: str, model: str
                                  force_empty_think: bool = False,
                                  repeat_penalty: float | None = None,
                                  num_predict: int | None = None,
-                                 stop: list[str] | None = None) -> str:
+                                 stop: list[str] | None = None,
+                                 system: str | None = None) -> str:
     """OpenAI-compatible generator for llama-server (TurboQuant fork).
 
     Used when ``--llm-backend llama-server`` is set so Qwen3.6-35B-A3B can
@@ -339,7 +368,9 @@ async def _llama_server_generate(client: httpx.AsyncClient, url: str, model: str
     leave both off and let the generator emit CoT. ``force_empty_think``
     prepends the closed empty reasoning block (precedence over
     ``no_think_prefix``); there is no ``think`` field on this endpoint, so
-    the prompt-side block is the suppression signal here.
+    the prompt-side block is the suppression signal here. ``system``
+    (--guidance-as-system) is sent as a leading system message; None leaves
+    the payload byte-identical.
     """
     if force_empty_think:
         payload_prompt = "<think>\n\n</think>\n\n" + prompt
@@ -349,7 +380,7 @@ async def _llama_server_generate(client: httpx.AsyncClient, url: str, model: str
         payload_prompt = prompt
     payload = {
         "model": model,
-        "messages": [{"role": "user", "content": payload_prompt}],
+        "messages": openai_reader.build_messages(payload_prompt, system=system),
         "temperature": temperature,
         "stream": False,
     }
@@ -365,12 +396,7 @@ async def _llama_server_generate(client: httpx.AsyncClient, url: str, model: str
         payload["repeat_penalty"] = repeat_penalty
     resp = await client.post(f"{url}/v1/chat/completions", json=payload)
     resp.raise_for_status()
-    body = resp.json()
-    choices = body.get("choices") or []
-    if not choices:
-        return ""
-    msg = choices[0].get("message") or {}
-    return (msg.get("content") or "").strip()
+    return openai_reader.parse_chat_response(resp.json())[0]
 
 
 async def _generate(backend: str, client: httpx.AsyncClient, url: str, model: str,
@@ -380,7 +406,9 @@ async def _generate(backend: str, client: httpx.AsyncClient, url: str, model: st
                     force_empty_think: bool = False,
                     repeat_penalty: float | None = None,
                     num_predict: int | None = None,
-                    stop: list[str] | None = None) -> str:
+                    stop: list[str] | None = None,
+                    num_ctx: int | None = None,
+                    system: str | None = None) -> str:
     """Dispatch a generation call to the configured backend.
 
     ``backend`` is either ``"ollama"`` (default — POSTs to ``{url}/api/generate``)
@@ -392,6 +420,12 @@ async def _generate(backend: str, client: httpx.AsyncClient, url: str, model: st
     (see ``_ollama_generate``); it takes precedence over ``no_think_prefix``.
     ``repeat_penalty`` / ``num_predict`` / ``stop`` are optional decoding levers
     (all None -> untouched backend defaults) forwarded to whichever backend runs.
+    ``num_ctx`` sets the Ollama context window for the call (None leaves
+    Ollama's default); llama-server's window is fixed by its own ``-c``.
+    ``system`` (--guidance-as-system) is sent as a system message; None
+    leaves either payload byte-identical. The ``openai`` backend does not
+    come through here: product mode calls ``openai_reader`` directly so each
+    request's usage is recorded.
     """
     if backend == "llama-server":
         return await _llama_server_generate(
@@ -403,6 +437,7 @@ async def _generate(backend: str, client: httpx.AsyncClient, url: str, model: st
             repeat_penalty=repeat_penalty,
             num_predict=num_predict,
             stop=stop,
+            system=system,
         )
     return await _ollama_generate(
         client, url, model, prompt,
@@ -413,12 +448,14 @@ async def _generate(backend: str, client: httpx.AsyncClient, url: str, model: st
         repeat_penalty=repeat_penalty,
         num_predict=num_predict,
         stop=stop,
+        num_ctx=num_ctx,
+        system=system,
     )
 
 
 async def _judge(client: httpx.AsyncClient, url: str, model: str,
                  question: str, reference: str, predicted: str,
-                 backend: str = "ollama") -> float:
+                 backend: str = "ollama", raise_on_error: bool = False) -> float:
     try:
         reply = await _generate(
             backend, client, url, model,
@@ -426,6 +463,8 @@ async def _judge(client: httpx.AsyncClient, url: str, model: str,
             temperature=0.0,
         )
     except Exception:
+        if raise_on_error:
+            raise  # a failed judge call is not a verdict of 0
         return 0.0
     head = reply.strip().upper().split()
     return 1.0 if head and head[0].startswith("YES") else 0.0
@@ -1044,6 +1083,289 @@ async def _retrieve(
              "score": h.get("rrf_score", h.get("source_score", 0.0))} for h in hits]
 
 
+def _locomo_session_date(session_key: str, dt: str) -> str:
+    """ISO form of a LoCoMo session timestamp. Refuses an unreadable one: a
+    session with no date would be dated by its ingest time in the context."""
+    parsed = _parse_locomo_dt(dt)
+    if parsed is None:
+        raise ValueError(f"cannot read the date of {session_key}: {dt!r}")
+    return parsed.isoformat()
+
+
+async def _ingest_conversation_product(conv: dict, data_dir: str) -> tuple[int, float, dict]:
+    """Ingest one conversation through the normal product ingest path.
+
+    One call per session; every turn carries its session id (the LoCoMo
+    session key), its position in the session and the session's own date. The
+    speaker is the role. Returns ``(turns_added, elapsed_s, info)`` where
+    ``info["evidence"]`` maps a dataset ``dia_id`` to ``(session_id,
+    turn_index)`` and ``info["now"]`` is the date of the last session.
+    """
+    conversation = conv.get("conversation", conv)
+    t0 = time.time()
+    added = 0
+    evidence: dict[str, tuple[str, int]] = {}
+    last = None
+    for session_key, dt in _session_keys(conversation):
+        session_date = _locomo_session_date(session_key, dt)
+        last = max(last, session_date) if last else session_date
+        rows = []
+        for ti, turn in enumerate(conversation.get(session_key) or []):
+            text = (turn.get("text") or "").strip()
+            if not text:
+                continue
+            rows.append({
+                "role": turn.get("speaker", "") or "unknown",
+                "content": text,
+                "session_id": session_key,
+                "turn_index": ti,
+                "session_date": session_date,
+            })
+            if turn.get("dia_id"):
+                evidence[turn["dia_id"]] = (session_key, ti)
+        if rows:
+            check_ingest(
+                await _api.ingest(rows, agent=PRODUCT_AGENT, data_dir=data_dir),
+                f"{conv.get('sample_id', 'conversation')} {session_key}",
+            )
+            added += len(rows)
+    return added, time.time() - t0, {"evidence": evidence, "now": last}
+
+
+async def _process_qa_product(
+    qa: dict,
+    conv_id: str,
+    data_dir: str,
+    info: dict,
+    client: httpx.AsyncClient,
+    gen_url: str,
+    model: str,
+    *,
+    reader_ctx_tokens: int,
+    reader_overhead_tokens: int,
+    answer_limit: int | None,
+    answer_neighbors: int | None,
+    llm_backend: str = "ollama",
+    thinking_mode: bool = False,
+    no_think_prefix: bool = False,
+    force_empty_think: bool = False,
+    gen_temp: float = 0.2,
+    inline_judge: bool = True,
+    repeat_penalty: float | None = None,
+    num_predict: int | None = None,
+    stop: list[str] | None = None,
+    guidance_as_system: bool = False,
+    reader: openai_reader.ReaderConfig | None = None,
+) -> dict | None:
+    """Answer one QA from ``taosmd.answer_context`` and nothing else.
+
+    The context is passed whole (no character cut), the guidance text is the
+    instruction, and the Ollama window is the evidence budget plus
+    ``reader_overhead_tokens`` (guidance, question, answer, template), since
+    the budget bounds only the context string. There is no verify pass, as in
+    production.
+
+    ``reader`` set means the openai backend: the request goes through
+    ``openai_reader`` and its usage lands in the row's ``reader`` block. Only
+    the answer content is ever the prediction. ``guidance_as_system`` sends
+    the guidance as a system message and the context plus question as the
+    user message, on any backend.
+    """
+    if "answer" not in qa:
+        return None
+    question = qa["question"]
+    reference = str(qa["answer"])
+    evidence = qa.get("evidence", []) or []
+
+    opts = {}
+    if answer_limit is not None:
+        opts["limit"] = answer_limit
+    if answer_neighbors is not None:
+        opts["neighbors"] = answer_neighbors
+    t0 = time.time()
+    res = await _answer_context(
+        question, agent=PRODUCT_AGENT, data_dir=data_dir,
+        budget_tokens=reader_ctx_tokens, now=info.get("now"), **opts,
+    )
+    retrieval_ms = (time.time() - t0) * 1000.0
+
+    t1 = time.time()
+    if guidance_as_system:
+        system = res["guidance"]
+        prompt = PRODUCT_USER_PROMPT.format(context=res["context"], question=question)
+    else:
+        system = None
+        prompt = PRODUCT_PROMPT.format(guidance=res["guidance"], context=res["context"], question=question)
+    reader_meta = None
+    if reader is not None:
+        predicted, reader_meta = await reader.answer(client, prompt, system=system)
+    else:
+        predicted = await _generate(
+            llm_backend, client, gen_url, model,
+            prompt,
+            temperature=gen_temp,
+            thinking_mode=thinking_mode,
+            no_think_prefix=no_think_prefix,
+            force_empty_think=force_empty_think,
+            repeat_penalty=repeat_penalty,
+            num_predict=num_predict,
+            stop=stop,
+            num_ctx=reader_ctx_tokens + reader_overhead_tokens,
+            system=system,
+        )
+    gen_ms = (time.time() - t1) * 1000.0
+    judge = (
+        await _judge(client, gen_url, model, question, reference, predicted,
+                     backend=llm_backend, raise_on_error=True)
+        if inline_judge else 0.0
+    )
+    wanted = {info["evidence"][e] for e in evidence if e in info["evidence"]}
+    row = {
+        "conversation_id": conv_id,
+        "question": question,
+        "reference": reference,
+        "predicted": predicted,
+        "category": int(qa.get("category", 0)),
+        "f1": round(_f1(predicted, reference), 4),
+        "bleu1": round(_bleu1(predicted, reference), 4),
+        "judge": round(judge, 4),
+        "retrieval_ms": round(retrieval_ms, 2),
+        "gen_ms": round(gen_ms, 2),
+        "context_chars": len(res["context"]),
+        "evidence_hits": count_in(res["included"], wanted),
+        "evidence_dropped": count_in(res["dropped"], wanted),
+        "evidence_total": len(evidence),
+        "empty_retry_fired": 0,
+        "empty_retry_still_empty": 0,
+        "product": _product_meta(res),
+    }
+    if reader_meta is not None:
+        row["reader"] = reader_meta
+        row["loop"] = openai_reader.is_repetition_loop(
+            predicted, reader_meta.get("finish_reason"))
+    return row
+
+
+#: Legacy levers that product mode does not use. Setting one with --context
+#: product is refused, so two arms never look different while being one run.
+_PRODUCT_INCOMPATIBLE = (
+    "full_context", "llm_query_expansion", "multihop_decompose", "hyde", "few_shot",
+    "cove", "llm_rerank", "emem_edu", "multi_level_retrieval", "timeline_format",
+    "anti_hedge_prompt", "empty_retry",
+)
+
+
+#: Levers the openai backend does not send; refused so a run never looks
+#: like it used one.
+_OPENAI_INCOMPATIBLE = ("num_predict", "repeat_penalty", "stop", "no_think_prefix",
+                        "force_empty_think", "thinking_mode")
+
+
+class _DefaultStr(str):
+    """A parser default that behaves exactly as its string, but lets a check
+    tell that the flag was not given (the openai backend needs explicit
+    values, not the llama-server and Ollama defaults)."""
+
+
+class _DefaultInt(int):
+    """A parser default that behaves exactly as its int, but lets a check tell
+    that --top-k was not given. It doubles as the openai sampling top_k only
+    when set, so an unset run keeps its payload and retrieval unchanged."""
+
+
+def _read_question_ids(path: str) -> list[str]:
+    with open(path, encoding="utf-8") as f:
+        return [line.strip() for line in f if line.strip()]
+
+
+def locomo_question_id(conv_id: str, index: int) -> str:
+    """Stable id for a QA row: the conversation's sample_id and its qa index."""
+    return f"{conv_id}:{index}"
+
+
+def select_questions(conversations: list[dict], ids: list[str]):
+    """The (conversation, [qa, ...]) pairs for ``ids``, in file order.
+
+    Conversations are ordered by their first listed id and QAs within one by
+    their position in the file. Raises ValueError when any id is absent.
+    """
+    order = {qid: pos for pos, qid in enumerate(ids)}
+    found: set[str] = set()
+    selected = []
+    for conv in conversations:
+        conv_id = conv.get("sample_id", "unknown")
+        chosen = []
+        for index, qa in enumerate(conv.get("qa", []) or []):
+            qid = locomo_question_id(conv_id, index)
+            if qid in order:
+                chosen.append((order[qid], qa))
+                found.add(qid)
+        if chosen:
+            chosen.sort(key=lambda pair: pair[0])
+            selected.append((chosen[0][0], conv, [qa for _, qa in chosen]))
+    missing = [qid for qid in ids if qid not in found]
+    if missing:
+        raise ValueError("--question-ids lists ids not in the dataset: "
+                         + ", ".join(missing[:10])
+                         + (" ..." if len(missing) > 10 else ""))
+    selected.sort(key=lambda row: row[0])
+    return [(conv, qas) for _, conv, qas in selected]
+
+
+def _check_reader_args(args, product: bool) -> openai_reader.ReaderConfig | None:
+    """Refuse reader flags that would be ignored; build the openai reader."""
+    backend = args.llm_backend
+    problems = openai_reader.openai_flag_problems(args, backend)
+    if getattr(args, "guidance_as_system", False) and not product:
+        problems.append("--guidance-as-system needs --context product")
+    if backend != "openai":
+        refuse(problems)
+        return None
+    if not product:
+        problems.append("--llm-backend openai needs --context product")
+    for flag, value in (("--llm-server-url", args.llm_server_url), ("--model", args.model)):
+        if not value or isinstance(value, _DefaultStr):
+            problems.append(f"--llm-backend openai needs an explicit {flag}")
+    if not getattr(args, "no_inline_judge", False):
+        problems.append("--llm-backend openai needs --no-inline-judge (judges run separately, "
+                        "never on the reader)")
+    for name in _OPENAI_INCOMPATIBLE:
+        if getattr(args, name, None) not in (None, False):
+            problems.append(f"--{name.replace('_', '-')} does not apply with --llm-backend openai")
+    reader = None
+    if not problems:
+        try:
+            reader = openai_reader.ReaderConfig(
+                base_url=args.llm_server_url, model=args.model, temperature=args.gen_temp,
+                max_tokens=args.max_tokens, reasoning_effort=args.reasoning_effort,
+                api_key_env=args.api_key_env, system_prefix_file=args.system_prefix_file,
+                endpoint_label=args.endpoint_label,
+                guidance_as_system=bool(args.guidance_as_system),
+                taostask_ref=args.taostask_ref,
+                top_p=getattr(args, "top_p", None),
+                top_k=None if isinstance(getattr(args, "top_k", None), _DefaultInt) else args.top_k,
+                min_p=getattr(args, "min_p", None),
+                presence_penalty=getattr(args, "presence_penalty", None),
+                repetition_penalty=getattr(args, "repetition_penalty", None),
+            )
+        except (OSError, ValueError) as exc:
+            problems.append(str(exc))
+    refuse(problems)
+    return reader
+
+
+def _check_product_args(args) -> None:
+    problems = reader_ctx_problem(getattr(args, "reader_ctx_tokens", None))
+    for name in _PRODUCT_INCOMPATIBLE:
+        if getattr(args, name, False):
+            problems.append(f"--{name.replace('_', '-')} does not apply with --context product")
+    if getattr(args, "adjacent_turns", 0):
+        problems.append("--adjacent-turns does not apply (use --answer-neighbors)")
+    if getattr(args, "temporal_boost", 0.0):
+        problems.append("--temporal-boost does not apply with --context product")
+    refuse(problems)
+
+
 async def _process_qa(
     qa: dict,
     conv_id: str,
@@ -1483,6 +1805,30 @@ async def run(args: argparse.Namespace) -> int:
         return 2
     conversations = json.loads(dataset_path.read_text())[: args.conversations]
 
+    forced_questions = None
+    if getattr(args, "question_ids", None):
+        try:
+            ids = _read_question_ids(args.question_ids)
+            selected = select_questions(conversations, ids)
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        conversations = [conv for conv, _ in selected]
+        forced_questions = [qas for _, qas in selected]
+
+    context_mode = resolve_context_mode(args)
+    product = context_mode == "product"
+    reader_ctx_tokens = getattr(args, "reader_ctx_tokens", None)
+    reader_overhead = getattr(args, "reader_overhead_tokens", None)
+    if reader_overhead is None:
+        reader_overhead = DEFAULT_READER_OVERHEAD
+    answer_limit = getattr(args, "answer_limit", None)
+    answer_neighbors = getattr(args, "answer_neighbors", None)
+    product_env = None
+    reader = _check_reader_args(args, product)
+    if product:
+        _check_product_args(args)
+
     if args.category == "all":
         include_cats = {1, 2, 3, 4}
         if args.include_adversarial:
@@ -1500,7 +1846,9 @@ async def run(args: argparse.Namespace) -> int:
 
     # Initialise reranker once (shared across all QAs).
     try:
-        reranker = _load_reranker(args.reranker)
+        # Product mode retrieves through search (recipe + controls), so the
+        # runner's own reranker is never used.
+        reranker = None if product else _load_reranker(args.reranker)
     except (FileNotFoundError, NotImplementedError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -1528,10 +1876,13 @@ async def run(args: argparse.Namespace) -> int:
     # same keys plus these excluded fields.
     meta_for_hash: dict = {
         "model": args.model,
-        "top_k": args.top_k,
+        "top_k": int(args.top_k),
         "retrieval_top_k": args.retrieval_top_k if args.retrieval_top_k is not None else args.top_k,
         "llm_backend": args.llm_backend,
-        "llm_server_url": args.llm_server_url if args.llm_backend == "llama-server" else "",
+        "llm_server_url": (
+            args.llm_server_url if args.llm_backend == "llama-server"
+            else reader.endpoint if reader is not None else ""
+        ),
         "expansion_model": args.expansion_model,
         "context_format": args.context_format,
         "adjacent_turns": args.adjacent_turns,
@@ -1570,6 +1921,21 @@ async def run(args: argparse.Namespace) -> int:
         "dataset": str(dataset_path),
         "concurrency": max(1, int(args.concurrency)),
     }
+    if product:
+        # Only in product mode, so a legacy run's config hash is unchanged.
+        meta_for_hash.update({
+            "context_mode": "product",
+            "reader_ctx_tokens": reader_ctx_tokens,
+            "reader_overhead_tokens": reader_overhead,
+            "answer_limit": answer_limit,
+            "answer_neighbors": answer_neighbors,
+        })
+    # Reader options enter the hash only when set, so existing runs' config
+    # hashes (and their --resume sidecars) are unchanged.
+    if reader is not None:
+        meta_for_hash["reader"] = reader.hash_fields()
+    elif getattr(args, "guidance_as_system", False):
+        meta_for_hash["guidance_as_system"] = True
     cfg_hash = config_hash(meta_for_hash)
 
     results: list[dict] = []
@@ -1618,42 +1984,64 @@ async def run(args: argparse.Namespace) -> int:
         nonlocal total_seen, failed_qa
         async with sem:
             try:
-                outcome = await _process_qa(
-                    qa, conv_id, vmem, client,
-                    args.ollama_url, args.model, args.top_k, args.strategy,
-                    retrieval_top_k=retrieval_top_k,
-                    context_format=args.context_format,
-                    adjacent_turns=args.adjacent_turns,
-                    llm_query_expansion=args.llm_query_expansion,
-                    reranker=reranker,
-                    multihop_decompose=args.multihop_decompose,
-                    full_context=args.full_context,
-                    thinking_mode=args.thinking_mode,
-                    no_think_prefix=args.no_think_prefix,
-                    temporal_boost=args.temporal_boost,
-                    fusion=args.fusion,
-                    hyde=args.hyde,
-                    few_shot=args.few_shot,
-                    turn_index=turn_index,
-                    llm_backend=args.llm_backend,
-                    llama_server_url=args.llm_server_url,
-                    cove=args.cove,
-                    llm_rerank=args.llm_rerank,
-                    llm_rerank_model=args.llm_rerank_model,
-                    llm_rerank_top_k=args.llm_rerank_top_k,
-                    gen_temp=args.gen_temp,
-                    expansion_model=args.expansion_model,
-                    emem_edu_filter=(args.emem_edu and not args.emem_edu_no_filter),
-                    emem_edu_filter_model=args.emem_edu_filter_model or args.emem_edu_extract_model,
-                    inline_judge=not args.no_inline_judge,
-                    repeat_penalty=args.repeat_penalty,
-                    num_predict=args.num_predict,
-                    stop=stop_list,
-                    anti_hedge=args.anti_hedge_prompt,
-                    empty_retry=args.empty_retry,
-                    force_empty_think=args.force_empty_think,
-                    timeline_format=args.timeline_format,
-                )
+                if product:
+                    gen_url = (args.llm_server_url if args.llm_backend in ("llama-server", "openai")
+                               else args.ollama_url)
+                    outcome = await _process_qa_product(
+                        qa, conv_id, vmem, turn_index, client, gen_url, args.model,
+                        reader_ctx_tokens=reader_ctx_tokens,
+                        reader_overhead_tokens=reader_overhead,
+                        answer_limit=answer_limit,
+                        answer_neighbors=answer_neighbors,
+                        llm_backend=args.llm_backend,
+                        thinking_mode=args.thinking_mode,
+                        no_think_prefix=args.no_think_prefix,
+                        force_empty_think=args.force_empty_think,
+                        gen_temp=args.gen_temp,
+                        inline_judge=not args.no_inline_judge,
+                        repeat_penalty=args.repeat_penalty,
+                        num_predict=args.num_predict,
+                        stop=stop_list,
+                        guidance_as_system=bool(getattr(args, "guidance_as_system", False)),
+                        reader=reader,
+                    )
+                else:
+                    outcome = await _process_qa(
+                        qa, conv_id, vmem, client,
+                        args.ollama_url, args.model, args.top_k, args.strategy,
+                        retrieval_top_k=retrieval_top_k,
+                        context_format=args.context_format,
+                        adjacent_turns=args.adjacent_turns,
+                        llm_query_expansion=args.llm_query_expansion,
+                        reranker=reranker,
+                        multihop_decompose=args.multihop_decompose,
+                        full_context=args.full_context,
+                        thinking_mode=args.thinking_mode,
+                        no_think_prefix=args.no_think_prefix,
+                        temporal_boost=args.temporal_boost,
+                        fusion=args.fusion,
+                        hyde=args.hyde,
+                        few_shot=args.few_shot,
+                        turn_index=turn_index,
+                        llm_backend=args.llm_backend,
+                        llama_server_url=args.llm_server_url,
+                        cove=args.cove,
+                        llm_rerank=args.llm_rerank,
+                        llm_rerank_model=args.llm_rerank_model,
+                        llm_rerank_top_k=args.llm_rerank_top_k,
+                        gen_temp=args.gen_temp,
+                        expansion_model=args.expansion_model,
+                        emem_edu_filter=(args.emem_edu and not args.emem_edu_no_filter),
+                        emem_edu_filter_model=args.emem_edu_filter_model or args.emem_edu_extract_model,
+                        inline_judge=not args.no_inline_judge,
+                        repeat_penalty=args.repeat_penalty,
+                        num_predict=args.num_predict,
+                        stop=stop_list,
+                        anti_hedge=args.anti_hedge_prompt,
+                        empty_retry=args.empty_retry,
+                        force_empty_think=args.force_empty_think,
+                        timeline_format=args.timeline_format,
+                    )
             except Exception as e:
                 async with progress_lock:
                     failed_qa += 1
@@ -1673,7 +2061,7 @@ async def run(args: argparse.Namespace) -> int:
         return outcome
 
     async with httpx.AsyncClient(timeout=args.timeout) as client:
-        for conv in conversations:
+        for conv_index, conv in enumerate(conversations):
             conv_id = conv.get("sample_id", "unknown")
 
             # Skip conversations already recorded in the sidecar.
@@ -1692,56 +2080,69 @@ async def run(args: argparse.Namespace) -> int:
                 )
                 return 3
 
-            tmp = tempfile.mkdtemp(prefix=f"locomo_{conv_id}_")
-            vmem = VectorMemory(
-                db_path=os.path.join(tmp, "vmem.db"),
-                qmd_url=args.qmd_url,
-                embed_mode=args.embed_mode,
-                onnx_path=args.onnx_path,
-                binary_quant=args.binary_quant,
-                late_interaction=args.late_interaction,
-                colbert_model=getattr(args, "colbert_model", ""),
-            )
-            await vmem.init(http_client=client)
-            kg = None
-            if args.emem_edu and args.emem_edu_pass2_events:
-                from taosmd.knowledge_graph import TemporalKnowledgeGraph
-                kg = TemporalKnowledgeGraph(db_path=os.path.join(tmp, "kg.db"))
-                await kg.init()
-            added, ingest_s, turn_index = await _ingest_conversation(
-                vmem, conv, multi_level=args.multi_level_retrieval,
-                emem_edu=args.emem_edu,
-                emem_edu_extract_model=args.emem_edu_extract_model,
-                ollama_url=args.ollama_url,
-                http_client=client,
-                emem_edu_pass2_events=args.emem_edu_pass2_events,
-                emem_edu_pass2_model=args.emem_edu_pass2_model or args.emem_edu_extract_model,
-                kg=kg,
-            )
-            unit = "EDUs" if args.emem_edu else "turns"
-            if kg is not None:
-                kg_stats = await kg.stats()
-                print(
-                    f"[{conv_id}] ingested {added} {unit} in {ingest_s:.1f}s  "
-                    f"(pass2: {kg_stats['active_triples']} active triples, "
-                    f"{kg_stats['entities']} entities)",
-                    flush=True,
-                )
-                await kg.close()
+            if product:
+                tmp = new_product_dir()
+                added, ingest_s, turn_index = await _ingest_conversation_product(conv, tmp)
+                if product_env is None:
+                    product_env = await product_environment(tmp)
+                    print(f"  product environment: {product_env}", flush=True)
+                    require_healthy(product_env)
+                vmem = tmp  # the data dir; _guarded hands it to _process_qa_product
+                print(f"[{conv_id}] ingested {added} turns in {ingest_s:.1f}s (product)", flush=True)
             else:
-                print(f"[{conv_id}] ingested {added} {unit} in {ingest_s:.1f}s", flush=True)
+                tmp = tempfile.mkdtemp(prefix=f"locomo_{conv_id}_")
+                vmem = VectorMemory(
+                    db_path=os.path.join(tmp, "vmem.db"),
+                    qmd_url=args.qmd_url,
+                    embed_mode=args.embed_mode,
+                    onnx_path=args.onnx_path,
+                    binary_quant=args.binary_quant,
+                    late_interaction=args.late_interaction,
+                    colbert_model=getattr(args, "colbert_model", ""),
+                )
+                await vmem.init(http_client=client)
+                kg = None
+                if args.emem_edu and args.emem_edu_pass2_events:
+                    from taosmd.knowledge_graph import TemporalKnowledgeGraph
+                    kg = TemporalKnowledgeGraph(db_path=os.path.join(tmp, "kg.db"))
+                    await kg.init()
+                added, ingest_s, turn_index = await _ingest_conversation(
+                    vmem, conv, multi_level=args.multi_level_retrieval,
+                    emem_edu=args.emem_edu,
+                    emem_edu_extract_model=args.emem_edu_extract_model,
+                    ollama_url=args.ollama_url,
+                    http_client=client,
+                    emem_edu_pass2_events=args.emem_edu_pass2_events,
+                    emem_edu_pass2_model=args.emem_edu_pass2_model or args.emem_edu_extract_model,
+                    kg=kg,
+                )
+                unit = "EDUs" if args.emem_edu else "turns"
+                if kg is not None:
+                    kg_stats = await kg.stats()
+                    print(
+                        f"[{conv_id}] ingested {added} {unit} in {ingest_s:.1f}s  "
+                        f"(pass2: {kg_stats['active_triples']} active triples, "
+                        f"{kg_stats['entities']} entities)",
+                        flush=True,
+                    )
+                    await kg.close()
+                else:
+                    print(f"[{conv_id}] ingested {added} {unit} in {ingest_s:.1f}s", flush=True)
 
             # Pick eligible QAs up-front. --per-conv-limit caps QAs per
             # conversation (for balanced sampling); --limit is the global cap.
             eligible: list[dict] = []
-            for qa in conv.get("qa", []) or []:
-                cat = int(qa.get("category", 0))
-                if cat not in include_cats:
-                    continue
-                if args.per_conv_limit and len(eligible) >= args.per_conv_limit:
-                    break
-                if args.limit and (total_seen + len(eligible)) >= args.limit:
-                    break
+            qa_source = (forced_questions[conv_index] if forced_questions is not None
+                         else conv.get("qa", []) or [])
+            for qa in qa_source:
+                if forced_questions is None:
+                    cat = int(qa.get("category", 0))
+                    if cat not in include_cats:
+                        continue
+                    if args.per_conv_limit and len(eligible) >= args.per_conv_limit:
+                        break
+                    if args.limit and (total_seen + len(eligible)) >= args.limit:
+                        break
                 eligible.append(qa)
 
             conv_rows: list[dict] = []
@@ -1753,14 +2154,17 @@ async def run(args: argparse.Namespace) -> int:
                         continue
                     results.append(outcome)
                     conv_rows.append(outcome)
-            await vmem.close()
+            if product:
+                await release_product_stores(vmem)
+            else:
+                await vmem.close()
 
             # Append this conversation to the sidecar after vmem is closed.
             if use_ckpt:
                 append_conversation(sidecar_path, conv_id, conv_rows)
                 done_conv_ids.add(conv_id)
 
-            if args.limit and total_seen >= args.limit:
+            if forced_questions is None and args.limit and total_seen >= args.limit:
                 break
 
     by_category, overall = _aggregate(results)
@@ -1810,6 +2214,21 @@ async def run(args: argparse.Namespace) -> int:
         "concurrency": meta_for_hash["concurrency"],
         "failed_qa": failed_qa,
     }
+    if product:
+        meta.update({k: meta_for_hash[k] for k in (
+            "context_mode", "reader_ctx_tokens", "reader_overhead_tokens", "answer_limit",
+            "answer_neighbors")})
+        meta["product_environment"] = product_env
+    if reader is not None:
+        meta["reader_provenance"] = reader.provenance()
+        meta["reader_summary"] = openai_reader.summarize(
+            [r.get("predicted", "") for r in results if "reader" in r],
+            [r["reader"] for r in results if "reader" in r],
+        )
+    elif getattr(args, "guidance_as_system", False):
+        meta["guidance_as_system"] = True
+    if getattr(args, "taostask_ref", None):
+        meta["taostask_ref"] = args.taostask_ref
 
     out_path.write_text(json.dumps(
         {"meta": meta, "by_category": by_category, "overall": overall, "results": results},
@@ -1821,6 +2240,11 @@ async def run(args: argparse.Namespace) -> int:
         os.unlink(sidecar_path)
 
     _print_summary(meta, by_category, overall)
+    if "reader_summary" in meta:
+        rs = meta["reader_summary"]
+        print(f"Reader: {rs['requests']} requests, empty answers {rs['empty_answer_rate']:.1%}, "
+              f"finish_reason=length {rs['finish_reason_length_rate']:.1%}, "
+              f"repetition loops {rs['loop_rate']:.1%}")
 
     # --empty-retry accounting: how many answers triggered the thinking-on
     # rescue and how many were still empty/abstaining after it. Only printed
@@ -1883,20 +2307,34 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--onnx-path", default=_DEFAULT_ONNX,
                    help=f"Path to MiniLM ONNX model directory. Env: TAOSMD_ONNX_PATH (default: {_DEFAULT_ONNX})")
     p.add_argument("--ollama-url", default="http://localhost:11434")
-    p.add_argument("--llm-backend", choices=["ollama", "llama-server"], default="ollama",
+    p.add_argument("--llm-backend", choices=["ollama", "llama-server", "openai"], default="ollama",
                    help="Backend serving the generator (and self-judge). 'ollama' POSTs "
                         "/api/generate; 'llama-server' POSTs /v1/chat/completions on the "
-                        "TurboQuant fork (used for Qwen3.6-35B-A3B with CPU-MoE offload).")
-    p.add_argument("--llm-server-url", default="http://localhost:8085",
-                   help="URL of llama-server when --llm-backend=llama-server (the rescore "
-                        "step still hits Ollama via --ollama-url for the external judge).")
+                        "TurboQuant fork (used for Qwen3.6-35B-A3B with CPU-MoE offload). "
+                        "'openai' POSTs /v1/chat/completions on any OpenAI-compatible "
+                        "gateway (product mode only, with --no-inline-judge), recording "
+                        "per-request usage; see --reasoning-effort and --max-tokens.")
+    p.add_argument("--llm-server-url", default=_DefaultStr("http://localhost:8085"),
+                   help="Base URL of llama-server or the OpenAI-compatible gateway when "
+                        "--llm-backend is llama-server or openai (the rescore step still "
+                        "hits Ollama via --ollama-url for the external judge). For openai "
+                        "the host is redacted in the results (see --endpoint-label).")
+    openai_reader.add_cli_flags(p)
     p.add_argument("--expansion-model", default="",
                    help="Ollama model used by --llm-query-expansion. Defaults to --model "
                         "for back-compat. Required when --llm-backend=llama-server, since "
                         "expand_query_llm only speaks Ollama and --model in that case names "
                         "a llama-server-only GGUF.")
-    p.add_argument("--model", default="qwen3:4b")
-    p.add_argument("--top-k", type=int, default=10)
+    p.add_argument("--model", default=_DefaultStr("qwen3:4b"))
+    p.add_argument("--top-k", type=int, default=_DefaultInt(10),
+                   help="Retrieval candidate pool (legacy mode). On the openai "
+                        "backend it is also the top-level sampling top_k, sent only "
+                        "when set; unset leaves both the payload and retrieval "
+                        "unchanged.")
+    p.add_argument("--question-ids", default=None, metavar="FILE",
+                   help="Run exactly the question ids listed in FILE, one per line, "
+                        "in file order. An id is '<sample_id>:<qa index>'. Refuses "
+                        "any id not in the dataset.")
     p.add_argument("--retrieval-top-k", type=int, default=None,
                    help="Override top-K used in retrieval independently from --top-k. "
                         "If not set, falls back to --top-k. Useful for widening the "
@@ -2122,6 +2560,27 @@ def _build_parser() -> argparse.ArgumentParser:
                         "--emem-edu-extract-model. Set explicitly to use a "
                         "different model for pass-2 than pass-1 extraction.")
     p.add_argument("--strategy", choices=["vector-only", "full"], default="vector-only")
+    p.add_argument("--context", choices=["legacy", "product"], default=None,
+                   help="'legacy' (default; or env TAOSMD_CONTEXT_MODE) builds the "
+                        "context the runner always built. 'product' ingests each "
+                        "conversation through taosmd.ingest and builds the context "
+                        "only with taosmd.answer_context: no character cut, the "
+                        "guidance text is the instruction, no verify pass. Needs "
+                        "--reader-ctx-tokens.")
+    p.add_argument("--reader-ctx-tokens", type=int, default=None,
+                   help="Evidence budget in tokens: passed as budget_tokens to "
+                        "answer_context (the most the context string may take). The "
+                        "Ollama num_ctx is this plus --reader-overhead-tokens. "
+                        "Required with --context product.")
+    p.add_argument("--reader-overhead-tokens", type=int, default=None,
+                   help="Product mode: tokens added to --reader-ctx-tokens for the "
+                        "guidance, question, answer and template when sizing num_ctx "
+                        "(default 1536).")
+    p.add_argument("--answer-limit", type=int, default=None,
+                   help="Product mode: hits fetched per question (default: the product default).")
+    p.add_argument("--answer-neighbors", type=int, default=None,
+                   help="Product mode: neighbouring turns either side of each hit "
+                        "(default: the product default).")
     p.add_argument("--out", default=None)
     p.add_argument("--run-id", default=None)
     p.add_argument(

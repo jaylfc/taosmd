@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
 from .agents import (
     AgentExistsError,
@@ -20,6 +22,68 @@ from .agents import (
     LIBRARIAN_TASKS,
     FANOUT_LEVELS,
 )
+from .migrations import DB_FILES
+
+
+logger = logging.getLogger(__name__)
+
+# Once-per-process guard for the legacy ./data store warning.
+_legacy_data_dir_warned = False
+
+
+def _warn_if_legacy_data_dir(resolved_data_dir: Path) -> None:
+    """Warn (once per process) when a legacy ./data directory contains stores.
+
+    v0.4.0 wrote all CLI stores to $CWD/data/. The current default is
+    ~/.taosmd (or TAOSMD_DATA_DIR). When the user runs the CLI from a
+    directory that still has a ./data tree from a 0.4.0 install, we print
+    one warning listing every legacy store found and the exact migration
+    command. Never auto-move.
+    """
+    global _legacy_data_dir_warned
+    if _legacy_data_dir_warned:
+        return
+
+    legacy_root = Path("data")
+    try:
+        if not legacy_root.exists():
+            return
+        # If ./data IS the resolved dir, no warning needed (explicit --data-dir ./data)
+        if legacy_root.resolve() == resolved_data_dir.resolve():
+            return
+    except OSError:
+        return
+
+    found: list[str] = []
+
+    # Check for DB_FILES entries
+    for logical_name, fname in DB_FILES.items():
+        path = legacy_root / fname
+        if path.exists():
+            found.append(fname)
+
+    # Check for archive/, agent-memory/, agents.json
+    for name in ("archive", "agent-memory", "agents.json"):
+        path = legacy_root / name
+        if path.exists():
+            found.append(name + ("/" if name in ("archive", "agent-memory") else ""))
+
+    # Only warn while the resolved data dir lacks the stores. Once the user
+    # has imported them (taosmd migrate --import-legacy --apply), the warning
+    # stops firing even though the legacy tree is still on disk.
+    missing = [name for name in found if not (resolved_data_dir / name.rstrip("/")).exists()]
+    if not missing:
+        return
+
+    _legacy_data_dir_warned = True
+    logger.warning(
+        "taosmd: found legacy stores in %s: %s. The active data dir is %s. "
+        "Run `taosmd migrate --import-legacy ./data` to copy and verify "
+        "(never moves or deletes the originals).",
+        legacy_root.resolve(),
+        ", ".join(missing),
+        resolved_data_dir,
+    )
 
 
 def _fmt_ts(epoch: int) -> str:
@@ -53,13 +117,13 @@ def _agent_add(registry: AgentRegistry, name: str, display_name: str, clobber: b
     try:
         record = registry.register_agent(name, display_name=display_name, clobber=clobber)
     except AgentExistsError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        print("hint: re-run with --clobber to overwrite the existing record.", file=sys.stderr)
+        print(f"error: {exc}", file=sys.stderr, flush=True)
+        print("hint: re-run with --clobber to overwrite the existing record.", file=sys.stderr, flush=True)
         return 2
     except InvalidAgentNameError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {exc}", file=sys.stderr, flush=True)
         return 2
-    print(f"Registered agent: {record['name']}")
+    print(f"Registered agent: {record['name']}  Registry: {registry.registry_path}", flush=True)
     return 0
 
 
@@ -67,14 +131,15 @@ def _librarian_show(registry: AgentRegistry, name: str, json_out: bool) -> int:
     try:
         lib = registry.get_librarian(name)
     except AgentNotFoundError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {exc}", file=sys.stderr, flush=True)
         return 2
     if json_out:
-        print(json.dumps(lib, indent=2))
+        print(json.dumps(lib, indent=2), flush=True)
         return 0
     enabled = "ON" if lib.get("enabled", True) else "OFF"
-    print(f"Agent:      {name}")
-    print(f"Librarian:  {enabled}")
+    print(f"Agent:      {name}", flush=True)
+    print(f"Registry:   {registry.registry_path}", flush=True)
+    print(f"Librarian:  {enabled}", flush=True)
     print("Tasks:")
     tasks = lib.get("tasks", {})
     for t in LIBRARIAN_TASKS:
@@ -106,12 +171,13 @@ def _librarian_set(
             fanout_auto_scale=fanout_auto_scale,
         )
     except AgentNotFoundError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {exc}", file=sys.stderr, flush=True)
         return 2
     except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {exc}", file=sys.stderr, flush=True)
         return 2
-    print(json.dumps(lib, indent=2))
+    print(f"Registry: {registry.registry_path}", flush=True)
+    print(json.dumps(lib, indent=2), flush=True)
     return 0
 
 
@@ -288,6 +354,15 @@ def _format_a2a_line(msg: dict, show_thread: bool = False) -> str:
     return f"[{ts_str}]{thread} <{from_}>{reply} {body}"
 
 
+class A2AAuthRefused(Exception):
+    """The bus refused the stream connection with 401 or 403."""
+
+    def __init__(self, status: int):
+        super().__init__(f"the bus refused the connection (HTTP {status}); "
+                         "a verified registry token is required")
+        self.status = status
+
+
 def _a2a_stream(server_url: str, channel: str | None, exclude: str | None, since: float | None):
     """Yield new A2A messages from the bus SSE endpoint, one at a time.
 
@@ -314,6 +389,7 @@ def _a2a_stream(server_url: str, channel: str | None, exclude: str | None, since
     """
     import json  # noqa: PLC0415
     import time  # noqa: PLC0415
+    import urllib.error  # noqa: PLC0415
     import urllib.parse  # noqa: PLC0415
     import urllib.request  # noqa: PLC0415
 
@@ -360,6 +436,12 @@ def _a2a_stream(server_url: str, channel: str | None, exclude: str | None, since
                     yield msg
         except KeyboardInterrupt:
             return
+        except urllib.error.HTTPError as exc:
+            if exc.code in (401, 403):
+                # An auth refusal is permanent: retrying only spins. Stop.
+                raise A2AAuthRefused(exc.code) from exc
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 30.0)
         except Exception:  # noqa: BLE001 - any transport error: reconnect with backoff
             time.sleep(backoff)
             backoff = min(backoff * 2, 30.0)
@@ -416,6 +498,9 @@ def _a2a_watch_cmd(args: argparse.Namespace) -> int:
                 break
     except KeyboardInterrupt:
         return 0
+    except A2AAuthRefused as exc:
+        print(f"a2a-watch: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -492,6 +577,9 @@ def _a2a_bridge_cmd(args: argparse.Namespace) -> int:
                 break
     except KeyboardInterrupt:
         return 0
+    except A2AAuthRefused as exc:
+        print(f"a2a-bridge: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -669,12 +757,13 @@ def _agent_rm(registry: AgentRegistry, name: str, drop_data: bool) -> int:
     try:
         registry.delete_agent(name, drop_data=drop_data)
     except AgentNotFoundError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {exc}", file=sys.stderr, flush=True)
         return 2
     if drop_data:
-        print(f"Removed agent {name!r} and deleted its index files.")
+        print(f"Removed agent {name!r} and deleted its index files.", flush=True)
     else:
-        print(f"Removed agent {name!r}. Index files preserved (use --drop-data to delete).")
+        print(f"Removed agent {name!r}. Index files preserved (use --drop-data to delete).", flush=True)
+    print(f"Registry: {registry.registry_path}", flush=True)
     return 0
 
 
@@ -1106,6 +1195,61 @@ def _collections_cmd(args: argparse.Namespace) -> int:
     return 1
 
 
+def _supersede_cmd(args) -> int:
+    import asyncio  # noqa: PLC0415
+    import json as _json  # noqa: PLC0415
+    from datetime import datetime  # noqa: PLC0415
+    from . import service  # noqa: PLC0415
+    from .vector_memory import SupersedeRefused  # noqa: PLC0415
+
+    modes = [bool(args.match), args.list_hidden, args.restore is not None,
+             args.restore_all]
+    if sum(modes) != 1:
+        print("error: give exactly one of --match, --list-hidden, --restore, "
+              "--restore-all", file=sys.stderr)
+        return 2
+
+    if args.list_hidden:
+        rows = asyncio.run(service.list_hidden(agent=args.agent, data_dir=args.data_dir))
+        if args.json:
+            print(_json.dumps(rows, indent=2))
+        else:
+            for r in rows:
+                when = datetime.fromtimestamp(r["valid_to"]).isoformat(timespec="seconds")
+                text = r["text"].replace("\n", " ")
+                print(f"{r['id']}\t{r['agent'] or '-'}\t{when}\t{r['reason']}\t{text}")
+            if not rows:
+                print("no hidden rows")
+        return 0
+
+    if args.restore is not None or args.restore_all:
+        if args.restore_all and not args.since:
+            print("error: --restore-all requires --since <ISO date>", file=sys.stderr)
+            return 2
+        try:
+            result = asyncio.run(service.restore_hidden(
+                args.restore, since=None if args.restore else args.since,
+                agent=args.agent, data_dir=args.data_dir))
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(f"restored {result['restored']} row(s)")
+        return 0
+
+    if not args.agent and not args.force:
+        print("error: --match needs --agent (or --force for a store-wide match)",
+              file=sys.stderr)
+        return 2
+    try:
+        result = asyncio.run(service.supersede(
+            args.match, agent=args.agent, force=args.force, data_dir=args.data_dir))
+    except SupersedeRefused as exc:
+        print(f"error: refused: {exc}", file=sys.stderr)
+        return 2
+    print(f"superseded {result['superseded']} chunk(s) matching {result['match']!r}")
+    return 0
+
+
 def _reconcile_cmd(args: argparse.Namespace) -> int:
     """Handle ``taosmd reconcile``: compare archive to vector store and repair gaps."""
     import asyncio  # noqa: PLC0415
@@ -1152,6 +1296,27 @@ def _reconcile_cmd(args: argparse.Namespace) -> int:
     return 0
 
 
+def _migrate_probe(data_dir, as_json: bool) -> int:
+    """Print the read-only store format probe; the exit code is its overall state."""
+    from . import store_probe  # noqa: PLC0415
+
+    report = store_probe.probe_store(data_dir)
+    if as_json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(f"data dir: {report.data_dir}")
+        print(f"state: {report.state.value} (exit {report.exit_code})")
+        width = max((len(d.db) for d in report.databases), default=0)
+        for d in report.databases:
+            version = "-" if d.user_version is None else str(d.user_version)
+            latest = "-" if d.latest is None else str(d.latest)
+            line = f"  {d.db:<{width}}  {d.state.value:<11} version {version:>3} of {latest:<3}"
+            if d.reason:
+                line += f"  {d.reason}"
+            print(line)
+    return report.exit_code
+
+
 def _migrate_cmd(args: argparse.Namespace) -> int:
     """Handle ``taosmd migrate``: report or apply pending schema migrations.
 
@@ -1159,10 +1324,35 @@ def _migrate_cmd(args: argparse.Namespace) -> int:
     known version. ``--check`` is the deploy pre-flight: it changes nothing and
     exits non-zero when any database has pending work, so a rollout can refuse
     to start against a store it would silently need to upgrade.
+
+    ``--import-legacy SRC`` copy-verifies a legacy 0.4 ``./data`` tree into
+    the data dir. It is a dry run unless ``--apply`` is also given; the source
+    is never modified, moved, or deleted.
     """
     from . import migrations  # noqa: PLC0415
 
+    if args.import_legacy:
+        if args.probe or args.check:
+            bad = "--probe" if args.probe else "--check"
+            print(
+                f"error: {bad} cannot be combined with --import-legacy; "
+                f"import-legacy is a copy-then-verify command (dry run by "
+                f"default, or --apply to copy). Use --probe/--check without "
+                f"--import-legacy to inspect the data dir.",
+                file=sys.stderr,
+            )
+            return 2
+        from .legacy_import import legacy_import  # noqa: PLC0415
+
+        return legacy_import(
+            Path(args.import_legacy), Path(args.data_dir), apply=args.apply
+        )
+
     data_dir = args.data_dir
+    if getattr(args, "convert_vectors", False):
+        return _convert_vectors_cmd(args)
+    if args.probe:
+        return _migrate_probe(data_dir, args.json)
     rows = migrations.status_all(data_dir)
 
     if args.status or args.check:
@@ -1185,18 +1375,28 @@ def _migrate_cmd(args: argparse.Namespace) -> int:
                     # Unstamped but the schema is already there: the runner
                     # will stamp it and execute nothing.
                     line += f"  stamp only, schema already at {r['detected_baseline']}"
+                if r["exists"] and r.get("conversion"):
+                    line += f"  convert: {r['conversion']}"
                 print(line)
         if args.check:
             pending = [r for r in rows if r["exists"] and not r["current"]]
+            convert = [r for r in pending if r.get("conversion")]
             if pending:
                 if not args.json:
                     # The JSON payload already carries the pending state; a
                     # trailing plain-text line would corrupt the stream for
                     # anything piping this into jq.
-                    print(
-                        f"{len(pending)} database(s) have pending migrations; "
-                        "run `taosmd migrate` to apply them."
-                    )
+                    if len(convert) < len(pending):
+                        print(
+                            f"{len(pending) - len(convert)} database(s) have "
+                            "pending migrations; run `taosmd migrate` to apply them."
+                        )
+                    if convert:
+                        print(
+                            "the vector store needs the float32 conversion; "
+                            "run `taosmd migrate --convert-vectors` "
+                            "(`taosmd migrate` does not convert it)."
+                        )
                 return 1
         return 0
 
@@ -1218,6 +1418,36 @@ def _migrate_cmd(args: argparse.Namespace) -> int:
         else:
             print(f"  {res.db}: already at version {res.to_version}")
     return 0
+
+
+def _convert_vectors_cmd(args: argparse.Namespace) -> int:
+    """Handle ``taosmd migrate --convert-vectors``: guarded float32 conversion.
+
+    Exit codes: 0 converted or already current, 2 refused (nothing touched),
+    3 unknown or newer store format, 4 failed and restored, 1 unexpected.
+    """
+    from pathlib import Path  # noqa: PLC0415
+
+    from .store_convert import convert_dense_store  # noqa: PLC0415
+
+    if args.status or args.check or args.probe:
+        print(
+            "--convert-vectors cannot be combined with --status, --check or --probe "
+            "(they are read-only; nothing was changed)",
+            file=sys.stderr,
+        )
+        return 2
+    db_path = Path(args.data_dir) / "vector-memory.db"
+    result = convert_dense_store(db_path)
+    if args.json:
+        print(json.dumps(result.to_dict(), indent=2))
+    else:
+        print(result.message)
+        if result.backup_path:
+            print(f"backup: {result.backup_path}")
+        for rid, reason in result.malformed:
+            print(f"  left unchanged: row {rid}: {reason}")
+    return result.exit_code
 
 
 def _reindex_cmd(args: argparse.Namespace) -> int:
@@ -1533,16 +1763,41 @@ def _build_parser() -> argparse.ArgumentParser:
     # ----- supersede subcommand (retire stale chunks from vector recall) -
     supersede_p = sub.add_parser(
         "supersede",
-        help="Soft-hide vector chunk(s) whose text contains --match from active "
-             "recall (zero-loss: raw rows are retained, only excluded from search)",
+        help="Soft-hide one agent's vector chunk(s) whose text contains --match "
+             "from active recall, or list/restore hidden rows (zero-loss: raw "
+             "rows are retained, only excluded from search)",
     )
     supersede_p.add_argument(
         "--agent", default=None,
-        help="Agent name (accepted for symmetry; the vector store is per data dir)",
+        help="Agent scope: required with --match; filters --list-hidden and --restore-all",
     )
     supersede_p.add_argument(
-        "--match", required=True,
-        help="Substring; every active chunk whose stored text contains it is superseded",
+        "--match", default=None,
+        help="Substring (12+ characters); that agent's active chunks containing it "
+             "are superseded. Refused if it matches more than 20 rows",
+    )
+    supersede_p.add_argument(
+        "--force", action="store_true",
+        help="Override the guards: allow a short needle, more than 20 matches, "
+             "or no --agent (store-wide)",
+    )
+    supersede_p.add_argument(
+        "--list-hidden", action="store_true",
+        help="List hidden rows (id, agent, text, valid_to, reason)",
+    )
+    supersede_p.add_argument(
+        "--json", action="store_true", help="With --list-hidden: print JSON",
+    )
+    supersede_p.add_argument(
+        "--restore", type=int, nargs="+", metavar="ID", default=None,
+        help="Make the given hidden row id(s) visible again",
+    )
+    supersede_p.add_argument(
+        "--restore-all", action="store_true",
+        help="Restore every row hidden since --since (optionally only --agent)",
+    )
+    supersede_p.add_argument(
+        "--since", default=None, help="ISO date for --restore-all (naive = UTC)",
     )
 
     # ----- config subcommand (server URL + token + show) ----------------
@@ -1772,8 +2027,43 @@ def _build_parser() -> argparse.ArgumentParser:
              "non-zero if any database has pending migrations.",
     )
     migrate_p.add_argument(
+        "--probe", action="store_true",
+        help="Read-only store format probe: opens every database immutable, "
+             "creates no -wal/-shm files, changes nothing. Exit code: "
+             "0 current, 10 old (a schema step or the float32 vector "
+             "conversion is pending), 11 unknown (unreadable, live writer or "
+             "uncheckpointed WAL, or rows contradicting the marker), 12 newer "
+             "than this build. The worst state across databases wins.",
+    )
+    migrate_p.add_argument(
         "--json", action="store_true",
-        help="With --status/--check, emit machine-readable JSON.",
+        help="With --status/--check/--probe/--convert-vectors, emit machine-readable JSON.",
+    )
+    migrate_p.add_argument(
+        "--convert-vectors", action="store_true",
+        help="Convert the vector store's dense embeddings from JSON text to "
+             "float32 after a verified backup, with post-checks and automatic "
+             "rollback. One-way: releases that only read JSON vectors cannot "
+             "read the store afterwards (the backup is kept). Exit codes: 0 "
+             "converted or already current, 2 refused (nothing touched), 3 "
+             "unknown or newer format, 4 failed and restored, 1 unexpected.",
+    )
+    migrate_p.add_argument(
+        "--data-dir", default=argparse.SUPPRESS,
+        help="Data dir to import into (default: the resolved data dir). "
+             "Same as the global --data-dir; it never overrides it with None.",
+    )
+    migrate_p.add_argument(
+        "--import-legacy", metavar="SRC",
+        help="Copy-then-verify a legacy 0.4 ./data tree into the data dir. "
+             "Dry run unless --apply is also given; the source is never "
+             "moved, renamed, or deleted.",
+    )
+    migrate_p.add_argument(
+        "--apply", action="store_true",
+        help="With --import-legacy, copy each store into the data dir under "
+             "a temp name, verify it, and only then rename it into place. "
+             "Without it the run is a dry run that changes nothing.",
     )
 
     # ----- reindex subcommand ------------------------------------------
@@ -1947,6 +2237,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
+    # Track whether data_dir was explicitly provided (vs default-resolved)
+    explicit_data_dir = args.data_dir is not None
+
     if args.data_dir is None:
         # Resolve the default through the canonical resolver so the CLI
         # operates on the same data dir as the service layer. The old
@@ -1955,6 +2248,15 @@ def main(argv: list[str] | None = None) -> int:
         from .config import _resolve_data_dir  # noqa: PLC0415
 
         args.data_dir = _resolve_data_dir(None)
+
+    # Warn about legacy ./data stores when using the default data dir.
+    # Only warn for default-resolved dirs; explicit --data-dir opts out.
+    # migrate --import-legacy IS the migration, so the warning must not fire
+    # while that command itself is running.
+    if not explicit_data_dir and not (
+        args.cmd == "migrate" and getattr(args, "import_legacy", False)
+    ):
+        _warn_if_legacy_data_dir(Path(args.data_dir))
 
     if args.cmd == "config":
         if args.config_cmd == "set-server":
@@ -2008,13 +2310,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
     if args.cmd == "supersede":
-        import asyncio  # noqa: PLC0415
-        from . import service  # noqa: PLC0415
-        result = asyncio.run(
-            service.supersede(args.match, agent=args.agent, data_dir=args.data_dir)
-        )
-        print(f"superseded {result['superseded']} chunk(s) matching {result['match']!r}")
-        return 0
+        return _supersede_cmd(args)
 
     if args.cmd == "reconcile":
         return _reconcile_cmd(args)

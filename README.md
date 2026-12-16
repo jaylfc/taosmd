@@ -10,7 +10,7 @@ Provable Memory: a zero-loss archive that is never overwritten, plus a verifier 
 
 Most memory systems pull facts out of your conversations and throw the source away. So when a fact is wrong, nothing flags it, and when it gets overwritten, the old version is gone without a trace. taOSmd works the other way around. Everything lands first in an append-only archive that is never edited or deleted, and the memory you search is derived from that archive, never written over it. Because the source stays, taOSmd checks each extracted fact against the exact text it came from, tells you the share it cannot support, and keeps the unsupported ones out of recall. On our own data that unsupported-fact rate was 18.8 percent, a number systems that discard the source cannot even measure.
 
-Recall@5 means the correct evidence session lands in the top-5 retrieved, the same retrieval metric MemPalace (96.6%) and agentmemory (95.2%) publish, measured the same way for a like-for-like comparison. The stricter end-to-end Judge measurement (retrieve, generate, then grade the answer against the reference with an LLM) is a separate, lower number. An earlier 74.6% figure for it was inflated by a verdict-scoring bug (the judge parser counted INCORRECT verdicts as passes), found and fixed on 2026-06-23 (PR #176); corrected, the end-to-end Judge is in the 43 to 51 percent range on the shipped config (judge-dependent), and the shipped `factual-recall` generator profile (granite4.1:8b at the 12 and 8 GB tiers) lifts it to 54.8 / 60.4, parity with MemOS-lossless (54.0 / 61.2), see [docs/benchmarks.md](docs/benchmarks.md#end-to-end-judge-on-longmemeval-s-the-generation-side-number) and the research report (N-017, F-016). It is a separate, stricter metric and is never conflated with the Recall@5 retrieval number. Runs offline on anything with 8 GB+ RAM and Python 3.10+: a Pi 4B, an old laptop, an Intel mini PC, a Mac mini, or a 16 GB Orange Pi 5 Plus (our reference low-end). Zero cloud dependencies. Part of the [taOS](https://github.com/jaylfc/tinyagentos) ecosystem. Methodology and comparison notes in [docs/benchmarks.md](docs/benchmarks.md).
+Recall@5 means the correct evidence session lands in the top-5 retrieved, the same retrieval metric MemPalace (96.6%) and agentmemory (95.2%) publish, measured the same way for a like-for-like comparison. Recall@5 counts a question as found when at least one of its evidence sessions is in the top 5. The LongMemEval-S retrieval headline is 97.0%. The stricter end-to-end Judge measurement on LongMemEval oracle (retrieve, generate, then grade the answer against the reference with an LLM) is a separate, lower number. An earlier 74.6% figure for it was inflated by a verdict-scoring bug (the judge parser counted INCORRECT verdicts as passes), found and fixed on 2026-06-23 (PR #176); corrected, the end-to-end Judge on LongMemEval oracle is in the 43 to 51 percent range on the shipped config (judge-dependent), and the shipped `factual-recall` generator profile (granite4.1:8b at the 12 and 8 GB tiers) lifts it to 54.8 / 60.4 on LongMemEval oracle, parity with MemOS-lossless (54.0 / 61.2), see [docs/benchmarks.md](docs/benchmarks.md#end-to-end-judge-on-longmemeval-oracle-the-generation-side-number) and the research report (N-017, F-016). It is a separate, stricter metric and is never conflated with the Recall@5 retrieval number. Runs offline on anything with 8 GB+ RAM and Python 3.10+: a Pi 4B, an old laptop, an Intel mini PC, a Mac mini, or a 16 GB Orange Pi 5 Plus (our reference low-end). Zero cloud dependencies. Part of the [taOS](https://github.com/jaylfc/tinyagentos) ecosystem. Methodology and comparison notes in [docs/benchmarks.md](docs/benchmarks.md).
 
 ---
 
@@ -200,7 +200,7 @@ If you're using Claude Code, OpenClaw, Cursor, or any AI coding agent, paste thi
 
 ## Benchmark Results
 
-**97.0% Recall@5 on LongMemEval-S** (500 questions, standard test set). Recall@5 is a retrieval metric: did the correct evidence session land in the top-5 retrieved. Harness: `benchmarks/longmemeval_recall.py`. This is the same metric MemPalace (96.6%) and agentmemory (95.2%) publish, so it is a like-for-like comparison. The end-to-end Judge number (retrieve, generate, grade the answer) is reported separately and is a lower, stricter metric; an earlier 74.6% figure was inflated by a judge-parser bug, fixed 2026-06-23 (PR #176), and the corrected range is 43 to 51 percent on the shipped config; the shipped `factual-recall` generator profile (granite4.1:8b at 12/8 GB) reaches 54.8 / 60.4, parity with MemOS-lossless. See [End-to-end Judge](docs/benchmarks.md#end-to-end-judge-on-longmemeval-s-the-generation-side-number).
+**97.0% Recall@5 on LongMemEval-S** (500 questions, standard test set). Recall@5 is a retrieval metric: did the correct evidence session land in the top-5 retrieved. Harness: `benchmarks/longmemeval_recall.py`. This is the same metric MemPalace (96.6%) and agentmemory (95.2%) publish, so it is a like-for-like comparison. The end-to-end Judge number on LongMemEval oracle (retrieve, generate, grade the answer) is reported separately and is a lower, stricter metric; an earlier 74.6% figure was inflated by a judge-parser bug, fixed 2026-06-23 (PR #176), and the corrected range is 43 to 51 percent on LongMemEval oracle with the shipped config; the shipped `factual-recall` generator profile (granite4.1:8b at 12/8 GB) reaches 54.8 / 60.4 on LongMemEval oracle, parity with MemOS-lossless. See [End-to-end Judge](docs/benchmarks.md#end-to-end-judge-on-longmemeval-oracle-the-generation-side-number).
 
 > These are our own reproducible measurements, not a third-party-audited landscape ranking. Every number pins its metric, models, dataset, and commit so you can re-run it on your own hardware. The LongMemEval-S 97.0% above is Recall@5 (retrieval only, no generation or grading step). The LoCoMo numbers below are judged end-to-end, and there we deliberately report under a strict local judge (`qwen3:4b`) alongside the lenient frontier-judge number other systems publish, so the comparison is honest about what is being measured. See the [judge-sensitivity analysis](docs/benchmarks.md#judge-sensitivity--what-we-are-really-measuring).
 
@@ -441,7 +441,7 @@ You can set the live controls three ways: the dashboard Settings panel (presets 
 
 | Control | Default | What it does | When to turn it on, and the trade-off | Resource cost |
 | --- | --- | --- | --- | --- |
-| `embedder` | `arctic-embed-s` | Which ONNX dense embedder backs retrieval, set at setup (`arctic-embed-s` or `minilm-onnx`). | `arctic-embed-s` scores +0.057 judged retrieval over MiniLM at the same 384 dims and latency. MiniLM is the model the 97.0% Recall@5 headline was measured on; on that same LongMemEval-S Recall@5 run arctic-embed-s scores 95.6% (478/500 vs 485/500, research report N-031). | A one-time model fetch; changing it re-embeds the whole store. |
+| `embedder` | `arctic-embed-s` | Which ONNX dense embedder backs retrieval, set at setup (`arctic-embed-s`, `minilm-onnx` or `mdbr-leaf-ir`). | `arctic-embed-s` scores +0.057 judged retrieval over MiniLM at the same 384 dims and latency. MiniLM is the model the 97.0% Recall@5 headline was measured on; on that same LongMemEval-S Recall@5 run arctic-embed-s scores 95.6% (478/500 vs 485/500, research report N-031). | A one-time model fetch; changing it re-embeds the whole store. |
 | `binary_quant` | `off` | Stores 1 bit per dimension instead of full-precision floats. | 32x smaller vector footprint, recall-neutral; for SBC and low-memory tiers. | Re-embed to apply; then 32x smaller vectors and cheaper CPU distance. |
 | `late_interaction` | `off` | Token-level MaxSim scoring; the store is built with per-token vectors. | Lifts evidence recall from 0.64 to 0.85 on LoCoMo, CPU-only, with no GPU or reranker. | Re-index to apply; then about 110 ms per query on a 16-core CPU. |
 
@@ -449,12 +449,12 @@ You can set the live controls three ways: the dashboard Settings panel (presets 
 
 | Control | Default | What it does | When to turn it on, and the trade-off | Resource cost |
 | --- | --- | --- | --- | --- |
-| `self_verify` | `off` | A CoVe-style check of the draft answer against the retrieved evidence, run in your answer-generation. | The dominant answer-quality lever on LongMemEval-S (the F-013 end-to-end Judge figures it was measured against were inflated by a since-fixed judge-parser bug, research report N-017; self-verify remains the strongest answer-prompt lever). taOSmd serves memory and does not generate answers, so this belongs in your answer-gen, paired with `reranker` for the verified-answer config. | A second LLM pass per answer; roughly doubles answer latency. |
-| `generator_profile` | `balanced` | Selects the answer generator by workload. `balanced` (qwen3.5:9b on 12/8 GB, llama3.1:8b on 4 GB) is the multi-session and long-context leader and reproduces the previous behaviour. | Switch to `factual-recall` (granite4.1:8b on 12/8 GB, llama3.1:8b on 4 GB) for single-fact retrieval QA. It wins single-fact QA (LongMemEval, 54.8 Qwen / 60.4 llama full-500) but loses LoCoMo (0.475 vs 0.515 external judge), so it is opt-in. Set with `taosmd generator-profile set <id>` or from the dashboard Settings view (global, or per agent via the scope selector). On devices too small for a local generator the profile resolves to retrieval-only. | Loads a different generator model; `factual-recall` at the 12 and 8 GB tiers requires granite4.1:8b (4.9 GB q4). |
+| `self_verify` | `off` | A CoVe-style check of the draft answer against the retrieved evidence, run in your answer-generation. | The dominant answer-quality lever on LongMemEval oracle (the F-013 end-to-end Judge figures it was measured against were inflated by a since-fixed judge-parser bug, research report N-017; self-verify remains the strongest answer-prompt lever). taOSmd serves memory and does not generate answers, so this belongs in your answer-gen, paired with `reranker` for the verified-answer config. | A second LLM pass per answer; roughly doubles answer latency. |
+| `generator_profile` | `balanced` | Selects the answer generator by workload. `balanced` (qwen3.5:9b on 12/8 GB, llama3.1:8b on 4 GB) is the multi-session and long-context leader and reproduces the previous behaviour. | Switch to `factual-recall` (granite4.1:8b on 12/8 GB, llama3.1:8b on 4 GB) for single-fact retrieval QA. It wins single-fact QA (LongMemEval oracle, 54.8 Qwen / 60.4 llama full-500) but loses LoCoMo (0.475 vs 0.515 external judge), so it is opt-in. Set with `taosmd generator-profile set <id>` or from the dashboard Settings view (global, or per agent via the scope selector). On devices too small for a local generator the profile resolves to retrieval-only. | Loads a different generator model; `factual-recall` at the 12 and 8 GB tiers requires granite4.1:8b (4.9 GB q4). |
 
 ### Generator profiles
 
-The answer generator is selectable by workload, not just by hardware tier. The default profile `balanced` (qwen3.5:9b on 12/8 GB, llama3.1:8b on a 4 GB GPU) is the multi-session and long-context leader and reproduces the previous behaviour. The `factual-recall` profile (granite4.1:8b on 12 and 8 GB GPUs, llama3.1:8b on 4 GB) wins single-fact retrieval QA, 54.8 Qwen / 60.4 llama on the corrected LongMemEval-S full-500, but loses on conversational and long-context workloads (LoCoMo 0.475 vs 0.515, external judge), so it is opt-in. granite4.1:8b is a statistical tie with the prior 12 GB pick gemma4:12b (53.8 / 61.4) at 4.9 GB q4 instead of 12 GB and under Apache-2.0, which is the tie-break. Select one with `taosmd generator-profile set <id>` (add `--agent NAME` for a single agent), or from the dashboard Settings view, which has a scope-aware selector that sets the global default or a specific agent's profile. On devices too small for a local generator the profile resolves to retrieval-only. The 4 GB factual pick stays llama3.1:8b, confirmed by the E-023 low-tier bench (F-015 in the research report); granite does not fit a 4 GB card. Evidence: research report F-016/E-024.
+The answer generator is selectable by workload, not just by hardware tier. The default profile `balanced` (qwen3.5:9b on 12/8 GB, llama3.1:8b on a 4 GB GPU) is the multi-session and long-context leader and reproduces the previous behaviour. The `factual-recall` profile (granite4.1:8b on 12 and 8 GB GPUs, llama3.1:8b on 4 GB) wins single-fact retrieval QA, 54.8 Qwen / 60.4 llama on the corrected LongMemEval oracle full-500, but loses on conversational and long-context workloads (LoCoMo 0.475 vs 0.515, external judge), so it is opt-in. granite4.1:8b is a statistical tie with the prior 12 GB pick gemma4:12b (53.8 / 61.4) on LongMemEval oracle at 4.9 GB q4 instead of 12 GB and under Apache-2.0, which is the tie-break. Select one with `taosmd generator-profile set <id>` (add `--agent NAME` for a single agent), or from the dashboard Settings view, which has a scope-aware selector that sets the global default or a specific agent's profile. On devices too small for a local generator the profile resolves to retrieval-only. The 4 GB factual pick stays llama3.1:8b, confirmed by the E-023 low-tier bench (F-015 in the research report); granite does not fit a 4 GB card. Evidence: research report F-016/E-024.
 
 ### Presets
 
@@ -604,7 +604,7 @@ The `RemoteClient` class (`taosmd.remote`) mirrors the same async interface as t
 
 ## Key Features
 
-- **97.0% Recall@5** on LongMemEval-S (retrieval metric, like-for-like with MemPalace 96.6% and agentmemory 95.2%), measured on our low-end reference stack; plus a separate end-to-end Judge number (retrieve, generate, grade); an earlier 74.6% figure for it was inflated by a since-fixed judge-parser bug and corrected to the 43 to 51 percent range on the shipped config; the shipped `factual-recall` profile (granite4.1:8b at 12/8 GB) reaches 54.8 / 60.4, parity with MemOS-lossless ([methodology](docs/benchmarks.md#end-to-end-judge-on-longmemeval-s-the-generation-side-number), research report N-017, F-016)
+- **97.0% Recall@5** on LongMemEval-S (retrieval metric, like-for-like with MemPalace 96.6% and agentmemory 95.2%), measured on our low-end reference stack; plus a separate end-to-end Judge number on LongMemEval oracle (retrieve, generate, grade); an earlier 74.6% figure for it was inflated by a since-fixed judge-parser bug and corrected to the 43 to 51 percent range on LongMemEval oracle with the shipped config; the shipped `factual-recall` profile (granite4.1:8b at 12/8 GB) reaches 54.8 / 60.4 on LongMemEval oracle, parity with MemOS-lossless ([methodology](docs/benchmarks.md#end-to-end-judge-on-longmemeval-oracle-the-generation-side-number), research report N-017, F-016)
 - **BEAM long-context benchmark (new)**, an early, fully-provenanced local-tier number on mem0's ICLR-2026 suite (conversations to 1M+ tokens, graded by mem0's own nugget judge): 47% at 100K and 40% at 1M with the local 9B. mem0's frontier-class numbers are 64 to 70% at 1M, so this is an honest local-tier result on a hard benchmark, not a leaderboard win, published with its methodology and negative results ([numbers](docs/benchmarks.md#beam-long-context-memory-benchmark-mem0-nugget-judge))
 - **Zero cloud dependencies**, runs entirely on local hardware
 - **Framework-agnostic**, Python API, CLI, [MCP server](#mcp-server), and local HTTP/REST API work with any agent framework
@@ -616,7 +616,7 @@ The `RemoteClient` class (`taosmd.remote`) mirrors the same async interface as t
 - **Dependency-aware task graph**, `taosmd tasks` gives multi-agent teams a ready queue (open tasks with no open blockers) and a `prime` briefing endpoint for session handoffs; every mutation is an append-only archive event, so the task tables are replayable history (concept credit: [beads](https://github.com/gastownhall/beads))
 - **Coordination is part of the memory, not bolted on**, we are not aware of another local-first memory system that ships an auditable comms bus and a dependency-aware task graph inside the memory server itself. Both are projections of the same zero-loss archive, so who said what and who did what are reconstructable from the source of truth.
 - **Temporal facts**, validity windows, point-in-time queries
-- **Contradiction detection**, corrected facts supersede across both the typed knowledge graph (via `valid_to` invalidation) and the vector recall layer (matching chunks soft-hidden, not deleted); recall returns only the active fact
+- **Contradiction detection**, a conflicting fact on a singular predicate invalidates the old triple in the typed knowledge graph (`valid_to`), except for regex-extracted facts, which are queued for `taosmd review` instead. A contradiction never hides vector rows; an explicit `taosmd supersede` soft-hides one agent's matching chunks (audited, nothing deleted) and `taosmd supersede --list-hidden` / `--restore` bring them back
 - **Provable Memory (recall gate on by default)**, because the archive keeps every source span, taOSmd can verify each extracted fact against the spans it came from, mark it supported or unsupported, and demote (never delete) the unsupported ones at recall. The `prefer_verified` gate ships on by default (a full tri-judge confirm eliminated served-hallucination at no accuracy cost) and is a safe no-op until you run the verify-pass. That makes the extraction-hallucination rate a measurable, standing number: 18.8% of regex-extracted facts on LoCoMo were not fully supported by their source, cross-family verified. Extraction-based systems that discard the source cannot measure this; we can ([methodology](docs/research-report.md))
 - **Zero-loss archive**, append-only, read-only transcript of the full picture (user + agent messages, tool calls and results, decisions, errors, plus opt-in user activity); the librarian derives memory from it, never over it
 - **Intent-aware retrieval**, routes queries to optimal memory layer
@@ -625,7 +625,8 @@ The `RemoteClient` class (`taosmd.remote`) mirrors the same async interface as t
 
 ## Embedding Model
 
-Two ONNX embedders are supported, both 384-dimensional and CPU-fast. Neither is bundled (size); each is fetched on setup.
+Three ONNX embedders are supported, all CPU-fast. None is bundled (size); each
+is fetched on setup.
 
 **`snowflake-arctic-embed-s`** is the dense default for fresh low-tier installs. It scores +0.057 judged retrieval quality on the full 1540-QA LoCoMo set (0.730 vs 0.674 for MiniLM) at the same dimensions and latency, so it is a free upgrade for the low-end tier. It uses an asymmetric query prefix and CLS pooling, both handled automatically. Fetch it:
 
@@ -645,6 +646,37 @@ model.save('models/minilm-onnx')
 ```
 
 Or download directly from [HuggingFace](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2).
+
+**`MongoDB/mdbr-leaf-ir`** is selectable but not the default. It is a 22.6M-param,
+Apache-2.0 sentence-transformers model (22.6M params, 768-d output) whose model
+card ("Sentence Transformers" quickstart / `config_sentence_transformers.json`
+prompts) uses query prefix ``Represent this sentence for searching relevant
+passages: `` and no document prefix, with mean pooling. It is handled
+automatically when the model directory is named `mdbr-leaf-ir`.
+
+IMPORTANT: its official `onnx/model.onnx` omits the 384->768 Dense layer after
+pooling, so the graph exposes no `sentence_embedding` output and taOSmd will
+refuse to load it (silent wrong-embedder protection). Produce a Dense-inclusive
+ONNX export that exposes `sentence_embedding`, for example with the full
+sentence-transformers pipeline:
+
+```bash
+pip install sentence-transformers
+python -c "
+from sentence_transformers import SentenceTransformer
+model = SentenceTransformer('MongoDB/mdbr-leaf-ir')
+model.save('models/mdbr-leaf-ir')
+"
+```
+
+or with `optimum-cli export onnx` over the complete model (Transformer +
+Pooling + Dense + Normalize). The export must include the Dense layer and
+expose `sentence_embedding`, and its weights live under `onnx/` so fetch
+them too:
+
+```bash
+hf download MongoDB/mdbr-leaf-ir --include "onnx/*" "*.json" "tokenizer*" --local-dir models/mdbr-leaf-ir
+```
 
 ## Embedding Speed
 
@@ -850,6 +882,10 @@ taosmd reconcile --check          # dry-run: report missing counts without modif
 
 `--check` exits non-zero when any turn is missing, so you can run it from a cron health-check. The repair path re-adds only turns that are genuinely absent; it never resurrects turns that were intentionally superseded by a correction. Safe to run after a crash or periodically via cron.
 
+### Hidden rows: list and restore
+
+`taosmd supersede --agent NAME --match "text"` soft-hides one agent's vector rows containing the text (12+ characters, refused above 20 matches unless `--force`). Each hide is written to an audit table. `taosmd supersede --list-hidden [--agent NAME] [--json]` shows every hidden row with its reason (`unknown (before audit log)` for rows hidden by older versions), and `taosmd supersede --restore ID [ID ...]` or `--restore-all --since DATE [--agent NAME]` makes them searchable again. Nothing is deleted.
+
 ### Install the taOSmd-a2a skill
 
 ```bash
@@ -861,7 +897,7 @@ Copies the bundled `taosmd-a2a` agent-setup skill into `~/.claude/skills/taosmd-
 ## Running Benchmarks
 
 ```bash
-# Full LongMemEval-S benchmark (500 questions)
+# Full LongMemEval oracle benchmark (500 questions)
 python benchmarks/longmemeval_runner.py --limit 500
 
 # Recall@5 only

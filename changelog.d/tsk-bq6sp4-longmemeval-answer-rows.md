@@ -1,0 +1,2 @@
+### Added
+- Benchmarks: LongMemEval result rows now record the reader's answer text (answer, the message content scored by the judge, never the reasoning trace), reasoning_tokens from the openai reader usage (None on the ollama path) and a row-level schema_version of 2 so a rejudge tool can tell new answer-bearing rows from unversioned rows, which are treated as schema 1. Existing row fields are unchanged.

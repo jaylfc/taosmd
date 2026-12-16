@@ -156,6 +156,36 @@ class AgentRecord:
 # stranded legacy file exists, which is the intent: durable nagging, no
 # auto-migration.
 _legacy_registry_warned = False
+# Once-per-process guards for non-default data_dir registry upgrade/mismatch.
+_upgrade_copied: set[str] = set()
+_upgrade_warned: set = set()
+
+
+def fanout_for_librarian(lib: dict, worker_capabilities: dict | None = None) -> int:
+    """Resolve the fan-out K from a librarian block (stored or in memory).
+
+    The rule :meth:`AgentRegistry.effective_fanout` applies to a stored
+    record, usable on a block that was never stored (read paths resolve a
+    recipe's librarian block this way without writing it).
+    """
+    fo = lib.get("fanout") or _default_fanout()
+    level = fo.get("default", "low")
+    if level not in FANOUT_LEVELS:
+        level = "low"
+
+    if fo.get("auto_scale", True) and worker_capabilities is not None:
+        caps = worker_capabilities
+        has_capable_gpu = (
+            caps.get("gpu_vram_gb", 0) >= 12
+            and caps.get("turboquant", False)
+        )
+        if has_capable_gpu:
+            current_idx = _FANOUT_ORDER.index(level)
+            # Bump one tier; clamp at the top.
+            bumped_idx = min(current_idx + 1, len(_FANOUT_ORDER) - 1)
+            level = _FANOUT_ORDER[bumped_idx]
+
+    return FANOUT_LEVELS[level]
 
 
 class AgentRegistry:
@@ -180,6 +210,7 @@ class AgentRegistry:
             data_dir = _config._resolve_data_dir(None)
         self.data_dir = Path(data_dir)
         self.registry_path = self.data_dir / "agents.json"
+        self._maybe_upgrade_registry()
         self._warn_if_legacy_registry()
 
     # ----- internal -----------------------------------------------------
@@ -210,6 +241,111 @@ class AgentRegistry:
                 )
         except OSError:
             pass
+
+    def _default_registry_path(self) -> Path:
+        # 0.4 default location; literal per #771 upgrade contract.
+        return Path.home() / ".taosmd" / "agents.json"
+
+    def _maybe_upgrade_registry(self) -> None:
+        """Copy a stranded default-dir registry into a fresh served data_dir.
+
+        After PR #771, registries are per data_dir. When a non-default served
+        data_dir has no agents.json but the canonical default-dir registry
+        exists and resolves to a different file, copy it once (never move) so
+        settings (gates, fanout, stats, librarian config) survive the upgrade.
+        If both exist, prefer the served file and warn once per process. Never
+        merge records silently.
+        """
+        global _upgrade_copied, _upgrade_warned
+        try:
+            default_path = self._default_registry_path()
+        except OSError:
+            return
+        try:
+            same_path = default_path.resolve() == self.registry_path.resolve()
+        except OSError:
+            same_path = str(default_path) == str(self.registry_path)
+        if same_path or not default_path.exists():
+            return
+
+        # Key the once-per-process guards on the resolved path, so a trailing
+        # slash or a symlink spelling of the same dir counts as one registry.
+        try:
+            served_key = str(self.registry_path.resolve())
+        except OSError:
+            served_key = str(self.registry_path)
+        if self.registry_path.exists():
+            # Both registries exist. Warn once per process only when they
+            # differ and the served one was not produced by this upgrade copy.
+            if not self._copied_from_default(default_path) and served_key not in _upgrade_warned:
+                try:
+                    default_bytes = default_path.read_bytes()
+                    served_bytes = self.registry_path.read_bytes()
+                except OSError:
+                    default_bytes = b""
+                    served_bytes = b""
+                if default_bytes != served_bytes:
+                    _upgrade_warned.add(served_key)
+                    logger.warning(
+                        "taosmd: agent registries exist at both %s (active, served data_dir) "
+                        "and %s (default). Using the served registry; the default file was "
+                        "left in place and records were not merged.",
+                        self.registry_path, default_path,
+                    )
+            return
+
+        if served_key in _upgrade_copied:
+            return
+        try:
+            default_data = json.loads(default_path.read_text())
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+            default_data = None
+        else:
+            if not isinstance(default_data, dict):
+                # Valid JSON but not a registry: copying it would leave a
+                # served file the registry cannot read. Leave things alone.
+                if ("not-object", served_key) not in _upgrade_warned:
+                    _upgrade_warned.add(("not-object", served_key))
+                    logger.warning(
+                        "taosmd: default agent registry %s is not a JSON object; "
+                        "not copying it to %s.",
+                        default_path, self.registry_path,
+                    )
+                return
+        tmp = self.registry_path.with_suffix(".json.tmp")
+        try:
+            self.registry_path.parent.mkdir(parents=True, exist_ok=True)
+            if default_data is None:
+                shutil.copy2(default_path, tmp)
+                tmp.replace(self.registry_path)
+            else:
+                default_data["migrated_from"] = str(default_path)
+                self._write(default_data)
+        except OSError as exc:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            logger.warning(
+                "taosmd: failed to copy default agent registry %s to %s: %s",
+                default_path, self.registry_path, exc,
+            )
+            return
+        _upgrade_copied.add(served_key)
+        logger.info(
+            "taosmd: copied agent registry from default %s to served %s; "
+            "the default file was left in place.",
+            default_path, self.registry_path,
+        )
+
+    def _copied_from_default(self, default_path: Path) -> bool:
+        if not self.registry_path.exists():
+            return False
+        try:
+            data = json.loads(self.registry_path.read_text())
+        except (json.JSONDecodeError, OSError):
+            return False
+        return isinstance(data, dict) and data.get("migrated_from") == str(default_path)
 
     def _read(self) -> dict:
         if not self.registry_path.exists():
@@ -472,6 +608,8 @@ class AgentRegistry:
                     lib["tasks"] = lib_tasks
                 if fanout is not None:
                     lib["fanout"]["default"] = fanout
+                    # Tells an explicit "low" from the untouched default.
+                    lib["fanout"]["explicit"] = True
                 if fanout_auto_scale is not None:
                     lib["fanout"]["auto_scale"] = bool(fanout_auto_scale)
                 a["librarian"] = lib
@@ -524,29 +662,12 @@ class AgentRegistry:
             lib = self.get_librarian(name)
         except AgentNotFoundError:
             return FANOUT_LEVELS["low"]
-
-        fo = lib.get("fanout") or _default_fanout()
-        level = fo.get("default", "low")
-        if level not in FANOUT_LEVELS:
-            level = "low"
-
-        if fo.get("auto_scale", True) and worker_capabilities is not None:
-            caps = worker_capabilities
-            has_capable_gpu = (
-                caps.get("gpu_vram_gb", 0) >= 12
-                and caps.get("turboquant", False)
-            )
-            if has_capable_gpu:
-                current_idx = _FANOUT_ORDER.index(level)
-                # Bump one tier; clamp at the top.
-                bumped_idx = min(current_idx + 1, len(_FANOUT_ORDER) - 1)
-                level = _FANOUT_ORDER[bumped_idx]
-
-        return FANOUT_LEVELS[level]
+        return fanout_for_librarian(lib, worker_capabilities)
 
 
 
-def run_if_enabled(agent_name: str, task: str, fn, *args, fallback=None, **kw):
+def run_if_enabled(agent_name: str, task: str, fn, *args, fallback=None,
+                   data_dir: Path | str | None = None, **kw):
     """Invoke fn only when the task is enabled for this agent; else return fallback.
 
     Designed to be the single gate point in orchestrators (catalog_pipeline,
@@ -557,17 +678,19 @@ def run_if_enabled(agent_name: str, task: str, fn, *args, fallback=None, **kw):
                                  fallback=[])
 
     Args:
-        agent_name: Registered agent name (or "" for anonymous installs).
+        agent_name: Registered agent name.
         task: One of LIBRARIAN_TASKS.
         fn: Callable to invoke when enabled.
         *args: Positional args for fn.
         fallback: Value to return when task is disabled. Defaults to None.
+        data_dir: Optional data dir resolving the agent registry. Defaults to
+            the canonical dir (TAOSMD_DATA_DIR, then ~/.taosmd).
         **kw: Keyword args for fn.
 
     Returns:
         fn(*args, **kw) when enabled, else fallback.
     """
-    if not is_task_enabled(agent_name, task):
+    if not is_task_enabled(agent_name, task, data_dir=data_dir):
         logger.debug(
             "run_if_enabled: task=%r agent=%r disabled", task, agent_name
         )
@@ -590,24 +713,26 @@ def _registry(data_dir: Path | str | None = None) -> AgentRegistry:
     return AgentRegistry(data_dir)
 
 
-def register_agent(name: str, *, display_name: str = "", clobber: bool = False) -> dict:
-    return _registry().register_agent(name, display_name=display_name, clobber=clobber)
+def register_agent(name: str, *, display_name: str = "", clobber: bool = False,
+                   data_dir: Path | str | None = None) -> dict:
+    return _registry(data_dir).register_agent(name, display_name=display_name, clobber=clobber)
 
 
-def list_agents() -> list[dict]:
-    return _registry().list_agents()
+def list_agents(data_dir: Path | str | None = None) -> list[dict]:
+    return _registry(data_dir).list_agents()
 
 
-def agent_exists(name: str) -> bool:
-    return _registry().agent_exists(name)
+def agent_exists(name: str, data_dir: Path | str | None = None) -> bool:
+    return _registry(data_dir).agent_exists(name)
 
 
-def get_agent(name: str) -> dict:
-    return _registry().get_agent(name)
+def get_agent(name: str, data_dir: Path | str | None = None) -> dict:
+    return _registry(data_dir).get_agent(name)
 
 
-def delete_agent(name: str, *, drop_data: bool = False) -> None:
-    _registry().delete_agent(name, drop_data=drop_data)
+def delete_agent(name: str, *, drop_data: bool = False,
+                 data_dir: Path | str | None = None) -> None:
+    _registry(data_dir).delete_agent(name, drop_data=drop_data)
 
 
 def ensure_agent(name: str, *, display_name: str = "", data_dir: Path | str | None = None) -> dict:
@@ -619,8 +744,9 @@ def update_stats(
     *,
     last_ingest_at: int | None = None,
     total_chunks: int | None = None,
+    data_dir: Path | str | None = None,
 ) -> dict:
-    return _registry().update_stats(name, last_ingest_at=last_ingest_at, total_chunks=total_chunks)
+    return _registry(data_dir).update_stats(name, last_ingest_at=last_ingest_at, total_chunks=total_chunks)
 
 
 def get_applied_recipe(name: str, data_dir: Path | str | None = None) -> str | None:
@@ -662,8 +788,8 @@ def set_agent_generator_profile(name: str, profile_id: str | None, data_dir=None
     return _registry(data_dir).set_agent_generator_profile(name, profile_id)
 
 
-def get_librarian(name: str) -> dict:
-    return _registry().get_librarian(name)
+def get_librarian(name: str, data_dir: Path | str | None = None) -> dict:
+    return _registry(data_dir).get_librarian(name)
 
 
 def set_librarian(
@@ -675,8 +801,9 @@ def set_librarian(
     clear_model: bool = False,
     fanout: str | None = None,
     fanout_auto_scale: bool | None = None,
+    data_dir: Path | str | None = None,
 ) -> dict:
-    return _registry().set_librarian(
+    return _registry(data_dir).set_librarian(
         name,
         enabled=enabled,
         model=model,
@@ -687,13 +814,17 @@ def set_librarian(
     )
 
 
-def is_task_enabled(name: str, task: str) -> bool:
-    return _registry().is_task_enabled(name, task)
+def is_task_enabled(
+    name: str, task: str,
+    data_dir: Path | str | None = None,
+) -> bool:
+    return _registry(data_dir).is_task_enabled(name, task)
 
 
 def effective_fanout(
     agent_name: str,
     worker_capabilities: dict | None = None,
+    data_dir: Path | str | None = None,
 ) -> int:
     """Resolve the retrieval fan-out K for an agent given its worker capabilities.
 
@@ -710,7 +841,16 @@ def effective_fanout(
     Returns:
         Integer K (1, 3, 10, or 20).
     """
-    return _registry().effective_fanout(agent_name, worker_capabilities)
+    return _registry(data_dir).effective_fanout(agent_name, worker_capabilities)
+
+
+def has_custom_fanout(name: str, data_dir: Path | str | None = None) -> bool:
+    """True when a registered agent's fan-out was set, or differs from the default."""
+    try:
+        lib = _registry(data_dir).get_librarian(name)
+    except AgentNotFoundError:
+        return False
+    return (lib.get("fanout") or _default_fanout()) != _default_fanout()
 
 
 __all__ = [
@@ -735,5 +875,7 @@ __all__ = [
     "set_librarian",
     "is_task_enabled",
     "effective_fanout",
+    "fanout_for_librarian",
+    "has_custom_fanout",
     "run_if_enabled",
 ]
