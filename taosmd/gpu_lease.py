@@ -84,12 +84,18 @@ def resolve_device(preferred_device, require_lease: bool, lease_client) -> str:
     """
     if not require_lease:
         return preferred_device
+
     is_gpu = (
         preferred_device is not None
         and preferred_device != "cpu"
         and not str(preferred_device).startswith("cpu")
-        and preferred_device != "auto"
     )
+
+    if preferred_device == "auto":
+        if lease_client is not None and hasattr(lease_client, "check") and lease_client.check():
+            return "auto"
+        return "cpu"
+
     if is_gpu and lease_client is not None and lease_client.check():
         return preferred_device
     if is_gpu:

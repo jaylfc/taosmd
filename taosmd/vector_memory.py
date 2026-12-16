@@ -21,6 +21,7 @@ import numpy as np
 from . import _db, migrations
 from .api import _is_lfs_pointer
 from .gpu_lease import resolve_device
+from .config import get_gpu_lease_url
 
 logger = logging.getLogger(__name__)
 
@@ -435,6 +436,7 @@ class VectorMemory:
         self._embed_mode = embed_mode
         self._local_model_name = local_model
         self._data_dir = data_dir
+        self._lease_client = lease_client
         # Resolve embed_device from config if not explicitly provided
         if embed_device is None:
             from .config import get_embed_device
@@ -445,7 +447,18 @@ class VectorMemory:
             from .config import get_gpu_require_lease
             gpu_require_lease = get_gpu_require_lease(data_dir)
         self._gpu_require_lease = bool(gpu_require_lease)
-        self._lease_client = lease_client
+        # Auto-build a GpuLeaseClient when require_lease is set and none was injected,
+        # so a held lease is actually checked instead of silently skipped.
+        if self._gpu_require_lease and self._lease_client is None:
+            from .gpu_lease import GpuLeaseClient
+            lease_url = get_gpu_lease_url(data_dir)
+            if lease_url is not None:
+                self._lease_client = GpuLeaseClient(lease_url)
+            else:
+                self._lease_client = GpuLeaseClient("http://localhost:8000/lease")
+        # Only override if a lease client was explicitly injected.
+        if lease_client is not None:
+            self._lease_client = lease_client
         # Score retrieval by sign-bit Hamming similarity instead of full-precision
         # cosine. Off by default; opt-in footprint/speed option for memory- or
         # CPU-constrained (SBC) deployments: vectors are stored as packed sign

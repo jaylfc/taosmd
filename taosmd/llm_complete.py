@@ -98,6 +98,7 @@ async def llm_complete(
     headers = {"X-Taos-Band": band} if gateway else None
 
     data = None
+    choice = None
     if fam == "ollama":
         payload: dict = {
             "model": model,
