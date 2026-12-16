@@ -145,6 +145,23 @@ def test_sampling_flags_are_refused_on_other_backends(locomo, lme):
     assert exc.value.code == 2
 
 
+# -- 1b. sampling: partial set records only the set keys ---------------------
+
+@pytest.mark.parametrize("which", ["locomo", "lme"])
+def test_partial_sampling_records_only_the_set_keys(locomo, lme, which):
+    mod = locomo if which == "locomo" else lme
+    reader = (_locomo_reader(mod, ["--top-p", "0.7"]) if which == "locomo"
+              else _lme_reader(mod, ["--top-p", "0.7"]))
+    payload = _answer(reader)
+    assert payload["top_p"] == 0.7
+    for key in ("top_k", "min_p", "presence_penalty", "repetition_penalty"):
+        assert key not in payload, key
+    prov = reader.provenance()
+    assert prov["top_p"] == 0.7
+    for key in ("top_k", "min_p", "presence_penalty", "repetition_penalty"):
+        assert key not in prov, key
+
+
 # -- 2. --question-ids -------------------------------------------------------
 
 def _conv(conv_id, n):
@@ -205,6 +222,78 @@ def test_longmemeval_runner_fails_loudly_on_an_unknown_question_id(lme, tmp_path
     with pytest.raises(SystemExit) as exc:
         asyncio.run(lme.run_benchmark(args=args))
     assert exc.value.code == 2
+
+
+def test_locomo_select_questions_refuses_duplicate_question_ids(locomo):
+    conversations = [_conv("c1", 2), _conv("c2", 3)]
+    with pytest.raises(ValueError) as exc:
+        locomo.select_questions(conversations, ["c1:0", "c1:0", "c2:1"])
+    err = str(exc.value)
+    assert "duplicate" in err
+    assert "c1:0" in err
+
+
+def test_locomo_select_questions_names_outside_slice_id(locomo):
+    slice_conversations = [_conv("c1", 2), _conv("c2", 3)]
+    full = [_conv("c1", 4), _conv("c2", 5)]
+    # c2:4 exists in the full dataset but not in the two-conversation slice.
+    with pytest.raises(ValueError) as exc:
+        locomo.select_questions(slice_conversations, ["c2:4"],
+                                all_conversations=full)
+    err = str(exc.value)
+    assert "outside the --conversations slice" in err
+    assert "c2:4" in err
+    assert "not in the dataset" not in err
+
+    # In-range ids still select when the full dataset is passed.
+    selected = locomo.select_questions(slice_conversations, ["c2:2", "c1:0"],
+                                       all_conversations=full)
+    assert [qa["question"] for _, qas in selected for qa in qas] == [
+        "qc2-2", "qc1-0",
+    ]
+
+
+def test_locomo_runner_refuses_duplicate_question_ids(locomo, tmp_path, capsys):
+    ds = tmp_path / "ds.json"
+    ds.write_text(json.dumps([_conv("c1", 2)]))
+    ids = tmp_path / "ids.txt"
+    ids.write_text("c1:0\nc1:0\n")
+    args = locomo._build_parser().parse_args([
+        "--dataset", str(ds), "--conversations", "1", "--context", "product",
+        "--reader-ctx-tokens", "100000", "--question-ids", str(ids), "--out",
+        str(tmp_path / "out.json"),
+    ])
+    import asyncio
+    rc = asyncio.run(locomo.run(args))
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "duplicate" in err
+    assert "c1:0" in err
+
+
+def test_longmemeval_select_question_ids_refuses_duplicate_question_ids(lme):
+    dataset = [{"question_id": "q1", "question": "one"},
+               {"question_id": "q2", "question": "two"}]
+    with pytest.raises(ValueError) as exc:
+        lme.select_question_ids(dataset, ["q1", "q1"])
+    err = str(exc.value)
+    assert "duplicate" in err
+    assert "q1" in err
+
+
+def test_longmemeval_runner_refuses_duplicate_question_ids(lme, tmp_path, monkeypatch, capsys):
+    ids = tmp_path / "ids.txt"
+    ids.write_text("q1\nq1\n")
+    monkeypatch.setattr(lme, "load_dataset", lambda: [{"question_id": "q1", "question": "one"}])
+    args = lme.build_parser().parse_args([
+        "--limit", "1", "--context", "product", "--reader-ctx-tokens", "100000",
+        "--question-ids", str(ids), "--out", str(tmp_path / "out.json"),
+    ])
+    import asyncio
+    with pytest.raises(SystemExit) as exc:
+        asyncio.run(lme.run_benchmark(args=args))
+    assert exc.value.code == 2
+    assert "q1" in capsys.readouterr().err
 
 
 # -- 3. loop detection -------------------------------------------------------
@@ -274,3 +363,19 @@ def test_locomo_question_id_is_stable():
 
     conv = {"sample_id": "conv-1", "qa": []}
     assert e059_screen_ids.locomo_question_id(conv, 3) == "conv-1:3"
+
+
+def test_allocate_refuses_n_below_per_stratum_minimum_sum():
+    from benchmarks import e059_screen_ids
+
+    counts = {"a": 40, "b": 30, "c": 20, "d": 10}
+    with pytest.raises(ValueError) as exc:
+        e059_screen_ids.allocate(counts, 19)
+    err = str(exc.value)
+    assert "19" in err and "20" in err
+
+    # At the floor the allocation still works and keeps every stratum at the
+    # minimum.
+    alloc = e059_screen_ids.allocate(counts, 20)
+    assert sum(alloc.values()) == 20
+    assert all(v >= 5 for v in alloc.values())

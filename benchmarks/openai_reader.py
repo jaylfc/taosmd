@@ -272,13 +272,14 @@ class ReaderConfig:
         self.taostask_ref = taostask_ref
 
     def sampling(self) -> dict:
-        return {
+        sampling = {
             "top_p": self.top_p,
             "top_k": self.top_k,
             "min_p": self.min_p,
             "presence_penalty": self.presence_penalty,
             "repetition_penalty": self.repetition_penalty,
         }
+        return {k: v for k, v in sampling.items() if v is not None}
 
     def provenance(self) -> dict:
         prov = {
