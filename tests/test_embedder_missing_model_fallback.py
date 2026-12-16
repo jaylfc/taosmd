@@ -18,6 +18,12 @@ _ORTNoSuchFile.__name__ = "NoSuchFile"
 
 
 class _ORTMockMissing:
+    """Mock ORT: raises NoSuchFile only when the model file is missing.
+
+    For a present file it returns a minimal session so the init can proceed past
+    the InferenceSession load step in tests that don't exercise the full load.
+    """
+
     def __init__(self):
         self._available_providers = ["CPUExecutionProvider"]
         self.InferenceSession = MagicMock(side_effect=self._raise_missing)
@@ -25,6 +31,14 @@ class _ORTMockMissing:
         self.NoSuchFile = _ORTNoSuchFile
 
     def _raise_missing(self, model_path, providers=None, **kwargs):
+        try:
+            if Path(model_path).exists():
+                sess = MagicMock()
+                sess.get_inputs.return_value = []
+                sess.get_outputs.return_value = [MagicMock(name="sentence_embedding")]
+                return sess
+        except Exception:
+            pass
         raise self.NoSuchFile(
             f"[ONNXRuntimeError] : 3 : NO_SUCHFILE : Load model from {model_path} failed:Load model {model_path} failed. File doesn't exist"
         )

@@ -595,7 +595,13 @@ class VectorMemory:
             model_dir = self._onnx_path or "models/minilm-onnx"
             provider = "CPUExecutionProvider"
             gpu_mem_mb = None
-            model_file = f"{model_dir}/model.onnx"
+            # Resolve model file once: prefer <model_dir>/onnx/model.onnx if present, else <model_dir>/model.onnx
+            root_model = Path(model_dir) / "model.onnx"
+            alt_model = Path(model_dir) / "onnx" / "model.onnx"
+            if not root_model.exists() and alt_model.exists():
+                model_file = str(alt_model)
+            else:
+                model_file = str(root_model)
             ort_mod = None
             try:
                 # Resolve embedder provider and GPU memory limit from config inside
@@ -628,13 +634,6 @@ class VectorMemory:
 
                 ort_mod = ort
 
-                # Find model.onnx at the dir root or under an onnx/ subdir
-                # (the layout arctic-embed and most HF ONNX exports ship).
-                if (
-                    not Path(model_file).exists()
-                    and Path(f"{model_dir}/onnx/model.onnx").exists()
-                ):
-                    model_file = f"{model_dir}/onnx/model.onnx"
                 # Reject Git LFS pointer files early with an actionable message.
                 if _is_lfs_pointer(Path(model_file)):
                     raise RuntimeError(
@@ -717,6 +716,7 @@ class VectorMemory:
                 # re-raise it before any CPU retry. Provider/init failures (for
                 # example a CUDA EP init error) still retry on CPU.
                 def _is_structural_load_error(err, ort_mod):
+                    # Git LFS pointers are always structural (broken artifact) regardless of path existence.
                     if "Git LFS pointer" in str(err):
                         return True
                     try:
@@ -732,10 +732,12 @@ class VectorMemory:
                     if isinstance(err, (IsADirectoryError, PermissionError)):
                         return True
                     if isinstance(err, FileNotFoundError):
-                        # A plain missing-file FileNotFoundError is structural.
-                        # But onnxruntime NoSuchFile (name/type) for a missing
-                        # model file means the model was not downloaded: degrade.
+                        # onnxruntime often raises NoSuchFile (not a FileNotFoundError subclass) for
+                        # missing model files; a missing model should degrade, not hard-fail.
                         if model_missing and type(err).__name__ == "NoSuchFile":
+                            return False
+                        # A plain FileNotFoundError for a missing model is also unavailable: degrade.
+                        if model_missing:
                             return False
                         return True
                     structural_names = (
@@ -750,7 +752,8 @@ class VectorMemory:
                         if type(err).__name__ == name:
                             return name != "NoSuchFile" or not model_missing
                     msg = str(err)
-                    if model_missing and ("NoSuchFile" in msg or "File doesn't exist" in msg):
+                    # Defensive: some runtimes surface missing-file text without a specific type.
+                    if model_missing and ("NoSuchFile" in msg or "File doesn't exist" in msg or "does not exist" in msg.lower()):
                         return False
                     structural_markers = (
                         "NoSuchFile",
