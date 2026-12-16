@@ -150,7 +150,8 @@ class InsightStore:
         self,
         kg: TemporalKnowledgeGraph,
         entity: str | None = None,
-        llm_url: str = "http://localhost:11434",
+        llm_url: str | None = None,
+        llm_backend: str | None = None,
         model: str | None = None,
         agent_name: str = "",
         data_dir: str | Path | None = None,
@@ -160,6 +161,20 @@ class InsightStore:
         If entity is provided, reflects only on that entity's neighbourhood.
         Otherwise reflects on all active triples.
         """
+        # Resolve llm_url and llm_backend from config if not explicitly provided
+        if llm_url is None or llm_backend is None:
+            from .config import get_llm_endpoint
+            endpoint = get_llm_endpoint(data_dir)
+            if endpoint:
+                if llm_url is None:
+                    llm_url = endpoint["url"]
+                if llm_backend is None:
+                    llm_backend = endpoint["backend"]
+        if llm_url is None:
+            llm_url = "http://localhost:11434"
+        if llm_backend is None:
+            llm_backend = "ollama"
+
         # Resolve model from config if not explicitly provided
         if model is None:
             from . import generator_profiles as _gp
@@ -199,7 +214,8 @@ class InsightStore:
         insights = []
         for label, cluster_triples in pred_clusters.items():
             insight = await self._synthesize_cluster(
-                label, cluster_triples, llm_url, model
+                label, cluster_triples, llm_url, model, llm_backend,
+                data_dir=data_dir,
             )
             if insight:
                 insights.append(insight)
@@ -212,6 +228,8 @@ class InsightStore:
         triples: list[dict],
         llm_url: str,
         model: str,
+        llm_backend: str = "ollama",
+        data_dir: str | Path | None = None,
     ) -> dict | None:
         """LLM synthesizes one insight from a cluster of triples."""
         # Format triples for the LLM
@@ -227,7 +245,7 @@ class InsightStore:
 
         facts_text = "\n".join(facts[:20])  # Cap at 20 facts
 
-        prompt = f"""Given these related facts, synthesize one higher-order insight — a pattern, trend, or conclusion that isn't stated in any single fact but emerges from seeing them together.
+        prompt = f"""Given these related facts, synthesize one higher-order insight -- a pattern, trend, or conclusion that isn't stated in any single fact but emerges from seeing them together.
 
 Facts ({label}):
 {facts_text}
@@ -240,8 +258,10 @@ Respond with ONLY the insight in one sentence. Be specific and actionable."""
             async with httpx.AsyncClient(timeout=15) as client:
                 insight_text = (await llm_complete(
                     client, llm_url, model, prompt,
+                    api=llm_backend,
                     temperature=0.4, max_tokens=100,
                     thinking_fallback=False,
+                    data_dir=data_dir,
                 )).strip()
                 if not insight_text or len(insight_text) < 10:
                     return None

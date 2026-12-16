@@ -139,7 +139,8 @@ def expand_query_fast(query: str) -> dict:
 
 async def expand_query_llm(
     query: str,
-    llm_url: str = "http://localhost:11434",
+    llm_url: str | None = None,
+    llm_backend: str | None = None,
     model: str | None = None,
     data_dir: str | Path | None = None,
 ) -> dict:
@@ -148,6 +149,20 @@ async def expand_query_llm(
     Generates 3-5 reformulations, extracts entities, resolves temporal refs.
     Falls back to fast expansion on LLM failure.
     """
+    # Resolve llm_url and llm_backend from config if not explicitly provided
+    if llm_url is None or llm_backend is None:
+        from .config import get_llm_endpoint
+        endpoint = get_llm_endpoint(data_dir)
+        if endpoint:
+            if llm_url is None:
+                llm_url = endpoint["url"]
+            if llm_backend is None:
+                llm_backend = endpoint["backend"]
+    if llm_url is None:
+        llm_url = "http://localhost:11434"
+    if llm_backend is None:
+        llm_backend = "ollama"
+
     # Resolve model from config if not explicitly provided
     if model is None:
         from . import generator_profiles as _gp
@@ -180,7 +195,9 @@ ENTITIES:
             try:
                 text = await llm_complete(
                     client, llm_url, model, prompt,
+                    api=llm_backend,
                     temperature=0.3, max_tokens=200,
+                    data_dir=data_dir,
                 )
             except httpx.HTTPError:
                 return fast

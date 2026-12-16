@@ -360,6 +360,18 @@ class TestEnricher:
         assert description == "Debugged batch inference pipeline."
         assert category == "debugging"
 
+    def test_llm_enrich_default_backend_auto_detects(self):
+        """Without llm_backend, _llm_enrich lets llm_complete detect the server (api="")."""
+        from unittest.mock import AsyncMock, patch
+
+        cat = _make_catalog(self.tmp)
+        _run(cat.init())
+        fake = AsyncMock(return_value='{"topic": "t", "description": "d", "category": "debugging"}')
+        with patch("taosmd.llm_complete.llm_complete", fake):
+            _run(cat._llm_enrich("some session content", "http://gw:9000", "test-model"))
+        _run(cat.close())
+        assert fake.call_args.kwargs.get("api", "") == ""
+
     def test_llm_enrich_json_fallback_to_legacy_parser(self):
         """_llm_enrich falls back to _parse_enrichment when JSON parse fails."""
         from unittest.mock import AsyncMock, MagicMock, patch

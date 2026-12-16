@@ -94,7 +94,14 @@ mkdir -p "$OUTDIR"
 cd "$REPO" || { echo "ERROR: cannot cd to REPO=$REPO"; exit 1; }
 
 log(){ echo "[$(date "+%F %T")] $*" | tee -a "$LOG"; }
-unload(){ curl -s "${OLLAMA}/api/generate" -d "{\"model\":\"$1\",\"keep_alive\":0}" >/dev/null 2>&1 || true; ollama stop "$1" >/dev/null 2>&1 || true; sleep 5; }
+
+# Unload only the models this chain explicitly loaded (keep_alive=0).
+# This avoids evicting models that other users of the same Ollama rely on.
+unload_model(){
+    local model="$1"
+    curl -s "${OLLAMA}/api/generate" -d "{\"model\":\"${model}\",\"keep_alive\":0}" >/dev/null 2>&1 || true
+    sleep 2
+}
 
 # G4 stop value — real newlines, literal '|||' split delimiter (see NOTE above).
 STOP4=$'\nQuestion:|||\n\n'
@@ -119,8 +126,8 @@ run_arm(){
       --run-id "promptx_${TAG}_s${LIMIT}" \
       --out "$OUTF" \
       $ARM_FLAGS >>"$LOG" 2>&1 \
-    || { log "ERROR: runner exited non-zero for ${TAG}"; unload "$MODEL"; return 1; }
-  unload "$MODEL"
+    || { log "ERROR: runner exited non-zero for ${TAG}"; unload_model "$MODEL"; return 1; }
+  unload_model "$MODEL"
 
   # Guard: refuse to judge a run that produced mostly generation errors.
   $PY - "$OUTF" <<'PYEOF' >>"$LOG" 2>&1 || { log "ERROR: ${TAG} too few real predictions -- not judging"; return 1; }
@@ -136,8 +143,8 @@ PYEOF
   $PY benchmarks/locomo_rescore_streaming.py "$OUTF" \
       --judge-model "$JUDGE" --ollama-url "$OLLAMA" \
       --concurrency 2 --timeout 300 --out "$RSF" >>"$LOG" 2>&1 \
-    || { log "ERROR: rescore failed for ${TAG}"; unload "$JUDGE"; return 1; }
-  unload "$JUDGE"
+    || { log "ERROR: rescore failed for ${TAG}"; unload_model "$JUDGE"; return 1; }
+  unload_model "$JUDGE"
 
   # Verdict: external-judge overall + per-category, mirrors the granite chain.
   $PY - "$RSF" "$TAG" <<'PYEOF' | tee -a "$LOG"
@@ -171,8 +178,9 @@ run_arm "G2_antihedge"  --no-think-prefix --anti-hedge-prompt                   
 run_arm "G3_emptyretry" --no-think-prefix --empty-retry                                                         || log "ARM G3_emptyretry FAILED"
 run_arm "G4_combo"      --no-think-prefix --repeat-penalty 1.0 --anti-hedge-prompt --num-predict 120 --stop "$STOP4" --empty-retry || log "ARM G4_combo FAILED"
 
-log "final cleanup: stopping all ollama models"
-for M in $(ollama ps 2>/dev/null | awk 'NR>1{print $1}'); do ollama stop "$M" >/dev/null 2>&1 || true; done
-sleep 5
+log "final cleanup: unloading models loaded by this chain"
+unload_model "$MODEL"
+unload_model "$JUDGE"
+sleep 2
 command -v nvidia-smi >/dev/null 2>&1 && log "final GPU: $(nvidia-smi --query-gpu=memory.used --format=csv,noheader)"
 log "=== CHAIN COMPLETE ==="

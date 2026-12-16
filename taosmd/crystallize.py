@@ -84,7 +84,8 @@ class CrystalStore:
         session_id: str,
         turns: list[dict],
         agent_name: str | None = None,
-        llm_url: str = "http://localhost:11434",
+        llm_url: str | None = None,
+        llm_backend: str | None = None,
         model: str | None = None,
         kg: TemporalKnowledgeGraph | None = None,
         data_dir: str | Path | None = None,
@@ -95,7 +96,10 @@ class CrystalStore:
             session_id: Unique session identifier.
             turns: List of {role, content} dicts from the conversation.
             agent_name: Agent that ran this session.
-            llm_url: Ollama-compatible LLM endpoint.
+            llm_url: LLM endpoint base URL. When None, reads from config
+                (llm_endpoint.url) with default "http://localhost:11434".
+            llm_backend: Backend type ("ollama" or "openai"). When None,
+                reads from config (llm_endpoint.backend) with default "ollama".
             model: Model name for summarisation. When None, resolves from
                 config (role "crystallize") with the resolver default.
             kg: Optional KG to store extracted lessons as triples.
@@ -106,6 +110,20 @@ class CrystalStore:
         """
         if not turns:
             return {"error": "no turns to crystallize"}
+
+        # Resolve llm_url and llm_backend from config if not explicitly provided
+        if llm_url is None or llm_backend is None:
+            from .config import get_llm_endpoint
+            endpoint = get_llm_endpoint(data_dir)
+            if endpoint:
+                if llm_url is None:
+                    llm_url = endpoint["url"]
+                if llm_backend is None:
+                    llm_backend = endpoint["backend"]
+        if llm_url is None:
+            llm_url = "http://localhost:11434"
+        if llm_backend is None:
+            llm_backend = "ollama"
 
         # Resolve model from config if not explicitly provided
         if model is None:
@@ -141,7 +159,7 @@ class CrystalStore:
 
         # LLM crystallization
         narrative, outcomes, lessons, files = await self._llm_crystallize(
-            conversation, llm_url, model
+            conversation, llm_url, model, llm_backend, data_dir=data_dir
         )
 
         # Store crystal
@@ -196,6 +214,8 @@ class CrystalStore:
         conversation: str,
         llm_url: str,
         model: str,
+        llm_backend: str = "ollama",
+        data_dir: str | Path | None = None,
     ) -> tuple[str, list[str], list[str], list[str]]:
         """Use LLM to extract crystal components from conversation."""
         prompt = f"""Summarize this conversation into a crystal digest. Be concise.
@@ -223,7 +243,9 @@ If no lessons or files, write "none" for that section."""
             async with httpx.AsyncClient(timeout=30) as client:
                 text = await llm_complete(
                     client, llm_url, model, prompt,
+                    api=llm_backend,
                     temperature=0.2, max_tokens=400,
+                    data_dir=data_dir,
                 )
                 return self._parse_crystal_response(text, conversation)
 

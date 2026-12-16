@@ -21,7 +21,7 @@ from typing import Any
 import httpx
 
 from .agents import run_if_enabled
-from .config import resolve_memory_model
+from .config import get_llm_endpoint, resolve_memory_model
 from . import generator_profiles as _gp
 from .generator_profiles import split_provider
 from .session_catalog import SessionCatalog
@@ -45,7 +45,8 @@ class CatalogPipeline:
         catalog_db: str | Path,
         crystals_db: str | Path,
         kg_db: str | Path,
-        llm_url: str = "http://localhost:11434",
+        llm_url: str | None = None,
+        llm_backend: str | None = None,
         data_dir: str | Path | None = None,
     ):
         self._archive_dir = Path(archive_dir)
@@ -53,8 +54,18 @@ class CatalogPipeline:
         self._catalog_db = Path(catalog_db)
         self._crystals_db = Path(crystals_db)
         self._kg_db = Path(kg_db)
-        self._llm_url = llm_url
         self._data_dir = data_dir
+
+        # Resolve llm_url and llm_backend from config if not explicitly provided
+        if llm_url is None or llm_backend is None:
+            endpoint = get_llm_endpoint(data_dir)
+            if endpoint:
+                if llm_url is None:
+                    llm_url = endpoint["url"]
+                if llm_backend is None:
+                    llm_backend = endpoint["backend"]
+        self._llm_url = llm_url or "http://localhost:11434"
+        self._llm_backend = llm_backend or "ollama"
 
         self.catalog = SessionCatalog(
             db_path=self._catalog_db,
@@ -77,10 +88,12 @@ class CatalogPipeline:
     async def detect_best_tier(self) -> tuple[int, str | None]:
         """Detect the best available processing tier and model.
 
-        Checks Ollama first (GPU/CPU), then rkllama/qmd (NPU).
+        Checks Ollama first (GPU/CPU), then an OpenAI-compatible gateway, then
+        rkllama/qmd (NPU).
 
         Tier 3: qwen3.5:9b+ (GPU worker or local GPU)
-        Tier 2: qwen3:4b / qwen3.5:4b (NPU or CPU)
+        Tier 2: qwen3:4b / qwen3.5:4b (NPU or CPU), or any reachable
+                OpenAI-compatible gateway serving the configured or pinned memory model
         Tier 1: no LLM available (heuristic only)
         """
         # Check Ollama first (standard endpoint)
@@ -96,6 +109,16 @@ class CatalogPipeline:
                     return (tier, model)
         except Exception as exc:
             logger.debug("Ollama not reachable at %s: %s", self._llm_url, exc)
+
+        # OpenAI-compatible gateway: when the configured llm_endpoint backend is
+        # 'openai', a reachable gateway serving the configured or pinned memory
+        # model is enough for tier 2 or higher, and the tier does not depend on
+        # model names starting with qwen3/qwen3.5. Ollama tiering (above) is
+        # unchanged, so an Ollama fake with no qwen models keeps today's tier.
+        if self._llm_backend == "openai":
+            served = await self._openai_served_model()
+            if served is not None:
+                return (2, served)
 
         # Check rkllama/qmd (NPU on RK3588), typically on port 7832
         npu_default = _gp.resolve_model(
@@ -114,19 +137,38 @@ class CatalogPipeline:
             except Exception:
                 continue
 
-        # Check if Ollama OpenAI-compat endpoint works (some setups)
+        # Fallback: an OpenAI-compatible server detected at the LLM URL (some
+        # setups serve /v1/models under the Ollama backend). Reachability is
+        # enough for tier 2; model names need not start with qwen3/qwen3.5.
         try:
             async with httpx.AsyncClient(timeout=3.0) as client:
                 resp = await client.get(f"{self._llm_url}/v1/models")
                 if resp.status_code == 200:
                     models = [m["id"] for m in resp.json().get("data", [])]
-                    tier, model = _gp.select_catalog_model(models)
-                    if model is not None:
-                        return (tier, model)
+                    if models:
+                        return (2, models[0])
         except Exception:
             pass
 
         return (1, None)
+
+    async def _openai_served_model(self) -> str | None:
+        """Return the id of a model served by the OpenAI-compatible gateway.
+
+        Used when the configured llm_endpoint backend is 'openai'. A reachable
+        gateway is enough for tier 2; the model name need not start with
+        qwen3/qwen3.5. Returns None when the gateway is unreachable or serves
+        no models.
+        """
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                resp = await client.get(f"{self._llm_url}/v1/models")
+                if resp.status_code != 200:
+                    return None
+                models = [m["id"] for m in resp.json().get("data", [])]
+                return models[0] if models else None
+        except Exception:
+            return None
 
     # ------------------------------------------------------------------
     # Stage runner
@@ -227,6 +269,8 @@ class CatalogPipeline:
                             model=model,
                             tier=tier,
                             agent_name=_owner,
+                            llm_backend=self._llm_backend,
+                            data_dir=self._data_dir,
                         )
                         enriched_count += 1
                     except Exception as exc:
@@ -302,6 +346,7 @@ class CatalogPipeline:
                             llm_url=self._llm_url,
                             model=model,
                             kg=kg,
+                            llm_backend=self._llm_backend,
                         )
                         crystallized_count += 1
 

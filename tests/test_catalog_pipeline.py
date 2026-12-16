@@ -6,7 +6,7 @@ import asyncio
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-
+from unittest.mock import AsyncMock, patch
 
 from taosmd.catalog_pipeline import CatalogPipeline
 
@@ -135,6 +135,162 @@ class TestPipelineDetectBestTier:
         assert tier in (1, 2), f"Expected tier 1 or 2, got {tier}"
         if tier == 2:
             assert model is not None, "Tier 2 should have a model name"
+
+
+class TestPipelineOpenAIGatewayTier:
+    """OpenAI-compatible gateway tier detection.
+
+    When the configured llm_endpoint backend is 'openai' (or detection finds an
+    OpenAI-compatible server), the tier must not depend on model names starting
+    with qwen3/qwen3.5: a reachable gateway serving the configured or pinned
+    memory model is enough for tier 2 or higher, so enrichment and
+    crystallization run. Ollama tiering stays exactly as now.
+    """
+
+    def setup_method(self, method):
+        import tempfile
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmpdir.name)
+
+    def teardown_method(self, method):
+        self._tmpdir.cleanup()
+
+    @staticmethod
+    def _resp(status, payload):
+        class _R:
+            def __init__(self, status, payload):
+                self.status_code = status
+                self._payload = payload
+
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise RuntimeError(f"HTTP {self.status_code}")
+
+            def json(self):
+                return self._payload
+
+        return _R(status, payload)
+
+    @staticmethod
+    def _client(tags=(), v1_models=None, health_status=404):
+        """Fake httpx.AsyncClient for detect_best_tier, routed by URL substring."""
+
+        class _C:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def get(self, url, **kw):
+                if "/api/tags" in url:
+                    return TestPipelineOpenAIGatewayTier._resp(
+                        200, {"models": [{"name": n} for n in tags]}
+                    )
+                if "/v1/models" in url:
+                    if v1_models is None:
+                        return TestPipelineOpenAIGatewayTier._resp(404, {})
+                    return TestPipelineOpenAIGatewayTier._resp(
+                        200, {"data": [{"id": m} for m in v1_models]}
+                    )
+                if "/health" in url:
+                    return TestPipelineOpenAIGatewayTier._resp(health_status, {})
+                return TestPipelineOpenAIGatewayTier._resp(404, {})
+
+        return _C
+
+    def _make_pipeline(self, llm_backend="openai"):
+        return CatalogPipeline(
+            archive_dir=self.tmp / "archive",
+            sessions_dir=self.tmp / "sessions",
+            catalog_db=self.tmp / "catalog.db",
+            crystals_db=self.tmp / "crystals.db",
+            kg_db=self.tmp / "kg.db",
+            llm_url="http://gateway:19999",
+            llm_backend=llm_backend,
+        )
+
+    def test_detect_best_tier_openai_backend_gateway_gives_tier_2(self, monkeypatch):
+        """Configured backend=openai + fake gateway listing only gpt-4o-mini
+        -> tier >= 2 (tier does not depend on qwen3/qwen3.5 names)."""
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.httpx.AsyncClient",
+            self._client(v1_models=["gpt-4o-mini"]),
+        )
+        pipeline = self._make_pipeline(llm_backend="openai")
+
+        async def run():
+            return await pipeline.detect_best_tier()
+
+        tier, model = _run(run())
+
+        assert tier >= 2, f"Expected tier >= 2 for openai gateway, got {tier}"
+        assert model == "gpt-4o-mini", f"Expected gpt-4o-mini, got {model!r}"
+
+    def test_detect_best_tier_ollama_no_qwen_models_keeps_tier_1(self, monkeypatch):
+        """Ollama /api/tags with only non-qwen models and no /v1/models
+        -> tier 1 (today's tier, unchanged)."""
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.httpx.AsyncClient",
+            self._client(tags=["llama3.1:8b"], v1_models=None, health_status=404),
+        )
+        pipeline = self._make_pipeline(llm_backend="ollama")
+
+        async def run():
+            return await pipeline.detect_best_tier()
+
+        tier, model = _run(run())
+
+        assert tier == 1, f"Expected tier 1 (unchanged), got {tier}"
+        assert model is None
+
+    def test_index_day_openai_gateway_both_stages_run(self, tmp_path, monkeypatch):
+        """Fake openai gateway (gpt-4o-mini) -> tier >= 2; enrichment and
+        crystallization stages both run."""
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.httpx.AsyncClient",
+            self._client(v1_models=["gpt-4o-mini"]),
+        )
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.resolve_memory_model",
+            lambda fallback=None, **kw: "gpt-4o-mini",
+        )
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.run_if_enabled",
+            lambda agent, task, fn, *a, fallback=None, data_dir=None, **kw: fn(
+                *a, **kw
+            ),
+        )
+
+        _write_archive(self.tmp / "archive", _make_three_events())  # 2 sessions
+
+        pipeline = self._make_pipeline(llm_backend="openai")
+
+        enrich_spy = AsyncMock()
+        with patch.object(pipeline.catalog, "enrich_session", enrich_spy):
+            crystallize_spy = AsyncMock(return_value={})
+            with patch(
+                "taosmd.catalog_pipeline.CrystalStore.crystallize",
+                new=crystallize_spy,
+            ):
+
+                async def run():
+                    await pipeline.init()
+                    result = await pipeline.index_day("2025-04-13")
+                    await pipeline.close()
+                    return result
+
+                result = _run(run())
+
+        assert result["enrich"]["tier"] >= 2, result
+        assert result["enrich"]["enriched"] == 2, result
+        assert enrich_spy.await_count == 2, "enrichment stage did not run"
+        assert result["crystallize"]["crystallized"] == 2, result
+        assert not result["crystallize"].get("skipped", False), result
+        assert crystallize_spy.await_count == 2, "crystallization stage did not run"
 
 
 class TestCrystallizeAgentScoping:
