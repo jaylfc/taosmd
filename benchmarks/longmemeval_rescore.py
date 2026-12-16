@@ -50,6 +50,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from typing import NoReturn
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -66,7 +67,7 @@ FALSE_ABSTENTION_DEFINITION = (
 )
 
 
-def _die(msg: str) -> None:
+def _die(msg: str) -> NoReturn:
     print(f"ERROR: {msg}", file=sys.stderr)
     sys.exit(2)
 
@@ -97,6 +98,8 @@ def _load_protocol(protocol: str):
         _die(f"--judge-protocol official needs {OFFICIAL_JUDGE_PATH.name} "
              "(card tsk-oq6frg), which is not in this checkout. Use --judge-protocol strict.")
     spec = importlib.util.spec_from_file_location("longmemeval_official_judge", OFFICIAL_JUDGE_PATH)
+    if spec is None or spec.loader is None:
+        _die(f"cannot load {OFFICIAL_JUDGE_PATH} as a Python module.")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     if not isinstance(getattr(mod, "PROMPTS", None), dict) or not callable(
@@ -215,8 +218,15 @@ async def rescore(src, *, model: str, url: str | None = None, protocol: str = "s
     prompt_sha = {k: _sha256(v) for k, v in prompts.items()}
     source_sha = hashlib.sha256(raw).hexdigest()
 
+    prev: dict = {}
     if out.exists():
-        doc = json.loads(out.read_text())
+        try:
+            doc = json.loads(out.read_text())
+        except (OSError, ValueError) as exc:
+            _die(f"cannot read the existing output {out} ({type(exc).__name__}); "
+                 "pass another --out to start a fresh one.")
+        if not isinstance(doc, dict) or not isinstance(doc.get("results"), list):
+            _die(f"{out} is not a rescore output; pass another --out.")
         prev = (doc.get("rejudge") or {}).get(model, {}).get("provenance") or {}
         if doc.get("rescore_source", {}).get("sha256") != source_sha:
             _die(f"{out} was made from a different input; pass another --out.")
@@ -232,9 +242,17 @@ async def rescore(src, *, model: str, url: str | None = None, protocol: str = "s
         import httpx
         client = httpx.AsyncClient(timeout=timeout)
     try:
+        digest = await _digest(client, url, model)
+        first_digest = prev.get("digest") if prev else digest
+        if first_digest is not None and digest is not None and first_digest != digest:
+            _die(f"{out} was judged with {model} digest {first_digest}, but the judge now "
+                 f"reports {digest}; verdicts from two builds must not share a file. "
+                 "Pass another --out.")
         prov = {
             "model": model,
-            "digest": await _digest(client, url, model),
+            # The digest of the first run on this file; digest_current is this run's.
+            "digest": first_digest if first_digest is not None else digest,
+            "digest_current": digest,
             "protocol": protocol,
             "prompt_sha256": prompt_sha,
             "source_sha256": source_sha,

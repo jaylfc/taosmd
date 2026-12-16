@@ -287,3 +287,41 @@ async def test_resume_refuses_a_changed_judge_digest(tmp_path):
         await _rescore(src, client)
     assert exc.value.code == 2
     assert client.posts == []
+
+
+@pytest.mark.asyncio
+async def test_corrupt_existing_output_is_refused_with_a_hint(tmp_path, capsys):
+    src = _write_input(tmp_path)
+    out = rescore.default_out_path(src, "judge-a:latest", "strict")
+    out.write_text("{not json")
+    with pytest.raises(SystemExit) as exc:
+        await _rescore(src, _FakeClient([]))
+    assert exc.value.code == 2
+    assert "--out" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_resume_keeps_the_first_run_digest(tmp_path):
+    src = _write_input(tmp_path)
+    tags = {"models": [{"name": "judge-a:latest", "digest": "aaa"}]}
+    assert await _rescore(src, _FakeClient(["CORRECT", "FAIL"], tags=tags)) == 1
+    # Ollama no longer reports a digest: allowed, the first digest is kept.
+    assert await _rescore(src, _FakeClient(["CORRECT", "CORRECT"], tags={"models": []})) == 0
+    doc = json.loads(rescore.default_out_path(src, "judge-a:latest", "strict").read_text())
+    prov = doc["rejudge"]["judge-a:latest"]["provenance"]
+    assert prov["digest"] == "aaa"
+    assert prov["digest_current"] is None
+
+
+def test_main_with_an_unreachable_judge_keeps_progress(tmp_path):
+    """Real httpx client, nothing listening: exit 1, a partial file, input untouched."""
+    src = _write_input(tmp_path)
+    before = src.read_bytes()
+    code = rescore.main([str(src), "--rejudge-model", "judge-a:latest",
+                         "--judge-url", "http://127.0.0.1:9", "--timeout", "2"])
+    assert code == 1
+    assert src.read_bytes() == before
+    doc = json.loads(rescore.default_out_path(src, "judge-a:latest", "strict").read_text())
+    s = doc["rejudge"]["judge-a:latest"]["summary"]
+    assert s["complete"] is False
+    assert doc["rejudge"]["judge-a:latest"]["provenance"]["digest"] is None

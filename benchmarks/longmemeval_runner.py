@@ -1639,8 +1639,6 @@ async def run_benchmark(
         results_by_type[qtype]["total"] += 1
         if correct:
             results_by_type[qtype]["correct"] += 1
-        if no_inline_judge:
-            results_by_type[qtype]["correct"] = None
 
         elapsed = ingest_time + query_time
         total_time += elapsed
@@ -1668,6 +1666,10 @@ async def run_benchmark(
             await kg.close()
             await vmem.close()
             await embed_client.aclose()
+
+    if no_inline_judge:
+        for data in results_by_type.values():
+            data["correct"] = None
 
     # Results
     overall = total_correct / total_questions * 100 if total_questions > 0 else 0

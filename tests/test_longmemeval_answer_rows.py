@@ -332,6 +332,7 @@ SUMMARY_KEYS = [
     "empty_answer_rate", "finish_reason_length_rate",
     "wall_ms_p50", "wall_ms_p95", "upstream_ms_n",
     "upstream_ms_p50", "upstream_ms_p95",
+    "loop_rate", "loop_answers",
 ]
 
 
