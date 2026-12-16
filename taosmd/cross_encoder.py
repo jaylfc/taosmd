@@ -29,12 +29,28 @@ class CrossEncoderReranker:
         data_dir: str | Path | None = None,
     ):
         from . import generator_profiles as _gp
+        from .config import get_embed_device
         self._onnx_path = onnx_path or _gp.resolve_model(
             "cross_encoder_path", fallback="models/cross-encoder-onnx", data_dir=data_dir
         )
-        self._provider = provider or _gp.resolve_model(
-            "cross_encoder_provider", fallback="CPUExecutionProvider", data_dir=data_dir
-        )
+        # Resolve provider: explicit > config role > embed_device mapping > CPU default
+        if provider is not None:
+            self._provider = provider
+        else:
+            configured_provider = _gp.resolve_model(
+                "cross_encoder_provider", fallback=None, data_dir=data_dir
+            )
+            if configured_provider:
+                self._provider = configured_provider
+            else:
+                # Map embed_device to ONNX Runtime provider
+                device = get_embed_device(data_dir)
+                if device == "cpu":
+                    self._provider = "CPUExecutionProvider"
+                elif device.startswith("cuda:"):
+                    self._provider = "CUDAExecutionProvider"
+                else:  # "auto" - keep today's behaviour (CPU default)
+                    self._provider = "CPUExecutionProvider"
         self._session = None
         self._tokenizer = None
         self._model_file = self._find_model_file()
