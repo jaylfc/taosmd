@@ -4,7 +4,15 @@ import pytest
 
 import types
 
-from taosmd.cross_encoder import CrossEncoderReranker
+from taosmd.cross_encoder import (
+    CrossEncoderReranker,
+    get_cached_reranker,
+    _TOKENIZER_CONFIG_FILES,
+)
+
+_FILENAMES = list(_TOKENIZER_CONFIG_FILES) + ["model.onnx", "model.onnx_data"]
+
+
 def test_reranker_fallback_no_model():
     reranker = CrossEncoderReranker(onnx_path="/nonexistent/path")
     results = [
@@ -588,64 +596,89 @@ def test_concurrent_tokenize_does_not_raise_already_borrowed(tmp_path, monkeypat
     assert len(loaded) == 1
 
 
-def test_changed_model_data_or_tokenizer_reloads_and_releases_old_session(tmp_path, monkeypatch):
-    """Changed model, sidecar data, or tokenizer file reloads; old session is released."""
+_FILENAMES = [
+    "tokenizer.json",
+    "tokenizer.model",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "vocab.txt",
+    "merges.txt",
+    "vocab.json",
+    "sentencepiece.bpe.model",
+    "config.json",
+    "model.onnx",
+    "model.onnx_data",
+]
+
+
+@pytest.mark.parametrize("filename", _FILENAMES)
+def test_changed_file_reloads_and_releases_old_session(tmp_path, monkeypatch, filename):
+    """Changing any fingerprint file (tokenizer, config, model, sidecar) reloads
+    and releases the old session. The change is explicit (different size) so the
+    size+mtime fingerprint is guaranteed to change."""
     import gc
     import os
     import weakref
+
     import transformers
 
     codes = {"alpha": 1.0, "beta": 2.0}
     loaded = _install_fake_onnxruntime(monkeypatch, codes)
-    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained",
-                        lambda *a, **k: _CEFakeTokenizer(codes))
+    monkeypatch.setattr(
+        transformers.AutoTokenizer, "from_pretrained",
+        lambda *a, **k: _CEFakeTokenizer(codes),
+    )
 
     model_dir = _ce_model_dir(tmp_path, "reload")
     model_file = model_dir / "model.onnx"
-    data_file = model_dir / "model.onnx_data"
-    tok_file = model_dir / "tokenizer.json"
-    data_file.write_bytes(b"weights-v1")
-    tok_file.write_text("tok-v1")
     os.utime(model_file, (1000000, 1000000))
+
+    target = model_dir / filename
+    if filename == "model.onnx":
+        target.write_bytes(b"v1")
+    else:
+        target.write_text("v1")
 
     r1 = CrossEncoderReranker(onnx_path=str(model_dir))
     r1.rerank("q", [{"text": "alpha"}])
     ref1 = weakref.ref(r1._session)
     assert len(loaded) == 1
 
-    # changed model file (size changes, mtime fixed)
-    model_file.write_bytes(b"placeholder-v2")
+    # explicit change: different size guarantees a fingerprint change
+    if filename == "model.onnx":
+        target.write_bytes(b"v2-longer-content-here")
+    else:
+        target.write_text("v2-longer-content-here")
     os.utime(model_file, (1000000, 1000000))
+
     r2 = CrossEncoderReranker(onnx_path=str(model_dir))
     r2.rerank("q", [{"text": "alpha"}])
-    ref2 = weakref.ref(r2._session)
     assert len(loaded) == 2
     del r1
     gc.collect()
     assert ref1() is None
 
-    # changed sidecar data, model file unchanged
-    data_file.write_bytes(b"weights-v2-bigger")
-    os.utime(model_file, (1000000, 1000000))
-    r3 = CrossEncoderReranker(onnx_path=str(model_dir))
-    r3.rerank("q", [{"text": "alpha"}])
-    ref3 = weakref.ref(r3._session)
-    assert len(loaded) == 3
-    del r2
-    gc.collect()
-    assert ref2() is None
+    assert [h["text"] for h in r2.rerank("q", [{"text": "alpha"}, {"text": "beta"}])] == ["beta", "alpha"]
 
-    # changed tokenizer file, model/data unchanged
-    tok_file.write_text("tok-v2-longer")
-    os.utime(model_file, (1000000, 1000000))
-    r4 = CrossEncoderReranker(onnx_path=str(model_dir))
-    r4.rerank("q", [{"text": "beta"}])
-    assert len(loaded) == 4
-    del r3
-    gc.collect()
-    assert ref3() is None
 
-    assert [h["text"] for h in r4.rerank("q", [{"text": "alpha"}, {"text": "beta"}])] == ["beta", "alpha"]
+def test_load_failure_keeps_non_default_batch_size(tmp_path, monkeypatch):
+    """A load failure returns the already constructed instance, keeping its
+    non-default batch_size, rather than building a fresh reranker."""
+    import transformers
+
+    codes = {"alpha": 1.0}
+    _install_fake_onnxruntime(monkeypatch, codes)
+    monkeypatch.setattr(
+        transformers.AutoTokenizer, "from_pretrained",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("load failed")),
+    )
+    model_dir = _ce_model_dir(tmp_path)
+    monkeypatch.setattr("taosmd.cross_encoder._BATCH_SIZE", 4)
+
+    returned = get_cached_reranker(onnx_path=str(model_dir))
+
+    assert returned._session is None
+    assert returned.batch_size == 4
 
 
 def test_batch_size_one_matches_one_pair_at_a_time(tmp_path, monkeypatch):

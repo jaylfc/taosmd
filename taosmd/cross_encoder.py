@@ -41,29 +41,36 @@ def _stat_fingerprint(path: str | Path) -> tuple[str, int, int]:
         return (p, -1, -1)
 
 
+# Tokenizer and config files under the model directory whose size or mtime can
+# change the loaded session. Kept in one constant so the fingerprint and any
+# reload test cover exactly the same set of files. tokenizer.model is the
+# SentencePiece tokenizer file; a change to it must trigger a reload.
+_TOKENIZER_CONFIG_FILES = (
+    "tokenizer.json",
+    "tokenizer.model",
+    "tokenizer_config.json",
+    "special_tokens_map.json",
+    "vocab.txt",
+    "merges.txt",
+    "vocab.json",
+    "sentencepiece.bpe.model",
+    "config.json",
+)
+
+
 def _model_fingerprint(model_file: str, onnx_path: str | Path) -> tuple:
     """Fingerprint the files that determine a loaded reranker session.
 
     Covers the resolved ONNX model file, a sibling ``model.onnx_data`` when
-    present, and tokenizer files under ``onnx_path``. The graph file alone can
-    stay unchanged when weights or tokenizer assets change, so size and
-    mtime_ns for these files are included.
+    present, and every tokenizer/config file under ``onnx_path`` listed in
+    ``_TOKENIZER_CONFIG_FILES``. The graph file alone can stay unchanged when
+    weights or tokenizer assets change, so size and mtime_ns for these files are
+    included.
     """
     model_path = Path(model_file)
     files = [model_path, model_path.with_name("model.onnx_data")]
     root = Path(onnx_path)
-    for name in (
-        "tokenizer.json",
-        "tokenizer_config.json",
-        "special_tokens_map.json",
-        "vocab.txt",
-        "vocab.json",
-        "merges.txt",
-        "sentencepiece.bpe.model",
-        "spiece.model",
-        "config.json",
-    ):
-        files.append(root / name)
+    files.extend(root / name for name in _TOKENIZER_CONFIG_FILES)
     seen = set()
     ordered = []
     for p in files:
@@ -337,6 +344,7 @@ def get_cached_reranker(
     try:
         ce._load()
     except Exception:
-        # Return the unloaded instance (degrade). Do not cache the failure.
-        return CrossEncoderReranker(onnx_path=onnx_path, provider=provider, data_dir=data_dir)
+        # Return the already constructed instance (degrade). Do not cache the
+        # failure; keep its batch_size and other settings.
+        return ce
     return ce
