@@ -23,8 +23,9 @@ Protocols:
   question_type, *, model, url, timeout) -> bool`` that raises on a failed call.
   Only failed reader calls are gated; every other answer goes to that judge.
 
-Only schema-2 rows (``schema_version`` 2, with ``answer``, ``question_id`` and
-``gold_answer``) can be scored; older files are refused.
+Only schema-2 rows (``schema_version`` 2, with ``answer``, ``question_id``,
+``gold_answer``, ``question`` and ``question_type``) can be scored; older files
+are refused.
 
 The output is the input document plus, per row, ``rejudge[<model>]`` and, at the
 top level, ``rejudge[<model>]`` with ``provenance`` (model, Ollama digest when
@@ -49,6 +50,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import NoReturn
 
@@ -89,6 +91,9 @@ def _load_protocol(protocol: str):
         async def judge(client, row, model, url, timeout):
             return await runner.score_answer_llm(
                 client, row["answer"], row["gold_answer"], row["question"],
+                # No question_type here: the strict judge picks the abstention
+                # prompt from the question_id "_abs" suffix, and the rest of its
+                # prompt does not depend on the question type.
                 question_id=row["question_id"], timeout=timeout,
                 raise_on_error=True, model=model, url=url)
 
@@ -193,10 +198,23 @@ def summarize(rows: list, model: str) -> dict:
 
 
 def _write_atomic(path: Path, doc: dict) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w") as f:
-        json.dump(doc, f, indent=2)
-    os.replace(tmp, path)
+    # A unique temp file in the output's directory, so it can never alias the
+    # input (input run.json.tmp with --out run.json must leave the input intact).
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        # mkstemp makes the file 0600; give it the mode a plain open() would.
+        umask = os.umask(0)
+        os.umask(umask)
+        os.fchmod(fd, 0o666 & ~umask)
+        with os.fdopen(fd, "w") as f:
+            json.dump(doc, f, indent=2)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 async def rescore(src, *, model: str, url: str | None = None, protocol: str = "strict",
@@ -211,12 +229,21 @@ async def rescore(src, *, model: str, url: str | None = None, protocol: str = "s
     if out.resolve() == src.resolve():
         _die("--out is the input file; the input is never overwritten.")
 
-    raw = src.read_bytes()
-    source = json.loads(raw)
-    _check_rows(source.get("results") or [])
+    # Load protocol first (validates official judge module exists) before reading input.
     prompts, judge = _load_protocol(protocol)
     prompt_sha = {k: _sha256(v) for k, v in prompts.items()}
+
+    # Read input with clear error on missing/unreadable file.
+    try:
+        raw = src.read_bytes()
+    except OSError as exc:
+        _die(f"cannot read input {src} ({type(exc).__name__}): {exc}")
+    source = json.loads(raw)
+    _check_rows(source.get("results") or [])
     source_sha = hashlib.sha256(raw).hexdigest()
+
+    # Compute sanitized model name for output path collision detection.
+    safe_model = re.sub(r"[^A-Za-z0-9._-]+", "_", model)
 
     prev: dict = {}
     if out.exists():
@@ -227,15 +254,39 @@ async def rescore(src, *, model: str, url: str | None = None, protocol: str = "s
                  "pass another --out to start a fresh one.")
         if not isinstance(doc, dict) or not isinstance(doc.get("results"), list):
             _die(f"{out} is not a rescore output; pass another --out.")
-        prev = (doc.get("rejudge") or {}).get(model, {}).get("provenance") or {}
+        # Find the rejudge entry for this model by matching sanitized names.
+        # The output file name uses the sanitized model, but provenance stores the original.
+        rejudge_entries = doc.get("rejudge") or {}
+        prev = {}
+        for saved_model, entry in rejudge_entries.items():
+            saved_safe = re.sub(r"[^A-Za-z0-9._-]+", "_", saved_model)
+            if saved_safe == safe_model:
+                prev = entry.get("provenance") or {}
+                break
         if doc.get("rescore_source", {}).get("sha256") != source_sha:
             _die(f"{out} was made from a different input; pass another --out.")
         if prev and (prev.get("protocol") != protocol or prev.get("prompt_sha256") != prompt_sha):
-            _die(f"{out} holds {model} scores from another protocol or prompt set; "
+            _die(f"{out} holds scores from another protocol or prompt set; "
                  "pass another --out.")
+        # Refuse if the saved provenance model (original name) differs from requested.
+        # Sanitized names like a:b and a_b collide on the default output path, so we
+        # compare the original model names stored in provenance.
+        saved_model = prev.get("model")
+        if saved_model is not None and saved_model != model:
+            _die(f"{out} was judged with model {saved_model!r}, but --rejudge-model is "
+                 f"{model!r}; models differ. Pass another --out.")
     else:
         doc = dict(source)
         doc["rescore_source"] = {"file": src.name, "sha256": source_sha}
+        # The input may itself be a rescore output: drop every rejudge record for
+        # the selected model, per row and at the top level, so verdicts are never
+        # carried over unchecked. Copies only: the input document is left alone.
+        doc["results"] = [dict(r) for r in doc["results"]]
+        for r in doc["results"]:
+            if isinstance(r.get("rejudge"), dict):
+                r["rejudge"] = {k: v for k, v in r["rejudge"].items() if k != model}
+        if isinstance(doc.get("rejudge"), dict):
+            doc["rejudge"] = {k: v for k, v in doc["rejudge"].items() if k != model}
 
     own_client = client is None
     if own_client:
@@ -260,6 +311,8 @@ async def rescore(src, *, model: str, url: str | None = None, protocol: str = "s
         }
         doc.setdefault("rejudge", {})[model] = {"provenance": prov,
                                                 "summary": summarize(doc["results"], model)}
+        # Write initial state so a failure on the first row still leaves a resumable file.
+        _write_atomic(out, doc)
         rows = doc["results"]
         todo = [r for r in rows if (r.get("rejudge") or {}).get(model, {}).get("correct") is None]
         print(f"Judging {len(todo)} of {len(rows)} rows with {model} ({protocol})")
@@ -277,8 +330,6 @@ async def rescore(src, *, model: str, url: str | None = None, protocol: str = "s
             r.setdefault("rejudge", {})[model] = verdict
             doc["rejudge"][model]["summary"] = summarize(rows, model)
             _write_atomic(out, doc)
-        doc["rejudge"][model]["summary"] = summarize(rows, model)
-        _write_atomic(out, doc)
     finally:
         if own_client:
             await client.aclose()

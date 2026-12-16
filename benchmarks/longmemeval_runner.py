@@ -1667,10 +1667,6 @@ async def run_benchmark(
             await vmem.close()
             await embed_client.aclose()
 
-    if no_inline_judge:
-        for data in results_by_type.values():
-            data["correct"] = None
-
     # Results
     overall = total_correct / total_questions * 100 if total_questions > 0 else 0
     per_q = total_time / total_questions if total_questions > 0 else 0.0
@@ -1751,7 +1747,8 @@ async def run_benchmark(
                 "n": total_questions,
                 "correct": None if no_inline_judge else total_correct,
                 "accuracy": None if no_inline_judge else overall,
-                "by_type": results_by_type,
+                "by_type": {k: {"correct": None if no_inline_judge else v["correct"], "total": v["total"]}
+                            for k, v in results_by_type.items()},
                 "abstention_correct": None if no_inline_judge else abstention_correct,
                 "abstention_total": abstention_total,
             },
