@@ -14,6 +14,7 @@ from typing import Any
 
 from . import __version__, _db
 from .backend import MemoryBackend
+from . import generator_profiles as _gp
 
 SETTINGS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS memory_settings (
@@ -33,7 +34,7 @@ CREATE TABLE IF NOT EXISTS agent_memory_config (
 _DEFAULTS: dict[str, Any] = {
     "default_strategy": "thorough",
     "processing_schedule": "0 2 * * *",
-    "enricher_model": "qwen3:4b",
+    "enricher_model": _gp.resolve_role_default("enricher"),
     "crystallize_enabled": True,
     "secret_filter_mode": "redact",
     "retention_hot_threshold": 0.8,

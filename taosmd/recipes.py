@@ -9,6 +9,7 @@ fresh install run a real recipe. See docs/superpowers/specs/2026-06-08-recipes-d
 from __future__ import annotations
 
 from dataclasses import dataclass, field, asdict
+from pathlib import Path
 
 
 @dataclass
@@ -263,11 +264,107 @@ def _detect_gpu() -> dict:
                 return {"type": "nvidia", "vram_mb": vram}
         except Exception:
             pass
+
+    # AMD via rocm-smi / amd-smi, then sysfs
+    for cmd, args in (
+        ("rocm-smi", ["--showmeminfo", "vram", "--csv"]),
+        ("amd-smi", ["metric", "--mem", "--csv"]),
+    ):
+        if shutil.which(cmd):
+            try:
+                out = subprocess.run(
+                    [cmd, *args],
+                    capture_output=True, text=True, timeout=5,
+                )
+                if out.returncode == 0 and out.stdout:
+                    # rocm-smi CSV reports values in bytes; amd-smi reports MiB.
+                    # Pick the largest integer-looking value as total VRAM.
+                    vals = []
+                    for tok in out.stdout.replace(",", " ").split():
+                        if tok.isdigit():
+                            vals.append(int(tok))
+                    if vals:
+                        v = max(vals)
+                        # Heuristic: values > 10^7 are bytes, else MiB.
+                        vram_mb = v // (1024 * 1024) if v > 10_000_000 else v
+                        if vram_mb > 0:
+                            return {"type": "amd", "vram_mb": vram_mb}
+            except Exception:
+                pass
+    amd_vram = _read_sysfs_vram_mb(vendor_ids={"0x1002"})
+    if amd_vram:
+        return {"type": "amd", "vram_mb": amd_vram}
+
+    # Intel via xpu-smi, then sysfs
+    if shutil.which("xpu-smi"):
+        try:
+            out = subprocess.run(
+                ["xpu-smi", "discovery", "-d", "0", "-j"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if out.returncode == 0 and out.stdout.strip():
+                # JSON output may include "memory_physical_size_byte" or similar.
+                import json as _json
+                data = _json.loads(out.stdout)
+                # Walk nested dict/list to find a memory size field.
+                def _find_mem(obj):
+                    if isinstance(obj, dict):
+                        for k, v in obj.items():
+                            lk = str(k).lower()
+                            if "memory" in lk and ("byte" in lk or "size" in lk) and isinstance(v, (int, float)):
+                                return int(v)
+                            found = _find_mem(v)
+                            if found:
+                                return found
+                    elif isinstance(obj, list):
+                        for v in obj:
+                            found = _find_mem(v)
+                            if found:
+                                return found
+                    return None
+                mem = _find_mem(data)
+                if mem:
+                    vram_mb = mem // (1024 * 1024) if mem > 10_000_000 else int(mem)
+                    if vram_mb > 0:
+                        return {"type": "intel", "vram_mb": vram_mb}
+        except Exception:
+            pass
+    intel_vram = _read_sysfs_vram_mb(vendor_ids={"0x8086"})
+    if intel_vram:
+        return {"type": "intel", "vram_mb": intel_vram}
+
     # Apple Metal (unified memory): present on darwin with arm64
     import platform
     if platform.system() == "Darwin" and platform.machine() == "arm64":
         return {"type": "metal", "vram_mb": _total_ram_mb()}
     return {"type": "none", "vram_mb": 0}
+
+
+def _read_sysfs_vram_mb(*, vendor_ids: set[str]) -> int:
+    """Read total VRAM (MB) from DRM sysfs for matching GPU vendor IDs."""
+    drm_root = Path("/sys/class/drm")
+    if not drm_root.exists():
+        return 0
+    best = 0
+    for card in sorted(drm_root.glob("card[0-9]*")):
+        dev = card / "device"
+        vendor_file = dev / "vendor"
+        try:
+            vendor = vendor_file.read_text().strip().lower()
+        except Exception:
+            continue
+        if vendor not in vendor_ids:
+            continue
+        for name in ("mem_info_vram_total", "mem_info_vis_vram_total"):
+            p = dev / name
+            try:
+                raw = int(p.read_text().strip())
+            except Exception:
+                continue
+            mb = raw // (1024 * 1024) if raw > 10_000_000 else raw
+            if mb > best:
+                best = mb
+    return best
 
 
 def _detect_npu() -> dict:
@@ -455,7 +552,6 @@ def resolve_recipe(agent: str, data_dir=None) -> Recipe:
 
 
 import threading
-from pathlib import Path
 
 # HuggingFace repo for the bge reranker v2-m3 ONNX export.
 _RERANKER_REPO = "BAAI/bge-reranker-v2-m3"

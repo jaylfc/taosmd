@@ -97,7 +97,7 @@ class CrystalStore:
             agent_name: Agent that ran this session.
             llm_url: Ollama-compatible LLM endpoint.
             model: Model name for summarisation. When None, resolves from
-                config (role "crystallize") with fallback "qwen3:4b".
+                config (role "crystallize") with the resolver default.
             kg: Optional KG to store extracted lessons as triples.
             data_dir: Optional taosmd data dir for config resolution.
 
@@ -110,7 +110,11 @@ class CrystalStore:
         # Resolve model from config if not explicitly provided
         if model is None:
             from . import generator_profiles as _gp
-            model = _gp.resolve_model("crystallize", fallback="qwen3:4b", data_dir=data_dir)
+            model = _gp.resolve_model(
+                "crystallize",
+                fallback=_gp.resolve_role_default("crystallize"),
+                data_dir=data_dir,
+            )
 
         from .agents import is_task_enabled  # noqa: PLC0415
 

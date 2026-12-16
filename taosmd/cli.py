@@ -2213,13 +2213,15 @@ def _build_parser() -> argparse.ArgumentParser:
     claims_sub.add_parser("status", help="Print the live claim rate (hallucination_rate and counts)")
 
     # ----- verify subcommand ------------------------------------------
+    from . import generator_profiles as _gp
+    _verify_default = _gp.resolve_role_default("verify")
     verify_p = sub.add_parser(
         "verify",
         help="Run a verification pass over unverified claims via a local Ollama model",
     )
     verify_p.add_argument(
-        "--model", default="qwen3:4b-instruct-2507",
-        help="Ollama model to use as verifier (default: qwen3:4b-instruct-2507)",
+        "--model", default=_verify_default,
+        help=f"Ollama model to use as verifier (default: {_verify_default})",
     )
     verify_p.add_argument(
         "--ollama-url", dest="ollama_url", default="http://localhost:11434",

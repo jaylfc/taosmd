@@ -258,6 +258,8 @@ def _install_cron(data_dir: str):
         print("  ⚠ crontab not available, skip nightly librarian install")
 
 
+from taosmd import generator_profiles as _gp
+
 # Recommended enricher models per backend. The librarian / CatalogPipeline
 # probes Ollama (11434) first, then rkllama/qmd on RK3588 NPU (7832 or 8080).
 # Models are different formats per backend. Ollama uses GGUF via ``ollama
@@ -265,7 +267,7 @@ def _install_cron(data_dir: str):
 _RECOMMENDED_OLLAMA_MODELS = [
     "qwen3.5:9b",           # 12 GB GPU tier (production leader)
     "llama3.1:8b",          # 12 GB GPU tier (alt / EDU + KG extractor)
-    "qwen3:4b",             # 4-8 GB tier (low-end CPU / small GPU)
+    _gp.resolve_role_default("enricher"),  # 4-8 GB tier (low-end CPU / small GPU)
     "gemma4:e2b",           # judge + small-tier generator
     "gemma4:e4b",           # mid-tier generator
 ]

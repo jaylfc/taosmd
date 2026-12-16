@@ -163,7 +163,11 @@ class InsightStore:
         # Resolve model from config if not explicitly provided
         if model is None:
             from . import generator_profiles as _gp
-            model = _gp.resolve_model("reflect", fallback="qwen3:4b", data_dir=data_dir)
+            model = _gp.resolve_model(
+                "reflect",
+                fallback=_gp.resolve_role_default("reflect"),
+                data_dir=data_dir,
+            )
 
         from .agents import is_task_enabled  # noqa: PLC0415
 

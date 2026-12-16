@@ -20,6 +20,31 @@ TIER_ORDER: tuple[str, ...] = ("gpu-12gb", "gpu-8gb", "gpu-4gb", "pi-npu", "cpu"
 # "provider:model" strings; backends want the bare model name.
 KNOWN_PROVIDERS: tuple[str, ...] = ("ollama",)
 
+# Default model names per role. These are the shipped defaults when no
+# config override is set. Kept in one place so new hardcoded fallbacks
+# are easy to audit (see tests/test_model_role_defaults.py).
+ROLE_DEFAULTS: dict[str, str] = {
+    "reflect": "qwen3:4b",
+    "crystallize": "qwen3:4b",
+    "query_expansion": "qwen3:4b",
+    "enricher": "qwen3:4b",
+    "catalog_npu": "qwen3:4b",
+    "verify": "qwen3:4b-instruct-2507",
+}
+
+# Ordered preference for picking a catalog enricher from available Ollama
+# model names. Each entry is matched as a case-insensitive substring; first
+# match wins. Order preserves today's selection (prefer 9b/27b, then any
+# qwen3.5/qwen3 family).
+CATALOG_MODEL_PREFERENCE: tuple[str, ...] = (
+    "qwen3.5:9b",
+    "qwen3.5:27b",
+    "qwen3.5",
+    "qwen3",
+)
+
+CATALOG_TIER3_PREFERENCES: tuple[str, ...] = ("qwen3.5:9b", "qwen3.5:27b")
+
 
 def split_provider(resolved: str) -> tuple[str, str]:
     """Split a resolved ``provider:model`` string into ``(provider, model)``.
@@ -163,3 +188,29 @@ def resolve_model(role: str, *, fallback: str | None = None, data_dir=None) -> s
     if configured is not None:
         return configured
     return fallback
+
+
+def resolve_role_default(role: str) -> str | None:
+    """Return the shipped default model name for a role, or None."""
+    return ROLE_DEFAULTS.get(role)
+
+
+def select_catalog_model(
+    available_models: list[str],
+    *,
+    preference: tuple[str, ...] = CATALOG_MODEL_PREFERENCE,
+) -> tuple[int, str | None]:
+    """Pick the best catalog enricher model from available Ollama names.
+
+    Returns (tier, model_name). Tier is 3 when the match is in the tier-3
+    preference set (qwen3.5:9b/27b), else 2 for any other match, else
+    (1, None) when nothing matches.
+    """
+    lowered = [(name, name.lower()) for name in available_models]
+    for needle in preference:
+        needle_l = needle.lower()
+        for name, lower in lowered:
+            if needle_l in lower:
+                tier = 3 if needle in CATALOG_TIER3_PREFERENCES else 2
+                return (tier, name)
+    return (1, None)
