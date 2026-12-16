@@ -72,15 +72,15 @@ class TestVectorMemoryLeaseAutoBuild:
         assert vmem._lease_client is None
 
 def test_lease_client_enables_device_resolution(tmp_path, monkeypatch):
-        """With auto-built lease client, resolve_device checks the lease."""
-        vmem = _make_vmem_with_lease_autobuild(tmp_path, monkeypatch)
+    """With auto-built lease client, resolve_device checks the lease."""
+    vmem = _make_vmem_with_lease_autobuild(tmp_path, monkeypatch)
 
-        # Mock the lease check to return True
-        with patch.object(vmem._lease_client, "check", return_value=True):
-            device = resolve_device("auto", vmem._gpu_require_lease, vmem._lease_client)
-            assert device == "auto"
+    # Mock the lease check to return True
+    with patch.object(vmem._lease_client, "check", return_value=True):
+        device = resolve_device("auto", vmem._gpu_require_lease, vmem._lease_client)
+        assert device == "auto"
 
-        # Mock the lease check to return False
-        with patch.object(vmem._lease_client, "check", return_value=False):
-            device = resolve_device("auto", vmem._gpu_require_lease, vmem._lease_client)
-            assert device == "cpu"
+    # Mock the lease check to return False
+    with patch.object(vmem._lease_client, "check", return_value=False):
+        device = resolve_device("auto", vmem._gpu_require_lease, vmem._lease_client)
+        assert device == "cpu"
