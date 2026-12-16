@@ -447,10 +447,50 @@ async def _generate(backend: str, client: httpx.AsyncClient, url: str, model: st
         force_empty_think=force_empty_think,
         repeat_penalty=repeat_penalty,
         num_predict=num_predict,
-        stop=stop,
-        num_ctx=num_ctx,
-        system=system,
-    )
+         stop=stop,
+         num_ctx=num_ctx,
+         system=system,
+     )
+
+
+async def count_prompt_tokens(client: httpx.AsyncClient, prompt: str, model: str, ollama_url: str, timeout: float = 30.0) -> int:
+    """Count tokens in a prompt using Ollama's tokenizer.
+
+    Tries POST /api/tokenize first (Ollama 0.1.34+). Falls back to
+    /api/generate with num_predict=0 and cache_prompt=false to get
+    prompt_eval_count without caching the prompt prefix.
+    """
+    # Try /api/tokenize first
+    try:
+        resp = await client.post(
+            f"{ollama_url}/api/tokenize",
+            json={"model": model, "content": prompt},
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            tokens = data.get("tokens")
+            if isinstance(tokens, list):
+                return len(tokens)
+    except Exception:
+        pass
+    # Fallback: /api/generate with num_predict=0, cache_prompt=false
+    try:
+        resp = await client.post(
+            f"{ollama_url}/api/generate",
+            json={
+                "model": model,
+                "prompt": prompt,
+                "stream": False,
+                "options": {"num_predict": 0, "cache_prompt": False},
+            },
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            return resp.json().get("prompt_eval_count", 0)
+    except Exception:
+        pass
+    return 0
 
 
 async def _judge(client: httpx.AsyncClient, url: str, model: str,
@@ -1143,6 +1183,7 @@ async def _process_qa_product(
     *,
     reader_ctx_tokens: int,
     reader_overhead_tokens: int,
+    reader_num_ctx: int | None,
     answer_limit: int | None,
     answer_neighbors: int | None,
     llm_backend: str = "ollama",
@@ -1196,23 +1237,40 @@ async def _process_qa_product(
     else:
         system = None
         prompt = PRODUCT_PROMPT.format(guidance=res["guidance"], context=res["context"], question=question)
+
+    # Effective num_ctx for this reader call
+    effective_num_ctx = reader_num_ctx if reader_num_ctx is not None else (reader_ctx_tokens + reader_overhead_tokens)
+
+    # Count prompt tokens before calling the reader
+    prompt_tokens = await count_prompt_tokens(client, prompt, model, gen_url)
+    overflow = False
+    if prompt_tokens > effective_num_ctx:
+        overflow = True
+        print(f"    [PROMPT OVERFLOW] q={qa.get('question', '')[:50]}: prompt_tokens={prompt_tokens} > num_ctx={effective_num_ctx}, skipping reader", file=sys.stderr)
+
     reader_meta = None
-    if reader is not None:
-        predicted, reader_meta = await reader.answer(client, prompt, system=system)
+    predicted = ""
+    if not overflow:
+        if reader is not None:
+            predicted, reader_meta = await reader.answer(client, prompt, system=system)
+            prompt_tokens = reader_meta.get("prompt_tokens", prompt_tokens)
+        else:
+            # Use num_predict=100 like LME product mode
+            predicted = await _generate(
+                llm_backend, client, gen_url, model,
+                prompt,
+                temperature=gen_temp,
+                thinking_mode=thinking_mode,
+                no_think_prefix=no_think_prefix,
+                force_empty_think=force_empty_think,
+                repeat_penalty=repeat_penalty,
+                num_predict=100,
+                stop=stop,
+                num_ctx=effective_num_ctx,
+                system=system,
+            )
     else:
-        predicted = await _generate(
-            llm_backend, client, gen_url, model,
-            prompt,
-            temperature=gen_temp,
-            thinking_mode=thinking_mode,
-            no_think_prefix=no_think_prefix,
-            force_empty_think=force_empty_think,
-            repeat_penalty=repeat_penalty,
-            num_predict=num_predict,
-            stop=stop,
-            num_ctx=reader_ctx_tokens + reader_overhead_tokens,
-            system=system,
-        )
+        predicted = ""
     gen_ms = (time.time() - t1) * 1000.0
     judge = (
         await _judge(client, gen_url, model, question, reference, predicted,
@@ -1238,6 +1296,8 @@ async def _process_qa_product(
         "empty_retry_fired": 0,
         "empty_retry_still_empty": 0,
         "product": _product_meta(res),
+        "prompt_tokens": prompt_tokens,
+        "overflow": overflow,
     }
     if reader_meta is not None:
         row["reader"] = reader_meta
@@ -1849,14 +1909,34 @@ async def run(args: argparse.Namespace) -> int:
     product = context_mode == "product"
     reader_ctx_tokens = getattr(args, "reader_ctx_tokens", None)
     reader_overhead = getattr(args, "reader_overhead_tokens", None)
+    reader_num_ctx = getattr(args, "reader_num_ctx", None)
     if reader_overhead is None:
-        reader_overhead = DEFAULT_READER_OVERHEAD
+        if reader_num_ctx is not None:
+            if reader_ctx_tokens is not None and reader_num_ctx < reader_ctx_tokens:
+                print(
+                    f"  ERROR: --reader-num-ctx ({reader_num_ctx}) is less than "
+                    f"--reader-ctx-tokens ({reader_ctx_tokens}).",
+                    file=sys.stderr,
+                )
+                return 2
+            reader_overhead = reader_num_ctx - (reader_ctx_tokens or 0)
+        else:
+            reader_overhead = max(DEFAULT_READER_OVERHEAD, math.ceil(0.15 * (reader_ctx_tokens or 0)))
     answer_limit = getattr(args, "answer_limit", None)
     answer_neighbors = getattr(args, "answer_neighbors", None)
     product_env = None
     reader = _check_reader_args(args, product)
     if product:
         _check_product_args(args)
+        # Validate reader_num_ctx budget
+        effective_num_ctx = reader_num_ctx if reader_num_ctx is not None else (reader_ctx_tokens + reader_overhead)
+        if reader_num_ctx is not None and reader_ctx_tokens + reader_overhead > reader_num_ctx:
+            print(
+                f"  ERROR: --reader-ctx-tokens ({reader_ctx_tokens}) + --reader-overhead-tokens ({reader_overhead}) "
+                f"= {reader_ctx_tokens + reader_overhead} exceeds --reader-num-ctx ({reader_num_ctx}).",
+                file=sys.stderr,
+            )
+            return 2
 
     if args.category == "all":
         include_cats = {1, 2, 3, 4}
@@ -1956,6 +2036,7 @@ async def run(args: argparse.Namespace) -> int:
             "context_mode": "product",
             "reader_ctx_tokens": reader_ctx_tokens,
             "reader_overhead_tokens": reader_overhead,
+            "reader_num_ctx": reader_num_ctx,
             "answer_limit": answer_limit,
             "answer_neighbors": answer_neighbors,
         })
@@ -1971,6 +2052,11 @@ async def run(args: argparse.Namespace) -> int:
     total_seen = 0
     failed_qa = 0
     done_conv_ids: set[str] = set()
+
+    # Product-mode overflow tracking
+    overflow_count = 0
+    max_prompt_tokens = 0
+    effective_num_ctx = reader_num_ctx if reader_num_ctx is not None else (reader_ctx_tokens + reader_overhead) if product else 0
 
     # On --resume, try to load the sidecar.
     if args.resume:
@@ -2020,6 +2106,7 @@ async def run(args: argparse.Namespace) -> int:
                         qa, conv_id, vmem, turn_index, client, gen_url, args.model,
                         reader_ctx_tokens=reader_ctx_tokens,
                         reader_overhead_tokens=reader_overhead,
+                        reader_num_ctx=reader_num_ctx,
                         answer_limit=answer_limit,
                         answer_neighbors=answer_neighbors,
                         llm_backend=args.llm_backend,
@@ -2183,6 +2270,13 @@ async def run(args: argparse.Namespace) -> int:
                         continue
                     results.append(outcome)
                     conv_rows.append(outcome)
+                    # Track product-mode overflow
+                    if product:
+                        if outcome.get("overflow"):
+                            overflow_count += 1
+                        pt = outcome.get("prompt_tokens", 0)
+                        if pt > max_prompt_tokens:
+                            max_prompt_tokens = pt
             if product:
                 await release_product_stores(vmem)
             else:
@@ -2245,9 +2339,12 @@ async def run(args: argparse.Namespace) -> int:
     }
     if product:
         meta.update({k: meta_for_hash[k] for k in (
-            "context_mode", "reader_ctx_tokens", "reader_overhead_tokens", "answer_limit",
-            "answer_neighbors")})
+            "context_mode", "reader_ctx_tokens", "reader_overhead_tokens", "reader_num_ctx",
+            "answer_limit", "answer_neighbors")})
         meta["product_environment"] = product_env
+        meta["overflow_count"] = overflow_count
+        meta["max_prompt_tokens"] = max_prompt_tokens
+        meta["effective_num_ctx"] = effective_num_ctx
     if reader is not None:
         meta["reader_provenance"] = reader.provenance()
         meta["reader_summary"] = openai_reader.summarize(
@@ -2286,6 +2383,15 @@ async def run(args: argparse.Namespace) -> int:
             f"({still_empty} still empty/abstaining after retry) "
             f"out of {len(results)} answers"
         )
+
+    # Product-mode run summary
+    if product:
+        print(f"\n{'='*57}")
+        print("PRODUCT MODE RUN SUMMARY")
+        print(f"{'='*57}")
+        print(f"  reader_num_ctx:         {effective_num_ctx}")
+        print(f"  overflow questions:     {overflow_count}")
+        print(f"  max prompt tokens:      {max_prompt_tokens}")
 
     print(f"\nwrote {out_path}")
 
@@ -2607,6 +2713,10 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Product mode: tokens added to --reader-ctx-tokens for the "
                         "guidance, question, answer and template when sizing num_ctx "
                         "(default 1536).")
+    p.add_argument("--reader-num-ctx", type=int, default=None,
+                   help="Product mode: exact Ollama num_ctx window for the reader. When set, "
+                        "--reader-ctx-tokens + --reader-overhead-tokens must not exceed this value. "
+                        "When absent, the overhead defaults to max(1536, ceil(0.15 * reader_ctx_tokens)).")
     p.add_argument("--answer-limit", type=int, default=None,
                    help="Product mode: hits fetched per question (default: the product default).")
     p.add_argument("--answer-neighbors", type=int, default=None,
