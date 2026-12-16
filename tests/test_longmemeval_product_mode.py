@@ -45,7 +45,12 @@ class _Client:
         self.posts = []
 
     async def post(self, url, json=None, timeout=30):
-        self.posts.append(json)
+        self.posts.append({"url": url, "json": json})
+        # Handle token counting endpoints
+        if "/api/tokenize" in url:
+            return _Resp("")
+        if "/api/generate" in url:
+            return _Resp("")
         return _Resp("Rex is a beagle")
 
     async def aclose(self):
@@ -103,7 +108,8 @@ def _args(tmp_path, **kw):
     base = dict(limit=1, type=None, llm=True, graph_expansion=0, retrieval_path="retrieve",
                 report_retrieval_delta=False, out=str(tmp_path / "out.json"), writer_url=None,
                 writer_model="default", context="product", reader_ctx_tokens=100_000,
-                answer_limit=24, answer_neighbors=None, reader_overhead_tokens=None, reader_timeout=None)
+                reader_num_ctx=None, answer_limit=24, answer_neighbors=None,
+                reader_overhead_tokens=None, reader_timeout=None)
     base.update(kw)
     return type("Args", (), base)
 
@@ -119,7 +125,9 @@ async def _run(mod, monkeypatch, tmp_path, client, item=None, **kw):
 async def test_product_mode_has_no_character_cut_and_uses_guidance(mod, monkeypatch, tmp_path):
     client = _Client()
     doc = await _run(mod, monkeypatch, tmp_path, client)
-    prompt = client.posts[0]["messages"][0]["content"]
+    # Find the chat call (skip token counting calls)
+    chat_post = next(p for p in client.posts if "/api/chat" in p["url"])
+    prompt = chat_post["json"]["messages"][0]["content"]
     assert len(prompt) > mod.CONTEXT_CHARS, "the old 16,000 character cut must not apply"
     from taosmd.answer_context import GUIDANCE
     assert prompt.startswith(GUIDANCE)
@@ -127,7 +135,7 @@ async def test_product_mode_has_no_character_cut_and_uses_guidance(mod, monkeypa
     assert "Session 2023-05-20 (Sat)" in prompt
     assert prompt.rstrip().endswith("Answer:")
     # The reader window is the budget the context was built for.
-    assert client.posts[0]["options"]["num_ctx"] == 100_000 + 1536
+    assert chat_post["json"]["options"]["num_ctx"] == 100_000 + 15000
     # per-question record
     row = doc["results"][0]
     ctx = prompt[len(GUIDANCE) + 2: prompt.index("\n\nQuestion:")]
@@ -136,7 +144,7 @@ async def test_product_mode_has_no_character_cut_and_uses_guidance(mod, monkeypa
     assert row["product"]["sessions_dropped"] == 0
     assert row["context_chars"] == len(ctx) > mod.CONTEXT_CHARS
     assert doc["context_mode"] == "product" and doc["reader_ctx_tokens"] == 100_000
-    assert doc["reader_num_ctx"] == 101_536
+    assert doc["reader_num_ctx"] == 115000
 
 
 @pytest.mark.asyncio
@@ -155,7 +163,8 @@ async def test_self_verify_is_off_in_product_mode(mod, monkeypatch, tmp_path):
     monkeypatch.setattr(mod, "SELF_VERIFY", True)
     client = _Client()
     doc = await _run(mod, monkeypatch, tmp_path, client)
-    assert not any("Draft answer:" in p["messages"][0]["content"] for p in client.posts)
+    chat_posts = [p for p in client.posts if "/api/chat" in p["url"]]
+    assert not any("Draft answer:" in p["json"]["messages"][0]["content"] for p in chat_posts)
     assert doc["self_verify"] is False
 
 
@@ -214,6 +223,9 @@ async def test_environment_and_server_prompt_count_are_recorded(mod, monkeypatch
 async def test_reader_failure_is_not_scored_as_a_wrong_answer(mod, monkeypatch, tmp_path):
     class Boom(_Client):
         async def post(self, url, json=None, timeout=30):
+            self.posts.append({"url": url, "json": json})
+            if "/api/tokenize" in url or "/api/generate" in url:
+                return _Resp("")
             raise httpx.ReadTimeout("slow")
 
     monkeypatch.setattr(mod, "load_dataset", lambda: [_item()])
@@ -232,6 +244,9 @@ async def test_reader_timeout_is_configurable(mod, monkeypatch, tmp_path):
 
     class Spy(_Client):
         async def post(self, url, json=None, timeout=30):
+            self.posts.append({"url": url, "json": json})
+            if "/api/tokenize" in url or "/api/generate" in url:
+                return _Resp("")
             seen.append(timeout)
             return await super().post(url, json=json, timeout=timeout)
 
@@ -303,6 +318,9 @@ async def test_evidence_in_a_trimmed_session_is_reported_as_trimmed(mod, monkeyp
 async def test_judge_failure_is_counted_not_scored(mod, monkeypatch, tmp_path):
     class JudgeDown(_Client):
         async def post(self, url, json=None, timeout=30):
+            self.posts.append({"url": url, "json": json})
+            if "/api/tokenize" in url or "/api/generate" in url:
+                return _Resp("")
             prompt = json["messages"][0]["content"]
             if "strict answer evaluator" in prompt:
                 raise httpx.ReadTimeout("judge swapping models")
@@ -322,7 +340,10 @@ async def test_judge_failure_is_counted_not_scored(mod, monkeypatch, tmp_path):
 async def test_a_prompt_that_fills_the_window_is_flagged_as_truncated(mod, monkeypatch, tmp_path):
     class Full(_Client):
         async def post(self, url, json=None, timeout=30):
-            self.posts.append(json)
+            self.posts.append({"url": url, "json": json})
+            # Handle token counting endpoints
+            if "/api/tokenize" in url or "/api/generate" in url:
+                return _Resp("")
             window = json["options"].get("num_ctx", 0)
             resp = _Resp("Rex is a beagle")
             resp.json = lambda: {"message": {"content": "x"}, "prompt_eval_count": window}
@@ -332,6 +353,65 @@ async def test_a_prompt_that_fills_the_window_is_flagged_as_truncated(mod, monke
                      reader_overhead_tokens=500)
     assert doc["reader_num_ctx"] == 50_500
     assert doc["results"][0]["product"]["prompt_truncated"] is True
+
+
+@pytest.mark.asyncio
+async def test_overflow_prompt_is_recorded_and_reader_not_called(mod, monkeypatch, tmp_path):
+    """A prompt exceeding num_ctx is recorded as overflow and the reader is not called."""
+    class OverflowResp(_Resp):
+        def json(self):
+            return {"message": {"content": ""}, "prompt_eval_count": 120_000}
+
+    class OverflowClient(_Client):
+        async def post(self, url, json=None, timeout=30):
+            self.posts.append({"url": url, "json": json})
+            if "/api/tokenize" in url or "/api/generate" in url:
+                # Return a token count that exceeds the window (120_000 > 110_000)
+                return OverflowResp("")
+            return _Resp("Rex is a beagle")
+
+    client = OverflowClient()
+    # reader_ctx_tokens=100_000, margin=15000, effective_num_ctx=115_000
+    # But we set reader_num_ctx=110_000 to force overflow
+    doc = await _run(mod, monkeypatch, tmp_path, client, reader_ctx_tokens=100_000,
+                     reader_num_ctx=110_000)  # Window smaller than prompt (120_000)
+    assert doc["metrics"]["overflow_count"] == 1
+    assert doc["metrics"]["max_prompt_tokens"] == 120_000
+    row = doc["results"][0]
+    assert row["product"]["overflow"] is True
+    assert row["product"]["prompt_tokens"] == 120_000
+    assert row["product"]["num_ctx"] == 110_000
+    assert row["answer"] == ""
+    assert "prompt overflow" in row["product"]["answer_error"]
+    # No chat call should have been made
+    chat_posts = [p for p in client.posts if "/api/chat" in p["url"]]
+    assert len(chat_posts) == 0
+
+
+@pytest.mark.asyncio
+async def test_reader_num_ctx_refuses_too_small_window(mod, monkeypatch, tmp_path, capsys):
+    """--reader-num-ctx smaller than --reader-ctx-tokens refuses to start."""
+    with pytest.raises(SystemExit) as exc:
+        await mod.run_benchmark(args=_args(tmp_path, reader_ctx_tokens=100_000,
+                                           reader_num_ctx=50_000))
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "less than --reader-ctx-tokens" in err
+
+
+@pytest.mark.asyncio
+async def test_margin_grows_with_budget_when_reader_num_ctx_absent(mod, monkeypatch, tmp_path):
+    """The margin grows with the budget when --reader-num-ctx is absent."""
+    client = _Client()
+    # With reader_ctx_tokens=100_000, margin should be ceil(0.15 * 100_000) = 15000
+    doc = await _run(mod, monkeypatch, tmp_path, client, reader_ctx_tokens=100_000)
+    assert doc["reader_overhead_tokens"] == 15000
+    assert doc["reader_num_ctx"] == 115_000
+
+    # With reader_ctx_tokens=10_000, margin should be max(1536, ceil(0.15 * 10_000)) = 1536
+    doc = await _run(mod, monkeypatch, tmp_path, client, reader_ctx_tokens=10_000)
+    assert doc["reader_overhead_tokens"] == 1536
+    assert doc["reader_num_ctx"] == 11_536
 
 
 @pytest.mark.asyncio
