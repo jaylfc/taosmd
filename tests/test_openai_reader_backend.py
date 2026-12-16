@@ -273,6 +273,7 @@ def test_per_request_usage_finish_reason_and_token_split(mod, tmp_path):
     _Client.bodies = [_openai_body("beagle", reasoning_content="thinking about dogs")]
     _, out = _run(mod, tmp_path, OPENAI)
     row = json.loads(out.read_text())["results"][0]
+    assert row["reader"].pop("wall_ms") >= 0
     assert row["reader"] == {
         "finish_reason": "stop",
         "prompt_tokens": 900,
@@ -280,6 +281,9 @@ def test_per_request_usage_finish_reason_and_token_split(mod, tmp_path):
         "reasoning_tokens": 30,
         "reasoning_tokens_source": "usage",
         "answer_tokens": 10,
+        "queue_wait_ms": None,
+        "upstream_ms": None,
+        "job_id": None,
     }
 
 
@@ -554,3 +558,53 @@ def test_a_new_lease_id_still_resumes_the_same_run(mod, tmp_path):
     assert rc == 3
     rc, _ = _run(mod, tmp_path, [*common, "--taostask-ref", "lease-2", "--resume"])
     assert rc == 3  # resumed (and paused again), not refused
+
+
+class _HeaderResp(_Resp):
+    def __init__(self, payload, headers):
+        super().__init__(payload)
+        self.headers = headers
+
+
+def test_gateway_timing_headers_are_recorded_and_summarised(mod, tmp_path, monkeypatch):
+    import httpx
+
+    headers = [
+        httpx.Headers({"X-Taos-Queue-Wait-Ms": "250", "X-Taos-Upstream-Ms": "1000",
+                       "X-Taos-Job-Id": "job-a"}),
+        httpx.Headers({"x-taos-queue-wait-ms": "50", "x-taos-upstream-ms": "3000",
+                       "x-taos-job-id": "job-b"}),
+        httpx.Headers({}),  # absent: nulls, no error
+    ]
+    orig = _Client.post
+
+    async def post(self, url, json=None, headers=None, **kw):
+        resp = await orig(self, url, json=json, headers=headers, **kw)
+        if "reader.invalid" in url:
+            return _HeaderResp(resp.json(), hdrs.pop(0))
+        return resp
+
+    hdrs = list(headers)
+    monkeypatch.setattr(_Client, "post", post)
+    _, out = _run(mod, tmp_path, OPENAI, n_qa=3)
+    doc = json.loads(out.read_text())
+    got = [(r["reader"]["queue_wait_ms"], r["reader"]["upstream_ms"], r["reader"]["job_id"])
+           for r in doc["results"]]
+    assert sorted(got, key=str) == sorted([(250.0, 1000.0, "job-a"), (50.0, 3000.0, "job-b"),
+                                           (None, None, None)], key=str)
+    summ = doc["meta"]["reader_summary"]
+    assert summ["upstream_ms_n"] == 2
+    assert summ["upstream_ms_p50"] == 2000.0
+    assert summ["upstream_ms_p95"] == 2900.0
+    assert summ["wall_ms_p50"] >= 0 and summ["wall_ms_p95"] >= summ["wall_ms_p50"]
+
+
+def test_a_malformed_timing_header_is_recorded_as_null():
+    import httpx
+
+    from benchmarks import openai_reader
+    meta = openai_reader.gateway_headers(httpx.Headers({"X-Taos-Upstream-Ms": "fast",
+                                                        "X-Taos-Job-Id": "j1"}))
+    assert meta == {"queue_wait_ms": None, "upstream_ms": None, "job_id": "j1"}
+    assert openai_reader.gateway_headers(None) == {"queue_wait_ms": None, "upstream_ms": None,
+                                                   "job_id": None}

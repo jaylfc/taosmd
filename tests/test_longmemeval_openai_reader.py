@@ -221,7 +221,9 @@ async def test_provenance_and_per_request_usage(mod, monkeypatch, tmp_path):
     assert _reader(client)[0]["json"]["messages"][0] == {"role": "system", "content": "SYSTEM PREFIX\n"}
     prod = doc["results"][0]["product"]
     assert prod["prompt_eval_count"] == 1200
-    assert prod["reader"] == {"finish_reason": "stop", "prompt_tokens": 1200, "completion_tokens": 50,
+    assert prod["reader"].pop("wall_ms") >= 0
+    assert prod["reader"] == {"queue_wait_ms": None, "upstream_ms": None, "job_id": None,
+                              "finish_reason": "stop", "prompt_tokens": 1200, "completion_tokens": 50,
                               "reasoning_tokens": 44, "reasoning_tokens_source": "usage",
                               "answer_tokens": 6}
     assert doc["reader_summary"]["requests"] == 1
@@ -348,3 +350,20 @@ async def test_reader_http_status_error_does_not_leak_the_host(mod, monkeypatch,
     text = (tmp_path / "out.json").read_text()
     assert "reader.invalid" not in text
     assert "401" in json.loads(text)["results"][0]["product"]["answer_error"]
+
+
+@pytest.mark.asyncio
+async def test_gateway_headers_recorded_and_summarised(mod, monkeypatch, tmp_path):
+    class WithHeaders(_Client):
+        async def post(self, url, json=None, timeout=30, headers=None):
+            resp = await super().post(url, json=json, timeout=timeout, headers=headers)
+            if url.endswith("/v1/chat/completions"):
+                resp.headers = httpx.Headers({"X-Taos-Queue-Wait-Ms": "12", "X-Taos-Upstream-Ms": "800",
+                                              "X-Taos-Job-Id": "job-9"})
+            return resp
+
+    doc = await _run(mod, monkeypatch, tmp_path, WithHeaders(), OPENAI)
+    r = doc["results"][0]["product"]["reader"]
+    assert (r["queue_wait_ms"], r["upstream_ms"], r["job_id"]) == (12.0, 800.0, "job-9")
+    assert doc["reader_summary"]["upstream_ms_p50"] == 800.0
+    assert "wall_ms_p95" in doc["reader_summary"]

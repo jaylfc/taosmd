@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import os
 import re
+import time
 from urllib.parse import urlsplit, urlunsplit
 
 REASONING_EFFORTS = ("off", "low", "high", "xhigh")
@@ -121,6 +122,27 @@ def build_messages(user: str, *, system_prefix: str | None = None,
     return messages
 
 
+#: Gateway response headers recorded per request (null when absent), so queue
+#: and model-swap time can be deducted from wall time.
+GATEWAY_HEADERS = (
+    ("queue_wait_ms", "X-Taos-Queue-Wait-Ms", float),
+    ("upstream_ms", "X-Taos-Upstream-Ms", float),
+    ("job_id", "X-Taos-Job-Id", str),
+)
+
+
+def gateway_headers(headers) -> dict:
+    """The taOS gateway timing headers; absent or unparseable values are None."""
+    out = {}
+    for key, name, cast in GATEWAY_HEADERS:
+        raw = headers.get(name) if headers is not None else None
+        try:
+            out[key] = cast(raw) if raw is not None else None
+        except ValueError:
+            out[key] = None
+    return out
+
+
 def parse_chat_response(body: dict) -> tuple[str, dict]:
     """``(answer, meta)`` from a /v1/chat/completions body.
 
@@ -180,9 +202,14 @@ async def openai_chat(client, base_url: str, *, model: str, messages: list[dict]
     kw: dict = {"json": payload, "headers": headers or {}}
     if timeout is not None:
         kw["timeout"] = timeout
+    t0 = time.monotonic()
     resp = await client.post(f"{base_url}/v1/chat/completions", **kw)
+    wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
     resp.raise_for_status()
-    return parse_chat_response(resp.json())
+    content, meta = parse_chat_response(resp.json())
+    meta["wall_ms"] = wall_ms
+    meta.update(gateway_headers(getattr(resp, "headers", None)))
+    return content, meta
 
 
 class ReaderRequestError(RuntimeError):
@@ -249,15 +276,35 @@ class ReaderConfig:
             raise ReaderRequestError(self._scrub(f"{type(exc).__name__}: {exc}")) from None
 
 
+def _percentile(values: list[float], q: float) -> float | None:
+    """Linear-interpolated percentile (numpy's default); None when empty."""
+    if not values:
+        return None
+    v = sorted(values)
+    pos = (len(v) - 1) * q
+    lo = int(pos)
+    hi = min(lo + 1, len(v) - 1)
+    return round(v[lo] + (v[hi] - v[lo]) * (pos - lo), 2)
+
+
 def summarize(answers: list[str], metas: list[dict]) -> dict:
-    """Empty-answer and finish_reason=length rates over the reader requests."""
+    """Empty-answer and finish_reason=length rates over the reader requests,
+    plus p50/p95 of the gateway's upstream ms (only requests that sent the
+    header) separately from the client's total wall time."""
     n = len(metas)
     empty = sum(1 for a in answers if not (a or "").strip())
     length = sum(1 for m in metas if m.get("finish_reason") == "length")
+    wall = [m["wall_ms"] for m in metas if m.get("wall_ms") is not None]
+    upstream = [m["upstream_ms"] for m in metas if m.get("upstream_ms") is not None]
     return {
         "requests": n,
         "empty_answers": empty,
         "finish_reason_length": length,
         "empty_answer_rate": round(empty / n, 4) if n else 0.0,
         "finish_reason_length_rate": round(length / n, 4) if n else 0.0,
+        "wall_ms_p50": _percentile(wall, 0.5),
+        "wall_ms_p95": _percentile(wall, 0.95),
+        "upstream_ms_n": len(upstream),
+        "upstream_ms_p50": _percentile(upstream, 0.5),
+        "upstream_ms_p95": _percentile(upstream, 0.95),
     }

@@ -153,6 +153,12 @@ of `reasoning_content`, with the source named) and `answer_tokens`, and a
 `reader_summary` with the empty-answer and `finish_reason=length` rates. An
 arm with more than 2 percent of either is void (E-059 amendment 1). Only the
 answer content is scored; `reasoning_content` never reaches a judge.
+Each request also records `wall_ms` (client wall time) and, when the gateway
+sends them, the `X-Taos-Queue-Wait-Ms`, `X-Taos-Upstream-Ms` and
+`X-Taos-Job-Id` response headers as `queue_wait_ms`, `upstream_ms` and
+`job_id` (null when absent). `reader_summary` reports p50 and p95 of
+`upstream_ms` separately from p50 and p95 of `wall_ms`, so queue and model
+swap time can be deducted from the cost figures.
 `reader_summary` counts the requests that returned: a call that timed out or
 failed is not in it. LongMemEval counts those in `answer_failures` and exits
 1; LoCoMo counts them in `failed_qa`. Raise the timeouts above (`--timeout`
