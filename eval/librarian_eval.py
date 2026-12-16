@@ -36,11 +36,9 @@ import argparse
 import asyncio
 import json
 import logging
-import os
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -451,7 +449,7 @@ async def eval_axis_b(
     for q in queries:
         t0 = time.monotonic()
         retrieved = await runner(q.query, q.context, ledger)
-        latency = (time.monotonic() - t0) * 1000
+        _ = (time.monotonic() - t0) * 1000  # latency (unused, kept for potential future use)
 
         correct = any(q.expected_answer.lower() in r.lower() for r in retrieved)
         if q.bucket in buckets:

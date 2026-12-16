@@ -21,7 +21,7 @@ from typing import Any
 import httpx
 
 from .agents import run_if_enabled
-from .config import resolve_memory_model
+from .config import get_llm_endpoint, resolve_memory_model
 from .generator_profiles import split_provider
 from .session_catalog import SessionCatalog
 from .crystallize import CrystalStore
@@ -44,7 +44,8 @@ class CatalogPipeline:
         catalog_db: str | Path,
         crystals_db: str | Path,
         kg_db: str | Path,
-        llm_url: str = "http://localhost:11434",
+        llm_url: str | None = None,
+        llm_backend: str | None = None,
         data_dir: str | Path | None = None,
     ):
         self._archive_dir = Path(archive_dir)
@@ -52,8 +53,18 @@ class CatalogPipeline:
         self._catalog_db = Path(catalog_db)
         self._crystals_db = Path(crystals_db)
         self._kg_db = Path(kg_db)
-        self._llm_url = llm_url
         self._data_dir = data_dir
+
+        # Resolve llm_url and llm_backend from config if not explicitly provided
+        if llm_url is None or llm_backend is None:
+            endpoint = get_llm_endpoint(data_dir)
+            if endpoint:
+                if llm_url is None:
+                    llm_url = endpoint["url"]
+                if llm_backend is None:
+                    llm_backend = endpoint["backend"]
+        self._llm_url = llm_url or "http://localhost:11434"
+        self._llm_backend = llm_backend or "ollama"
 
         self.catalog = SessionCatalog(
             db_path=self._catalog_db,
@@ -228,6 +239,8 @@ class CatalogPipeline:
                             model=model,
                             tier=tier,
                             agent_name=_owner,
+                            llm_backend=self._llm_backend,
+                            data_dir=self._data_dir,
                         )
                         enriched_count += 1
                     except Exception as exc:
@@ -303,6 +316,7 @@ class CatalogPipeline:
                             llm_url=self._llm_url,
                             model=model,
                             kg=kg,
+                            llm_backend=self._llm_backend,
                         )
                         crystallized_count += 1
 

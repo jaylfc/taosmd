@@ -12,12 +12,21 @@ llm_api values:
   "openai"  - /v1/chat/completions
   "" (auto) - probe: GET <base>/api/version; 2xx -> ollama, else openai.
               Probe results are cached per base URL for the process.
+
+When a gateway endpoint is explicitly configured (``llm_endpoint.url`` or
+``TAOSMD_LLM_URL``) every call carries the configured job band
+(``llm.band``, default ``background``) as the ``X-Taos-Band`` header and the
+job id returned by the gateway is logged. With no gateway configured,
+behaviour is unchanged (no header, no job id logging).
 """
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 import httpx
+
+from .config import get_llm_band, get_llm_gateway
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +72,7 @@ async def llm_complete(
     no_think: bool = False,
     timeout: float | None = None,
     thinking_fallback: bool = True,
+    data_dir: str | Path | None = None,
 ) -> str:
     """One completion, either dialect. Raises on HTTP/network failure.
 
@@ -71,11 +81,23 @@ async def llm_complete(
     the reasoning field so the caller still gets usable text rather than
     an empty parse. When thinking_fallback is False, the response/content
     field is returned directly (empty string if empty) at both dialects.
+
+    When a gateway endpoint is explicitly configured (``llm_endpoint.url`` or
+    ``TAOSMD_LLM_URL``), the call carries the configured job band
+    (``llm.band``, default ``background``) as the ``X-Taos-Band`` header and
+    the job id returned by the gateway (header ``X-Taos-Job-Id`` or body
+    field ``job_id``) is logged. With no gateway configured behaviour is
+    unchanged.
     """
     base = llm_url.rstrip("/")
     fam = api if api in ("ollama", "openai") else await _family(base, client)
     kw = {"timeout": timeout} if timeout is not None else {}
 
+    gateway = get_llm_gateway(data_dir)
+    band = get_llm_band(data_dir)
+    headers = {"X-Taos-Band": band} if gateway else None
+
+    data = None
     if fam == "ollama":
         payload: dict = {
             "model": model,
@@ -85,7 +107,9 @@ async def llm_complete(
         }
         if no_think:
             payload["think"] = False
-        resp = await client.post(f"{base}/api/generate", json=payload, **kw)
+        resp = await client.post(
+            f"{base}/api/generate", json=payload, headers=headers, **kw
+        )
         resp.raise_for_status()
         data = resp.json()
         if thinking_fallback:
@@ -101,14 +125,24 @@ async def llm_complete(
                 "temperature": temperature,
                 "max_tokens": max_tokens,
             },
+            headers=headers,
             **kw,
         )
         resp.raise_for_status()
-        choice = resp.json()["choices"][0]["message"]
+        data = resp.json()
+        choice = data["choices"][0]["message"]
         if thinking_fallback:
             text = choice.get("content") or choice.get("reasoning") or ""
         else:
             text = choice.get("content") or ""
+
+    if gateway:
+        job_id = (
+            resp.headers.get("X-Taos-Job-Id")
+            or (isinstance(data, dict) and data.get("job_id"))
+            or (isinstance(choice, dict) and choice.get("job_id"))
+        )
+        logger.info("llm_complete: job=%s band=%s gateway=%s", job_id, band, gateway)
     return text
 
 
