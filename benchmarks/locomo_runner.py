@@ -1259,6 +1259,12 @@ _OPENAI_INCOMPATIBLE = ("num_predict", "repeat_penalty", "stop", "no_think_prefi
                         "force_empty_think", "thinking_mode")
 
 
+class _DefaultStr(str):
+    """A parser default that behaves exactly as its string, but lets a check
+    tell that the flag was not given (the openai backend needs explicit
+    values, not the llama-server and Ollama defaults)."""
+
+
 def _check_reader_args(args, product: bool) -> openai_reader.ReaderConfig | None:
     """Refuse reader flags that would be ignored; build the openai reader."""
     backend = args.llm_backend
@@ -1270,6 +1276,9 @@ def _check_reader_args(args, product: bool) -> openai_reader.ReaderConfig | None
         return None
     if not product:
         problems.append("--llm-backend openai needs --context product")
+    for flag, value in (("--llm-server-url", args.llm_server_url), ("--model", args.model)):
+        if not value or isinstance(value, _DefaultStr):
+            problems.append(f"--llm-backend openai needs an explicit {flag}")
     if not getattr(args, "no_inline_judge", False):
         problems.append("--llm-backend openai needs --no-inline-judge (judges run separately, "
                         "never on the reader)")
@@ -2238,7 +2247,7 @@ def _build_parser() -> argparse.ArgumentParser:
                         "'openai' POSTs /v1/chat/completions on any OpenAI-compatible "
                         "gateway (product mode only, with --no-inline-judge), recording "
                         "per-request usage; see --reasoning-effort and --max-tokens.")
-    p.add_argument("--llm-server-url", default="http://localhost:8085",
+    p.add_argument("--llm-server-url", default=_DefaultStr("http://localhost:8085"),
                    help="Base URL of llama-server or the OpenAI-compatible gateway when "
                         "--llm-backend is llama-server or openai (the rescore step still "
                         "hits Ollama via --ollama-url for the external judge). For openai "
@@ -2249,7 +2258,7 @@ def _build_parser() -> argparse.ArgumentParser:
                         "for back-compat. Required when --llm-backend=llama-server, since "
                         "expand_query_llm only speaks Ollama and --model in that case names "
                         "a llama-server-only GGUF.")
-    p.add_argument("--model", default="qwen3:4b")
+    p.add_argument("--model", default=_DefaultStr("qwen3:4b"))
     p.add_argument("--top-k", type=int, default=10)
     p.add_argument("--retrieval-top-k", type=int, default=None,
                    help="Override top-K used in retrieval independently from --top-k. "
