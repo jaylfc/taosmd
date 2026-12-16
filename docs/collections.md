@@ -207,3 +207,17 @@ and its archive entries all stay on disk; archived collections simply stop
 contributing to search. Re-index supersedes replaced rows with the same
 `valid_to` machinery corrections use. Destruction remains exclusive to the
 wipe surface.
+
+## QMD embed route URL
+
+The remote QMD embed URL used by ``embed_mode="qmd"`` is read from
+``embed_route.url`` in ``~/.taosmd/config.json`` (falling back to the
+``TAOSMD_EMBED_ROUTE_URL`` environment variable), defaulting to
+``http://localhost:7832`` when both are unset:
+
+```json
+// ~/.taosmd/config.json
+{ "embed_route": { "url": "http://taos-gateway:7832" } }
+```
+
+Nothing changes when the key is unset: the default is today's URL, byte for byte.

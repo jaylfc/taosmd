@@ -72,3 +72,81 @@ def test_non_qmd_mode_has_no_client(tmp_path):
         await vm.close()
 
     asyncio.run(go())
+
+
+def test_qmd_embed_posts_to_configured_route_url(tmp_path, monkeypatch):
+    """A configured embed_route.url is the URL _embed_qmd POSTs to."""
+    monkeypatch.delenv("TAOSMD_EMBED_ROUTE_URL", raising=False)
+    from taosmd import config as cfg
+
+    data_dir = tmp_path / "taosmd"
+    data_dir.mkdir()
+    cfg.set_embed_route(url="http://custom-gateway:9999", data_dir=str(data_dir))
+
+    async def go():
+        vm = VectorMemory(
+            db_path=str(tmp_path / "v.db"),
+            embed_mode="qmd",
+            data_dir=str(data_dir),
+        )
+        await vm.init()
+
+        captured = {}
+
+        class _Resp:
+            status_code = 200
+
+            def json(self):
+                return {"embedding": [0.1] * 384}
+
+        async def fake_post(url, **kwargs):
+            captured["url"] = str(url)
+            return _Resp()
+
+        vm._http.post = fake_post  # type: ignore[assignment]
+        await vm.embed("hello world")
+        await vm.close()
+        return captured
+
+    captured = asyncio.run(go())
+    assert captured["url"] == "http://custom-gateway:9999/embed"
+
+
+def test_qmd_embed_default_url_matches_master(tmp_path, monkeypatch):
+    """With embed_route.url unset, the POST URL is byte for byte master's
+    http://localhost:7832/embed."""
+    monkeypatch.delenv("TAOSMD_EMBED_ROUTE_URL", raising=False)
+    from taosmd import config as cfg
+
+    data_dir = tmp_path / "taosmd"
+    data_dir.mkdir()
+    assert cfg.get_embed_route(data_dir=str(data_dir)) == "http://localhost:7832"
+
+    async def go():
+        vm = VectorMemory(
+            db_path=str(tmp_path / "v.db"),
+            embed_mode="qmd",
+            data_dir=str(data_dir),
+        )
+        await vm.init()
+        assert vm._qmd_url == "http://localhost:7832"
+
+        captured = {}
+
+        class _Resp:
+            status_code = 200
+
+            def json(self):
+                return {"embedding": [0.1] * 384}
+
+        async def fake_post(url, **kwargs):
+            captured["url"] = str(url)
+            return _Resp()
+
+        vm._http.post = fake_post  # type: ignore[assignment]
+        await vm.embed("hello world")
+        await vm.close()
+        return captured
+
+    captured = asyncio.run(go())
+    assert captured["url"] == "http://localhost:7832/embed"
