@@ -367,13 +367,12 @@ def test_gpu_mem_limit_rejects_nonpositive(tmp_path, caplog):
 
         # Write config.json with embedder_gpu_mem_mb as the test value.
         # Also set embedder_provider so the gpu_mem_limit code path is exercised.
-        # For int values, write JSON only so the JSON-int rejection path is exercised.
         config_path = data_dir / "config.json"
         config_path.write_text(
             json.dumps({"models": {"embedder_provider": "CUDAExecutionProvider", "embedder_gpu_mem_mb": val}})
         )
 
-# Mock onnxruntime
+        # Mock onnxruntime
         mock_ort = _ORTMock()
         original_ort = _patch_onnxruntime(mock_ort)
         original_tokenizer, _ = _patch_tokenizer()
@@ -547,6 +546,82 @@ def test_lfs_pointer_reraised_before_cpu_retry(tmp_path):
             # No InferenceSession call was attempted (re-raised before retry)
             assert mock_ort.last_providers is None
             assert vm._embed_mode == "onnx"
+    finally:
+        _unpatch_onnxruntime(original_ort)
+        _unpatch_tokenizer(original_tokenizer)
+
+
+def test_lfs_pointer_file_probe_reraised_before_cpu_retry(tmp_path):
+    """When the load error is not an LFS-pointer message but the file is an LFS
+    pointer, the file probe must re-raise before any CPU retry."""
+    from taosmd.vector_memory import VectorMemory
+    from taosmd import config as cfg
+
+    data_dir = tmp_path / "taosmd"
+    data_dir.mkdir()
+
+    cfg.set_model_role("embedder_provider", "CUDAExecutionProvider", data_dir=str(data_dir))
+
+    mock_ort = _ORTMock()
+    mock_ort.set_available_providers(["CPUExecutionProvider", "CUDAExecutionProvider"])
+    mock_ort.InferenceSession.side_effect = RuntimeError("CUDA provider init failed")
+    original_ort = _patch_onnxruntime(mock_ort)
+    original_tokenizer, _ = _patch_tokenizer()
+
+    try:
+        # First call is the early pre-session check (let it pass), second is the
+        # handler's file-probe check (report LFS pointer).
+        with patch("taosmd.vector_memory._is_lfs_pointer", side_effect=[False, True]):
+            vm = VectorMemory(
+                db_path=str(data_dir / "vm.db"),
+                embed_mode="onnx",
+                onnx_path="models/minilm-onnx",
+                data_dir=str(data_dir),
+            )
+            with pytest.raises(RuntimeError, match="CUDA provider init failed"):
+                _run(vm.init())
+            # The file probe identified an LFS pointer: no CPU retry.
+            assert mock_ort.InferenceSession.call_count == 1
+            assert vm._embed_mode == "onnx"
+    finally:
+        _unpatch_onnxruntime(original_ort)
+        _unpatch_tokenizer(original_tokenizer)
+
+
+def test_structural_onnx_error_without_ort_module_reraised(tmp_path):
+    """A structural onnxruntime-named error is re-raised even when ort module
+    is not bound in the handler."""
+    from taosmd.vector_memory import VectorMemory
+    from taosmd import config as cfg
+
+    class InvalidProtobuf(Exception):
+        pass
+
+    data_dir = tmp_path / "taosmd"
+    data_dir.mkdir()
+
+    cfg.set_model_role("embedder_provider", "CUDAExecutionProvider", data_dir=str(data_dir))
+
+    mock_ort = _ORTMock()
+    mock_ort.set_available_providers(["CPUExecutionProvider", "CUDAExecutionProvider"])
+    original_ort = _patch_onnxruntime(mock_ort)
+    original_tokenizer, _ = _patch_tokenizer()
+
+    try:
+        # Raise before onnxruntime import binds in init(), so ort_mod is None in
+        # the handler. The error name still marks it structural.
+        with patch("taosmd.generator_profiles.resolve_model", side_effect=InvalidProtobuf("model parse failed")):
+            with patch("taosmd.vector_memory._is_lfs_pointer", return_value=False):
+                vm = VectorMemory(
+                    db_path=str(data_dir / "vm.db"),
+                    embed_mode="onnx",
+                    onnx_path="models/minilm-onnx",
+                    data_dir=str(data_dir),
+                )
+                with pytest.raises(InvalidProtobuf, match="model parse failed"):
+                    _run(vm.init())
+        assert mock_ort.InferenceSession.call_count == 0
+        assert vm._embed_mode == "onnx"
     finally:
         _unpatch_onnxruntime(original_ort)
         _unpatch_tokenizer(original_tokenizer)

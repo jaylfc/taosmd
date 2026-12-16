@@ -583,6 +583,7 @@ class VectorMemory:
             provider = "CPUExecutionProvider"
             gpu_mem_mb = None
             model_file = f"{model_dir}/model.onnx"
+            ort_mod = None
             try:
                 # Resolve embedder provider and GPU memory limit from config inside
                 # the try so a config resolution error degrades through the existing
@@ -611,6 +612,8 @@ class VectorMemory:
 
                 import onnxruntime as ort
                 from transformers import AutoTokenizer
+
+                ort_mod = ort
 
                 # Find model.onnx at the dir root or under an onnx/ subdir
                 # (the layout arctic-embed and most HF ONNX exports ship).
@@ -720,6 +723,8 @@ class VectorMemory:
                         exc_type = getattr(ort_mod, name, None) if ort_mod is not None else None
                         if isinstance(exc_type, type) and isinstance(err, exc_type):
                             return True
+                        if type(err).__name__ == name:
+                            return True
                     msg = str(err)
                     structural_markers = (
                         "NoSuchFile",
@@ -732,7 +737,13 @@ class VectorMemory:
                     )
                     return any(marker in msg for marker in structural_markers)
 
-                if _is_structural_load_error(e, locals().get("ort")):
+                resolved_ort = ort_mod
+                if resolved_ort is None:
+                    try:
+                        import onnxruntime as resolved_ort
+                    except Exception:
+                        resolved_ort = None
+                if _is_structural_load_error(e, resolved_ort):
                     raise
                 # The configured provider failed. Retry once with CPU only.
                 # A single warning names the configured provider, keeps the
