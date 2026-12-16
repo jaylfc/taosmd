@@ -377,12 +377,4 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "DRY-RUN: ${ARMS_LISTED} arms listed for phase ${PHASE}"
   exit 0
 fi
-log "final cleanup: unloading models loaded by this chain"
-unload_model "$JUDGE"
-unload_model "$GRANITE"
-unload_model "$QWEN_TAG"
-unload_model "$MELLUM_MODEL"
-unload_model "$CONTROL_TAG"
-sleep 2
-log "final GPU: $(nvidia-smi --query-gpu=memory.used --format=csv,noheader)"
 log "=== CHAIN ${PHASE} COMPLETE: $(grep -c '^ARMRESULT' "$LOG") ARMRESULT lines in ${LOG} ==="
