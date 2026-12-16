@@ -210,13 +210,12 @@ wipe surface.
 
 ## QMD embed route URL
 
-The remote QMD embed URL used by ``embed_mode="qmd"`` is read from
-``embed_route.url`` in ``~/.taosmd/config.json`` (falling back to the
-``TAOSMD_EMBED_ROUTE_URL`` environment variable), defaulting to
+The remote QMD embed URL used by ``embed_mode="qmd"`` is read from the
+``TAOSMD_EMBED_ROUTE_URL`` environment variable, falling back to
+``embed_route.url`` in ``~/.taosmd/config.json``, and defaulting to
 ``http://localhost:7832`` when both are unset:
 
 ```json
-// ~/.taosmd/config.json
 { "embed_route": { "url": "http://taos-gateway:7832" } }
 ```
 
