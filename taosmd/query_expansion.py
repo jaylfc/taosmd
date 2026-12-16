@@ -193,6 +193,7 @@ ENTITIES:
                     client, llm_url, model, prompt,
                     api=llm_backend,
                     temperature=0.3, max_tokens=200,
+                    data_dir=data_dir,
                 )
             except httpx.HTTPError:
                 return fast

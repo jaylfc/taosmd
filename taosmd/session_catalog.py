@@ -566,6 +566,7 @@ class SessionCatalog:
         *,
         agent_name: str | None = None,
         llm_backend: str = "",
+        data_dir: str | Path | None = None,
     ) -> dict | None:
         """Enrich a catalog session with LLM-generated topic/description/category.
 
@@ -597,7 +598,7 @@ class SessionCatalog:
 
         try:
             topic, description, category = await self._llm_enrich(
-                content, llm_url, model, llm_backend
+                content, llm_url, model, llm_backend, data_dir=data_dir
             )
             if category not in SESSION_CATEGORIES:
                 category = "other"
@@ -617,6 +618,7 @@ class SessionCatalog:
         llm_url: str,
         model: str,
         llm_backend: str = "",
+        data_dir: str | Path | None = None,
     ) -> tuple[str, str, str]:
         """Send session content to the LLM API and parse the response.
 
@@ -640,6 +642,7 @@ class SessionCatalog:
                 client, llm_url, model, prompt,
                 api=llm_backend,
                 temperature=0.2, max_tokens=150,
+                data_dir=data_dir,
             )
 
         # Strip markdown fences if the model wrapped the JSON.

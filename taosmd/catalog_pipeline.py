@@ -270,6 +270,7 @@ class CatalogPipeline:
                             tier=tier,
                             agent_name=_owner,
                             llm_backend=self._llm_backend,
+                            data_dir=self._data_dir,
                         )
                         enriched_count += 1
                     except Exception as exc:

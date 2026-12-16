@@ -20,6 +20,8 @@ import numpy as np
 
 from . import _db, migrations
 from .api import _is_lfs_pointer
+from .gpu_lease import resolve_device
+from .config import get_gpu_lease_url
 
 logger = logging.getLogger(__name__)
 
@@ -406,6 +408,21 @@ class VectorMemory:
     - sentence-transformers CPU embeddings (all-MiniLM-L6-v2, same as MemPalace)
     """
 
+    def _st_device_kwargs(self) -> dict:
+        """Device kwarg for SentenceTransformer, or none to let it choose.
+
+        'auto' is not a torch device string, so it is never passed through:
+        auto (without a lease requirement, or with a lease held) means no
+        device kwarg. Under require_lease with no lease, resolve_device gives
+        'cpu'; an explicit device is passed as is.
+        """
+        if self._embed_device == "auto" and not self._gpu_require_lease:
+            return {}
+        device = resolve_device(
+            self._embed_device, self._gpu_require_lease, self._lease_client
+        )
+        return {} if device in (None, "auto") else {"device": device}
+
     def __init__(
         self,
         db_path: str | Path = "data/vector-memory.db",
@@ -418,6 +435,8 @@ class VectorMemory:
         colbert_model: str = "",
         embed_device: str | None = None,  # "auto", "cpu", "cuda:N", None=read from config
         data_dir: str | Path | None = None,
+        gpu_require_lease: bool | None = None,  # None=read from config
+        lease_client=None,  # injected GpuLeaseClient; None => real client from config URL
     ):
         self._db_path = str(db_path)
         # Resolve the QMD remote embed URL from config when the caller does not
@@ -439,11 +458,29 @@ class VectorMemory:
         self._embed_mode = embed_mode
         self._local_model_name = local_model
         self._data_dir = data_dir
+        self._lease_client = lease_client
         # Resolve embed_device from config if not explicitly provided
         if embed_device is None:
             from .config import get_embed_device
             embed_device = get_embed_device(data_dir)
         self._embed_device = embed_device
+        # Resolve the GPU-lease gate from config if not explicitly provided.
+        if gpu_require_lease is None:
+            from .config import get_gpu_require_lease
+            gpu_require_lease = get_gpu_require_lease(data_dir)
+        self._gpu_require_lease = bool(gpu_require_lease)
+        # Auto-build a GpuLeaseClient when require_lease is set and none was injected,
+        # so a held lease is actually checked instead of silently skipped.
+        if self._gpu_require_lease and self._lease_client is None:
+            from .gpu_lease import GpuLeaseClient
+            lease_url = get_gpu_lease_url(data_dir)
+            if lease_url is not None:
+                self._lease_client = GpuLeaseClient(lease_url)
+            else:
+                self._lease_client = GpuLeaseClient("http://localhost:8000/lease")
+        # Only override if a lease client was explicitly injected.
+        if lease_client is not None:
+            self._lease_client = lease_client
         # Score retrieval by sign-bit Hamming similarity instead of full-precision
         # cosine. Off by default; opt-in footprint/speed option for memory- or
         # CPU-constrained (SBC) deployments: vectors are stored as packed sign
@@ -568,10 +605,9 @@ class VectorMemory:
                     try:
                         from sentence_transformers import SentenceTransformer
 
-                        if self._embed_device == "auto":
-                            self._local_model = SentenceTransformer(self._colbert_model)
-                        else:
-                            self._local_model = SentenceTransformer(self._colbert_model, device=self._embed_device)
+                        self._local_model = SentenceTransformer(
+                            self._colbert_model, **self._st_device_kwargs()
+                        )
                         logger.info(
                             "Loaded ColBERT model via sentence-transformers (fallback): %s",
                             self._colbert_model,
@@ -585,10 +621,9 @@ class VectorMemory:
                 try:
                     from sentence_transformers import SentenceTransformer
 
-                    if self._embed_device == "auto":
-                        self._local_model = SentenceTransformer(self._local_model_name)
-                    else:
-                        self._local_model = SentenceTransformer(self._local_model_name, device=self._embed_device)
+                    self._local_model = SentenceTransformer(
+                        self._local_model_name, **self._st_device_kwargs()
+                    )
                     logger.info(
                         "Loaded local embedding model: %s", self._local_model_name
                     )

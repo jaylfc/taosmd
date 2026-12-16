@@ -155,7 +155,7 @@ class CrystalStore:
 
         # LLM crystallization
         narrative, outcomes, lessons, files = await self._llm_crystallize(
-            conversation, llm_url, model, llm_backend
+            conversation, llm_url, model, llm_backend, data_dir=data_dir
         )
 
         # Store crystal
@@ -211,6 +211,7 @@ class CrystalStore:
         llm_url: str,
         model: str,
         llm_backend: str = "ollama",
+        data_dir: str | Path | None = None,
     ) -> tuple[str, list[str], list[str], list[str]]:
         """Use LLM to extract crystal components from conversation."""
         prompt = f"""Summarize this conversation into a crystal digest. Be concise.
@@ -240,6 +241,7 @@ If no lessons or files, write "none" for that section."""
                     client, llm_url, model, prompt,
                     api=llm_backend,
                     temperature=0.2, max_tokens=400,
+                    data_dir=data_dir,
                 )
                 return self._parse_crystal_response(text, conversation)
 

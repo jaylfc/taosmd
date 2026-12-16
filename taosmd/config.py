@@ -87,6 +87,19 @@ _LLM_ENDPOINT_SECTION_KEY = "llm_endpoint"
 _LLM_ENDPOINT_URL_KEY = "url"
 _LLM_ENDPOINT_BACKEND_KEY = "backend"  # "ollama" or "openai"
 
+# Section and key under which the LLM job band is stored. The band is sent as
+# the X-Taos-Band header on every llm_complete call that targets a configured
+# gateway endpoint; default "background".
+_LLM_BAND_SECTION_KEY = "llm"
+_LLM_BAND_KEY = "band"
+
+# Section under which GPU lease settings live. When gpu.require_lease is True,
+# local models (SentenceTransformer/ColBERT, ONNX cross-encoder) fall back to
+# CPU unless a taOS lease is held against the configured lease URL.
+_GPU_SECTION_KEY = "gpu"
+_GPU_REQUIRE_LEASE_KEY = "require_lease"
+_GPU_LEASE_URL_KEY = "lease_url"
+
 # Section under which the QMD remote embed route lives.
 # One config key for the QMD embed server base URL so taOS can route QMD
 # embeddings through its gateway with one setting.
@@ -1117,6 +1130,146 @@ def set_embed_device(device: str, *, clear: bool = False, data_dir=None) -> None
 
 
 # ---------------------------------------------------------------------------
+# LLM job band (sent as X-Taos-Band on gateway calls)
+# ---------------------------------------------------------------------------
+
+def get_llm_band(data_dir=None) -> str:
+    """Return the configured LLM job band, defaulting to "background".
+
+    The band is sent as the ``X-Taos-Band`` header on every llm_complete call
+    that targets a configured gateway endpoint. With no gateway configured,
+    llm_complete is unchanged (the resolved band is simply not sent).
+    Resolution order: ``TAOSMD_LLM_BAND`` env, then ``llm.band`` in config,
+    then ``"background"``.
+    """
+    env = os.environ.get("TAOSMD_LLM_BAND")
+    if env and env.strip():
+        return env.strip()
+    section = _read(data_dir).get(_LLM_BAND_SECTION_KEY)
+    if isinstance(section, dict):
+        val = section.get(_LLM_BAND_KEY)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return "background"
+
+
+def set_llm_band(band: str, *, clear: bool = False, data_dir=None) -> None:
+    """Persist the LLM job band (or clear it)."""
+    data = _read(data_dir)
+    if clear:
+        data.pop(_LLM_BAND_SECTION_KEY, None)
+        _write(data, data_dir)
+        return
+    if not isinstance(band, str) or not band.strip():
+        raise ValueError("band must be a non-empty string (or pass clear=True)")
+    section = data.get(_LLM_BAND_SECTION_KEY)
+    if not isinstance(section, dict):
+        section = {}
+    section[_LLM_BAND_KEY] = band.strip()
+    data[_LLM_BAND_SECTION_KEY] = section
+    _write(data, data_dir)
+
+
+def get_llm_gateway(data_dir=None) -> str | None:
+    """Return the explicitly-configured gateway endpoint URL, or None.
+
+    Unlike :func:`get_llm_endpoint` (which falls back to localhost:11434),
+    this returns ``None`` when no gateway endpoint has been explicitly
+    configured, so callers can tell "no gateway" (leave llm_complete
+    unchanged) from "gateway configured" (carry the band and log the job id).
+    Resolution order: ``TAOSMD_LLM_URL`` env, then ``llm_endpoint.url`` in
+    config, then ``None``.
+    """
+    env = os.environ.get("TAOSMD_LLM_URL")
+    if env and env.strip():
+        return env.strip()
+    section = _read(data_dir).get(_LLM_ENDPOINT_SECTION_KEY)
+    if isinstance(section, dict):
+        url = section.get(_LLM_ENDPOINT_URL_KEY)
+        if isinstance(url, str) and url.strip():
+            return url.strip()
+    return None
+
+
+# ---------------------------------------------------------------------------
+# GPU lease: local models use CPU unless a taOS lease is held
+# ---------------------------------------------------------------------------
+
+def get_gpu_require_lease(data_dir=None) -> bool:
+    """Return whether local GPU models require a held taOS lease.
+
+    When True, SentenceTransformer/ColBERT and ONNX cross-encoder loads fall
+    back to CPU unless a lease is held against the configured lease URL.
+    Default False: behaviour is unchanged (local models may use GPU per
+    embed_device), so standalone installs are unaffected.
+    Resolution order: ``TAOSMD_GPU_REQUIRE_LEASE`` env, then
+    ``gpu.require_lease`` in config, then ``False``.
+    """
+    env = os.environ.get("TAOSMD_GPU_REQUIRE_LEASE")
+    if env is not None:
+        return env.strip().lower() in ("1", "true", "yes")
+    val = _read(data_dir).get(_GPU_SECTION_KEY)
+    if isinstance(val, dict):
+        v = val.get(_GPU_REQUIRE_LEASE_KEY)
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, str):
+            return v.strip().lower() in ("1", "true", "yes")
+    return False
+
+
+def set_gpu_require_lease(value: bool, *, clear: bool = False, data_dir=None) -> None:
+    """Persist the gpu.require_lease flag (or clear it)."""
+    data = _read(data_dir)
+    section = data.get(_GPU_SECTION_KEY)
+    if not isinstance(section, dict):
+        section = {}
+    if clear:
+        section.pop(_GPU_REQUIRE_LEASE_KEY, None)
+    else:
+        if not isinstance(value, bool):
+            raise ValueError("require_lease must be a boolean")
+        section[_GPU_REQUIRE_LEASE_KEY] = bool(value)
+    data[_GPU_SECTION_KEY] = section
+    _write(data, data_dir)
+
+
+def get_gpu_lease_url(data_dir=None) -> str | None:
+    """Return the configured taOS GPU lease URL, or None if unset.
+
+    Resolution order: ``TAOSMD_GPU_LEASE_URL`` env, then ``gpu.lease_url`` in
+    config, then ``None``.
+    """
+    env = os.environ.get("TAOSMD_GPU_LEASE_URL")
+    if env and env.strip():
+        return env.strip()
+    val = _read(data_dir).get(_GPU_SECTION_KEY)
+    if isinstance(val, dict):
+        url = val.get(_GPU_LEASE_URL_KEY)
+        if isinstance(url, str) and url.strip():
+            return url.strip()
+    return None
+
+
+def set_gpu_lease_url(url: str, *, clear: bool = False, data_dir=None) -> None:
+    """Persist the gpu.lease_url setting (or clear it)."""
+    data = _read(data_dir)
+    section = data.get(_GPU_SECTION_KEY)
+    if not isinstance(section, dict):
+        section = {}
+    if clear:
+        section.pop(_GPU_LEASE_URL_KEY, None)
+    else:
+        if not isinstance(url, str) or not url.strip():
+            raise ValueError("lease_url must be a non-empty string (or pass clear=True)")
+        section[_GPU_LEASE_URL_KEY] = url.strip()
+    data[_GPU_SECTION_KEY] = section
+    _write(data, data_dir)
+
+
+
+
+# ---------------------------------------------------------------------------
 # Per-channel A2A ACL (fail-closed)
 # ---------------------------------------------------------------------------
 
@@ -1267,8 +1420,15 @@ __all__ = [
     "set_collections_allowed_roots",
     "get_llm_endpoint",
     "set_llm_endpoint",
+    "get_llm_band",
+    "set_llm_band",
+    "get_llm_gateway",
     "get_embed_route",
     "set_embed_route",
     "get_embed_device",
     "set_embed_device",
+    "get_gpu_require_lease",
+    "set_gpu_require_lease",
+    "get_gpu_lease_url",
+    "set_gpu_lease_url",
 ]

@@ -214,3 +214,41 @@ class TestCrossEncoderRerankerEmbedDevice:
 
         reranker = CrossEncoderReranker(data_dir=str(data_dir))
         assert reranker._provider == "CPUExecutionProvider"
+
+
+class TestEmbedDeviceUnderLease:
+    """auto under require_lease must never reach SentenceTransformer as device='auto'.
+
+    'auto' is not a torch device string; the real library rejects it. With a
+    lease held, auto means 'let the library pick', so no device kwarg is passed.
+    """
+
+    class _Lease:
+        def __init__(self, held):
+            self.held = held
+
+        def check(self):
+            return self.held
+
+    def _run(self, tmp_path, monkeypatch, held):
+        from taosmd.vector_memory import VectorMemory
+
+        device_capture = {}
+        _install_sentence_transformers_fake(monkeypatch, tmp_path, device_capture)
+        vmem = VectorMemory(
+            db_path=tmp_path / "vm.db",
+            embed_mode="local",
+            local_model="test-model",
+            embed_device="auto",
+            gpu_require_lease=True,
+            lease_client=self._Lease(held),
+        )
+        import asyncio
+        asyncio.run(vmem.init())
+        return device_capture["device"]
+
+    def test_auto_with_lease_held_passes_no_device(self, tmp_path, monkeypatch):
+        assert self._run(tmp_path, monkeypatch, held=True) is None
+
+    def test_auto_without_lease_falls_back_to_cpu(self, tmp_path, monkeypatch):
+        assert self._run(tmp_path, monkeypatch, held=False) == "cpu"

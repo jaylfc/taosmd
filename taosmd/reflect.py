@@ -210,7 +210,8 @@ class InsightStore:
         insights = []
         for label, cluster_triples in pred_clusters.items():
             insight = await self._synthesize_cluster(
-                label, cluster_triples, llm_url, model, llm_backend
+                label, cluster_triples, llm_url, model, llm_backend,
+                data_dir=data_dir,
             )
             if insight:
                 insights.append(insight)
@@ -224,6 +225,7 @@ class InsightStore:
         llm_url: str,
         model: str,
         llm_backend: str = "ollama",
+        data_dir: str | Path | None = None,
     ) -> dict | None:
         """LLM synthesizes one insight from a cluster of triples."""
         # Format triples for the LLM
@@ -255,6 +257,7 @@ Respond with ONLY the insight in one sentence. Be specific and actionable."""
                     api=llm_backend,
                     temperature=0.4, max_tokens=100,
                     thinking_fallback=False,
+                    data_dir=data_dir,
                 )).strip()
                 if not insight_text or len(insight_text) < 10:
                     return None
