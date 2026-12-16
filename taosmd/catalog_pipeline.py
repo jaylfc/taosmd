@@ -93,7 +93,9 @@ class CatalogPipeline:
 
         Tier 3: qwen3.5:9b+ (GPU worker or local GPU)
         Tier 2: qwen3:4b / qwen3.5:4b (NPU or CPU), or any reachable
-                OpenAI-compatible gateway serving the configured or pinned memory model
+                OpenAI-compatible gateway when backend=openai serving the
+                configured or pinned memory model (any served model as
+                fallback); backend=ollama keeps the qwen3/qwen3.5 name filter.
         Tier 1: no LLM available (heuristic only)
         """
         # Check Ollama first (standard endpoint)
@@ -138,27 +140,52 @@ class CatalogPipeline:
                 continue
 
         # Fallback: an OpenAI-compatible server detected at the LLM URL (some
-        # setups serve /v1/models under the Ollama backend). Reachability is
-        # enough for tier 2; model names need not start with qwen3/qwen3.5.
+        # setups serve /v1/models under the Ollama backend). backend=openai:
+        # reachability is enough for tier 2, model names need not start with
+        # qwen3/qwen3.5, and the configured or pinned memory model is served
+        # in preference to models[0]. backend=ollama keeps the old qwen3
+        # /qwen3.5 name filter, so an Ollama with no qwen models stays tier 1.
         try:
             async with httpx.AsyncClient(timeout=3.0) as client:
                 resp = await client.get(f"{self._llm_url}/v1/models")
                 if resp.status_code == 200:
                     models = [m["id"] for m in resp.json().get("data", [])]
-                    if models:
-                        return (2, models[0])
+                    if self._llm_backend == "openai":
+                        if models:
+                            return (2, self._preferred_served_model(models))
+                    else:
+                        tier, model = _gp.select_catalog_model(models)
+                        if model is not None:
+                            return (tier, model)
         except Exception:
             pass
 
         return (1, None)
+
+    @staticmethod
+    def _preferred_served_model(models: list[str]) -> str | None:
+        """Return the pinned/configured memory model when served, else models[0].
+
+        ``resolve_memory_model`` returns a ``provider:model`` string; only the
+        bare model name is compared against the served ids.
+        """
+        if not models:
+            return None
+        pinned = resolve_memory_model()
+        if pinned:
+            _, pinned_name = split_provider(pinned)
+            if pinned_name and pinned_name in models:
+                return pinned_name
+        return models[0]
 
     async def _openai_served_model(self) -> str | None:
         """Return the id of a model served by the OpenAI-compatible gateway.
 
         Used when the configured llm_endpoint backend is 'openai'. A reachable
         gateway is enough for tier 2; the model name need not start with
-        qwen3/qwen3.5. Returns None when the gateway is unreachable or serves
-        no models.
+        qwen3/qwen3.5. When the configured or pinned memory model is among the
+        served models it is returned in preference to models[0]. Returns None
+        when the gateway is unreachable or serves no models.
         """
         try:
             async with httpx.AsyncClient(timeout=3.0) as client:
@@ -166,7 +193,7 @@ class CatalogPipeline:
                 if resp.status_code != 200:
                     return None
                 models = [m["id"] for m in resp.json().get("data", [])]
-                return models[0] if models else None
+                return self._preferred_served_model(models)
         except Exception:
             return None
 

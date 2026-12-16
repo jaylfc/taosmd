@@ -247,6 +247,71 @@ class TestPipelineOpenAIGatewayTier:
         assert tier == 1, f"Expected tier 1 (unchanged), got {tier}"
         assert model is None
 
+    def test_detect_best_tier_openai_backend_pinned_model_preferred(self, monkeypatch):
+        """backend=openai, gateway serves [llama3:8b, qwen3:4b] with qwen3:4b
+        pinned -> tier 2 with the pinned model id, not models[0]."""
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.httpx.AsyncClient",
+            self._client(v1_models=["llama3:8b", "qwen3:4b"]),
+        )
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.resolve_memory_model",
+            lambda fallback=None, **kw: "ollama:qwen3:4b",
+        )
+        pipeline = self._make_pipeline(llm_backend="openai")
+
+        async def run():
+            return await pipeline.detect_best_tier()
+
+        tier, model = _run(run())
+
+        assert tier == 2, f"Expected tier 2, got {tier}"
+        assert model == "qwen3:4b", f"Expected pinned qwen3:4b, got {model!r}"
+
+    def test_detect_best_tier_ollama_v1_models_any_name_stays_tier_1(self, monkeypatch):
+        """backend=ollama, /api_tags and /v1_models list only llama3.1:8b and
+        nomic-embed-text (a real Ollama answers both) -> tier stays 1, the
+        any-name /v1_models rule does not apply to Ollama."""
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.httpx.AsyncClient",
+            self._client(
+                tags=["llama3.1:8b", "nomic-embed-text"],
+                v1_models=["llama3.1:8b", "nomic-embed-text"],
+                health_status=404,
+            ),
+        )
+        pipeline = self._make_pipeline(llm_backend="ollama")
+
+        async def run():
+            return await pipeline.detect_best_tier()
+
+        tier, model = _run(run())
+
+        assert tier == 1, f"Expected tier 1 (unchanged), got {tier}"
+        assert model is None
+
+    def test_detect_best_tier_ollama_v1_models_qwen_filter_tier_2(self, monkeypatch):
+        """Non-openai fallback branch: backend=ollama, /api_tags yields tier 1
+        but /v1_models lists a non-qwen model before qwen3:4b -> the old
+        qwen3/qwen3.5 name filter still promotes qwen3:4b, not models[0]."""
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.httpx.AsyncClient",
+            self._client(
+                tags=["llama3.1:8b"],
+                v1_models=["nomic-embed-text", "qwen3:4b"],
+                health_status=404,
+            ),
+        )
+        pipeline = self._make_pipeline(llm_backend="ollama")
+
+        async def run():
+            return await pipeline.detect_best_tier()
+
+        tier, model = _run(run())
+
+        assert tier == 2, f"Expected tier 2 via qwen name filter, got {tier}"
+        assert model == "qwen3:4b", f"Expected qwen3:4b (not models[0]), got {model!r}"
+
     def test_index_day_openai_gateway_both_stages_run(self, tmp_path, monkeypatch):
         """Fake openai gateway (gpt-4o-mini) -> tier >= 2; enrichment and
         crystallization stages both run."""
