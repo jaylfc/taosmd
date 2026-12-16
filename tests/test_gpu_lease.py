@@ -61,6 +61,40 @@ class TestGpuLeaseClient:
             client = GpuLeaseClient("http://localhost:8000/lease")
             assert client.release() is True
 
+    def _resp(self, body: bytes, status: int = 200):
+        mock_resp = MagicMock()
+        mock_resp.status = status
+        mock_resp.read.return_value = body
+        return mock_resp
+
+    def test_check_false_on_empty_200_body(self):
+        """A 200 with an empty body means no lease (fail closed)."""
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            mock_urlopen.return_value.__enter__.return_value = self._resp(b"")
+            client = GpuLeaseClient("http://localhost:8000/lease")
+            assert client.check() is False
+
+    def test_check_false_on_non_json_200_body(self):
+        """A 200 with a non-JSON body means no lease (fail closed)."""
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            mock_urlopen.return_value.__enter__.return_value = self._resp(b"not json")
+            client = GpuLeaseClient("http://localhost:8000/lease")
+            assert client.check() is False
+
+    def test_check_false_on_non_object_200_body(self):
+        """A 200 with a non-object JSON body means no lease (fail closed)."""
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            mock_urlopen.return_value.__enter__.return_value = self._resp(b"[1, 2, 3]")
+            client = GpuLeaseClient("http://localhost:8000/lease")
+            assert client.check() is False
+
+    def test_check_false_on_missing_ok(self):
+        """A 200 with no ok field means no lease (fail closed)."""
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            mock_urlopen.return_value.__enter__.return_value = self._resp(b'{"foo": 1}')
+            client = GpuLeaseClient("http://localhost:8000/lease")
+            assert client.check() is False
+
 
 class TestResolveDevice:
     """Tests for resolve_device function."""

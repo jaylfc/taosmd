@@ -48,8 +48,10 @@ class GpuLeaseClient:
                 try:
                     payload = json.loads(body.decode("utf-8") or "{}")
                 except (ValueError, UnicodeDecodeError):
-                    return resp.status == 200
-                return bool(payload.get("ok", resp.status == 200))
+                    return False
+                if not isinstance(payload, dict):
+                    return False
+                return bool(payload.get("ok", False))
         except (urllib.error.URLError, OSError, ValueError):
             return False
 

@@ -583,13 +583,16 @@ class VectorMemory:
                     try:
                         from sentence_transformers import SentenceTransformer
 
-                        self._local_model = SentenceTransformer(
-                            self._colbert_model,
-                            device=resolve_device(
-                                self._embed_device, self._gpu_require_lease,
-                                self._lease_client,
-                            ),
-                        )
+                        if self._embed_device == "auto" and not self._gpu_require_lease:
+                            self._local_model = SentenceTransformer(self._colbert_model)
+                        else:
+                            self._local_model = SentenceTransformer(
+                                self._colbert_model,
+                                device=resolve_device(
+                                    self._embed_device, self._gpu_require_lease,
+                                    self._lease_client,
+                                ),
+                            )
                         logger.info(
                             "Loaded ColBERT model via sentence-transformers (fallback): %s",
                             self._colbert_model,
@@ -603,13 +606,16 @@ class VectorMemory:
                 try:
                     from sentence_transformers import SentenceTransformer
 
-                    self._local_model = SentenceTransformer(
-                        self._local_model_name,
-                        device=resolve_device(
-                            self._embed_device, self._gpu_require_lease,
-                            self._lease_client,
-                        ),
-                    )
+                    if self._embed_device == "auto" and not self._gpu_require_lease:
+                        self._local_model = SentenceTransformer(self._local_model_name)
+                    else:
+                        self._local_model = SentenceTransformer(
+                            self._local_model_name,
+                            device=resolve_device(
+                                self._embed_device, self._gpu_require_lease,
+                                self._lease_client,
+                            ),
+                        )
                     logger.info(
                         "Loaded local embedding model: %s", self._local_model_name
                     )

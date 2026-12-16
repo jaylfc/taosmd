@@ -100,11 +100,6 @@ _GPU_SECTION_KEY = "gpu"
 _GPU_REQUIRE_LEASE_KEY = "require_lease"
 _GPU_LEASE_URL_KEY = "lease_url"
 
-# Section under which the QMD base URL is stored. taOS can point this at its
-# gateway embed route; default keeps today's localhost:7832.
-_QMD_SECTION_KEY = "qmd"
-_QMD_BASE_URL_KEY = "base_url"
-
 # Key under which the embedder device setting is stored.
 _EMBED_DEVICE_KEY = "embed_device"  # "auto", "cpu", "cuda:N"
 
@@ -1212,43 +1207,6 @@ def set_gpu_lease_url(url: str, *, clear: bool = False, data_dir=None) -> None:
     _write(data, data_dir)
 
 
-# ---------------------------------------------------------------------------
-# QMD base URL (taOS can point this at its gateway embed route)
-# ---------------------------------------------------------------------------
-
-def get_qmd_base_url(data_dir=None) -> str:
-    """Return the configured QMD base URL, default "http://localhost:7832".
-
-    taOS can point this at its gateway embed route. Default keeps today's
-    localhost:7832 so standalone behaviour is unchanged.
-    Resolution order: ``TAOSMD_QMD_URL`` env, then ``qmd.base_url`` in config,
-    then ``"http://localhost:7832"``.
-    """
-    env = os.environ.get("TAOSMD_QMD_URL")
-    if env and env.strip():
-        return env.strip()
-    val = _read(data_dir).get(_QMD_SECTION_KEY)
-    if isinstance(val, dict):
-        url = val.get(_QMD_BASE_URL_KEY)
-        if isinstance(url, str) and url.strip():
-            return url.strip()
-    return "http://localhost:7832"
-
-
-def set_qmd_base_url(url: str, *, clear: bool = False, data_dir=None) -> None:
-    """Persist the qmd.base_url setting (or clear it)."""
-    data = _read(data_dir)
-    section = data.get(_QMD_SECTION_KEY)
-    if not isinstance(section, dict):
-        section = {}
-    if clear:
-        section.pop(_QMD_BASE_URL_KEY, None)
-    else:
-        if not isinstance(url, str) or not url.strip():
-            raise ValueError("url must be a non-empty string (or pass clear=True)")
-        section[_QMD_BASE_URL_KEY] = url.strip()
-    data[_QMD_SECTION_KEY] = section
-    _write(data, data_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -1411,6 +1369,4 @@ __all__ = [
     "set_gpu_require_lease",
     "get_gpu_lease_url",
     "set_gpu_lease_url",
-    "get_qmd_base_url",
-    "set_qmd_base_url",
 ]
