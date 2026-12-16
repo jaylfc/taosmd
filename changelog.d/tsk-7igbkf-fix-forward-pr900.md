@@ -1,0 +1,1 @@
+Fix-forward PR #900: LocalEntailmentVerifier now honours llm_endpoint backend via llm_complete (openai/ollama). The --ollama-url CLI flag now overrides the configured endpoint URL when explicitly provided. Removed duplicate except Exception block in reflect.py.

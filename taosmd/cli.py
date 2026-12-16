@@ -1574,10 +1574,13 @@ def _verify_cmd(args: argparse.Namespace) -> int:
         try:
             fetch_spans = await _fetch_spans(archive)
             endpoint = get_llm_endpoint(data_dir)
+            # Explicit --ollama-url overrides the configured endpoint URL
+            ollama_url_default = "http://localhost:11434"
+            url = args.ollama_url if args.ollama_url != ollama_url_default else endpoint["url"]
             with httpx.Client() as client:
                 verifier = LocalEntailmentVerifier(
                     client=client,
-                    ollama_url=endpoint["url"],
+                    ollama_url=url,
                     model=args.model,
                     backend=endpoint["backend"],
                 )

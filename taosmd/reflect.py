@@ -263,10 +263,6 @@ Respond with ONLY the insight in one sentence. Be specific and actionable."""
             logger.debug("LLM reflect failed for cluster %s: %s", label, e)
             return None
 
-        except Exception as e:
-            logger.debug("LLM reflect failed for cluster %s: %s", label, e)
-            return None
-
         # Check for existing insight with same fingerprint
         fp = _fingerprint(insight_text)
         existing = self._conn.execute(

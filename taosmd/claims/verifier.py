@@ -7,6 +7,8 @@ from __future__ import annotations
 import re
 from typing import Protocol
 
+from ..llm_complete import llm_complete  # noqa: PLC0415 - used in sync verify()
+
 VERDICTS = ("supported", "partial", "unsupported", "contradicted")
 
 _PROMPT = (
@@ -61,12 +63,41 @@ class LocalEntailmentVerifier:
     def verify(self, claim_text: str, span_texts: list[str]) -> tuple[str, str]:
         prompt = _PROMPT.format(spans="\n".join(span_texts), claim=claim_text)
         try:
-            r = self._client.post(
-                f"{self._url}/api/generate",
-                json={"model": self._model, "prompt": prompt, "stream": False},
-                timeout=self._timeout,
-            )
-            r.raise_for_status()
-            return parse_verdict(r.json().get("response", "")), self._model
+            import asyncio
+            import httpx
+
+            async def _call_llm():
+                async with httpx.AsyncClient(timeout=self._timeout) as async_client:
+                    return await llm_complete(
+                        async_client,
+                        self._url,
+                        self._model,
+                        prompt,
+                        api=self._backend,
+                    )
+
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+
+            if loop and loop.is_running():
+                # We're in an async context; run in a new thread with its own loop
+                import concurrent.futures
+
+                def run_in_new_loop():
+                    new_loop = asyncio.new_event_loop()
+                    try:
+                        return new_loop.run_until_complete(_call_llm())
+                    finally:
+                        new_loop.close()
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                    future = executor.submit(run_in_new_loop)
+                    response = future.result(timeout=self._timeout)
+            else:
+                response = asyncio.run(_call_llm())
+
+            return parse_verdict(response), self._model
         except Exception:  # noqa: BLE001 - fail closed
             return "unverified", self._model
