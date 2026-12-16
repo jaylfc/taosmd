@@ -10,6 +10,7 @@ Validates that:
 
 import asyncio
 import json
+import logging
 
 import pytest
 
@@ -546,3 +547,40 @@ def test_embed_device_config(tmp_path, monkeypatch):
     # Clear with no device arg should fail
     with pytest.raises(TypeError):
         cfg.set_embed_device(data_dir=str(data_dir))
+
+
+def test_embed_device_invalid_env_falls_back_to_auto(tmp_path, monkeypatch, caplog):
+    """Invalid TAOSMD_EMBED_DEVICE logs a warning naming the bad value and falls back to 'auto'.
+
+    The bad value must never reach SentenceTransformer.
+    """
+    monkeypatch.setenv("TAOSMD_EMBED_DEVICE", "banana")
+    from taosmd import config as cfg
+
+    data_dir = tmp_path / "taosmd"
+    data_dir.mkdir()
+
+    with caplog.at_level(logging.WARNING):
+        assert cfg.get_embed_device(data_dir=str(data_dir)) == "auto"
+
+    assert any(
+        "TAOSMD_EMBED_DEVICE" in rec.getMessage() and "banana" in rec.getMessage()
+        for rec in caplog.records
+    ), f"expected a warning naming 'banana', got: {[r.getMessage() for r in caplog.records]}"
+
+
+def test_embed_device_invalid_config_falls_back_to_auto(tmp_path, monkeypatch, caplog):
+    """Invalid embed_device in config.json logs a warning and falls back to 'auto'."""
+    monkeypatch.delenv("TAOSMD_EMBED_DEVICE", raising=False)
+    from taosmd import config as cfg
+
+    data_dir = tmp_path / "taosmd"
+    data_dir.mkdir()
+    (data_dir / "config.json").write_text(json.dumps({"embed_device": "botched"}))
+
+    with caplog.at_level(logging.WARNING):
+        assert cfg.get_embed_device(data_dir=str(data_dir)) == "auto"
+
+    assert any(
+        "botched" in rec.getMessage() for rec in caplog.records
+    ), f"expected a warning naming 'botched', got: {[r.getMessage() for r in caplog.records]}"
