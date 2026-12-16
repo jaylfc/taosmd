@@ -97,8 +97,6 @@ log(){ echo "[$(date "+%F %T")] $*" | tee -a "$LOG"; }
 
 # Unload only the models this chain explicitly loaded (keep_alive=0).
 # This avoids evicting models that other users of the same Ollama rely on.
-# If taOStask GPU lease is available (tsk-36udw4), wrap the run:
-#   taosctl gpu lease run -- "$0" "$@"
 unload_model(){
     local model="$1"
     curl -s "${OLLAMA}/api/generate" -d "{\"model\":\"${model}\",\"keep_alive\":0}" >/dev/null 2>&1 || true
