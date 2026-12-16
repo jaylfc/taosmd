@@ -273,3 +273,17 @@ def test_cli_parses_the_card_flags():
         "r.json", "m", "http://u", "official", "o.json")
     d = rescore.build_parser().parse_args(["r.json", "--rejudge-model", "m"])
     assert d.judge_protocol == "strict" and d.out is None
+
+
+@pytest.mark.asyncio
+async def test_resume_refuses_a_changed_judge_digest(tmp_path):
+    """Verdicts from two different model builds must not share one file."""
+    src = _write_input(tmp_path)
+    tags_a = {"models": [{"name": "judge-a:latest", "digest": "aaa"}]}
+    assert await _rescore(src, _FakeClient(["CORRECT", "FAIL"], tags=tags_a)) == 1
+    tags_b = {"models": [{"name": "judge-a:latest", "digest": "bbb"}]}
+    client = _FakeClient([], tags=tags_b)
+    with pytest.raises(SystemExit) as exc:
+        await _rescore(src, client)
+    assert exc.value.code == 2
+    assert client.posts == []
