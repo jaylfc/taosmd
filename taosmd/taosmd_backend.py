@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS agent_memory_config (
 """
 
 # Default settings values
+# The config "enricher" role override is intentionally NOT reflected here: this
+# DB schema default ships the static role default so the schema is stable
+# regardless of per-install config. If overrides should reach the default,
+# use _gp.resolve_model("enricher", fallback=..., data_dir=...) instead.
 _DEFAULTS: dict[str, Any] = {
     "default_strategy": "thorough",
     "processing_schedule": "0 2 * * *",

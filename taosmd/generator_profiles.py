@@ -22,7 +22,7 @@ KNOWN_PROVIDERS: tuple[str, ...] = ("ollama",)
 
 # Default model names per role. These are the shipped defaults when no
 # config override is set. Kept in one place so new hardcoded fallbacks
-# are easy to audit (see tests/test_model_role_defaults.py).
+# are easy to audit (see tests/test_task_tsk_bpkune_defaults.py).
 ROLE_DEFAULTS: dict[str, str] = {
     "reflect": "qwen3:4b",
     "crystallize": "qwen3:4b",
@@ -202,15 +202,16 @@ def select_catalog_model(
 ) -> tuple[int, str | None]:
     """Pick the best catalog enricher model from available Ollama names.
 
-    Returns (tier, model_name). Tier is 3 when the match is in the tier-3
-    preference set (qwen3.5:9b/27b), else 2 for any other match, else
+    Master semantics: each available model is checked in list order; the first
+    one whose name starts with a preference entry (case-insensitive) wins.
+    Preference order only breaks tier ties when one available model matches
+    several entries. Tier is 3 for a tier-3 preference match, else 2, else
     (1, None) when nothing matches.
     """
-    lowered = [(name, name.lower()) for name in available_models]
-    for needle in preference:
-        needle_l = needle.lower()
-        for name, lower in lowered:
-            if needle_l in lower:
+    for name in available_models:  # first match in list order wins
+        lower = name.lower()
+        for needle in preference:
+            if lower.startswith(needle.lower()):
                 tier = 3 if needle in CATALOG_TIER3_PREFERENCES else 2
                 return (tier, name)
     return (1, None)

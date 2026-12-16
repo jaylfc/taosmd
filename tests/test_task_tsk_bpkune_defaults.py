@@ -6,7 +6,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 
-
 def _run(coro):
     return asyncio.run(coro)
 
@@ -20,6 +19,7 @@ def test_role_defaults_table_and_resolver():
     assert gp.resolve_role_default("query_expansion") == "qwen3:4b"
     assert gp.resolve_role_default("enricher") == "qwen3:4b"
     assert gp.resolve_role_default("catalog_npu") == "qwen3:4b"
+    assert gp.resolve_role_default("verify") == "qwen3:4b-instruct-2507"
     # no config means same model names as today
     assert gp.resolve_model("reflect", fallback=gp.resolve_role_default("reflect"), data_dir="/nope") == "qwen3:4b"
 
@@ -74,17 +74,30 @@ def test_modules_use_resolver_defaults_not_literals(tmp_path):
 
 
 def test_catalog_model_selection_prefers_order():
-    """select_catalog_model uses resolver preference order, not hardcoded substrings."""
+    """select_catalog_model uses startswith prefix match, first match in list order."""
     from taosmd import generator_profiles as gp
 
+    # first available model in list order that matches a preference wins
     tier, model = gp.select_catalog_model(["foo", "qwen3:4b", "qwen3.5:9b"])
-    assert (tier, model) == (3, "qwen3.5:9b")
+    assert (tier, model) == (2, "qwen3:4b")
 
     tier, model = gp.select_catalog_model(["qwen3:4b", "other"])
     assert (tier, model) == (2, "qwen3:4b")
 
     tier, model = gp.select_catalog_model(["llama3:latest"])
     assert (tier, model) == (1, None)
+
+    # review examples: prefix match, so "my-qwen3-x" does not match
+    tier, model = gp.select_catalog_model(["my-qwen3-x"])
+    assert (tier, model) == (1, None)
+
+    # review examples: first list-order match, not the longest preference
+    tier, model = gp.select_catalog_model(["qwen3:4b", "qwen3.5-turbo"])
+    assert (tier, model) == (2, "qwen3:4b")
+
+    # tier 3 when the first matching model matches a tier-3 preference
+    tier, model = gp.select_catalog_model(["qwen3.5:9b", "qwen3:4b"])
+    assert (tier, model) == (3, "qwen3.5:9b")
 
     # keeps today's default order: 9b before generic qwen3
     assert gp.CATALOG_MODEL_PREFERENCE[:2] == ("qwen3.5:9b", "qwen3.5:27b")
@@ -123,7 +136,7 @@ def test_catalog_pipeline_detect_best_tier_uses_preference_and_configured_npu(tm
 
     monkeypatch.setattr("taosmd.catalog_pipeline.httpx.AsyncClient", FakeClient)
     tier, model = _run(p.detect_best_tier())
-    assert (tier, model) == (3, "qwen3.5:9b")
+    assert (tier, model) == (2, "qwen3:4b")
 
     # NPU path uses config, defaulting to today's value
     class NoOllama:
@@ -144,90 +157,50 @@ def test_catalog_pipeline_detect_best_tier_uses_preference_and_configured_npu(tm
     assert (tier, model) == (2, "my-npu-model")
 
 
-def test_detect_gpu_amd_sysfs(monkeypatch, tmp_path):
-    """AMD VRAM is read from sysfs (no real hardware)."""
-    from taosmd import recipes
+def test_detect_gpu_amd_sysfs(tmp_path):
+    """AMD VRAM is read from sysfs via the real helper (no real hardware)."""
+    from taosmd import recipes as rmod
 
-    monkeypatch.setattr(recipes.shutil, "which", lambda cmd: None)
-    # fake sysfs tree
     drm = tmp_path / "sys/class/drm/card0/device"
     drm.mkdir(parents=True)
     (drm / "vendor").write_text("0x1002\n")
     (drm / "mem_info_vram_total").write_text(str(16 * 1024 * 1024 * 1024))
-    real_exists = Path.exists
-    def fake_exists(self):
-        s = str(self)
-        if s == "/sys/class/drm":
-            return True
-        return real_exists(self)
-    monkeypatch.setattr(recipes, "Path", lambda p: tmp_path / p.lstrip("/") if str(p).startswith("/sys/class/drm") else Path(p))
-    # easier: monkeypatch _read_sysfs_vram_mb directly? no, need to test it.
-    # Patch Path used inside _read_sysfs_vram_mb by rebuilding with real tmp tree.
-    import taosmd.recipes as rmod
-    monkeypatch.setattr(rmod, "Path", Path)
-    # point the function at tmp_path by monkeypatching glob via Path subclassing is messy;
-    # instead monkeypatch _read_sysfs_vram_mb to use tmp_path root
-    def fake_read(*, vendor_ids):
-        drm_root = tmp_path / "sys/class/drm"
-        best = 0
-        for card in sorted(drm_root.glob("card[0-9]*")):
-            dev = card / "device"
-            try:
-                vendor = (dev / "vendor").read_text().strip().lower()
-            except Exception:
-                continue
-            if vendor not in vendor_ids:
-                continue
-            for name in ("mem_info_vram_total", "mem_info_vis_vram_total"):
-                p = dev / name
-                try:
-                    raw = int(p.read_text().strip())
-                except Exception:
-                    continue
-                mb = raw // (1024 * 1024) if raw > 10_000_000 else raw
-                if mb > best:
-                    best = mb
-        return best
-    monkeypatch.setattr(rmod, "_read_sysfs_vram_mb", fake_read)
 
-    info = rmod._detect_gpu()
-    assert info["type"] == "amd"
-    assert info["vram_mb"] == 16384
+    drm_root = tmp_path / "sys/class/drm"
+    assert rmod._read_sysfs_vram_mb(vendor_ids={"0x1002"}, drm_root=drm_root) == 16384
+    # a non-matching vendor yields 0
+    assert rmod._read_sysfs_vram_mb(vendor_ids={"0x8086"}, drm_root=drm_root) == 0
 
 
-def test_detect_gpu_intel_sysfs(monkeypatch, tmp_path):
+def test_detect_gpu_intel_sysfs(tmp_path):
+    """Intel VRAM is read from sysfs via the real helper (no real hardware)."""
     from taosmd import recipes as rmod
 
-    monkeypatch.setattr(rmod.shutil, "which", lambda cmd: None)
     drm = tmp_path / "sys/class/drm/card1/device"
     drm.mkdir(parents=True)
     (drm / "vendor").write_text("0x8086\n")
     (drm / "mem_info_vram_total").write_text(str(8 * 1024 * 1024 * 1024))
-    def fake_read(*, vendor_ids):
-        drm_root = tmp_path / "sys/class/drm"
-        best = 0
-        for card in sorted(drm_root.glob("card[0-9]*")):
-            dev = card / "device"
-            try:
-                vendor = (dev / "vendor").read_text().strip().lower()
-            except Exception:
-                continue
-            if vendor not in vendor_ids:
-                continue
-            for name in ("mem_info_vram_total", "mem_info_vis_vram_total"):
-                p = dev / name
-                try:
-                    raw = int(p.read_text().strip())
-                except Exception:
-                    continue
-                mb = raw // (1024 * 1024) if raw > 10_000_000 else raw
-                if mb > best:
-                    best = mb
-        return best
-    monkeypatch.setattr(rmod, "_read_sysfs_vram_mb", fake_read)
+
+    drm_root = tmp_path / "sys/class/drm"
+    assert rmod._read_sysfs_vram_mb(vendor_ids={"0x8086"}, drm_root=drm_root) == 8192
+    # a non-matching vendor yields 0
+    assert rmod._read_sysfs_vram_mb(vendor_ids={"0x1002"}, drm_root=drm_root) == 0
+
+
+def test_detect_gpu_amd_amd_smi_mib(monkeypatch):
+    """amd-smi reports MiB and is used as-is (no bytes heuristic)."""
+    from taosmd import recipes as rmod
+
+    def fake_which(cmd):
+        return "/usr/bin/amd-smi" if cmd == "amd-smi" else None
+    monkeypatch.setattr(rmod.shutil, "which", fake_which)
+    def fake_run(cmd, **kw):
+        return SimpleNamespace(returncode=0, stdout="GPU[0],VRAM Total Memory (MiB),8192\n")
+    monkeypatch.setattr(rmod.subprocess, "run", fake_run)
+    monkeypatch.setattr(rmod, "_read_sysfs_vram_mb", lambda **kw: 0)
 
     info = rmod._detect_gpu()
-    assert info["type"] == "intel"
+    assert info["type"] == "amd"
     assert info["vram_mb"] == 8192
 
 
@@ -262,20 +235,59 @@ def test_detect_gpu_nvidia_unchanged(monkeypatch):
     assert info == {"type": "nvidia", "vram_mb": 24576}
 
 
+def test_verify_model_default_respects_config(tmp_path, monkeypatch):
+    """verify --model resolves from the config 'verify' role at run time."""
+    from taosmd import config as cfg
+    from taosmd.cli import _verify_cmd
+    import taosmd.claims.verify_pass as verify_pass_mod
+    import taosmd.claims.verifier as verifier_mod
+
+    data_dir = tmp_path / "d"
+    data_dir.mkdir()
+    cfg.set_model_role("verify", "my-verifier", data_dir=str(data_dir))
+
+    captured = {}
+
+    class FakeVerifier:
+        def __init__(self, client, ollama_url, model, timeout=60.0):
+            captured["model"] = model
+
+        def verify(self, claim_text, span_texts):
+            return ("supported", "fake")
+
+    async def fake_verify_pass(store, verifier, fetch_spans, batch=100):
+        return 0
+
+    monkeypatch.setattr(verifier_mod, "LocalEntailmentVerifier", FakeVerifier)
+    monkeypatch.setattr(verify_pass_mod, "verify_pass", fake_verify_pass)
+
+    args = SimpleNamespace(
+        cmd="verify", data_dir=str(data_dir), ollama_url="http://localhost:11434",
+        model=None, batch=100,
+    )
+    _verify_cmd(args)
+    assert captured["model"] == "my-verifier"
+
+
 def test_no_bare_model_fallback_literals_outside_resolver():
     """Grep guard: no new hardcoded model fallbacks outside the resolver table."""
     import re
 
     root = Path(__file__).resolve().parents[1] / "taosmd"
-    # patterns that indicate a hardcoded fallback/default model name
-    pat = re.compile(r'(fallback\s*=\s*["\']qwen3|default\s*=\s*["\']qwen3|enricher_model"\s*:\s*"qwen3)')
+    # A model-like literal is a quoted name:tag (e.g. llama3.1:8b, gemma4:e2b)
+    # used as fallback= / default= / enricher_model. Matches any model tag,
+    # not just qwen3, so new hardcoded fallbacks fail CI. URLs (contain ://
+    # after the scheme) are not model tags and are excluded.
+    pat = re.compile(
+        r'(fallback\s*=\s*["\'](?!.*://)[A-Za-z0-9._-]+:[A-Za-z0-9._:+/-]*["\']'
+        r'|default\s*=\s*["\'](?!.*://)[A-Za-z0-9._-]+:[A-Za-z0-9._:+/-]*["\']'
+        r'|"enricher_model"\s*:\s*"(?!.*://)[A-Za-z0-9._-]+:[A-Za-z0-9._:+/-]*")'
+    )
+    # Per-line allowlist: intentional, documented model literals that are not
+    # new role-default fallbacks. Each entry needs a reason; whole-file
+    # allowlists (notably taosmd/recipes.py) are not allowed.
     allow = {
-        # resolver table owns the defaults
-        "taosmd/generator_profiles.py": "role defaults table",
-        # config docstring example only
-        "taosmd/config.py": "docstring example, not a fallback",
-        # recipes evidence/score dicts are measured data, not defaults (task says not in scope)
-        "taosmd/recipes.py": "benchmark evidence/score data, not defaults",
+        "taosmd/emem_event_lift.py:140": "documented prior pass-2 default for resolve_memory_model",
     }
     hits = []
     for p in sorted(root.rglob("*.py")):
@@ -284,7 +296,8 @@ def test_no_bare_model_fallback_literals_outside_resolver():
         for i, line in enumerate(text.splitlines(), 1):
             if not pat.search(line):
                 continue
-            if rel in allow:
+            key = f"{rel}:{i}"
+            if key in allow:
                 continue
             # allow comments that merely mention historical context? no, be strict
             hits.append(f"{rel}:{i}:{line.strip()}")

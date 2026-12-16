@@ -1562,6 +1562,16 @@ def _verify_cmd(args: argparse.Namespace) -> int:
 
     data_dir = Path(args.data_dir)
 
+    from . import generator_profiles as _gp  # noqa: PLC0415
+
+    # The --model default resolves at run time from the config "verify" role so
+    # a config override (set_model_role("verify", ...)) wins over the shipped
+    # default; an explicit --model still takes precedence.
+    if args.model is None:
+        args.model = _gp.resolve_model(
+            "verify", fallback=_gp.resolve_role_default("verify"), data_dir=args.data_dir,
+        )
+
     async def _run() -> int:
         store = ClaimStore(db_path=data_dir / "claims.db")
         await store.init()
@@ -2213,15 +2223,13 @@ def _build_parser() -> argparse.ArgumentParser:
     claims_sub.add_parser("status", help="Print the live claim rate (hallucination_rate and counts)")
 
     # ----- verify subcommand ------------------------------------------
-    from . import generator_profiles as _gp
-    _verify_default = _gp.resolve_role_default("verify")
     verify_p = sub.add_parser(
         "verify",
         help="Run a verification pass over unverified claims via a local Ollama model",
     )
     verify_p.add_argument(
-        "--model", default=_verify_default,
-        help=f"Ollama model to use as verifier (default: {_verify_default})",
+        "--model", default=None,
+        help="Ollama model to use as verifier (default: verify role default from config)",
     )
     verify_p.add_argument(
         "--ollama-url", dest="ollama_url", default="http://localhost:11434",

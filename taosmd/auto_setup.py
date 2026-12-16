@@ -16,6 +16,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from taosmd import generator_profiles as _gp
+
 
 DEFAULT_DATA_DIR = os.path.expanduser("~/.taosmd")
 
@@ -258,12 +260,14 @@ def _install_cron(data_dir: str):
         print("  ⚠ crontab not available, skip nightly librarian install")
 
 
-from taosmd import generator_profiles as _gp
-
 # Recommended enricher models per backend. The librarian / CatalogPipeline
 # probes Ollama (11434) first, then rkllama/qmd on RK3588 NPU (7832 or 8080).
 # Models are different formats per backend. Ollama uses GGUF via ``ollama
 # pull``; rkllama uses RKLLM files downloaded from HuggingFace.
+#
+# The config "enricher" role override is intentionally NOT reflected here: this
+# recommendation list ships the static role default. If overrides should reach
+# the recommendation, use _gp.resolve_model("enricher", fallback=..., data_dir=...).
 _RECOMMENDED_OLLAMA_MODELS = [
     "qwen3.5:9b",           # 12 GB GPU tier (production leader)
     "llama3.1:8b",          # 12 GB GPU tier (alt / EDU + KG extractor)

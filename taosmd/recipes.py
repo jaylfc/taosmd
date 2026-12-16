@@ -266,9 +266,11 @@ def _detect_gpu() -> dict:
             pass
 
     # AMD via rocm-smi / amd-smi, then sysfs
-    for cmd, args in (
-        ("rocm-smi", ["--showmeminfo", "vram", "--csv"]),
-        ("amd-smi", ["metric", "--mem", "--csv"]),
+    # rocm-smi reports VRAM Total Memory (B) in bytes; amd-smi reports MiB.
+    # Each tool parses only its VRAM column instead of max() over every number.
+    for cmd, args, label, divisor in (
+        ("rocm-smi", ["--showmeminfo", "vram", "--csv"], "VRAM Total Memory (B)", 1024 * 1024),
+        ("amd-smi", ["metric", "--mem", "--csv"], "VRAM Total Memory (MiB)", 1),
     ):
         if shutil.which(cmd):
             try:
@@ -277,16 +279,9 @@ def _detect_gpu() -> dict:
                     capture_output=True, text=True, timeout=5,
                 )
                 if out.returncode == 0 and out.stdout:
-                    # rocm-smi CSV reports values in bytes; amd-smi reports MiB.
-                    # Pick the largest integer-looking value as total VRAM.
-                    vals = []
-                    for tok in out.stdout.replace(",", " ").split():
-                        if tok.isdigit():
-                            vals.append(int(tok))
-                    if vals:
-                        v = max(vals)
-                        # Heuristic: values > 10^7 are bytes, else MiB.
-                        vram_mb = v // (1024 * 1024) if v > 10_000_000 else v
+                    raw = _csv_value_after_label(out.stdout, label)
+                    if raw:
+                        vram_mb = raw // divisor
                         if vram_mb > 0:
                             return {"type": "amd", "vram_mb": vram_mb}
             except Exception:
@@ -324,7 +319,8 @@ def _detect_gpu() -> dict:
                     return None
                 mem = _find_mem(data)
                 if mem:
-                    vram_mb = mem // (1024 * 1024) if mem > 10_000_000 else int(mem)
+                    # xpu-smi reports bytes.
+                    vram_mb = mem // (1024 * 1024)
                     if vram_mb > 0:
                         return {"type": "intel", "vram_mb": vram_mb}
         except Exception:
@@ -340,28 +336,47 @@ def _detect_gpu() -> dict:
     return {"type": "none", "vram_mb": 0}
 
 
-def _read_sysfs_vram_mb(*, vendor_ids: set[str]) -> int:
-    """Read total VRAM (MB) from DRM sysfs for matching GPU vendor IDs."""
-    drm_root = Path("/sys/class/drm")
+def _csv_value_after_label(stdout: str, label: str) -> int | None:
+    """First integer cell directly after a CSV cell equal to ``label`` (case-insensitive).
+
+    Parses only the named column instead of max() over every number, so a stray
+    large integer elsewhere in tool output is not mistaken for VRAM.
+    """
+    for line in stdout.splitlines():
+        parts = [cell.strip() for cell in line.split(",")]
+        for index, cell in enumerate(parts):
+            if cell.lower() == label.lower() and index + 1 < len(parts):
+                try:
+                    return int(parts[index + 1])
+                except ValueError:
+                    continue
+    return None
+
+
+def _read_sysfs_vram_mb(*, vendor_ids: set[str], drm_root: Path = Path("/sys/class/drm")) -> int:
+    """Read total VRAM (MB) from DRM sysfs for matching GPU vendor IDs.
+
+    ``drm_root`` is injectable so the read can be pointed at a fake tree in
+    tests. ``mem_info_vram_total`` reports bytes, so the value is always divided
+    by 1 MiB (no bytes-versus-MiB heuristic).
+    """
     if not drm_root.exists():
         return 0
     best = 0
     for card in sorted(drm_root.glob("card[0-9]*")):
         dev = card / "device"
-        vendor_file = dev / "vendor"
         try:
-            vendor = vendor_file.read_text().strip().lower()
+            vendor = (dev / "vendor").read_text().strip().lower()
         except Exception:
             continue
         if vendor not in vendor_ids:
             continue
         for name in ("mem_info_vram_total", "mem_info_vis_vram_total"):
-            p = dev / name
             try:
-                raw = int(p.read_text().strip())
+                raw = int((dev / name).read_text().strip())
             except Exception:
                 continue
-            mb = raw // (1024 * 1024) if raw > 10_000_000 else raw
+            mb = raw // (1024 * 1024)
             if mb > best:
                 best = mb
     return best
