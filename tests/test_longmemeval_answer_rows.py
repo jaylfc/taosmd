@@ -28,6 +28,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RUNNER_PATH = REPO_ROOT / "benchmarks" / "longmemeval_runner.py"
 READER_PATH = REPO_ROOT / "benchmarks" / "openai_reader.py"
+RESCORE_PATH = REPO_ROOT / "benchmarks" / "longmemeval_rescore.py"
 
 
 def _load_module(name, path):
@@ -369,10 +370,46 @@ async def test_result_row_keys_keep_existing_order_with_answer_rows_last(
     assert list(doc["results"][0]) == ROW_KEY_ORDER
 
 
+ROW_KEY_ORDER_WITH_PRODUCT = [
+    "idx", "question_type", "question", "question_id", "gold_answer",
+    "correct", "retrieved_chars", "context_chars", "retrieval_delta",
+    "product", "answer", "reasoning_tokens", "schema_version",
+]
+
+
+@pytest.mark.asyncio
+async def test_result_row_keys_with_product_keep_answer_rows_last(
+        monkeypatch, tmp_path):
+    """With product_meta present, product sits between retrieval_delta and
+    answer, and answer, reasoning_tokens and schema_version remain last."""
+    mod = _load_runner()
+    doc = await _run(mod, monkeypatch, tmp_path, llm=True, product=True,
+                     answer_text="OPENAI ANSWER TEXT", reasoning_tokens=42)
+    assert list(doc["results"][0]) == ROW_KEY_ORDER_WITH_PRODUCT
+
+
 def test_schema_version_is_two_and_unversioned_rows_are_schema_one():
     mod = _load_runner()
     assert mod.SCHEMA_VERSION == 2
-    # Rows written by older runners lack schema_version and are treated as 1.
-    old_row = {"idx": 0, "answer": "an answer", "correct": False}
-    assert old_row.get("schema_version", 1) == 1
-    assert old_row.get("schema_version") != mod.SCHEMA_VERSION
+    # Rows written by older runners lack schema_version and are treated as 1:
+    # benchmarks/longmemeval_rescore.py refuses to rejudge any row whose
+    # schema_version is not 2 (a missing key reads as None and fails the gate).
+    rescore = _load_module("longmemeval_rescore_answer_rows", RESCORE_PATH)
+    old_row = {
+        "idx": 0,
+        "question_type": "temporal",
+        "question": "When did I move?",
+        "question_id": "q1",
+        "gold_answer": "in May",
+        "correct": False,
+        "answer": "an answer",
+        "reasoning_tokens": None,
+        "retrieved_chars": 10,
+        "context_chars": 10,
+        "retrieval_delta": None,
+    }
+    with pytest.raises(SystemExit) as exc:
+        rescore._check_rows([old_row])
+    assert exc.value.code == 2
+    # A schema-2 row passes the same gate.
+    rescore._check_rows([dict(old_row, schema_version=mod.SCHEMA_VERSION)])
