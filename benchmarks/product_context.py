@@ -36,6 +36,14 @@ Question: {question}
 
 Answer:"""
 
+#: The user message when the guidance goes in a system message
+#: (``--guidance-as-system``): PRODUCT_PROMPT without its guidance line.
+PRODUCT_USER_PROMPT = """{context}
+
+Question: {question}
+
+Answer:"""
+
 
 def resolve_context_mode(args) -> str:
     """The context mode: --context, else TAOSMD_CONTEXT_MODE, else legacy."""

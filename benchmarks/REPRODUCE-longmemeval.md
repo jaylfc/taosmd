@@ -93,6 +93,83 @@ A fresh run reproduces these counts because retrieval here is deterministic
 (fixed dataset, fixed ONNX weights, no sampling), so the result is independent
 of the host it runs on.
 
+## End-to-end reader runs on an OpenAI-compatible gateway (E-059)
+
+Separate from the Recall@5 headline above. E-059 (see `docs/research-report.md`)
+measures a large resident model as the product-mode reader, served by an
+OpenAI-compatible gateway. Both runners take the same opt-in reader backend;
+retrieval, prompts and every default are unchanged when it is not selected.
+Runs go through the taOStask GPU queue; record the job or lease id with
+`--taostask-ref`.
+
+Command shape (placeholders in angle brackets; the token, if any, lives in an
+environment variable and is never typed on the command line):
+
+```bash
+export READER_TOKEN=...          # only if the gateway needs a bearer token
+
+# LongMemEval oracle, full 500. The judge stays on the Ollama judge path
+# (TAOSMD_OLLAMA_URL + TAOSMD_JUDGE_MODEL), never on the reader.
+TAOSMD_JUDGE_MODEL=qwen3:4b-instruct-2507 \
+python benchmarks/longmemeval_runner.py --limit 500 --llm \
+  --context product --reader-ctx-tokens 32768 \
+  --llm-backend openai --llm-server-url http://<gateway-host>:<port> \
+  --model qwen4 --reasoning-effort low --max-tokens 8192 --gen-temp 1.0 \
+  --guidance-as-system --system-prefix-file <prefix.txt> \
+  --api-key-env READER_TOKEN --endpoint-label <label> \
+  --reader-timeout 1800 \
+  --taostask-ref <job-or-lease-id> --out benchmarks/results/e059_lme_<arm>.json
+
+# LoCoMo, full 1540 (product mode only; the inline self-judge is refused on
+# this backend, so the two external judges run afterwards).
+python benchmarks/locomo_runner.py --context product --reader-ctx-tokens 32768 \
+  --no-inline-judge --timeout 1800 \
+  --llm-backend openai --llm-server-url http://<gateway-host>:<port> \
+  --model qwen4 --reasoning-effort low --max-tokens 8192 --gen-temp 1.0 \
+  --guidance-as-system --system-prefix-file <prefix.txt> \
+  --api-key-env READER_TOKEN --endpoint-label <label> \
+  --taostask-ref <job-or-lease-id> --out benchmarks/results/e059_locomo_<arm>.json
+python benchmarks/locomo_rescore.py benchmarks/results/e059_locomo_<arm>.json \
+  --rejudge-model qwen3:4b-instruct-2507
+python benchmarks/locomo_rescore.py benchmarks/results/e059_locomo_<arm>.json \
+  --rejudge-model llama3.1:8b
+```
+
+`--reasoning-effort` takes `off`, `low`, `high` or `xhigh` and is sent as the
+top-level `reasoning_effort` field only when given. Per the E-059 amendment,
+`--max-tokens` counts reasoning and answer together: 512 at `off`, 8192 at
+`low`, 16384 at `high` and `xhigh`. Temperature is always sent from
+`--gen-temp` (LongMemEval default 0.0, LoCoMo default 0.2) and recorded.
+`--guidance-as-system` is also available on the default backends, so the
+same-commit controls can use the same prompt shape.
+
+What the results file records: `reader_provenance` (backend, endpoint with
+the host replaced by `--endpoint-label`, model, reasoning_effort,
+temperature, max_tokens, sha256 of the system prefix, guidance_as_system,
+taostask_ref), per request `finish_reason`, `prompt_tokens`,
+`completion_tokens`, `reasoning_tokens` (from
+`usage.completion_tokens_details.reasoning_tokens`, else the character length
+of `reasoning_content`, with the source named) and `answer_tokens`, and a
+`reader_summary` with the empty-answer and `finish_reason=length` rates. An
+arm with more than 2 percent of either is void (E-059 amendment 1). Only the
+answer content is scored; `reasoning_content` never reaches a judge.
+Each request also records `wall_ms` (client wall time) and, when the gateway
+sends them, the `X-Taos-Queue-Wait-Ms`, `X-Taos-Upstream-Ms` and
+`X-Taos-Job-Id` response headers as `queue_wait_ms`, `upstream_ms` and
+`job_id` (null when absent). `reader_summary` reports p50 and p95 of
+`upstream_ms` separately from p50 and p95 of `wall_ms`, so queue and model
+swap time can be deducted from the cost figures.
+`reader_summary` counts the requests that returned: a call that timed out or
+failed is not in it. LongMemEval counts those in `answer_failures` and exits
+1; LoCoMo counts them in `failed_qa`. Raise the timeouts above (`--timeout`
+defaults to 120 s, `--reader-timeout` to 600 s) for long reasoning budgets.
+Errors written to the log or the results file have the endpoint host
+replaced by the label too.
+
+Not covered by these flags: E-059 Stage 0 also sends top_p, top_k, min_p and
+the presence and repetition penalties explicitly. The runners do not send
+those yet, so the server's own defaults apply to them.
+
 ## Reproduction log
 
 - 2026-04-13: original run, `enhanced_20260413_133215.json` (query_expand
