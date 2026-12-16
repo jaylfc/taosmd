@@ -416,6 +416,8 @@ class VectorMemory:
         binary_quant: bool = False,
         late_interaction: bool = False,
         colbert_model: str = "",
+        embed_device: str | None = None,  # "auto", "cpu", "cuda:N", None=read from config
+        data_dir: str | Path | None = None,
     ):
         self._db_path = str(db_path)
         self._qmd_url = qmd_url
@@ -429,6 +431,12 @@ class VectorMemory:
             late_interaction = True
         self._embed_mode = embed_mode
         self._local_model_name = local_model
+        self._data_dir = data_dir
+        # Resolve embed_device from config if not explicitly provided
+        if embed_device is None:
+            from .config import get_embed_device
+            embed_device = get_embed_device(data_dir)
+        self._embed_device = embed_device
         # Score retrieval by sign-bit Hamming similarity instead of full-precision
         # cosine. Off by default; opt-in footprint/speed option for memory- or
         # CPU-constrained (SBC) deployments: vectors are stored as packed sign
@@ -553,7 +561,7 @@ class VectorMemory:
                     try:
                         from sentence_transformers import SentenceTransformer
 
-                        self._local_model = SentenceTransformer(self._colbert_model)
+                        self._local_model = SentenceTransformer(self._colbert_model, device=self._embed_device)
                         logger.info(
                             "Loaded ColBERT model via sentence-transformers (fallback): %s",
                             self._colbert_model,
@@ -567,7 +575,7 @@ class VectorMemory:
                 try:
                     from sentence_transformers import SentenceTransformer
 
-                    self._local_model = SentenceTransformer(self._local_model_name)
+                    self._local_model = SentenceTransformer(self._local_model_name, device=self._embed_device)
                     logger.info(
                         "Loaded local embedding model: %s", self._local_model_name
                     )

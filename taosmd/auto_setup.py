@@ -182,6 +182,11 @@ async def setup(data_dir: str = DEFAULT_DATA_DIR, interactive: bool = True):
             "llm_enabled": True,
             "llm_url": "http://localhost:11434",  # Ollama (GPU/CPU) or rkllama (NPU)
         },
+        "llm_endpoint": {
+            "url": "http://localhost:11434",
+            "backend": "ollama",
+        },
+        "embed_device": "auto",
         "pipeline": {
             "schedule": "0 3 * * *",
             "crystallize_enabled": True,
@@ -214,6 +219,12 @@ def _install_cron(data_dir: str):
     lessons, writes new KG triples, defers low-confidence contradictions
     to the pending-decisions queue).
     """
+    # Read llm_url and backend from config so the cron honours the configured
+    # LLM endpoint (taOS gateway, Ollama, or OpenAI-compatible).
+    from .config import get_llm_endpoint
+    endpoint = get_llm_endpoint(data_dir)
+    llm_url = endpoint["url"] if endpoint else "http://localhost:11434"
+
     # All path/user values are passed through shlex.quote so a data_dir
     # containing shell metacharacters (spaces, $, ;, &&, backticks, etc.)
     # cannot break out of the command line that /bin/sh runs for cron. The
@@ -221,17 +232,19 @@ def _install_cron(data_dir: str):
     # reads it from the TAOSMD_DATA_DIR environment variable, so the path is
     # never re-interpolated inside the Python string literals.
     q_dir = shlex.quote(data_dir)
+    q_llm_url = shlex.quote(llm_url)
     py_snippet = (
         "import asyncio, os; "
         "from os.path import join as j; "
         "from taosmd.archive import ArchiveStore; "
         "from taosmd.catalog_pipeline import CatalogPipeline; "
         "d = os.environ['TAOSMD_DATA_DIR']; "
+        f"llm_url = {q_llm_url}; "
         "a = ArchiveStore(archive_dir=j(d, 'archive'), index_path=j(d, 'archive-index.db')); "
         "asyncio.run(a.init()); asyncio.run(a.compress_old_files()); asyncio.run(a.close()); "
         "p = CatalogPipeline(archive_dir=j(d, 'archive'), sessions_dir=j(d, 'sessions'), "
         "catalog_db=j(d, 'session-catalog.db'), crystals_db=j(d, 'crystals.db'), "
-        "kg_db=j(d, 'knowledge-graph.db'), data_dir=d); "
+        "kg_db=j(d, 'knowledge-graph.db'), llm_url=llm_url, data_dir=d); "
         "asyncio.run(p.init()); asyncio.run(p.index_yesterday()); asyncio.run(p.close())"
     )
     q_logfile = shlex.quote(os.path.join(data_dir, "logs", "librarian-cron.log"))
