@@ -31,15 +31,40 @@ BENCHMARKS = REPO_ROOT / "benchmarks"
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 _REF_BRACE = re.compile(r"\$\{([#!]?)(" + _NAME + r")[^}]*\}")
 _REF_PLAIN = re.compile(r"\$(" + _NAME + r")")
-_HEREDOC = re.compile(r"<<-?['\"](" + _NAME + r")['\"].*?\n\1\s*\n", re.S)
-_KEYWORD_RE = re.compile(r"\b(local|export|declare|readonly|global)\b")
+_HEREDOC_QUOTED = re.compile(r"<<-?['\"](" + _NAME + r")['\"].*?\n\1\s*\n", re.S)
+_COMMAND_SUB = re.compile(r"\$\([^()]*\)")
+_KEYWORD_RE = re.compile(r"\b(local|export|declare|readonly|global|typeset)\b")
 _ASSIGN_RE = re.compile(r"\b(" + _NAME + r")=")
-_LEADING_RE = re.compile(r"(?:^|;)\s*(" + _NAME + r")=")
 _FOR_RE = re.compile(r"\bfor\s+(" + _NAME + r")\s+in\b")
 _READ_RE = re.compile(r"\bread\b")
 
 # Shell parameters and special variables: never flagged as undefined.
-SPECIALS = {"_", "PIPESTATUS"} | {c for c in "#*@?$-"} | {str(d) for d in range(10)}
+SPECIALS = (
+    {"_", "PIPESTATUS"}
+    | {c for c in "#*@?$-"}
+    | {str(d) for d in range(10)}
+    | {
+        "RANDOM",
+        "LINENO",
+        "IFS",
+        "PATH",
+        "PWD",
+        "OLDPWD",
+        "SHELL",
+        "UID",
+        "EUID",
+        "SECONDS",
+        "REPLY",
+        "FUNCNAME",
+        "BASH_SOURCE",
+        "OSTYPE",
+        "SHELLOPTS",
+        "BASHPID",
+        "HOSTNAME",
+        "PPID",
+        "BASH",
+    }
+)
 
 # Environment inputs: names read from the environment that the script itself
 # never assigns. Each entry carries a one-line reason. The ${VAR:-default}
@@ -53,11 +78,54 @@ ENV_INPUTS: dict[str, str] = {
 }
 
 
+def _strip_command_subs(text: str) -> str:
+    """Remove $(...) command substitutions so command names are not read as
+    variable references. Iterated to crudely handle one level of nesting."""
+    previous = None
+    while previous != text:
+        previous = text
+        text = _COMMAND_SUB.sub("", text)
+    return text
+
+
+def _strip_inline_comment(line: str) -> str:
+    """Remove everything from the first unquoted '#' to end of line.
+
+    '#' inside single or double quotes is not a comment; an escaped character
+    inside double quotes does not toggle the quoting state; '#' that is part
+    of a shell expansion (preceded by '{' or '$') is not a comment either.
+    """
+    in_single = False
+    in_double = False
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if in_single:
+            if char == "'":
+                in_single = False
+        elif in_double:
+            if char == "\\":
+                index += 1
+            elif char == '"':
+                in_double = False
+        else:
+            if char == "'":
+                in_single = True
+            elif char == '"':
+                in_double = True
+            elif char == "#":
+                if index > 0 and line[index - 1] in "{$":
+                    pass
+                else:
+                    return line[:index]
+        index += 1
+    return line
+
+
 def _strip(text: str) -> str:
-    text = _HEREDOC.sub("", text)
-    return "\n".join(
-        line for line in text.splitlines() if not line.lstrip().startswith("#")
-    )
+    text = _HEREDOC_QUOTED.sub("", text)
+    text = _strip_command_subs(text)
+    return "\n".join(_strip_inline_comment(line) for line in text.splitlines())
 
 
 def _references(text: str) -> set[str]:
@@ -72,18 +140,25 @@ def _references(text: str) -> set[str]:
 def _assignments(text: str) -> set[str]:
     found: set[str] = set()
     for line in text.splitlines():
+        # Plain NAME= assignments anywhere in the line, so assignments that
+        # follow then/do/else on the same line are recorded, as are keyword
+        # declarations that carry a literal value (local FOO=, typeset FOO=).
+        for match in _ASSIGN_RE.finditer(line):
+            found.add(match.group(1))
+        # Keyword declarations without a literal value: local FOO, export FOO,
+        # declare -a FOO, typeset FOO. Record the first bare name after any
+        # leading option flags.
         for match in _KEYWORD_RE.finditer(line):
-            tail = line[match.end():]
-            for sub in _ASSIGN_RE.finditer(tail):
-                found.add(sub.group(1))
-        for segment in line.split(";"):
-            match = _LEADING_RE.match(segment)
-            if match:
-                found.add(match.group(1))
+            tokens = line[match.end() :].split()
+            index = 0
+            while index < len(tokens) and tokens[index].startswith("-") and len(tokens[index]) > 1:
+                index += 1
+            if index < len(tokens) and re.fullmatch(_NAME, tokens[index]):
+                found.add(tokens[index])
         for match in _FOR_RE.finditer(line):
             found.add(match.group(1))
         for match in _READ_RE.finditer(line):
-            tail = line[match.end():].split()
+            tail = line[match.end() :].split()
             index = 0
             while index < len(tail) and tail[index].startswith("-") and len(tail[index]) > 1:
                 index += 1
