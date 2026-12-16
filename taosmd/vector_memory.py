@@ -411,7 +411,7 @@ class VectorMemory:
     def __init__(
         self,
         db_path: str | Path = "data/vector-memory.db",
-        qmd_url: str = "http://localhost:7832",
+        qmd_url: str | None = None,
         embed_mode: str = "qmd",  # "qmd", "local", or "onnx"
         local_model: str = "all-MiniLM-L6-v2",
         onnx_path: str = "",
@@ -424,6 +424,13 @@ class VectorMemory:
         lease_client=None,  # injected GpuLeaseClient; None => real client from config URL
     ):
         self._db_path = str(db_path)
+        # Resolve the QMD remote embed URL from config when the caller does not
+        # pass one explicitly, so taOS can route embeddings through its gateway.
+        # Unset keeps today's default (http://localhost:7832) unchanged.
+        if qmd_url is None:
+            from .config import get_embed_route  # noqa: PLC0415
+
+            qmd_url = get_embed_route(data_dir)
         self._qmd_url = qmd_url
         self._onnx_path = onnx_path
         # When a ColBERT model is specified, route through the local (sentence-

@@ -100,6 +100,14 @@ _GPU_SECTION_KEY = "gpu"
 _GPU_REQUIRE_LEASE_KEY = "require_lease"
 _GPU_LEASE_URL_KEY = "lease_url"
 
+# Section under which the QMD remote embed route lives.
+# One config key for the QMD embed server base URL so taOS can route QMD
+# embeddings through its gateway with one setting.
+_EMBED_ROUTE_SECTION_KEY = "embed_route"
+_EMBED_ROUTE_URL_KEY = "url"
+# Default QMD remote embed URL: unchanged when embed_route.url is unset.
+_DEFAULT_QMD_URL = "http://localhost:7832"
+
 # Key under which the embedder device setting is stored.
 _EMBED_DEVICE_KEY = "embed_device"  # "auto", "cpu", "cuda:N"
 
@@ -1020,6 +1028,58 @@ def set_llm_endpoint(url: str | None = None, backend: str | None = None, *,
     _write(data, data_dir)
 
 
+def get_embed_route(data_dir=None) -> str:
+    """Return the configured QMD remote embed route URL.
+
+    Resolution order (first non-empty wins):
+
+    1. ``TAOSMD_EMBED_ROUTE_URL`` environment variable
+    2. ``embed_route.url`` key in ``~/.taosmd/config.json``
+    3. Default: ``"http://localhost:7832"`` (historical behaviour, unchanged
+       when the key is unset).
+
+    taOS can route QMD embeddings through its gateway with this one setting.
+    """
+    env = os.environ.get("TAOSMD_EMBED_ROUTE_URL")
+    if env and env.strip():
+        return env.strip()
+    section = _read(data_dir).get(_EMBED_ROUTE_SECTION_KEY)
+    if not isinstance(section, dict):
+        section = {}
+    url = section.get(_EMBED_ROUTE_URL_KEY)
+    if isinstance(url, str) and url.strip():
+        return url.strip()
+    return _DEFAULT_QMD_URL
+
+
+def set_embed_route(url: str, *, clear: bool = False, data_dir=None) -> None:
+    """Persist the QMD remote embed route URL (or clear it).
+
+    Args:
+        url: Base URL of the QMD embed server, e.g. ``"http://localhost:7832"``.
+            Ignored when ``clear`` is True.
+        clear: when True, remove the setting (reverts to the default URL).
+        data_dir: Optional taosmd data dir.
+
+    Raises:
+        ValueError: when ``clear`` is False and ``url`` is not a
+            non-empty string.
+    """
+    data = _read(data_dir)
+    if clear:
+        data.pop(_EMBED_ROUTE_SECTION_KEY, None)
+        _write(data, data_dir)
+        return
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("url must be a non-empty string (or pass clear=True)")
+    section = data.get(_EMBED_ROUTE_SECTION_KEY)
+    if not isinstance(section, dict):
+        section = {}
+    section[_EMBED_ROUTE_URL_KEY] = url.strip()
+    data[_EMBED_ROUTE_SECTION_KEY] = section
+    _write(data, data_dir)
+
+
 # ---------------------------------------------------------------------------
 # Embedder device setting
 # ---------------------------------------------------------------------------
@@ -1363,6 +1423,8 @@ __all__ = [
     "get_llm_band",
     "set_llm_band",
     "get_llm_gateway",
+    "get_embed_route",
+    "set_embed_route",
     "get_embed_device",
     "set_embed_device",
     "get_gpu_require_lease",
