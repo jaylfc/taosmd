@@ -565,23 +565,25 @@ class SessionCatalog:
         tier: int = 2,
         *,
         agent_name: str | None = None,
+        llm_backend: str = "",
     ) -> dict | None:
         """Enrich a catalog session with LLM-generated topic/description/category.
 
         Reads the session's split file via get_session_context(), sends the
-        content to the Ollama API, then updates the catalog entry and FTS index.
+        content to the LLM API, then updates the catalog entry and FTS index.
 
         Falls back to keeping the existing heuristic results if the LLM is
         unreachable or returns an unparseable response.
 
         Args:
             session_id: primary key of the session to enrich.
-            llm_url:    base URL of the Ollama server (e.g. "http://localhost:11434").
+            llm_url:    base URL of the LLM server (e.g. "http://localhost:11434").
             model:      model name to use for generation.
             tier:       tier to set on success (default 2 = LLM-enriched).
             agent_name: optional agent slug to scope enrichment. When set, only
                 archive rows belonging to this agent are enriched. When None
                 (default), behaves as before, unscoped across all agents.
+            llm_backend: "ollama", "openai", or "" (default) to auto-detect the server, as before.
 
         Returns:
             Updated session dict, or None if session_id is not found.
@@ -595,7 +597,7 @@ class SessionCatalog:
 
         try:
             topic, description, category = await self._llm_enrich(
-                content, llm_url, model
+                content, llm_url, model, llm_backend
             )
             if category not in SESSION_CATEGORIES:
                 category = "other"
@@ -614,13 +616,15 @@ class SessionCatalog:
         content: str,
         llm_url: str,
         model: str,
+        llm_backend: str = "",
     ) -> tuple[str, str, str]:
-        """Send session content to the Ollama API and parse the response.
+        """Send session content to the LLM API and parse the response.
 
         Args:
             content:  raw JSONL lines joined as a string.
-            llm_url:  base URL of the Ollama server.
+            llm_url:  base URL of the LLM server.
             model:    model name for generation.
+            llm_backend: backend type ("ollama" or "openai").
 
         Returns:
             (topic, description, category) tuple.
@@ -634,6 +638,7 @@ class SessionCatalog:
         async with httpx.AsyncClient(timeout=30.0) as client:
             text = await llm_complete(
                 client, llm_url, model, prompt,
+                api=llm_backend,
                 temperature=0.2, max_tokens=150,
             )
 

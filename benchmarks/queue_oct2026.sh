@@ -146,7 +146,16 @@ for m in models:
 print("absent")' "$1" 2>/dev/null || echo "absent"
 }
 model_present(){ [ "$(digest_of "$1")" != "absent" ]; }
-unload(){ curl -s "${OLLAMA}/api/generate" -d "{\"model\":\"$1\",\"keep_alive\":0}" >/dev/null 2>&1 || true; ollama stop "$1" >/dev/null 2>&1 || true; sleep 5; }
+
+# Unload only the models this chain explicitly loaded (keep_alive=0).
+# This avoids evicting models that other users of the same Ollama rely on.
+# If taOStask GPU lease is available (tsk-36udw4), wrap the run:
+#   taosctl gpu lease run -- "$0" "$@"
+unload_model(){
+    local model="$1"
+    curl -s "${OLLAMA}/api/generate" -d "{\"model\":\"${model}\",\"keep_alive\":0}" >/dev/null 2>&1 || true
+    sleep 2
+}
 check_pause(){
   if [ -e "$PAUSE_FLAG" ]; then
     log "PAUSE flag $PAUSE_FLAG present before arm $1: exiting 3. Remove the flag and re-run the same phase; judged arms are skipped."
@@ -223,13 +232,13 @@ run_arm(){
   local rc=$?
   if [ $rc -eq 3 ]; then
     log "ARM ${TAG}: runner paused on ${PAUSE_FLAG} (rc=3). Remove the flag and re-run this phase; the runner resumes from its sidecar."
-    unload "$MODEL"; exit 3
+    unload_model "$MODEL"; exit 3
   fi
   if [ $rc -ne 0 ]; then
     log "ERROR: runner exited rc=${rc} for ${TAG}"
-    echo "ARMRESULT ${TAG} VOID runner-nonzero" | tee -a "$LOG"; unload "$MODEL"; return 1
+    echo "ARMRESULT ${TAG} VOID runner-nonzero" | tee -a "$LOG"; unload_model "$MODEL"; return 1
   fi
-  unload "$MODEL"
+  unload_model "$MODEL"
   $PY - "$OUTF" "$TAG" <<'PYEOF' 2>&1 | tee -a "$LOG"
 import json, sys
 d = json.load(open(sys.argv[1])); rows = d.get("results", [])
@@ -246,8 +255,8 @@ PYEOF
   log "ARM ${TAG}: rescore with external judge ${JUDGE} (digest $(digest_of "$JUDGE"))"
   $PY "$REPO/benchmarks/locomo_rescore_streaming.py" "$OUTF" --judge-model "$JUDGE" --ollama-url "$OLLAMA" \
       --concurrency 2 --timeout 300 --out "$RSF" >>"$LOG" 2>&1 \
-    || { log "ERROR: rescore failed for ${TAG}"; unload "$JUDGE"; echo "ARMRESULT ${TAG} VOID rescore-failed" | tee -a "$LOG"; return 1; }
-  unload "$JUDGE"
+    || { log "ERROR: rescore failed for ${TAG}"; unload_model "$JUDGE"; echo "ARMRESULT ${TAG} VOID rescore-failed" | tee -a "$LOG"; return 1; }
+  unload_model "$JUDGE"
   $PY - "$RSF" "$TAG" "$OUTF" <<'PYEOF' | tee -a "$LOG"
 import json, sys
 d = json.load(open(sys.argv[1])); rows = d.get("results", d)
@@ -368,8 +377,4 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "DRY-RUN: ${ARMS_LISTED} arms listed for phase ${PHASE}"
   exit 0
 fi
-log "final cleanup: stopping all ollama models"
-for M in $(ollama ps 2>/dev/null | awk 'NR>1{print $1}'); do ollama stop "$M" >/dev/null 2>&1 || true; done
-sleep 5
-log "final GPU: $(nvidia-smi --query-gpu=memory.used --format=csv,noheader)"
 log "=== CHAIN ${PHASE} COMPLETE: $(grep -c '^ARMRESULT' "$LOG") ARMRESULT lines in ${LOG} ==="

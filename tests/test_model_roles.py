@@ -458,3 +458,91 @@ def test_reranker_uses_served_data_dir_path(tmp_path, monkeypatch):
         f"Expected onnx_path='models/cross-encoder-onnx', got {captured_path['onnx_path']}"
     assert captured_path["data_dir"] == str(served_data_dir), \
         f"Expected data_dir={served_data_dir}, got {captured_path['data_dir']}"
+
+
+def test_llm_endpoint_config(tmp_path, monkeypatch):
+    """Test get_llm_endpoint and set_llm_endpoint config functions."""
+    for _v in ("TAOSMD_LLM_URL", "TAOSMD_LLM_BACKEND", "TAOSMD_EMBED_DEVICE"):
+        monkeypatch.delenv(_v, raising=False)
+    from taosmd import config as cfg
+
+    data_dir = tmp_path / "taosmd"
+    data_dir.mkdir()
+
+    # No config → defaults
+    endpoint = cfg.get_llm_endpoint(data_dir=str(data_dir))
+    assert endpoint is not None
+    assert endpoint["url"] == "http://localhost:11434"
+    assert endpoint["backend"] == "ollama"
+
+    # Set custom endpoint
+    cfg.set_llm_endpoint(url="http://taos-gateway:8000", backend="openai", data_dir=str(data_dir))
+    endpoint = cfg.get_llm_endpoint(data_dir=str(data_dir))
+    assert endpoint["url"] == "http://taos-gateway:8000"
+    assert endpoint["backend"] == "openai"
+
+    # Set only URL
+    cfg.set_llm_endpoint(url="http://custom:11434", data_dir=str(data_dir))
+    endpoint = cfg.get_llm_endpoint(data_dir=str(data_dir))
+    assert endpoint["url"] == "http://custom:11434"
+    assert endpoint["backend"] == "openai"  # unchanged
+
+    # Set only backend
+    cfg.set_llm_endpoint(backend="ollama", data_dir=str(data_dir))
+    endpoint = cfg.get_llm_endpoint(data_dir=str(data_dir))
+    assert endpoint["url"] == "http://custom:11434"
+    assert endpoint["backend"] == "ollama"
+
+    # Clear → back to defaults
+    cfg.set_llm_endpoint(clear=True, data_dir=str(data_dir))
+    endpoint = cfg.get_llm_endpoint(data_dir=str(data_dir))
+    assert endpoint["url"] == "http://localhost:11434"
+    assert endpoint["backend"] == "ollama"
+
+    # Invalid backend
+    import pytest
+    with pytest.raises(ValueError):
+        cfg.set_llm_endpoint(backend="invalid", data_dir=str(data_dir))
+
+    # Clear with no args should fail
+    with pytest.raises(ValueError):
+        cfg.set_llm_endpoint(data_dir=str(data_dir))
+
+
+def test_embed_device_config(tmp_path, monkeypatch):
+    """Test get_embed_device and set_embed_device config functions."""
+    for _v in ("TAOSMD_LLM_URL", "TAOSMD_LLM_BACKEND", "TAOSMD_EMBED_DEVICE"):
+        monkeypatch.delenv(_v, raising=False)
+    from taosmd import config as cfg
+
+    data_dir = tmp_path / "taosmd"
+    data_dir.mkdir()
+
+    # No config → default "auto"
+    assert cfg.get_embed_device(data_dir=str(data_dir)) == "auto"
+
+    # Set custom device
+    cfg.set_embed_device("cpu", data_dir=str(data_dir))
+    assert cfg.get_embed_device(data_dir=str(data_dir)) == "cpu"
+
+    cfg.set_embed_device("cuda:0", data_dir=str(data_dir))
+    assert cfg.get_embed_device(data_dir=str(data_dir)) == "cuda:0"
+
+    cfg.set_embed_device("cuda:1", data_dir=str(data_dir))
+    assert cfg.get_embed_device(data_dir=str(data_dir)) == "cuda:1"
+
+    # Clear → back to auto
+    cfg.set_embed_device("auto", clear=True, data_dir=str(data_dir))
+    assert cfg.get_embed_device(data_dir=str(data_dir)) == "auto"
+
+    # Invalid device
+    import pytest
+    with pytest.raises(ValueError):
+        cfg.set_embed_device("invalid", data_dir=str(data_dir))
+
+    with pytest.raises(ValueError):
+        cfg.set_embed_device("cuda:99", data_dir=str(data_dir))  # only 0-7 allowed
+
+    # Clear with no device arg should fail
+    with pytest.raises(TypeError):
+        cfg.set_embed_device(data_dir=str(data_dir))

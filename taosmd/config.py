@@ -82,6 +82,16 @@ _HUMAN_PRINCIPAL_IDS_KEY = "human_principal_ids"
 _COLLECTIONS_SECTION_KEY = "collections"
 _COLLECTIONS_ALLOWED_ROOTS_KEY = "allowed_roots"
 
+# Section under which the LLM endpoint settings live.
+# One config key for the LLM endpoint (base URL plus backend: ollama or openai-compatible)
+# that every LLM caller reads, so taOS can point all of them at its gateway with one setting.
+_LLM_ENDPOINT_SECTION_KEY = "llm_endpoint"
+_LLM_ENDPOINT_URL_KEY = "url"
+_LLM_ENDPOINT_BACKEND_KEY = "backend"  # "ollama" or "openai"
+
+# Key under which the embedder device setting is stored.
+_EMBED_DEVICE_KEY = "embed_device"  # "auto", "cpu", "cuda:N"
+
 MANAGED_BY_STANDALONE = "standalone"
 MANAGED_BY_TAOS = "taos"
 
@@ -928,6 +938,128 @@ def set_collections_allowed_roots(roots, *, clear: bool = False, data_dir=None) 
     data[_COLLECTIONS_SECTION_KEY] = section
     _write(data, data_dir)
 
+
+# ---------------------------------------------------------------------------
+# LLM Endpoint (base URL + backend)
+# ---------------------------------------------------------------------------
+
+def get_llm_endpoint(data_dir=None) -> dict:
+    """Return the configured LLM endpoint dict with 'url' and 'backend' keys.
+
+    The endpoint dict contains:
+    - url: base URL (e.g., "http://localhost:11434" or "http://taos-gateway:8000")
+    - backend: "ollama" (native /api/generate) or "openai" (OpenAI-compatible /v1/chat/completions)
+
+    Resolution order (first non-empty wins):
+    1. TAOSMD_LLM_URL / TAOSMD_LLM_BACKEND environment variables
+    2. llm_endpoint.url / llm_endpoint.backend keys in ~/.taosmd/config.json
+    3. Defaults: url="http://localhost:11434", backend="ollama" (historical behaviour).
+    """
+    env_url = os.environ.get("TAOSMD_LLM_URL")
+    env_backend = os.environ.get("TAOSMD_LLM_BACKEND")
+
+    section = _read(data_dir).get(_LLM_ENDPOINT_SECTION_KEY)
+    if not isinstance(section, dict):
+        section = {}
+
+    url = env_url if env_url and env_url.strip() else section.get(_LLM_ENDPOINT_URL_KEY)
+    backend = env_backend if env_backend and env_backend.strip() else section.get(_LLM_ENDPOINT_BACKEND_KEY)
+
+    return {
+        "url": url.strip() if isinstance(url, str) and url.strip() else "http://localhost:11434",
+        "backend": backend.strip() if isinstance(backend, str) and backend.strip() else "ollama",
+    }
+
+
+def set_llm_endpoint(url: str | None = None, backend: str | None = None, *,
+                     clear: bool = False, data_dir=None) -> None:
+    """Persist the LLM endpoint configuration.
+
+    Args:
+        url: Base URL of the LLM server. Ignored when clear=True.
+        backend: Backend type: "ollama" or "openai". Ignored when clear=True.
+        clear: When True, remove the entire llm_endpoint section.
+        data_dir: Optional taosmd data dir.
+
+    Raises:
+        ValueError: When clear=False and neither url nor backend is provided,
+            or when backend is not "ollama" or "openai".
+    """
+    data = _read(data_dir)
+    if clear:
+        data.pop(_LLM_ENDPOINT_SECTION_KEY, None)
+        _write(data, data_dir)
+        return
+
+    if not url and not backend:
+        raise ValueError("provide url=, backend=, or clear=True")
+
+    section = data.get(_LLM_ENDPOINT_SECTION_KEY)
+    if not isinstance(section, dict):
+        section = {}
+
+    if url is not None:
+        if not isinstance(url, str) or not url.strip():
+            raise ValueError("url must be a non-empty string")
+        section[_LLM_ENDPOINT_URL_KEY] = url.strip()
+    if backend is not None:
+        if backend not in ("ollama", "openai"):
+            raise ValueError("backend must be 'ollama' or 'openai'")
+        section[_LLM_ENDPOINT_BACKEND_KEY] = backend
+
+    data[_LLM_ENDPOINT_SECTION_KEY] = section
+    _write(data, data_dir)
+
+
+# ---------------------------------------------------------------------------
+# Embedder device setting
+# ---------------------------------------------------------------------------
+
+def get_embed_device(data_dir=None) -> str:
+    """Return the configured embedder device setting.
+
+    Valid values: "auto" (default, lets torch pick), "cpu", "cuda:N".
+
+    Resolution order (first non-empty wins):
+    1. TAOSMD_EMBED_DEVICE environment variable
+    2. embed_device key in ~/.taosmd/config.json
+    3. "auto" (default)
+    """
+    env = os.environ.get("TAOSMD_EMBED_DEVICE")
+    if env and env.strip():
+        return env.strip()
+    val = _read(data_dir).get(_EMBED_DEVICE_KEY)
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    return "auto"
+
+
+def set_embed_device(device: str, *, clear: bool = False, data_dir=None) -> None:
+    """Persist the embedder device setting.
+
+    Args:
+        device: Device string ("auto", "cpu", "cuda:N"). Ignored when clear=True.
+        clear: When True, remove the setting (reverts to "auto").
+        data_dir: Optional taosmd data dir.
+
+    Raises:
+        ValueError: When clear=False and device is not a valid value.
+    """
+    valid_devices = {"auto", "cpu"} | {f"cuda:{i}" for i in range(8)}
+    data = _read(data_dir)
+    if clear:
+        data.pop(_EMBED_DEVICE_KEY, None)
+        _write(data, data_dir)
+        return
+    if not isinstance(device, str) or not device.strip():
+        raise ValueError("device must be a non-empty string (or pass clear=True)")
+    device = device.strip()
+    if device not in valid_devices:
+        raise ValueError(f"device must be 'auto', 'cpu', or 'cuda:N' (N=0-7), got {device!r}")
+    data[_EMBED_DEVICE_KEY] = device
+    _write(data, data_dir)
+
+
 # ---------------------------------------------------------------------------
 # Per-channel A2A ACL (fail-closed)
 # ---------------------------------------------------------------------------
@@ -1077,4 +1209,8 @@ __all__ = [
     "set_model_role",
     "get_collections_allowed_roots",
     "set_collections_allowed_roots",
+    "get_llm_endpoint",
+    "set_llm_endpoint",
+    "get_embed_device",
+    "set_embed_device",
 ]
