@@ -11,6 +11,8 @@ import logging
 import sys
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 # onnxruntime is an optional extra; import lazily in mock helper
 ort = None
 try:
@@ -23,21 +25,44 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+def _hashable(value):
+    """Make a providers argument (possibly containing dicts) hashable for use
+    as a set key."""
+    if isinstance(value, dict):
+        return frozenset((k, _hashable(v)) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return tuple(_hashable(v) for v in value)
+    return value
+
+
 class _ORTMock:
     """Mock for onnxruntime that captures InferenceSession calls."""
     def __init__(self):
         self._available_providers = ["CPUExecutionProvider", "CUDAExecutionProvider"]
         self._session_instance = MagicMock()
         self.last_providers = None
+        self._raise_on = set()
         self.InferenceSession = MagicMock(side_effect=self._create_session)
         self.get_available_providers = MagicMock(side_effect=lambda: self._available_providers)
-    
+
     def _create_session(self, model_path, providers=None, **kwargs):
         self.last_providers = providers
+        if _hashable(providers) in self._raise_on:
+            raise RuntimeError(f"InferenceSession failed for providers {providers!r}")
         return self._session_instance
-    
+
     def set_available_providers(self, providers):
         self._available_providers = list(providers)
+
+    def raise_on(self, providers):
+        """Make ``InferenceSession`` raise for the given provider list(s).
+
+        Each entry is keyed on the exact ``providers`` argument passed to
+        ``InferenceSession``, so a test can make the first (configured) attempt
+        fail while the CPU retry succeeds, or make both attempts fail.
+        """
+        for entry in providers:
+            self._raise_on.add(_hashable(entry))
 
 
 def _patch_onnxruntime(mock_ort):
@@ -382,3 +407,155 @@ def test_gpu_mem_limit_rejects_nonpositive(tmp_path, caplog):
         finally:
             _unpatch_onnxruntime(original_ort)
             _unpatch_tokenizer(original_tokenizer)
+
+
+def test_cpu_retry_when_configured_provider_fails(tmp_path, caplog):
+    """CUDA configured and available; the CUDA InferenceSession fails and the
+    CPU retry with ['CPUExecutionProvider'] succeeds, keeping embed_mode 'onnx'
+    with CPU as the last providers used.
+    """
+    from taosmd.vector_memory import VectorMemory
+    from taosmd import config as cfg
+
+    data_dir = tmp_path / "taosmd"
+    data_dir.mkdir()
+
+    cfg.set_model_role("embedder_provider", "CUDAExecutionProvider", data_dir=str(data_dir))
+    cfg.set_model_role("embedder_gpu_mem_mb", "2048", data_dir=str(data_dir))
+
+    mock_ort = _ORTMock()
+    mock_ort.set_available_providers(["CPUExecutionProvider", "CUDAExecutionProvider"])
+    expected = [
+        ("CUDAExecutionProvider", {"gpu_mem_limit": 2048 * 1024 * 1024}),
+        "CPUExecutionProvider",
+    ]
+    mock_ort.raise_on([expected])
+    original_ort = _patch_onnxruntime(mock_ort)
+    original_tokenizer, _ = _patch_tokenizer()
+
+    try:
+        caplog.set_level(logging.WARNING)
+        vm = VectorMemory(
+            db_path=str(data_dir / "vm.db"),
+            embed_mode="onnx",
+            onnx_path="models/minilm-onnx",
+            data_dir=str(data_dir),
+        )
+        _run(vm.init())
+
+        # The configured attempt failed and the CPU retry was used
+        assert mock_ort.last_providers == ["CPUExecutionProvider"], (
+            f"Expected CPU retry, got {mock_ort.last_providers!r}"
+        )
+        assert vm._embed_mode == "onnx", f"Expected embed_mode onnx, got {vm._embed_mode!r}"
+
+        # Exactly one warning, naming the configured provider
+        warnings = [
+            r
+            for r in caplog.records
+            if r.name == "taosmd.vector_memory" and r.levelno >= logging.WARNING
+        ]
+        assert len(warnings) == 1, (
+            f"Expected 1 warning, got {len(warnings)}: {[w.message for w in warnings]}"
+        )
+        assert "CUDAExecutionProvider" in warnings[0].message
+
+        _run(vm.close())
+    finally:
+        _unpatch_onnxruntime(original_ort)
+        _unpatch_tokenizer(original_tokenizer)
+
+
+def test_both_attempts_fail_qmd_fallback_one_warning(tmp_path, caplog):
+    """CUDA configured and available; both the CUDA attempt and the CPU retry
+    fail, so the store falls back to QMD with exactly one warning naming the
+    configured provider and keeping the setup.sh guidance.
+    """
+    from taosmd.vector_memory import VectorMemory
+    from taosmd import config as cfg
+
+    data_dir = tmp_path / "taosmd"
+    data_dir.mkdir()
+
+    cfg.set_model_role("embedder_provider", "CUDAExecutionProvider", data_dir=str(data_dir))
+    cfg.set_model_role("embedder_gpu_mem_mb", "2048", data_dir=str(data_dir))
+
+    mock_ort = _ORTMock()
+    mock_ort.set_available_providers(["CPUExecutionProvider", "CUDAExecutionProvider"])
+    cuda_providers = [
+        ("CUDAExecutionProvider", {"gpu_mem_limit": 2048 * 1024 * 1024}),
+        "CPUExecutionProvider",
+    ]
+    mock_ort.raise_on([cuda_providers, ["CPUExecutionProvider"]])
+    original_ort = _patch_onnxruntime(mock_ort)
+    original_tokenizer, _ = _patch_tokenizer()
+
+    try:
+        caplog.set_level(logging.WARNING)
+        vm = VectorMemory(
+            db_path=str(data_dir / "vm.db"),
+            embed_mode="onnx",
+            onnx_path="models/minilm-onnx",
+            data_dir=str(data_dir),
+        )
+        _run(vm.init())
+
+        # Fell back to QMD
+        assert vm._embed_mode == "qmd", f"Expected embed_mode qmd, got {vm._embed_mode!r}"
+
+        # Exactly one WARNING record total (not a filtered subset), naming the
+        # configured provider and keeping the setup.sh guidance.
+        warnings = [
+            r
+            for r in caplog.records
+            if r.name == "taosmd.vector_memory" and r.levelno >= logging.WARNING
+        ]
+        assert len(warnings) == 1, (
+            f"Expected exactly 1 warning, got {len(warnings)}: {[w.message for w in warnings]}"
+        )
+        message = warnings[0].message
+        assert "CUDAExecutionProvider" in message
+        assert "scripts/setup.sh" in message
+
+        _run(vm.close())
+    finally:
+        _unpatch_onnxruntime(original_ort)
+        _unpatch_tokenizer(original_tokenizer)
+
+
+def test_lfs_pointer_reraised_before_cpu_retry(tmp_path):
+    """A Git-LFS pointer RuntimeError is re-raised before any CPU retry.
+
+    Retrying cannot fix an LFS pointer, so init() must raise rather than fall
+    back through the CPU retry, and InferenceSession must never be called with
+    CPU.
+    """
+    from taosmd.vector_memory import VectorMemory
+    from taosmd import config as cfg
+
+    data_dir = tmp_path / "taosmd"
+    data_dir.mkdir()
+
+    cfg.set_model_role("embedder_provider", "CUDAExecutionProvider", data_dir=str(data_dir))
+
+    mock_ort = _ORTMock()
+    mock_ort.set_available_providers(["CPUExecutionProvider", "CUDAExecutionProvider"])
+    original_ort = _patch_onnxruntime(mock_ort)
+    original_tokenizer, _ = _patch_tokenizer()
+
+    try:
+        with patch("taosmd.vector_memory._is_lfs_pointer", return_value=True):
+            vm = VectorMemory(
+                db_path=str(data_dir / "vm.db"),
+                embed_mode="onnx",
+                onnx_path="models/minilm-onnx",
+                data_dir=str(data_dir),
+            )
+            with pytest.raises(RuntimeError, match="Git LFS pointer"):
+                _run(vm.init())
+            # No InferenceSession call was attempted (re-raised before retry)
+            assert mock_ort.last_providers is None
+            assert vm._embed_mode == "onnx"
+    finally:
+        _unpatch_onnxruntime(original_ort)
+        _unpatch_tokenizer(original_tokenizer)
