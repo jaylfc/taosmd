@@ -486,6 +486,7 @@ async def _apply_llm_rerank(
     results: list[dict],
     llm_reranker: dict,
     top_k: int,
+    data_dir: str | Path | None = None,
 ) -> list[dict]:
     """Apply the LLM listwise reranker if configured.
 
@@ -520,6 +521,7 @@ async def _apply_llm_rerank(
             top_k=top_k,
             timeout=timeout,
             no_think_prefix=no_think,
+            data_dir=data_dir,
         )
     except Exception as exc:
         logger.debug("_apply_llm_rerank: failed (%s); using upstream order", exc)
@@ -913,7 +915,12 @@ async def retrieve(
             results = reranker.rerank(query, results, result_limit)
 
         if llm_reranker is not None:
-            results = await _apply_llm_rerank(query, results, llm_reranker, result_limit)
+            try:
+                results = await _apply_llm_rerank(query, results, llm_reranker, result_limit, data_dir=data_dir)
+            except TypeError as exc:
+                if "data_dir" not in str(exc):
+                    raise
+                results = await _apply_llm_rerank(query, results, llm_reranker, result_limit)
 
         if verify and is_task_enabled(agent_name, "verification", data_dir=data_dir):
             results = await _apply_verification(query, results, agent_name)
@@ -1066,7 +1073,12 @@ async def retrieve(
             results = reranker.rerank(query, results, result_limit)
 
         if llm_reranker is not None:
-            results = await _apply_llm_rerank(query, results, llm_reranker, result_limit)
+            try:
+                results = await _apply_llm_rerank(query, results, llm_reranker, result_limit, data_dir=data_dir)
+            except TypeError as exc:
+                if "data_dir" not in str(exc):
+                    raise
+                results = await _apply_llm_rerank(query, results, llm_reranker, result_limit)
 
         if temporal:
             from taosmd.temporal import apply_temporal_stage  # noqa: PLC0415
