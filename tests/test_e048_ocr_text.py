@@ -219,6 +219,64 @@ def test_empty_ocr_count_cumulative_across_calls(monkeypatch, tmp_path):
     assert embedder.provenance()["empty_ocr_count"] == 1
 
 
+def test_provenance_with_custom_tesseract_cmd(monkeypatch, tmp_path):
+    from benchmarks.e048 import ocr_text
+    import pytesseract
+
+    onnx_dir = tmp_path / "models" / "minilm-onnx"
+    _write_minilm_files(onnx_dir)
+
+    monkeypatch.setattr(
+        pytesseract.pytesseract,
+        "tesseract_cmd",
+        "/usr/bin/fake_tesseract",
+    )
+
+    monkeypatch.setattr(
+        ocr_text.subprocess,
+        "run",
+        lambda *args, **kwargs: _FakeCompletedProcess(
+            "/usr/bin/fake_tesseract 5.5.0\n"
+        ),
+    )
+
+    StubVM.instances = []
+    from benchmarks.e048 import caption_text
+    monkeypatch.setattr(caption_text, "VectorMemory", StubVM)
+
+    embedder = ocr_text.OcrTextImageEmbedder(onnx_dir=str(onnx_dir))
+
+    prov = embedder.provenance()
+    # custom tesseract_cmd is used for version probe
+    assert prov["ocr_version"] == "/usr/bin/fake_tesseract 5.5.0"
+    assert prov["revision"] == "/usr/bin/fake_tesseract 5.5.0"
+
+
+def test_os_error_raises_runtime_error_naming_executable(monkeypatch, tmp_path):
+    from benchmarks.e048 import ocr_text
+    import pytesseract
+
+    onnx_dir = tmp_path / "models" / "minilm-onnx"
+    _write_minilm_files(onnx_dir)
+
+    monkeypatch.setattr(
+        pytesseract.pytesseract,
+        "tesseract_cmd",
+        "/usr/bin/permission_denied_tesseract",
+    )
+
+    monkeypatch.setattr(
+        ocr_text.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            PermissionError(13, "Permission denied", None)
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="permission_denied_tesseract"):
+        ocr_text.OcrTextImageEmbedder(onnx_dir=str(onnx_dir))
+
+
 class _FakeCompletedProcess:
     def __init__(self, stdout: str):
         self.stdout = stdout
@@ -266,7 +324,7 @@ def test_missing_tesseract_raises_clear_error(monkeypatch, tmp_path):
         ),
     )
 
-    with pytest.raises(RuntimeError, match="tesseract"):
+    with pytest.raises(RuntimeError, match="binary not found"):
         ocr_text.OcrTextImageEmbedder(onnx_dir=str(onnx_dir))
 
 
@@ -286,7 +344,7 @@ def test_broken_tesseract_raises_clear_error(monkeypatch, tmp_path):
         ),
     )
 
-    with pytest.raises(RuntimeError, match="tesseract"):
+    with pytest.raises(RuntimeError, match="--version failed"):
         ocr_text.OcrTextImageEmbedder(onnx_dir=str(onnx_dir))
 
 
