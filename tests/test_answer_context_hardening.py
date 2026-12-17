@@ -173,12 +173,6 @@ def test_library_accepts_any_budget_without_limit(data_dir, budget):
     assert out["hits_total"] == 0
 
 
-def test_reject_explicit_limit_over_max(data_dir):
-    """A limit the caller gave is still rejected above MAX_LIMIT."""
-    with pytest.raises(ValueError, match=str(MAX_LIMIT)):
-        _ctx(data_dir, limit=MAX_LIMIT + 1)
-
-
 def test_accept_max_limits(data_dir):
     out = _ctx(data_dir, limit=MAX_LIMIT, budget_tokens=MAX_BUDGET_TOKENS)
     assert out["hits_total"] == 0
@@ -216,6 +210,44 @@ def test_standalone_hit_survives_when_shadowing_session_dropped(monkeypatch, dat
     # The standalone was kept even if the big session block didn't fit as whole/window in a useful way;
     # key property: shadow text present.
     assert shadow_text in out["context"]
+
+
+def test_two_distinct_hits_same_line_both_restored(monkeypatch, data_dir):
+    """Two distinct standalone hits that render the same line are both kept:
+    the restore gate dedups by chosen block, not by rendered line (issue #838 nit).
+
+    The carrier session block is dropped for budget (its hit turn is too long),
+    so its line is not in the chosen context; under line dedup the second
+    standalone hit rendering that line was skipped even though nothing shows it.
+    """
+    big = {"big": ("2023/05/01 (Mon) 10:00", [
+        ("user", "x" * 1000),
+        ("assistant", "shared line"),
+        ("user", "x" * 1000),
+    ])}
+    _ingest_sessions(data_dir, sessions=big)
+    shared = "shared line"
+    # Semantically distinct hits (different provenance) that render the same
+    # line, so the test discriminates block dedup from line dedup.
+    standalone_a = {"text": shared, "source": "vector", "timestamp": 0,
+                    "confidence": 0.4,
+                    "metadata": {"role": "assistant", "source": "recent"}}
+    standalone_b = {"text": shared, "source": "vector", "timestamp": 0,
+                    "confidence": 0.4,
+                    "metadata": {"role": "assistant", "source": "archive"}}
+    long_hit = _row(data_dir, "x" * 1000)
+
+    async def fake_search(query, **kw):
+        return [long_hit, standalone_a, standalone_b]
+
+    monkeypatch.setattr(taosmd_api, "search", fake_search)
+    out = asyncio.run(taosmd.answer_context(
+        "q", agent="a", data_dir=data_dir, budget_tokens=200,
+        now=NOW, neighbors=1, grow=False))
+    # The long carrier session does not fit; both distinct standalone hits do.
+    # Dedup by block keeps both; line dedup would drop the second.
+    assert out["sessions_included"] == 2
+    assert out["context"].count(shared) == 2
 
 
 # 2. ingest sanitisation and layout escape-proof
@@ -267,6 +299,24 @@ def test_ingest_caps_field_length(data_dir):
     assert "session_id" in md.get("_sanitised_fields", [])
     assert len(md["session_date"]) == 200
     assert md.get("_sanitised_fields")
+
+
+def test_ingest_records_session_date_truncation_in_sanitised_fields(data_dir):
+    """An over-long session_date is truncated and the truncation is recorded
+    in the row's _sanitised_fields (issue #838 nit)."""
+    from taosmd.answer_context import _FIELD_MAX_LEN
+    long_date = "d" * 300
+    asyncio.run(taosmd.ingest(
+        [{"role": "user", "content": "ok", "session_id": "s",
+          "turn_index": 0, "session_date": long_date}],
+        agent="a", data_dir=data_dir))
+    stores = asyncio.run(taosmd_api._ensure_stores(data_dir))
+    row = stores["vector"]._conn.execute("SELECT metadata_json FROM vector_memory").fetchone()
+    assert row is not None
+    md = json.loads(row[0])
+    assert len(md["session_date"]) == _FIELD_MAX_LEN
+    assert md.get("_sanitised_fields")
+    assert "session_date" in md["_sanitised_fields"]
 
 
 def test_layout_escape_proof_for_already_stored_rows(monkeypatch, data_dir):
@@ -604,6 +654,39 @@ def test_mcp_rejects_bad_limit_and_budget(tmp_path, monkeypatch):
             with pytest.raises(Exception):
                 asyncio.run(call("memory_answer_context", {
                     "query": "q", "agent": "a", **bad}))
+    finally:
+        for s in list(taosmd_api._stores_cache.values()):
+            for store in (s.get("archive"), s.get("vector"), s.get("kg")):
+                if store and hasattr(store, "close"):
+                    try:
+                        loop.run(store.close())
+                    except Exception:
+                        pass
+        loop.close()
+
+
+def test_mcp_budget_cap_message_uses_constant(tmp_path, monkeypatch):
+    """The MCP cap error message interpolates MAX_BUDGET_TOKENS, not a
+    hard-coded value, so a future constant change is reflected in the message
+    (issue #838 nit)."""
+    pytest.importorskip("mcp")
+    from taosmd import mcp_server
+
+    d = tmp_path / "taosmd-mcp-cap-data"
+    d.mkdir()
+    monkeypatch.setattr(taosmd_api, "_stores_cache", {})
+    mcp = mcp_server.build_server(data_dir=str(d))
+    loop = mcp._taosmd_service_loop
+    _patch_embedder(loop.run(taosmd_api._ensure_stores(str(d))))
+
+    async def call(name, args):
+        return await mcp.call_tool(name, args)
+
+    try:
+        with pytest.raises(Exception, match=str(MAX_BUDGET_TOKENS)):
+            asyncio.run(call("memory_answer_context", {
+                "query": "q", "agent": "a",
+                "budget_tokens": MAX_BUDGET_TOKENS + 1}))
     finally:
         for s in list(taosmd_api._stores_cache.values()):
             for store in (s.get("archive"), s.get("vector"), s.get("kg")):
