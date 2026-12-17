@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 
 import httpx
 from unittest import mock
@@ -312,7 +313,7 @@ def test_ollama_gateway_no_name_error():
     asyncio.run(run())
 
 
-def test_ollama_gateway_job_id_logging():
+def test_ollama_gateway_job_id_logging(caplog):
     """Ensure gateway job-id lookup works on Ollama path without NameError."""
     async def run():
         calls = {"ollama_generate": 0}
@@ -332,4 +333,7 @@ def test_ollama_gateway_job_id_logging():
         await client.aclose()
         assert text == "OLLAMA-TEXT"
         assert calls["ollama_generate"] == 1
-    asyncio.run(run())
+
+    with caplog.at_level(logging.INFO, logger="taosmd.llm_complete"):
+        asyncio.run(run())
+    assert "job-123" in caplog.text

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sys
 
+from tests.test_embed_device import _install_sentence_transformers_fake
+
 from taosmd.gpu_lease import resolve_device
 
 from unittest.mock import patch
@@ -15,6 +17,9 @@ from taosmd.vector_memory import VectorMemory
 def _make_vmem_with_lease_autobuild(tmp_path, monkeypatch, gpu_require_lease=True):
     """VectorMemory with gpu_require_lease=True and no injected lease_client."""
     monkeypatch.setitem(sys.modules, "bm25s", None)
+
+    device_capture = {}
+    _install_sentence_transformers_fake(monkeypatch, tmp_path, device_capture)
 
     # Monkeypatch config to return a lease URL
     from taosmd import config as cfg
