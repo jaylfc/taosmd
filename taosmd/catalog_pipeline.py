@@ -162,8 +162,7 @@ class CatalogPipeline:
 
         return (1, None)
 
-    @staticmethod
-    def _preferred_served_model(models: list[str]) -> str | None:
+    def _preferred_served_model(self, models: list[str]) -> str | None:
         """Return the pinned/configured memory model when served, else models[0].
 
         ``resolve_memory_model`` returns a ``provider:model`` string; only the
@@ -171,7 +170,8 @@ class CatalogPipeline:
         """
         if not models:
             return None
-        pinned = resolve_memory_model()
+        # The pipeline's own data_dir, so a custom install's pin is the one honoured.
+        pinned = resolve_memory_model(data_dir=self._data_dir)
         if pinned:
             _, pinned_name = split_provider(pinned)
             if pinned_name and pinned_name in models:

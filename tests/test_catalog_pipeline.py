@@ -268,6 +268,29 @@ class TestPipelineOpenAIGatewayTier:
         assert tier == 2, f"Expected tier 2, got {tier}"
         assert model == "qwen3:4b", f"Expected pinned qwen3:4b, got {model!r}"
 
+    def test_pinned_model_is_resolved_from_the_pipeline_data_dir(self, monkeypatch):
+        """The pin is read from the pipeline's data_dir, not the default config dir."""
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.httpx.AsyncClient",
+            self._client(v1_models=["llama3:8b", "qwen3:4b"]),
+        )
+        seen = []
+
+        def fake_resolve(fallback=None, **kw):
+            seen.append(kw.get("data_dir"))
+            return "ollama:qwen3:4b" if kw.get("data_dir") == custom else "ollama:llama3:8b"
+
+        monkeypatch.setattr("taosmd.catalog_pipeline.resolve_memory_model", fake_resolve)
+        custom = str(self.tmp / "custom-data")
+        pipeline = self._make_pipeline(llm_backend="openai")
+        pipeline._data_dir = custom
+
+        tier, model = _run(pipeline.detect_best_tier())
+
+        assert tier == 2
+        assert model == "qwen3:4b", f"pin from the default dir won: {model!r}"
+        assert seen and all(d == custom for d in seen)
+
     def test_detect_best_tier_ollama_v1_models_any_name_stays_tier_1(self, monkeypatch):
         """backend=ollama, /api_tags and /v1_models list only llama3.1:8b and
         nomic-embed-text (a real Ollama answers both) -> tier stays 1, the

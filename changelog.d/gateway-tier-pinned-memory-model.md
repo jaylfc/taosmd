@@ -11,3 +11,4 @@
   models (e.g. `llama3.1:8b` plus `nomic-embed-text`) stays at tier 1
   instead of being promoted to tier 2 and naming an embedding model. The
   `detect_best_tier()` docstring now matches the code.
+- The pinned memory model is read from the pipeline's own data_dir when choosing among served models, so a custom install's pin is honoured.
