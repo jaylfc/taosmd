@@ -620,7 +620,7 @@ def test_ensure_reranker_and_loader_same_path(tmp_path, monkeypatch):
 
     monkeypatch.setattr(recipes, "_fetch_reranker_onnx", mock_fetch)
 
-    recipes.ensure_reranker_model(data_dir=str(data_dir), block=False)
+    recipes.ensure_reranker_model(data_dir=str(data_dir), block=True)
     setup_path = captured_setup_path.get("dest")
 
     # They must be the same absolute path
