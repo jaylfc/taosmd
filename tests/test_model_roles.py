@@ -112,9 +112,11 @@ def test_defaults_unchanged_without_config(tmp_path):
     assert captured_model.get("model") == "qwen3:4b", f"expand_query_llm model: {captured_model.get('model')}"
 
     # Test CrossEncoderReranker defaults
-    # We don't have a model, so available=False, but we can check the constructor defaults
+    # No config and no model under data_dir: target is <data_dir>/models/cross-encoder-onnx
+    # (the default changed on purpose: the loader and setup now share one path
+    # under the served data dir, not the process working directory).
     reranker = CrossEncoderReranker(data_dir=str(data_dir))
-    assert reranker._onnx_path == "models/cross-encoder-onnx", f"reranker path: {reranker._onnx_path}"
+    assert reranker._onnx_path == str(data_dir / "models" / "cross-encoder-onnx"), f"reranker path: {reranker._onnx_path}"
     assert reranker._provider == "CPUExecutionProvider", f"reranker provider: {reranker._provider}"
 
 
@@ -454,9 +456,10 @@ def test_reranker_uses_served_data_dir_path(tmp_path, monkeypatch):
     ))
 
     # The reranker should have been constructed with the served data dir's model path
-    # The config value is used as-is (relative path)
-    assert captured_path["onnx_path"] == "models/cross-encoder-onnx", \
-        f"Expected onnx_path='models/cross-encoder-onnx', got {captured_path['onnx_path']}"
+    # A relative configured cross_encoder_path resolves under the served data_dir,
+    # never under HOME and never silently replaced by the default.
+    assert captured_path["onnx_path"] == str(served_data_dir / "models" / "cross-encoder-onnx"), \
+        f"Expected onnx_path={served_data_dir / 'models' / 'cross-encoder-onnx'}, got {captured_path['onnx_path']}"
     assert captured_path["data_dir"] == str(served_data_dir), \
         f"Expected data_dir={served_data_dir}, got {captured_path['data_dir']}"
 
@@ -584,3 +587,109 @@ def test_embed_device_invalid_config_falls_back_to_auto(tmp_path, monkeypatch, c
     assert any(
         "botched" in rec.getMessage() for rec in caplog.records
     ), f"expected a warning naming 'botched', got: {[r.getMessage() for r in caplog.records]}"
+
+
+# ===== NEW TESTS FOR BLOCKERS =====
+
+def test_ensure_reranker_and_loader_same_path(tmp_path, monkeypatch):
+    """(a) From a different CWD with an empty served data_dir, ensure_reranker_model
+    and the CrossEncoderReranker loader must target the SAME absolute path.
+    Assert setup-path == loader-path end to end (monkeypatch the download to record its target)."""
+    from taosmd.cross_encoder import CrossEncoderReranker
+    from taosmd import recipes
+
+    # Create served data dir (empty)
+    data_dir = tmp_path / "served-data"
+    data_dir.mkdir()
+
+    # Change to a different CWD
+    cwd_root = tmp_path / "cwd"
+    cwd_root.mkdir()
+    monkeypatch.chdir(cwd_root)
+
+    # Get the path from CrossEncoderReranker
+    reranker = CrossEncoderReranker(data_dir=str(data_dir))
+    loader_path = reranker._onnx_path
+
+    # Get the path from ensure_reranker_model (monkeypatch download to capture target)
+    captured_setup_path = {}
+
+    def mock_fetch(dest, on_progress):
+        captured_setup_path["dest"] = dest
+        raise RuntimeError("Mocked fetch")
+
+    monkeypatch.setattr(recipes, "_fetch_reranker_onnx", mock_fetch)
+
+    recipes.ensure_reranker_model(data_dir=str(data_dir), block=False)
+    setup_path = captured_setup_path.get("dest")
+
+    # They must be the same absolute path
+    assert setup_path == loader_path, f"Setup path {setup_path} != Loader path {loader_path}"
+    import os
+    assert os.path.isabs(setup_path), f"Setup path should be absolute: {setup_path}"
+    assert os.path.isabs(loader_path), f"Loader path should be absolute: {loader_path}"
+
+
+def test_relative_configured_path_both_cases(tmp_path, monkeypatch):
+    """(c) Both cases for a relative configured path:
+    - a model present under the resolved data_dir is used
+    - an absent model is reported/fetched at that same resolved path (not CWD)."""
+    from taosmd.cross_encoder import CrossEncoderReranker
+    from taosmd import recipes
+    import os
+
+    # Create served data dir with config
+    served_data_dir = tmp_path / "served-data"
+    served_data_dir.mkdir()
+
+    # Change to a different CWD
+    cwd_root = tmp_path / "cwd"
+    cwd_root.mkdir()
+    monkeypatch.chdir(cwd_root)
+
+    # Config in served data dir with relative path
+    config_path = served_data_dir / "config.json"
+    config_path.write_text(json.dumps({
+        "models": {
+            "cross_encoder_path": "models/custom-reranker",
+            "cross_encoder_provider": "CPUExecutionProvider"
+        }
+    }))
+
+    expected_path = str(served_data_dir / "models" / "custom-reranker")
+
+    # --- Case 1: Model PRESENT under resolved data_dir ---
+    present_model_dir = served_data_dir / "models" / "custom-reranker"
+    present_model_dir.mkdir(parents=True)
+    (present_model_dir / "model.onnx").write_bytes(b"present-model")
+
+    reranker = CrossEncoderReranker(data_dir=str(served_data_dir))
+    loader_path = reranker._onnx_path
+    assert loader_path == expected_path, f"Case 1: Loader path {loader_path} != expected {expected_path}"
+    assert os.path.exists(loader_path), "Case 1: Model should exist (present case)"
+
+    # Clean up for case 2
+    import shutil
+    shutil.rmtree(present_model_dir)
+
+    # --- Case 2: Model ABSENT under resolved data_dir ---
+    reranker2 = CrossEncoderReranker(data_dir=str(served_data_dir))
+    loader_path2 = reranker2._onnx_path
+    assert loader_path2 == expected_path, f"Case 2: Loader path {loader_path2} != expected {expected_path}"
+    assert not os.path.exists(loader_path2), "Case 2: Model should not exist (absent case)"
+
+    # ensure_reranker_model should also target the same resolved path
+    captured_setup_path = {}
+
+    def mock_fetch(dest, on_progress):
+        captured_setup_path["dest"] = dest
+        raise RuntimeError("Mocked fetch")
+
+    monkeypatch.setattr(recipes, "_fetch_reranker_onnx", mock_fetch)
+
+    recipes.ensure_reranker_model(data_dir=str(served_data_dir), block=False)
+    setup_path = captured_setup_path.get("dest")
+
+    assert setup_path == expected_path, f"Case 2: Setup path {setup_path} != expected {expected_path}"
+    assert setup_path == loader_path2, f"Case 2: Setup path {setup_path} != Loader path {loader_path2}"
+
