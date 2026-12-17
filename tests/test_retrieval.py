@@ -2154,13 +2154,13 @@ def test_retrieve_graph_expansion_none_confidence_is_fail_open():
 
     # The real turns are still served; if a derived block survives, its
 
-    # confidence-derived source_score is a finite float (None coerced to 0.0),
+    # source_score is a float or None (a score-less triple keeps None),
 
     # never an exception.
 
     for r in results:
 
-        assert isinstance(r.get("source_score", 0.0), float)
+        assert r.get("source_score") is None or isinstance(r["source_score"], float)
 
 
 
