@@ -727,37 +727,23 @@ def test_adapt_archive_uses_full_content():
 
 
 def test_adapt_archive_truncates_at_2000():
+    """Archive hit text is cut to exactly ARCHIVE_TEXT_MAX_CHARS characters."""
+    from taosmd.retrieval import ARCHIVE_TEXT_MAX_CHARS
 
-    """Archive hit text is truncated to ARCHIVE_TEXT_MAX_CHARS when it exceeds the limit."""
-
-    long_content = "word " * 300  # ~1200 chars
-
+    assert ARCHIVE_TEXT_MAX_CHARS == 2000
+    content = "x" * 2500
     raw = [
-
         {
-
             "id": 1,
-
             "summary": "",
-
-            "data_json": json.dumps({"content": long_content}),
-
+            "data_json": json.dumps({"content": content}),
             "event_type": "conversation",
-
             "timestamp": 1744531200.0,
-
         },
-
     ]
-
     results = _adapt_archive(raw)
-
     assert len(results) == 1
-
-    assert len(results[0]["text"]) <= 2000
-
-
-
+    assert results[0]["text"] == content[:2000]
 
 
 def test_adapt_archive_source_score():
@@ -2212,80 +2198,70 @@ def test_retrieve_graph_expansion_on_appends_derived_block_fast():
 
 
 
-def test_end_to_end_archive_span_dedup_and_confidence(tmp_path):
-    """End-to-end test for archive span dedup and confidence/score_kind behavior.
-    
-    - Ingest content into a temp data_dir.
-    - The vector store embeds the text; the archive stores the full turn.
-    - When searching, archive hits that duplicate a vector hit's archive_span_id
-      are dropped. A non-matching archive hit is kept with full content.
-    - The kept archive hit has confidence 0.0 and score_kind 'none'.
+def test_end_to_end_archive_span_dedup_and_confidence(tmp_path, monkeypatch):
+    """Archive hits that duplicate a vector hit's span are dropped; others stay.
+
+    Two turns are ingested (archived and embedded). A third archive row is
+    recorded straight into the archive, so it has no vector row and cannot be a
+    duplicate. All three match the query by keyword. The vector hits must be
+    present, the archive hits for their spans absent, and the extra archive hit
+    present with a null score (confidence 0.0, score_kind "none").
     """
     import asyncio
-    
-    # data_dir is provided by the tmp_path fixture
-    data_dir = tmp_path
-    
+    import hashlib
+
+    from taosmd import api as taosmd_api
+
+    data_dir = str(tmp_path / "taosmd-data")
+    monkeypatch.setattr(taosmd_api, "_stores_cache", {})
+    orig = taosmd_api._ensure_stores
+
+    async def _fake_embed(text, task="search_document"):
+        bits = hashlib.sha256(text.encode("utf-8")).digest()
+        return [1.0 if bits[i // 8] >> (i % 8) & 1 else -1.0 for i in range(256)]
+
+    async def _ensure(data_dir=None):
+        stores = await orig(data_dir)
+        stores["vector"].embed = _fake_embed
+        return stores
+
+    monkeypatch.setattr(taosmd_api, "_ensure_stores", _ensure)
+
+    turns = [
+        {"role": "user", "content": "Zephyrquill memory system development notes"},
+        {"role": "assistant", "content": "Working on the zephyrquill memory pipeline today."},
+    ]
+    asyncio.run(taosmd_api.ingest(turns, agent="test-agent", data_dir=data_dir))
+
+    stores = asyncio.run(taosmd_api._ensure_stores(data_dir))
+    extra_text = "Archive only zephyrquill remark that has no vector row at all"
+    extra_id = asyncio.run(stores["archive"].record(
+        "conversation",
+        {"role": "user", "content": extra_text},
+        agent_name="test-agent",
+        summary=extra_text[:80],
+    ))
+
     try:
-        # Set up stores
-        from taosmd import api as taosmd_api
-        
-        # Ingest two turns that will be embedded and archived
-        # Turn 1: content that will be vector-embedded and archived
-        turn1 = [
-            {"role": "user", "content": "First turn about taOS memory system development"},
-            {"role": "assistant", "content": "Working on the taOS memory pipeline, making good progress."},
-        ]
-        asyncio.run(taosmd_api.ingest(turn1, agent="test-agent", data_dir=str(data_dir)))
-        
-        # Turn 2: another turn
-        turn2 = [
-            {"role": "user", "content": "Second turn about project discussions"},
-            {"role": "assistant", "content": "Discussed the taOS project architecture and design decisions."},
-        ]
-        asyncio.run(taosmd_api.ingest(turn2, agent="test-agent", data_dir=str(data_dir)))
-        
-        # Now do a search that will hit both vector and archive
-        # We need to find hits that demonstrate the dedup and confidence behavior
-        hits = asyncio.run(taosmd_api.search("taOS memory system", agent="test-agent", data_dir=str(data_dir), limit=20))
-        
-        # Find archive hits
-        archive_hits = [h for h in hits if h.get("source") == "archive"]
-        vector_hits = [h for h in hits if h.get("source") == "vector"]
-        
-        # There should be at least some hits
-        assert len(hits) > 0, "expected some search results"
-        
-        # Test: a non-matching archive hit should be kept with full content
-        # and have confidence 0.0 and score_kind 'none'
-        non_matching_archive = None
-        for h in archive_hits:
-            # Check if this archive hit's source_id matches a vector hit's archive_span_id
-            # If not, it's a non-matching archive hit
-            is_duplicate = any(
-                str(h.get("source_id")) == str(vm.get("archive_span_id"))
-                for vm in [v.get("metadata", {}) for v in vector_hits]
-                if vm.get("archive_span_id")
-            )
-            if not is_duplicate:
-                non_matching_archive = h
-                break
-        
-        # If we have a non-matching archive hit, verify its properties
-        if non_matching_archive:
-            # Text should be full content (from data_json), not just summary
-            # The key point: confidence should be 0.0 and score_kind should be 'none'
-            assert non_matching_archive.get("confidence") == 0.0,                 f"expected confidence 0.0, got {non_matching_archive.get('confidence')}"
-            assert non_matching_archive.get("score_kind") == "none",                 f"expected score_kind 'none', got {non_matching_archive.get('score_kind')}"
-            # The text should differ from a short summary (content is longer)
-            # For short ingested content, we just verify the confidence/score_kind
-            # In a real scenario with 400+ char content, the full content would be preserved
-        
-        # Test: vector hits may be absent if embedder unavailable;
-        # the key assertion is about archive hit confidence/score_kind
-        if len(vector_hits) > 0:
-            assert len(vector_hits) > 0, "expected vector hits"
-        
+        hits = asyncio.run(taosmd_api.search(
+            "zephyrquill", agent="test-agent", data_dir=data_dir, limit=20))
     finally:
-        # No manual cleanup needed for tmp_path
-        pass
+        for st in list(taosmd_api._stores_cache.values()):
+            for store in (st.get("archive"), st.get("vector"), st.get("kg")):
+                if store and hasattr(store, "close"):
+                    asyncio.run(store.close())
+
+    vector_hits = [h for h in hits if h.get("source") == "vector"]
+    archive_hits = [h for h in hits if h.get("source") == "archive"]
+
+    assert len(vector_hits) == 2
+    span_ids = {str(_user_metadata(h)["archive_span_id"]) for h in vector_hits}
+    assert len(span_ids) == 2
+    # No archive hit repeats a vector hit's span.
+    assert not [h for h in archive_hits if str(h["metadata"]["id"]) in span_ids]
+    # The archive-only row survives, with full text and a null score.
+    extra = [h for h in archive_hits if str(h["metadata"]["id"]) == str(extra_id)]
+    assert len(extra) == 1
+    assert extra[0]["text"] == extra_text
+    assert extra[0]["confidence"] == 0.0
+    assert extra[0]["score_kind"] == "none"

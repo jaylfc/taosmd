@@ -99,7 +99,7 @@ def _adapt_kg(results: list[dict]) -> list[dict]:
                 "source": "kg",
                 "source_id": source_id,
                 "rank": rank,
-                "source_score": float(confidence) if confidence is not None else 0.0,
+                "source_score": float(confidence) if confidence is not None else None,
                 "metadata": {**r, "entity": entity},
             }
         )
