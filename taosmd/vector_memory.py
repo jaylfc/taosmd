@@ -470,18 +470,21 @@ class VectorMemory:
             from .config import get_gpu_require_lease
             gpu_require_lease = get_gpu_require_lease(data_dir)
         self._gpu_require_lease = bool(gpu_require_lease)
+        # An explicitly injected lease_client always wins, even when no lease URL
+        # is configured: require_lease alone must not force a hard-coded fallback.
+        if lease_client is not None:
+            self._lease_client = lease_client
         # Auto-build a GpuLeaseClient when require_lease is set and none was injected,
         # so a held lease is actually checked instead of silently skipped.
         if self._gpu_require_lease and self._lease_client is None:
             from .gpu_lease import GpuLeaseClient
             lease_url = get_gpu_lease_url(data_dir)
-            if lease_url is not None:
-                self._lease_client = GpuLeaseClient(lease_url)
-            else:
-                self._lease_client = GpuLeaseClient("http://localhost:8000/lease")
-        # Only override if a lease client was explicitly injected.
-        if lease_client is not None:
-            self._lease_client = lease_client
+            if lease_url is None:
+                raise ValueError(
+                    "gpu.require_lease is on but gpu.lease_url is not configured: "
+                    "set gpu.lease_url (or TAOSMD_GPU_LEASE_URL) to the lease URL"
+                )
+            self._lease_client = GpuLeaseClient(lease_url)
         # Score retrieval by sign-bit Hamming similarity instead of full-precision
         # cosine. Off by default; opt-in footprint/speed option for memory- or
         # CPU-constrained (SBC) deployments: vectors are stored as packed sign
