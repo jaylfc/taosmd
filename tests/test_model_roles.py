@@ -507,8 +507,8 @@ def test_api_search_shares_reranker_session_across_searches(tmp_path, monkeypatc
                         lambda *a, **k: _CEFakeTokenizer(codes))
 
     served_data_dir = _served_model_data_dir(tmp_path)
-    monkeypatch.setattr(recipes_module, "resolve_recipe",
-                        lambda agent, data_dir=None: _reranker_recipe())
+    monkeypatch.setattr(recipes_module, "resolve_recipe_in_memory",
+                        lambda agent, data_dir=None: (_reranker_recipe(), None))
     monkeypatch.setattr(taosmd_api, "_stores_cache", {})
 
     asyncio.run(taosmd_api.search("test", agent="test-agent",
@@ -542,8 +542,8 @@ def test_api_search_different_model_path_loads_second_session(tmp_path, monkeypa
             "cross_encoder_provider": "CPUExecutionProvider"
         }
     }))
-    monkeypatch.setattr(recipes_module, "resolve_recipe",
-                        lambda agent, data_dir=None: _reranker_recipe())
+    monkeypatch.setattr(recipes_module, "resolve_recipe_in_memory",
+                        lambda agent, data_dir=None: (_reranker_recipe(), None))
     monkeypatch.setattr(taosmd_api, "_stores_cache", {})
 
     asyncio.run(taosmd_api.search("test", agent="test-agent",
@@ -566,8 +566,8 @@ def test_api_search_concurrent_searches_load_session_once(tmp_path, monkeypatch)
                         lambda *a, **k: _CEFakeTokenizer(codes))
 
     served_data_dir = _served_model_data_dir(tmp_path)
-    monkeypatch.setattr(recipes_module, "resolve_recipe",
-                        lambda agent, data_dir=None: _reranker_recipe())
+    monkeypatch.setattr(recipes_module, "resolve_recipe_in_memory",
+                        lambda agent, data_dir=None: (_reranker_recipe(), None))
     monkeypatch.setattr(taosmd_api, "_stores_cache", {})
 
     async def run_all():

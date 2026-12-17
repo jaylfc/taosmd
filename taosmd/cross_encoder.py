@@ -56,6 +56,7 @@ _TOKENIZER_CONFIG_FILES = (
     "merges.txt",
     "vocab.json",
     "sentencepiece.bpe.model",
+    "spiece.model",
     "config.json",
 )
 
@@ -226,9 +227,10 @@ class CrossEncoderReranker:
             raise FileNotFoundError(f"No model.onnx found in {self._onnx_path}")
 
         entry = _get_or_load(self._model_file, self._onnx_path, self._provider, ort)
-        self._session = entry.session
-        self._tokenizer = entry.tokenizer
-        self._tokenize_lock = entry.tokenize_lock
+        with _CACHE_LOCK:
+            self._session = entry.session
+            self._tokenizer = entry.tokenizer
+            self._tokenize_lock = entry.tokenize_lock
 
     def _output_name(self) -> str:
         """Name of the session's first output, or a fallback when none exist.
@@ -369,7 +371,12 @@ class CrossEncoderReranker:
                     inputs["input_ids"], dtype=np.int64)
             # Scoring may proceed without the tokenizer lock.
             output = self._session.run(None, feed)
-            batch_scores = output[0]
+            if not output:
+                raise ValueError(
+                    f"Cross-encoder model at {self._onnx_path} produced no outputs. "
+                    f"Expected logits shaped (batch,), (batch, 1), or (batch, 2) "
+                    f"with at least one row."
+                )
             # Cross-encoder outputs logits; higher = more relevant
             logits = self._extract_logits(output, self._onnx_path)
             if len(logits) != len(batch):

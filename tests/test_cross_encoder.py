@@ -597,21 +597,6 @@ def test_concurrent_tokenize_does_not_raise_already_borrowed(tmp_path, monkeypat
     assert len(loaded) == 1
 
 
-_FILENAMES = [
-    "tokenizer.json",
-    "tokenizer.model",
-    "tokenizer_config.json",
-    "special_tokens_map.json",
-    "vocab.txt",
-    "merges.txt",
-    "vocab.json",
-    "sentencepiece.bpe.model",
-    "config.json",
-    "model.onnx",
-    "model.onnx_data",
-]
-
-
 @pytest.mark.parametrize("filename", _FILENAMES)
 def test_changed_file_reloads_and_releases_old_session(tmp_path, monkeypatch, filename):
     """Changing any fingerprint file (tokenizer, config, model, sidecar) reloads
@@ -676,10 +661,67 @@ def test_load_failure_keeps_non_default_batch_size(tmp_path, monkeypatch):
     model_dir = _ce_model_dir(tmp_path)
     monkeypatch.setattr("taosmd.cross_encoder._BATCH_SIZE", 4)
 
+    # Capture the instance constructed inside get_cached_reranker
+    constructed = {}
+    original_init = CrossEncoderReranker.__init__
+
+    def capturing_init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        constructed["instance"] = self
+
+    monkeypatch.setattr(CrossEncoderReranker, "__init__", capturing_init)
+
     returned = get_cached_reranker(onnx_path=str(model_dir))
 
+    assert returned is constructed["instance"]
     assert returned._session is None
     assert returned.batch_size == 4
+
+
+def test_two_instances_share_cache_entry(tmp_path, monkeypatch):
+    """Two instances calling _load concurrently must receive the same cache entry
+    (session, tokenizer, lock) by identity, not just equality."""
+    import threading
+    import transformers
+
+    codes = {"alpha": 1.0, "beta": 2.0}
+    loaded = _install_fake_onnxruntime(monkeypatch, codes)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained",
+                        lambda *a, **k: _CEFakeTokenizer(codes))
+
+    model_dir = _ce_model_dir(tmp_path, "shared-cache")
+    barrier = threading.Barrier(2)
+    results_a = {}
+    results_b = {}
+
+    def load_a():
+        r = CrossEncoderReranker(onnx_path=str(model_dir))
+        barrier.wait()  # Both threads at the cache lookup
+        r._load()
+        results_a["session"] = r._session
+        results_a["tokenizer"] = r._tokenizer
+        results_a["lock"] = r._tokenize_lock
+
+    def load_b():
+        r = CrossEncoderReranker(onnx_path=str(model_dir))
+        barrier.wait()  # Both threads at the cache lookup
+        r._load()
+        results_b["session"] = r._session
+        results_b["tokenizer"] = r._tokenizer
+        results_b["lock"] = r._tokenize_lock
+
+    t1 = threading.Thread(target=load_a)
+    t2 = threading.Thread(target=load_b)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    # Both instances must share the exact same objects by identity
+    assert results_a["session"] is results_b["session"]
+    assert results_a["tokenizer"] is results_b["tokenizer"]
+    assert results_a["lock"] is results_b["lock"]
+    assert len(loaded) == 1
 
 
 def test_batch_size_one_matches_one_pair_at_a_time(tmp_path, monkeypatch):
@@ -884,12 +926,12 @@ def test_cross_encoder_accepts_logits_2d_batch_2_uses_positive_class(tmp_path, m
     onnx_dir.mkdir()
     (onnx_dir / "model.onnx").write_bytes(b"placeholder")
 
-    # Fixed logits per call: each call returns (1, 2) for one sample
-    call_logits = [
-        np.array([[-2.0, 1.0]], dtype=np.float32),   # sample 0: positive=1.0
-        np.array([[-1.0, 3.0]], dtype=np.float32),   # sample 1: positive=3.0
-        np.array([[-3.0, 0.5]], dtype=np.float32),   # sample 2: positive=0.5
-    ]
+    # Batched logits: one call returns (3, 2) for three samples
+    batched_logits = np.array([
+        [-2.0, 1.0],   # sample 0: positive=1.0
+        [-1.0, 3.0],   # sample 1: positive=3.0
+        [-3.0, 0.5],   # sample 2: positive=0.5
+    ], dtype=np.float32)
 
     mock_session = MagicMock()
     mock_session.get_inputs.return_value = [
@@ -897,7 +939,7 @@ def test_cross_encoder_accepts_logits_2d_batch_2_uses_positive_class(tmp_path, m
         MagicMock(name="attention_mask"),
         MagicMock(name="token_type_ids"),
     ]
-    mock_session.run.side_effect = [[logits] for logits in call_logits]
+    mock_session.run.return_value = [batched_logits]
 
     def mock_tokenizer(*args, **kwargs):
         class MockTokenizer:
