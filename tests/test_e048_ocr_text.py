@@ -6,13 +6,19 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-
+import types
 from benchmarks.e048 import retrieval
 
+@ pytest.fixture(autouse=True)
+def fake_pytesseract(monkeypatch):
+    fake_pkg = types.ModuleType('pytesseract')
+    fake_sub = types.ModuleType('pytesseract.pytesseract')
+    fake_pkg.pytesseract = fake_sub
+    fake_sub.tesseract_cmd = '/usr/bin/fake_tesseract'
+    monkeypatch.setitem(sys.modules, 'pytesseract', fake_pkg)
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
 
 def _write_minilm_files(onnx_dir: Path) -> tuple[str, str]:
     onnx_dir.mkdir(parents=True, exist_ok=True)
@@ -24,7 +30,6 @@ def _write_minilm_files(onnx_dir: Path) -> tuple[str, str]:
     tok_path.write_bytes(tok_bytes)
     return _sha256_bytes(model_bytes), _sha256_bytes(tok_bytes)
 
-
 def _det_vec_from_text(text: str, task: str) -> np.ndarray:
     h = hashlib.sha256((text + ":" + task).encode("utf-8")).digest()
     arr = np.frombuffer(h * 12, dtype=np.uint8)[:384].astype(np.float32)
@@ -34,7 +39,6 @@ def _det_vec_from_text(text: str, task: str) -> np.ndarray:
         arr = np.ones(384, dtype=np.float32)
         norm = np.linalg.norm(arr)
     return (arr / norm).astype(np.float32)
-
 
 class StubVM:
     instances = []
@@ -55,7 +59,6 @@ class StubVM:
         self.embed_calls.append((text, task))
         return _det_vec_from_text(text, task)
 
-
 def test_import_does_not_import_pytesseract(monkeypatch, tmp_path):
     # Ensure pytesseract is not already imported by this test process in a way
     # that would mask the check; remove it if present.
@@ -66,7 +69,6 @@ def test_import_does_not_import_pytesseract(monkeypatch, tmp_path):
     import benchmarks.e048.ocr_text  # noqa: F401
 
     assert "pytesseract" not in sys.modules
-
 
 def test_ocr_text_reaches_embedder_unchanged_and_empty_counted(monkeypatch, tmp_path):
     from benchmarks.e048 import ocr_text
@@ -127,7 +129,6 @@ def test_ocr_text_reaches_embedder_unchanged_and_empty_counted(monkeypatch, tmp_
     assert np.allclose(out[1], empty_vec, atol=1e-5)
     assert np.allclose(out[2], empty_vec, atol=1e-5)
 
-
 def test_embed_queries_uses_same_text_embedder(monkeypatch, tmp_path):
     from benchmarks.e048 import ocr_text
 
@@ -151,7 +152,6 @@ def test_embed_queries_uses_same_text_embedder(monkeypatch, tmp_path):
     assert out.shape == (2, 384)
     assert out.dtype == np.float32
     assert np.allclose(np.linalg.norm(out, axis=1), 1.0, atol=1e-5)
-
 
 def test_provenance_fields(monkeypatch, tmp_path):
     from benchmarks.e048 import ocr_text
@@ -190,7 +190,6 @@ def test_provenance_fields(monkeypatch, tmp_path):
     _ = embedder.embed_items([])  # no-op
     assert embedder.provenance()["empty_ocr_count"] == 0
 
-
 def test_empty_ocr_count_cumulative_across_calls(monkeypatch, tmp_path):
     from benchmarks.e048 import ocr_text
 
@@ -218,7 +217,6 @@ def test_empty_ocr_count_cumulative_across_calls(monkeypatch, tmp_path):
     embedder.embed_items([])
     assert embedder.provenance()["empty_ocr_count"] == 1
 
-
 def test_provenance_with_custom_tesseract_cmd(monkeypatch, tmp_path):
     from benchmarks.e048 import ocr_text
     import pytesseract
@@ -236,7 +234,8 @@ def test_provenance_with_custom_tesseract_cmd(monkeypatch, tmp_path):
         ocr_text.subprocess,
         "run",
         lambda *args, **kwargs: _FakeCompletedProcess(
-            "/usr/bin/fake_tesseract 5.5.0\n"
+            "/usr/bin/fake_tesseract 5.5.0\n",
+            args=args,
         ),
     )
 
@@ -250,7 +249,6 @@ def test_provenance_with_custom_tesseract_cmd(monkeypatch, tmp_path):
     # custom tesseract_cmd is used for version probe
     assert prov["ocr_version"] == "/usr/bin/fake_tesseract 5.5.0"
     assert prov["revision"] == "/usr/bin/fake_tesseract 5.5.0"
-
 
 def test_os_error_raises_runtime_error_naming_executable(monkeypatch, tmp_path):
     from benchmarks.e048 import ocr_text
@@ -269,18 +267,17 @@ def test_os_error_raises_runtime_error_naming_executable(monkeypatch, tmp_path):
         ocr_text.subprocess,
         "run",
         lambda *args, **kwargs: (_ for _ in ()).throw(
-            PermissionError(13, "Permission denied", None)
+            OSError(13, "Permission denied")
         ),
     )
 
     with pytest.raises(RuntimeError, match="permission_denied_tesseract"):
         ocr_text.OcrTextImageEmbedder(onnx_dir=str(onnx_dir))
 
-
 class _FakeCompletedProcess:
-    def __init__(self, stdout: str):
+    def __init__(self, stdout: str, args: list = None):
         self.stdout = stdout
-
+        self.args = args or []
 
 def test_provenance_records_first_line_of_raw_tesseract_version(
     monkeypatch, tmp_path
@@ -294,7 +291,7 @@ def test_provenance_records_first_line_of_raw_tesseract_version(
         ocr_text.subprocess,
         "run",
         lambda *args, **kwargs: _FakeCompletedProcess(
-            "tesseract 5.4.1\n leptonica-1.84.1\n  libjpeg 8d\n"
+            "tesseract 5.4.1\n leptonica-1.84.1\n  libjpeg 8d\n",
         ),
     )
 
@@ -308,7 +305,6 @@ def test_provenance_records_first_line_of_raw_tesseract_version(
     # first line of the raw --version output, not a reformatted string
     assert prov["ocr_version"] == "tesseract 5.4.1"
     assert prov["revision"] == "tesseract 5.4.1"
-
 
 def test_missing_tesseract_raises_clear_error(monkeypatch, tmp_path):
     from benchmarks.e048 import ocr_text
@@ -326,7 +322,6 @@ def test_missing_tesseract_raises_clear_error(monkeypatch, tmp_path):
 
     with pytest.raises(RuntimeError, match="binary not found"):
         ocr_text.OcrTextImageEmbedder(onnx_dir=str(onnx_dir))
-
 
 def test_broken_tesseract_raises_clear_error(monkeypatch, tmp_path):
     import subprocess
@@ -346,7 +341,6 @@ def test_broken_tesseract_raises_clear_error(monkeypatch, tmp_path):
 
     with pytest.raises(RuntimeError, match="--version failed"):
         ocr_text.OcrTextImageEmbedder(onnx_dir=str(onnx_dir))
-
 
 def test_injected_ocr_fn_labeled_injected_ocr_fn(monkeypatch, tmp_path):
     from benchmarks.e048 import ocr_text
