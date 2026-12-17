@@ -10,7 +10,7 @@ Provable Memory: a zero-loss archive that is never overwritten, plus a verifier 
 
 Most memory systems pull facts out of your conversations and throw the source away. So when a fact is wrong, nothing flags it, and when it gets overwritten, the old version is gone without a trace. taOSmd works the other way around. Everything lands first in an append-only archive that is never edited or deleted, and the memory you search is derived from that archive, never written over it. Because the source stays, taOSmd checks each extracted fact against the exact text it came from, tells you the share it cannot support, and keeps the unsupported ones out of recall. On our own data that unsupported-fact rate was 18.8 percent, a number systems that discard the source cannot even measure.
 
-Recall@5 means the correct evidence session lands in the top-5 retrieved, the same retrieval metric MemPalace (96.6%) and agentmemory (95.2%) publish, measured the same way for a like-for-like comparison. Recall@5 counts a question as found when at least one of its evidence sessions is in the top 5. The LongMemEval-S retrieval headline is 97.0%. The stricter end-to-end Judge measurement on LongMemEval oracle (retrieve, generate, then grade the answer against the reference with an LLM) is a separate, lower number. An earlier 74.6% figure for it was inflated by a verdict-scoring bug (the judge parser counted INCORRECT verdicts as passes), found and fixed on 2026-06-23 (PR #176); corrected, the end-to-end Judge on LongMemEval oracle is in the 43 to 51 percent range on the shipped config (judge-dependent), and the shipped `factual-recall` generator profile (granite4.1:8b at the 12 and 8 GB tiers) lifts it to 54.8 / 60.4 on LongMemEval oracle, parity with MemOS-lossless (54.0 / 61.2), see [docs/benchmarks.md](docs/benchmarks.md#end-to-end-judge-on-longmemeval-oracle-the-generation-side-number) and the research report (N-017, F-016). It is a separate, stricter metric and is never conflated with the Recall@5 retrieval number. Runs offline on anything with 8 GB+ RAM and Python 3.10+: a Pi 4B, an old laptop, an Intel mini PC, a Mac mini, or a 16 GB Orange Pi 5 Plus (our reference low-end). Zero cloud dependencies. Part of the [taOS](https://github.com/jaylfc/tinyagentos) ecosystem. Methodology and comparison notes in [docs/benchmarks.md](docs/benchmarks.md).
+Recall@5 means the correct evidence session lands in the top-5 retrieved, the same retrieval metric other local memory systems publish (96.6% and 95.2% for the two closest published results), measured the same way for a like-for-like comparison. Recall@5 counts a question as found when at least one of its evidence sessions is in the top 5. The LongMemEval-S retrieval headline is 97.0%. The stricter end-to-end Judge measurement on LongMemEval oracle (retrieve, generate, then grade the answer against the reference with an LLM) is a separate, lower number. An earlier 74.6% figure for it was inflated by a verdict-scoring bug (the judge parser counted INCORRECT verdicts as passes), found and fixed on 2026-06-23 (PR #176); corrected, the end-to-end Judge on LongMemEval oracle is in the 43 to 51 percent range on the shipped config (judge-dependent), and the shipped `factual-recall` generator profile (granite4.1:8b at the 12 and 8 GB tiers) lifts it to 54.8 / 60.4 on LongMemEval oracle, parity with the strongest lossless baseline we compared head-to-head (54.0 / 61.2), see [docs/benchmarks.md](docs/benchmarks.md#end-to-end-judge-on-longmemeval-oracle-the-generation-side-number) and the research report (N-017, F-016). It is a separate, stricter metric and is never conflated with the Recall@5 retrieval number. Runs offline on anything with 8 GB+ RAM and Python 3.10+: a Pi 4B, an old laptop, an Intel mini PC, a Mac mini, or a 16 GB Orange Pi 5 Plus (our reference low-end). Zero cloud dependencies. Part of the [taOS](https://github.com/jaylfc/tinyagentos) ecosystem. Methodology and comparison notes in [docs/benchmarks.md](docs/benchmarks.md).
 
 ---
 
@@ -75,7 +75,7 @@ This will:
 2. Download the embedding models: all-MiniLM-L6-v2 ONNX (90MB) and snowflake-arctic-embed-s ONNX (~130MB, the shipped dense default)
 3. Install Ollama and pull Qwen3-4B for fact extraction + answering (2.6GB)
 4. On RK3588: download the NPU-optimised Qwen3-4B RKLLM model instead (4.6GB)
-5. Create the data directory and run a self-test
+5. Create the data directory and stores, write `config.json` for the detected hardware, install the nightly 3 AM librarian cron (archive compression, then cataloguing, crystallizing and KG updates for the previous day), and run a self-test
 
 ### Manual Install
 
@@ -148,7 +148,7 @@ If you're using Claude Code, OpenClaw, Cursor, or any AI coding agent, paste thi
 
 > **Set up taOSmd as my persistent memory system.**
 >
-> 1. Clone https://github.com/jaylfc/taosmd and run `scripts/setup.sh`, it installs everything (embedding model, Qwen3-4B LLM, data stores, daily archive compression cron).
+> 1. Clone https://github.com/jaylfc/taosmd and run `scripts/setup.sh`, it installs everything (embedding models, Qwen3-4B LLM, data stores, and the nightly 3 AM librarian cron that compresses old archive files and catalogues the previous day).
 >
 > 2. After setup, integrate taOSmd into your workflow:
 >
@@ -192,7 +192,7 @@ If you're using Claude Code, OpenClaw, Cursor, or any AI coding agent, paste thi
 > similar = await vmem.search("the question", hybrid=True, fusion="mem0_additive")
 > ```
 >
-> The archive is append-only and kept forever. Every conversation, tool call, decision, and error should be recorded. Old archives are compressed to gzip daily at 3 AM. The knowledge graph tracks structured facts with temporal validity, update facts when they change, don't delete them.
+> The archive is append-only and kept forever. Every conversation, tool call, decision, and error should be recorded. Old archive files are compressed to gzip by the nightly 3 AM cron. The knowledge graph tracks structured facts with temporal validity, update facts when they change, don't delete them.
 >
 > **Production leader recipe** for LoCoMo-class workloads: `qwen3.5:9b` generator + `--retrieval-top-k 20 --adjacent-turns 2 --llm-query-expansion --fusion mem0_additive --gen-temp 0.2`. Reproduces 0.68 Overall / 0.55 Single-hop on full 1540 QAs under `gemma4:e2b` judge, see [docs/benchmarks.md](docs/benchmarks.md#locomo--multi-session-conversational-memory-1540-qas). All flags available on master as of PR #69.
 
@@ -200,7 +200,7 @@ If you're using Claude Code, OpenClaw, Cursor, or any AI coding agent, paste thi
 
 ## Benchmark Results
 
-**97.0% Recall@5 on LongMemEval-S** (500 questions, standard test set). Recall@5 is a retrieval metric: did the correct evidence session land in the top-5 retrieved. Harness: `benchmarks/longmemeval_recall.py`. This is the same metric MemPalace (96.6%) and agentmemory (95.2%) publish, so it is a like-for-like comparison. The end-to-end Judge number on LongMemEval oracle (retrieve, generate, grade the answer) is reported separately and is a lower, stricter metric; an earlier 74.6% figure was inflated by a judge-parser bug, fixed 2026-06-23 (PR #176), and the corrected range is 43 to 51 percent on LongMemEval oracle with the shipped config; the shipped `factual-recall` generator profile (granite4.1:8b at 12/8 GB) reaches 54.8 / 60.4 on LongMemEval oracle, parity with MemOS-lossless. See [End-to-end Judge](docs/benchmarks.md#end-to-end-judge-on-longmemeval-oracle-the-generation-side-number).
+**97.0% Recall@5 on LongMemEval-S** (500 questions, standard test set). Recall@5 is a retrieval metric: did the correct evidence session land in the top-5 retrieved. Harness: `benchmarks/longmemeval_recall.py`. This is the same metric other local memory systems publish (the two closest published results are 96.6% and 95.2%), so it is a like-for-like comparison. The end-to-end Judge number on LongMemEval oracle (retrieve, generate, grade the answer) is reported separately and is a lower, stricter metric; an earlier 74.6% figure was inflated by a judge-parser bug, fixed 2026-06-23 (PR #176), and the corrected range is 43 to 51 percent on LongMemEval oracle with the shipped config; the shipped `factual-recall` generator profile (granite4.1:8b at 12/8 GB) reaches 54.8 / 60.4 on LongMemEval oracle, parity with the strongest lossless baseline we compared head-to-head. See [End-to-end Judge](docs/benchmarks.md#end-to-end-judge-on-longmemeval-oracle-the-generation-side-number).
 
 > These are our own reproducible measurements, not a third-party-audited landscape ranking. Every number pins its metric, models, dataset, and commit so you can re-run it on your own hardware. The LongMemEval-S 97.0% above is Recall@5 (retrieval only, no generation or grading step). The LoCoMo numbers below are judged end-to-end, and there we deliberately report under a strict local judge (`qwen3:4b`) alongside the lenient frontier-judge number other systems publish, so the comparison is honest about what is being measured. See the [judge-sensitivity analysis](docs/benchmarks.md#judge-sensitivity--what-we-are-really-measuring).
 
@@ -222,7 +222,7 @@ See [docs/benchmarks.md](docs/benchmarks.md) for the full LongMemEval-S breakdow
 
 | Strategy | Recall@5 | Delta |
 |----------|---------------|-------|
-| Raw cosine (same algorithm as MemPalace) | 95.0% | baseline |
+| Raw cosine | 95.0% | baseline |
 | Additive keyword boost | 96.6% | +1.6 |
 | **Hybrid + query expansion (the 97.0% headline recipe)** | **97.0%** | **+2.0** |
 | All-turns hybrid (harder test) | 93.2% | -1.8 |
@@ -253,20 +253,20 @@ LoCoMo-10 is a harder dataset than LongMemEval-S: 1540 QAs across multi-session 
 | RRF (`--retrieval-top-k 20 --adjacent-turns 2 --llm-query-expansion --fusion rrf`) | 0.723 | 0.390 | 0.634 |
 | mem0_additive (`--retrieval-top-k 20 --adjacent-turns 2 --llm-query-expansion --fusion mem0_additive`) | 0.684 | 0.387 | 0.624 |
 
-MaxSim+rerank wins clearly under the lenient and qwen3-instruct judges (about +0.025 each) and is first, by a near-tie margin, under the strict llama judge. The ordering MaxSim > RRF > mem0_additive is identical across all three judges. Published numbers from Mem0/EMem/Zep use a lenient frontier judge (gpt-4o-mini), so the `gemma4:e2b` 0.748 is the more apples-to-apples comparison with their headlines.
+MaxSim+rerank wins clearly under the lenient and qwen3-instruct judges (about +0.025 each) and is first, by a near-tie margin, under the strict llama judge. The ordering MaxSim > RRF > mem0_additive is identical across all three judges. Published numbers from other memory systems use a lenient frontier judge (gpt-4o-mini), so the `gemma4:e2b` 0.748 is the more apples-to-apples comparison with their headlines.
 
-**Judge note.** Our earlier strict judge (`qwen3:4b`) is a thinking model whose current build no longer emits clean YES/NO verdicts, so the strict column now uses two non-thinking judges: `llama3.1:8b` and `qwen3:4b-instruct-2507`. Legacy strict figures from earlier tables (RRF 0.557, mem0 0.540) came from an older `qwen3:4b` build and are not directly comparable to the new judges. See [docs/benchmarks.md](docs/benchmarks.md#judge-sensitivity--what-we-are-really-measuring) for the full multi-judge analysis.
+**Judge note.** Our earlier strict judge (`qwen3:4b`) is a thinking model whose current build no longer emits clean YES/NO verdicts, so the strict column now uses two non-thinking judges: `llama3.1:8b` and `qwen3:4b-instruct-2507`. Legacy strict figures from earlier tables (RRF 0.557, mem0_additive 0.540) came from an older `qwen3:4b` build and are not directly comparable to the new judges. See [docs/benchmarks.md](docs/benchmarks.md#judge-sensitivity--what-we-are-really-measuring) for the full multi-judge analysis.
 
-**Default recipe (tier-gated).** Where the cross-encoder reranker is affordable (a GPU box, or any tier with headroom), MaxSim+rerank is the recommended default. On constrained tiers such as a Pi 4B on CPU, drop the reranker and use a lighter recipe (RRF or mem0_additive), trading roughly 0.02 to 0.06 for much lower latency. Both RRF and mem0_additive beat the older mem0-only guidance on every judge at full 1540, so any earlier "mem0_additive is the default" wording is superseded by this.
+**Default recipe (tier-gated).** Where the cross-encoder reranker is affordable (a GPU box, or any tier with headroom), MaxSim+rerank is the recommended default. On constrained tiers such as a Pi 4B on CPU, drop the reranker and use a lighter recipe (RRF or mem0_additive), trading roughly 0.02 to 0.06 for much lower latency. Both RRF and mem0_additive beat the older single-recipe guidance on every judge at full 1540, so any earlier "mem0_additive is the default" wording is superseded by this.
 
-> **Subset 200 ≠ full 1540 for every recipe.** Earlier versions of this table reported subset-200 numbers for some rows. Validating those at full 1540 found the leader recipe (qwen+mem0+temp 0.2) generalises within −0.01 SH, but the previously-listed "Best Single-hop" pick (llama3.1:8b + RRF + temp 0.2) regressed by −0.16 SH at full scale and has been removed below. All ranks shown here are now validated at full 1540 before promotion; the asterisked rows are explicit about which scale they were measured at.
+> **Subset 200 ≠ full 1540 for every recipe.** Earlier versions of this table reported subset-200 numbers for some rows. Validating those at full 1540 found the leader recipe (qwen + mem0_additive + temp 0.2) generalises within −0.01 SH, but the previously-listed "Best Single-hop" pick (llama3.1:8b + RRF + temp 0.2) regressed by −0.16 SH at full scale and has been removed below. All ranks shown here are now validated at full 1540 before promotion; the asterisked rows are explicit about which scale they were measured at.
 
 **Recommended generators at the 12 GB GPU tier** (leader recipe, dual-judge scored, temperature-tuned):
 
 | Workload | Generator | Fusion + ingest | Temp | Overall (q3:4b / g4:e2b) | Single-hop (g4:e2b) | Notes |
 |---|---|---|---|---|---|---|
 | **Best generator** | `qwen3.5:9b` Q4_K_M (5.3 GB) | `mem0_additive` | **0.2** | 0.54 / **0.68** | **0.55** | **Validated at full 1540.** Best generator at this tier; pair with the MaxSim+rerank recipe above where the reranker is affordable. |
-| **Best Single-hop** (SH-heavy workloads) | `qwen3.5:9b` Q4_K_M (5.3 GB) | `mem0_additive` + `--emem-edu --emem-edu-no-filter` (extractor: `llama3.1:8b`) | **0.2** | 0.52 / 0.67 | **0.60** | **Validated at full 1540.** EMem-EDU ingest (one extra LLM call per session) trades −0.02 Overall for +0.07 SH vs the default. q3:4b SH lifts +0.10 (0.25 → 0.35). |
+| **Best Single-hop** (SH-heavy workloads) | `qwen3.5:9b` Q4_K_M (5.3 GB) | `mem0_additive` + `--emem-edu --emem-edu-no-filter` (extractor: `llama3.1:8b`) | **0.2** | 0.52 / 0.67 | **0.60** | **Validated at full 1540.** EDU (elementary discourse unit) ingest (one extra LLM call per session) trades −0.02 Overall for +0.07 SH vs the default. q3:4b SH lifts +0.10 (0.25 → 0.35). |
 | Best mem0_additive Single-hop† | `llama3.1:8b` (4.9 GB) | `mem0_additive` | **0.0** | 0.51 / 0.65 | 0.60 | Subset 200. Greedy decoding lifted llama Single-hop +0.13 vs temp 0.2 in the temp sweep. Full-1540 validation pending. |
 | **Best temporal reasoning**† | `mistral-small3.2` (~5 GB) | `rrf` | 0.2 | 0.56 / 0.70 | 0.53 | Subset 200. Wins Temporal (0.71). 2.8× slower than qwen, specialty pick only. Full-1540 validation pending. |
 
@@ -278,40 +278,44 @@ Other measured 12 GB-tier generators (Overall under gemma4:e2b judge, leader rec
 
 > **About the dual judge.** We score every new cell under two LLM judges: `qwen3:4b` (locally-runnable, deliberately strict, never refuses) and `gemma4:e2b` (lenient, calibrated closer to gpt-4o-mini). The *same predictions* score 0.28 vs 0.53 Single-hop respectively, judge strictness is a load-bearing variable in any LLM-judged benchmark. Reporting both is the honest middle ground between under-claiming under our strict judge and over-claiming under a frontier-API judge we can't afford to run on every cell. Hardware-tier defaults: 4-6 GB VRAM systems should keep `qwen3:4b` as their judge (fits comfortably, fast), 8 GB+ can run `gemma4:e2b` (7.2 GB) for matched-with-paper-SOTA comparison numbers.
 
-Full table, the 9B quant cliff (8 quants from Q2 through Q6, including the 8 GB-tier IQ4_XS at 0.55), the answer-prompt-variants and ENGRAM-typed-retrieval negative results, judge-sensitivity analysis, and per-hardware-tier configurations in [docs/benchmarks.md](docs/benchmarks.md). Tier breakouts for 4 GB / 8 GB / 16 GB Pi NPU tiers will land as those benches dual-rescore.
+Full table, the 9B quant cliff (8 quants from Q2 through Q6, including the 8 GB-tier IQ4_XS at 0.55), the answer-prompt-variants and typed-retrieval negative results, judge-sensitivity analysis, and per-hardware-tier configurations in [docs/benchmarks.md](docs/benchmarks.md). Tier breakouts for 4 GB / 8 GB / 16 GB Pi NPU tiers will land as those benches dual-rescore.
 
 ## Architecture
 
 ```
-taOSmd Memory Stack (v0.4):
+taOSmd Memory Stack:
 
 Memory Layers:
 ├── Temporal Knowledge Graph      structured facts with validity windows
-├── Vector Memory                 hybrid search (semantic + keyword boost, ONNX MiniLM or Nomic)
+├── Vector Memory                 hybrid search (semantic + keyword boost, ONNX arctic-embed-s or MiniLM)
 ├── Zero-Loss Archive             append-only JSONL, FTS5 full-text search
-├── Session Catalog               LLM-derived timeline directory over archives
-└── Crystal Store                 compressed session digests with lessons
+├── Session Catalog               LLM-derived timeline directory over archives (nightly)
+└── Crystal Store                 compressed session digests with lessons (nightly)
 
 Processing:
-├── Memory Extractor              regex (15ms) + LLM fact extraction (qwen3:4b)
+├── Memory Extractor              regex (15ms) + optional LLM fact extraction (qwen3:4b)
 ├── Session Splitter              30-min gap heuristic, per-session split files
 ├── Session Enricher              LLM topic/description/category (tiered: 1=heuristic, 2=4B, 3=9B+)
 ├── Session Crystallizer          narrative digests, outcomes, lessons → KG
 ├── Secret Filtering              23 regex patterns, auto-redact on all ingest paths
-└── Retention Scoring             Ebbinghaus decay with hot/warm/cold tiers
+└── Retention Scoring             Ebbinghaus decay with hot/warm/cold tiers (library module)
 
-Retrieval:
-├── Parallel Fan-Out              query all layers simultaneously (thorough mode)
+Retrieval (what search() runs):
+├── Parallel Fan-Out              vector, knowledge graph and archive queried together
+├── Intent Classifier             boosts the best-matching layer in the RRF merge
+├── Cross-Encoder Reranker        ONNX cross-encoder second stage (bge-reranker-v2-m3), when the recipe or control turns it on
+├── Adjacent Turns                ±N positional neighbours around each hit
+├── Graph Expansion               KG fact readback over the served hits (default off)
+└── Claims Gate                   demotes facts verified as unsupported (prefer_verified)
+
+Library modules (not on the search() path):
 ├── Query Expansion               entity extraction + temporal resolution
-├── Intent Classifier             routes to optimal layer, weights RRF merge
-├── Cross-Encoder Reranker        ms-marco-MiniLM ONNX second-stage reranking
-├── Graph Expansion               BFS traversal from search results through KG
-└── Context Assembler             core/archival split, token-budgeted L0-L3
-
-Integration:
-├── Backend Abstraction           pluggable interface for platforms (taOS, Claude Code, etc.)
-└── Cross-Memory Reflection       cluster-then-synthesize insights from KG
+├── Context Assembler             core/archival split, token-budgeted L0-L3
+├── Cross-Memory Reflection       cluster-then-synthesize insights from KG
+└── Backend Abstraction           pluggable interface for platforms (taOS, Claude Code, etc.)
 ```
+
+**What answers a query.** `taosmd.search()`, `answer_context()`, `POST /search`, `POST /answer-context` and the MCP search tools all retrieve from three stores only: vector memory, the knowledge graph and the archive (plus granted collections when you ask for them). The session catalogue and the crystal store are built by the nightly librarian pipeline and are there for agents and tools to browse directly (`CatalogPipeline.catalog`, `CrystalStore.search()`); they are not consulted when answering a query. The per-agent Librarian setting only controls search fan-out (how many candidates each layer returns). Query expansion is available as a library function and as a benchmark flag (`--llm-query-expansion`), but `search()` does not run it.
 
 taOSmd is a standalone library. Platform features like job scheduling, worker management, gaming detection, and mesh sync live in the host platform (e.g., [taOS](https://github.com/jaylfc/tinyagentos)).
 
@@ -397,7 +401,7 @@ taosmd claims status   # print the live supported / unsupported rate
 
 ## Recipes (tier-aware config profiles)
 
-A **recipe** is a named, declared config bundle (retrieval + ingest + generator + librarian settings) that carries its own benchmark scores, target hardware tier, and pros/cons. Instead of leaving the retrieval levers at their defaults, taOSmd ships a small registry of recipes we have actually measured (for example the `maxsim-rerank-9b` leader for a 12 GB GPU and a `lite-pi` no-LLM-ingest profile for an Orange Pi / CPU), and a **fresh install auto-detects your hardware and applies the best affordable recipe on first use**, so you run a benchmarked configuration rather than unconfigured defaults. No taOS or network is required: the hardware probe is local, and the reranker model (when a recipe asks for one) downloads on first use with progress and degrades gracefully if it is not yet present.
+A **recipe** is a named, declared config bundle (retrieval + ingest + generator + librarian settings) that carries its own benchmark scores, target hardware tier, and pros/cons. Instead of leaving the retrieval levers at their defaults, taOSmd ships a small registry of recipes we have actually measured (for example the `maxsim-rerank-9b` leader for a 12 GB GPU and a `lite-pi` no-LLM-ingest profile for an Orange Pi / CPU), and a **fresh install auto-detects your hardware and applies the best affordable recipe on first use**, so you run a benchmarked configuration rather than unconfigured defaults. No taOS or network is required: the hardware probe is local. When a recipe asks for the reranker and its ONNX model is not present, search runs without it (the first hit's metadata carries `recipe_degraded: "reranker-downloading"`) rather than blocking. BAAI/bge-reranker-v2-m3 publishes no ONNX file, so the model cannot be fetched automatically: export it once with `bash scripts/export_reranker_onnx.sh` (about 2.2 GB fp32, written to `models/cross-encoder-onnx` by default, or set the `models.cross_encoder_path` key in `config.json`).
 
 ```python
 import taosmd
@@ -432,8 +436,8 @@ You can set the live controls three ways: the dashboard Settings panel (presets 
 | Control | Default | What it does | When to turn it on, and the trade-off | Resource cost |
 | --- | --- | --- | --- | --- |
 | `prefer_verified` | `prefer_verified` (on) | Demotes claims verified as unsupported out of default recall, while keeping them queryable and in the archive. | Eliminates served-hallucination (0.040 to 0.000) at no measured accuracy cost, tri-judge confirmed (E-018). `strict` additionally drops unverified claims and over-trades recall, so it stays opt-in. | No query-time cost; a safe no-op until the verify-pass is populated. |
-| `reranker` | `off` | Re-scores the candidate pool with a cross-encoder (`bge-v2-m3`) before serving. | The F-013 accuracy win where the hardware affords it (a GPU box, or any tier with headroom). Drop it on a Pi-class CPU tier. | One model download (`bge-reranker-v2-m3`) plus a cross-encoder pass per query. |
-| `fusion` | `rrf` | How dense and lexical hits are combined into one ranking (`rrf`, `mem0_additive`, or `boost`). | `rrf` and `mem0_additive` both beat the older mem0-only guidance at full scale; `boost` suits the smallest tiers. | None; it is a ranking-strategy choice. |
+| `reranker` | `off` | Re-scores the candidate pool with a cross-encoder (`bge-v2-m3`) before serving. | The F-013 accuracy win where the hardware affords it (a GPU box, or any tier with headroom). Drop it on a Pi-class CPU tier. | A one-time ONNX export of `bge-reranker-v2-m3` (`scripts/export_reranker_onnx.sh`, about 2.2 GB) plus a cross-encoder pass per query. |
+| `fusion` | `rrf` | How dense and lexical hits are combined into one ranking (`rrf`, `mem0_additive`, or `boost`). | `rrf` and `mem0_additive` both beat the older single-recipe guidance at full scale; `boost` suits the smallest tiers. | None; it is a ranking-strategy choice. |
 | `adjacent_turns` | `2` (range 0 to 4) | Includes N positional neighbours around each retrieved hit. | Worth about +0.089 on LoCoMo at 2; surrounding turns add context. Use 1 on a Pi-class tier. | A wider context window per hit (more tokens to the generator). |
 | `graph_expansion` | `0` (off; range 0 to 2000) | Bi-temporal fact readback (Phase 1): appends a derived block of currently-valid knowledge-graph facts connected to the served hits. The int value is the block's token budget; `0` is off. Valid-time only, no `as-of` query surface yet (that is Phase 2). | Reads the already-populated fact store back into the answer context, aimed at the LoCoMo temporal and open-domain weak spot (E-024). Ships default-off: EventQA validation (E-025) is still pending, and it injects derived (not verbatim-turn) facts. | One KG read over the served hits' entities plus the added context tokens (up to the budget). |
 
@@ -470,13 +474,25 @@ The numbers above are cross-linked to their measurements in [docs/benchmarks.md]
 
 ### LLM backends, embed modes, result fields and paths
 
-**LLM routes.** Most librarian stages speak the Ollama HTTP API: `/api/generate` (taosmd/catalog_pipeline.py, taosmd/session_catalog.py, taosmd/crystallize.py, taosmd/reflect.py, taosmd/query_expansion.py, taosmd/llm_rerank.py) and `/api/chat` (taosmd/emem_edu.py, taosmd/emem_event_lift.py). LLM fact extraction (taosmd/memory_extractor.py) instead speaks the OpenAI-compatible `/v1/chat/completions` route and reads `choices[0].message.content`. So a non-Ollama server (llama.cpp, vLLM, LM Studio) covers fact extraction on its own, but the other librarian stages need a server or proxy that also serves the Ollama routes. The URL is set with `llm_url` (config or constructor argument, as the existing README examples show) and the model with `taosmd memory-model set <model>` (`taosmd memory-model get` prints the current one). Reasoning models read nothing useful: taosmd takes the answer from `message.content` (OpenAI route) or `response` (Ollama route) only, so a reply whose text lives only in a separate reasoning field yields nothing -- use a non-thinking model or mode for librarian work.
+**LLM routes.** The librarian stages that go through the shared completion router (taosmd/llm_complete.py: session enrichment in taosmd/session_catalog.py, taosmd/catalog_pipeline.py, taosmd/crystallize.py, taosmd/reflect.py, taosmd/query_expansion.py and taosmd/llm_rerank.py) speak both dialects: Ollama's native `/api/generate` and the OpenAI-compatible `/v1/chat/completions`. The backend is taken from configuration (`ollama` or `openai`); when a caller leaves it blank the router probes the server once (`GET /api/version`, then `GET /v1/models`) and falls back to Ollama, so llama.cpp, vLLM and LM Studio servers work for these stages. Two paths are still single-dialect: LLM fact extraction (taosmd/memory_extractor.py) always speaks `/v1/chat/completions`, and only runs when you pass it an `llm_url`; the EDU ingest helpers (taosmd/emem_edu.py, taosmd/emem_event_lift.py) speak Ollama's `/api/chat` only. The claims verifier (`taosmd verify`) honours the configured backend. The model is set with `taosmd memory-model set <model>` (`taosmd memory-model get` prints the current one). Reasoning models: most router stages fall back to the separate reasoning field when the answer text is empty, but LLM rerank and reflection read only the answer text (`response` or `message.content`), and fact extraction reads only `message.content`, so prefer a non-thinking model or mode for librarian work.
 
 **Embed modes.** `embed_mode` is one of `onnx`, `qmd`, `local` (taosmd/vector_memory.py). There is no OpenAI `/v1/embeddings` mode; that is a deliberate choice (the shipped default is the local ONNX embedder), so a box with only an embeddings endpoint still downloads the ONNX model.
 
-**Result fields.** `taosmd.api.search()` hits carry `confidence`, not `score` -- shape `{text, source, timestamp, confidence, metadata}` (taosmd/api.py module docstring). Retrieval drops near-duplicates at word-set Jaccard >= 0.8 (taosmd/retrieval.py `_deduplicate`), so the same turn can still appear twice when the archive span and the vector chunk differ enough, once with source=archive and once with source=vector.
+**Result fields.** `taosmd.api.search()` hits carry `confidence`, not `score`: shape `{text, source, timestamp, confidence, score_kind, metadata}` (taosmd/api.py). `confidence` is always a number (`0.0` when the source had no score, never `null`), and `score_kind` says what it measures: `cosine` (vector similarity, the 0 to 1 range the agent-rules `< 0.6` threshold reads), `bm25-rank` (archive or keyword rank), `graph` (knowledge-graph hit) or `none`. When the cross-encoder reranker ran, a hit also carries `cross_encoder_score`, an unbounded relevance logit kept separate from `confidence`. Retrieval drops near-duplicates at word-set Jaccard >= 0.8 (taosmd/retrieval.py `_deduplicate`), so the same turn can still appear twice when the archive span and the vector chunk differ enough, once with source=archive and once with source=vector.
 
 **Paths.** The data dir is `$TAOSMD_DATA_DIR`, else `~/.taosmd`, and the CLI, api and serve all resolve it the same way (taosmd/config.py `_resolve_data_dir`). scripts/setup.sh separately downloads the embedding models under `$TAOSMD_DIR/models/` (default `~/taosmd/models/`, for example `minilm-onnx` and `arctic-embed-s`); pass that model directory explicitly (for example `onnx_path=`) rather than assuming it lives under the data dir.
+
+**Endpoint and device settings.** These live in `config.json` in the data dir and each has an environment variable that wins over it. There is no `taosmd config` subcommand for them yet, so set them by editing `config.json` or exporting the variable.
+
+| Setting (`config.json` key) | Environment variable | Default | What it does |
+| --- | --- | --- | --- |
+| `llm_endpoint.url` | `TAOSMD_LLM_URL` | `http://localhost:11434` | Base URL for the librarian LLM stages when a caller passes no `llm_url` (CatalogPipeline, the nightly cron, crystallize, reflect, query expansion, `taosmd verify`). Setting it explicitly also marks it as a gateway (see `llm.band`). |
+| `llm_endpoint.backend` | `TAOSMD_LLM_BACKEND` | `ollama` | `ollama` or `openai` (OpenAI-compatible `/v1/chat/completions`). |
+| `llm.band` | `TAOSMD_LLM_BAND` | `background` | Sent as the `X-Taos-Band` header on router calls, only when `llm_endpoint.url` or `TAOSMD_LLM_URL` is set explicitly; the job id the gateway returns is logged. |
+| `embed_device` | `TAOSMD_EMBED_DEVICE` | `auto` | Device for the sentence-transformers embedder (`embed_mode="local"`): `auto`, `cpu` or `cuda:0` to `cuda:7`. An invalid value logs one warning and falls back to `auto`. |
+| `embed_route.url` | `TAOSMD_EMBED_ROUTE_URL` | `http://localhost:7832` | Base URL of the QMD embed server for `embed_mode="qmd"`. |
+| `gpu.require_lease` | `TAOSMD_GPU_REQUIRE_LEASE` | `false` | When true, `VectorMemory`'s local GPU models (the sentence-transformers and ColBERT embedders) run on CPU unless a GPU lease is held. Standalone installs leave this off. |
+| `gpu.lease_url` | `TAOSMD_GPU_LEASE_URL` | unset | Lease service URL used with `gpu.require_lease`. With the lease required and no URL configured, `VectorMemory` refuses to start with an error naming this setting; there is no localhost fallback. |
 
 ## MCP server
 
@@ -512,18 +528,25 @@ Tools exposed (memory tools each take an `agent` argument, honouring the same pe
 
 | Tool | Purpose |
 | --- | --- |
-| `memory_ingest(text, agent, project=None)` | Store a transcript/note in an agent's memory (optionally tagged with a project) |
-| `memory_search(query, agent, limit=5, project=None, also_include=None)` | Retrieve passages relevant to a query; scope to a project and optionally read other agents' memories within it |
+| `memory_ingest(text, agent, project=None, role=None, timestamp=None, session_id=None, turn_index=None, session_date=None)` | Store a transcript/note in an agent's memory (optionally tagged with a project and session position) |
+| `memory_search(query, agent, limit=5, project=None, also_include=None, collection=None)` | Retrieve passages relevant to a query; scope to a project, optionally read other agents' memories within it, or add a granted collection |
+| `memory_answer_context(query, agent, budget_tokens, project=None, also_include=None, collection=None, limit=None, neighbors=2, now=None, include_facts=False, grow=True)` | The dated, token-budgeted context to answer from, plus the reader guidance (same as `answer_context()` and `POST /answer-context`) |
 | `memory_list_projects()` | List projects that have stored memories |
+| `memory_list_collections(project=None)` | List collections, optionally only those linked to a project |
 | `memory_list_shelves(project)` | List the agent shelves within a project |
 | `memory_pending_list(agent)` | List KG-update decisions awaiting review |
 | `memory_pending_resolve(decision_id, decision, note="")` | Resolve a pending decision (`accept`/`reject`/`modify`) |
 | `memory_stats(agent)` | Lightweight per-agent stats |
 | `a2a_channels()` | List all named channels on the A2A bus |
 | `a2a_members(channel)` | List distinct sender names observed on a channel |
-| `a2a_send(channel, sender, body, reply_to=None)` | Post a message to a channel |
+| `a2a_send(channel, sender, body, reply_to=None, refs=None, blocks=None)` | Post a message to a channel |
 | `a2a_read(channel, since=None, limit=50)` | Read messages from a channel, oldest-first |
 | `a2a_join(channel, agent)` | Announce an agent's presence on a channel with a join marker |
+| `task_add(title, created_by, body=None, project=None, assignee=None, priority=0, depends_on=None)` | Add a task to the dependency-aware task graph |
+| `task_ready(project=None, assignee=None, limit=20)` | The ready queue: open tasks with no open blockers |
+| `task_prime(project=None, assignee=None)` | The session-handoff briefing for the task graph |
+| `task_update(task_id, status=None, assignee=None, priority=None, body=None)` | Update a task |
+| `task_edge(from_id, to_id, edge_type, created_by, remove=False)` | Add or remove an edge between two tasks |
 
 It reuses the same shared service layer as the [local HTTP/REST server](#api), so behaviour matches the Python API and CLI exactly. The MCP server is additive and opt-in, it only runs when you start it; standalone use is untouched, and `import taosmd` works whether or not the `mcp` SDK is installed.
 
@@ -575,7 +598,7 @@ Resolution order (first non-empty wins): `TAOSMD_SERVER_URL` env var, then `serv
 ### Checking and clearing the config
 
 ```bash
-taosmd config show          # print server_url, whether a token is set, memory_model
+taosmd config show          # print server_url, whether the server and admin tokens are set, memory_model, registry settings
 taosmd config set-server --clear   # revert to local mode
 ```
 
@@ -604,8 +627,8 @@ The `RemoteClient` class (`taosmd.remote`) mirrors the same async interface as t
 
 ## Key Features
 
-- **97.0% Recall@5** on LongMemEval-S (retrieval metric, like-for-like with MemPalace 96.6% and agentmemory 95.2%), measured on our low-end reference stack; plus a separate end-to-end Judge number on LongMemEval oracle (retrieve, generate, grade); an earlier 74.6% figure for it was inflated by a since-fixed judge-parser bug and corrected to the 43 to 51 percent range on LongMemEval oracle with the shipped config; the shipped `factual-recall` profile (granite4.1:8b at 12/8 GB) reaches 54.8 / 60.4 on LongMemEval oracle, parity with MemOS-lossless ([methodology](docs/benchmarks.md#end-to-end-judge-on-longmemeval-oracle-the-generation-side-number), research report N-017, F-016)
-- **BEAM long-context benchmark (new)**, an early, fully-provenanced local-tier number on mem0's ICLR-2026 suite (conversations to 1M+ tokens, graded by mem0's own nugget judge): 47% at 100K and 40% at 1M with the local 9B. mem0's frontier-class numbers are 64 to 70% at 1M, so this is an honest local-tier result on a hard benchmark, not a leaderboard win, published with its methodology and negative results ([numbers](docs/benchmarks.md#beam-long-context-memory-benchmark-mem0-nugget-judge))
+- **97.0% Recall@5** on LongMemEval-S (retrieval metric, like-for-like with the 96.6% and 95.2% other local memory systems publish), measured on our low-end reference stack; plus a separate end-to-end Judge number on LongMemEval oracle (retrieve, generate, grade); an earlier 74.6% figure for it was inflated by a since-fixed judge-parser bug and corrected to the 43 to 51 percent range on LongMemEval oracle with the shipped config; the shipped `factual-recall` profile (granite4.1:8b at 12/8 GB) reaches 54.8 / 60.4 on LongMemEval oracle, parity with the strongest lossless baseline we compared head-to-head ([methodology](docs/benchmarks.md#end-to-end-judge-on-longmemeval-oracle-the-generation-side-number), research report N-017, F-016)
+- **BEAM long-context benchmark**, an early, fully-provenanced local-tier number on the BEAM suite (ICLR 2026; conversations to 1M+ tokens, graded by the benchmark authors' own nugget judge): 47% at 100K and 40% at 1M with the local 9B. The published frontier-class numbers are 64 to 70% at 1M, so this is an honest local-tier result on a hard benchmark, not a leaderboard win, published with its methodology and negative results; the BEAM runner is not on master yet, it lives on branch `feat/beam-runner` ([numbers](docs/benchmarks.md#beam-long-context-memory-benchmark-mem0-nugget-judge))
 - **Zero cloud dependencies**, runs entirely on local hardware
 - **Framework-agnostic**, Python API, CLI, [MCP server](#mcp-server), and local HTTP/REST API work with any agent framework
 - **Hybrid search**, semantic similarity + keyword overlap boosting
@@ -619,7 +642,7 @@ The `RemoteClient` class (`taosmd.remote`) mirrors the same async interface as t
 - **Contradiction detection**, a conflicting fact on a singular predicate invalidates the old triple in the typed knowledge graph (`valid_to`), except for regex-extracted facts, which are queued for `taosmd review` instead. A contradiction never hides vector rows; an explicit `taosmd supersede` soft-hides one agent's matching chunks (audited, nothing deleted) and `taosmd supersede --list-hidden` / `--restore` bring them back
 - **Provable Memory (recall gate on by default)**, because the archive keeps every source span, taOSmd can verify each extracted fact against the spans it came from, mark it supported or unsupported, and demote (never delete) the unsupported ones at recall. The `prefer_verified` gate ships on by default (a full tri-judge confirm eliminated served-hallucination at no accuracy cost) and is a safe no-op until you run the verify-pass. That makes the extraction-hallucination rate a measurable, standing number: 18.8% of regex-extracted facts on LoCoMo were not fully supported by their source, cross-family verified. Extraction-based systems that discard the source cannot measure this; we can ([methodology](docs/research-report.md))
 - **Zero-loss archive**, append-only, read-only transcript of the full picture (user + agent messages, tool calls and results, decisions, errors, plus opt-in user activity); the librarian derives memory from it, never over it
-- **Intent-aware retrieval**, routes queries to optimal memory layer
+- **Intent-aware retrieval**, a regex intent classifier boosts the best-matching layer (vector, knowledge graph or archive) when results are merged
 - **0.3ms embeddings**, ONNX Runtime on CPU (ARM or x86)
 - **Opt-in user tracking**, browsing history, app usage, search queries
 
@@ -750,17 +773,21 @@ Not required for any tier, the LLM runs locally on whatever you've got. A GPU wo
 # On your GPU machine
 ollama pull qwen3:4b  # Same model as the smaller node, same quality
 
-# Point taOSmd at the GPU worker: pass the URL where you construct the
-# LLM-backed pieces (there is no TAOSMD_LLM_URL environment variable), e.g.
+# Point taOSmd at the GPU worker, on the machine that runs taOSmd:
+export TAOSMD_LLM_URL=http://<gpu-machine>:11434
+# or set "llm_endpoint": {"url": "http://<gpu-machine>:11434"} in ~/.taosmd/config.json,
+# or pass llm_url= where you construct the LLM-backed pieces, e.g.
 #   CatalogPipeline(..., llm_url="http://<gpu-machine>:11434")
 #   crystals.crystallize(..., llm_url="http://<gpu-machine>:11434")
 ```
+
+The environment variable and config key reach every stage that resolves its URL from configuration (the nightly cron, `CatalogPipeline`, crystallize, reflect, query expansion and `taosmd verify`). LLM fact extraction in `process_conversation_turn` only uses an LLM when you pass `llm_url=` to it explicitly.
 
 ## API
 
 `taosmd serve` starts a local HTTP/REST server (default `127.0.0.1:7900`, stdlib only, no new dependencies). It is a thin JSON shell over the same service layer as the Python API and CLI, so behaviour is identical across surfaces. Every endpoint that takes an `agent` parameter forwards it to the service layer, honouring the same per-agent isolation as the Python API.
 
-**Security note:** the server binds `127.0.0.1` by default, no auth is needed because only local processes can reach it. If you pass `--host 0.0.0.0` to expose it on a LAN, there is no authentication; put it behind your own network controls.
+**Security note:** the server binds `127.0.0.1` by default and has no authentication unless you configure a token, which is fine on localhost because any local process already has the Python API. If you pass `--host 0.0.0.0` to expose it on a LAN, set a bearer token first (see [Optional bearer token auth](#optional-bearer-token-auth)) and keep the port behind your own network controls. Admin routes take a separate token (`taosmd config set-admin-token` or `TAOSMD_ADMIN_TOKEN`, falling back to the server token), and A2A bus reads and history imports have their own registry-token rules, documented in [taosmd/docs/a2a-comms.md](taosmd/docs/a2a-comms.md).
 
 ### Endpoints
 
@@ -768,14 +795,21 @@ ollama pull qwen3:4b  # Same model as the smaller node, same quality
 |--------|------|---------|----------|
 | `GET` | `/health` | (none) | `{"status": "ok", "version": <str>, "capabilities": [<str>]}` |
 | `GET` | `/version` | (none) | `{"version", "commit", "commit_source", "built_at", "built_at_source", "capabilities"}` |
-| `POST` | `/ingest` | `{"text": str, "agent": str, "project"?: str}` | `{"archived": int, "agent": str, "project": str\|null, "data_dir": str, ...}` (adds `"vector_failures": int` and `"degraded": true` when the embedder fails) |
+| `POST` | `/ingest` | `{"text": str, "agent": str, "project"?: str, "timestamp"?: number\|str, "role"?: str, "source_id"?: str, "session_id"?, "turn_index"?, "session_date"?}` | `{"archived": int, "agent": str, "project": str\|null, "data_dir": str, ...}` (adds `"vector_failures": int` and `"degraded": true` when the embedder fails). A `timestamp` that is not a number or an offset-aware ISO-8601 string is a `400`. A retried `source_id` on the same shelf reports a duplicate and writes nothing new. |
 | `POST` | `/ingest/batch` | `{"items": [{"text": str, "id"?: str, "metadata"?: obj}], "agent": str, "project"?: str}` | `{"ingested": int, "skipped": int, ...}` |
-| `POST` | `/search` | `{"query": str, "agent": str, "limit"?: int, "project"?: str, "also_include"?: [str], "mode"?: "bm25"}` | `{"hits": [...]}` |
-| `GET` | `/search` | `?q=<query>&agent=<agent>&limit=<int>&project=<id>&also_include=a,b&mode=bm25` | `{"hits": [...]}` |
+| `POST` | `/search` | `{"query": str, "agent": str, "limit"?: int, "project"?: str, "also_include"?: [str], "mode"?: "bm25", "collection"?: str, "collections"?: [str], "collections_only"?: bool}` | `{"hits": [...]}` |
+| `GET` | `/search` | `?q=<query>&agent=<agent>&limit=<int>&project=<id>&also_include=a,b&mode=bm25&collections=a,b&collections_only=true` | `{"hits": [...]}` |
+| `POST` | `/answer-context` | `{"query": str, "agent": str, "budget_tokens": int, "limit"?, "project"?, "also_include"?, "mode"?, "collections"?, "now"?, "neighbors"?, "include_facts"?}` | `{"context", "guidance", "sessions_included", "sessions_trimmed", "sessions_dropped", "hits_total", "tokens_used", "budget_available", "expanded"}` |
 | `GET` | `/projects` | (none) | `{"projects": [{"project_id", "agents", "last_ingest"}]}` |
 | `GET` | `/shelves` | `?project=<id>` | `{"shelves": [{"agent", "facts", "last_ingest"}]}` |
 | `GET` | `/pending` | `?agent=<agent>&limit=<int>` | `{"pending": [...]}` |
 | `POST` | `/pending/resolve` | `{"id": str, "decision": "accept"\|"reject"\|"modify", "note"?: str}` | `{"ok": bool, "applied_kg": bool, "resolution": str}` |
+| `GET` / `POST` | `/controls` | `POST {"preset": id}` or `{"values": {control: value}}` | `{"settings", "schema"}` |
+| `GET` / `POST` | `/generator-profile` | `GET ?agent=`; `POST {"profile_id": str, "agent"?: str}` | `{"profiles", "active", "scope"}` |
+| `GET` | `/stats` | `?scope=` | dashboard overview counts |
+| `GET` | `/memories` | `?scope=&limit=` | `{"memories": [...]}` (recent memories) |
+| `GET` | `/graph` | `?limit=&as_of=` | knowledge-graph nodes and edges, optionally as of a past time |
+| `GET` | `/graph/activations` | `?since=&window=&limit=` | recently touched graph entities |
 | `POST` | `/tasks` | `{"title": str, "body"?, "project"?, "assignee"?, "priority"?, "depends_on"?: [id]}` | task object |
 | `GET` | `/tasks` | `?status=&project=&assignee=&limit=` | `{"tasks": [...]}` |
 | `GET` | `/tasks/ready` | `?project=&assignee=&limit=` | unblocked tasks, priority order |
@@ -785,6 +819,8 @@ ollama pull qwen3:4b  # Same model as the smaller node, same quality
 | `POST` | `/tasks/{id}/edges` (+ `/edges/remove`) | `{"to_id": str, "type": "blocks"\|"parent"\|"relates"\|"duplicates"}` | edge receipt |
 
 Each hit in `/search` results has the agent-rules contract shape: `{text, source, timestamp, confidence, metadata}`.
+
+Collections (`/collections`, `/collections/{id}`, link, grants, index) are documented in [docs/collections.md](docs/collections.md), and the shelf lifecycle routes (`POST /shelves`, `/shelves/{id}/archive`, `/shelves/{id}/unarchive`) in [docs/multi-agent.md](docs/multi-agent.md).
 
 `/ingest/batch` is the bulk-import path: each item can carry a stable `id` (your content hash), preserved as `source_id` and used to skip already-imported items, so the whole batch can be re-POSTed safely after a partial migration. `mode=bm25` on `/search` skips query embedding entirely and returns keyword-ranked hits in about 10ms, built for search-as-you-type UIs over short-form memory; the default mode remains the full recipe-driven retrieval.
 
@@ -831,35 +867,43 @@ The list is derived at runtime by probing the running build (see `taosmd/capabil
 
 ### Agent-to-agent (A2A) bus
 
-`taosmd serve` also exposes a lightweight message bus for agent-to-agent communication on the same port:
+`taosmd serve` also exposes a lightweight message bus for agent-to-agent communication on the same port. The core routes:
 
 | Method | Path | Request | Response |
 |--------|------|---------|----------|
-| `POST` | `/a2a/send` | `{"from": str, "body": str, "thread"?: str, "reply_to"?: str}` | `{"id": str, "from": str, "thread": str, "reply_to": str\|null}` |
+| `POST` | `/a2a/send` | `{"from": str, "body": str, "thread"?: str, "reply_to"?: str, "kind"?, "refs"?, "blocks"?}` | send receipt with the new message `id` |
 | `GET` | `/a2a/messages` | `?thread=<str>&since=<unix-ts>&limit=<int>` | `{"messages": [...]}` (oldest-first) |
 | `GET` | `/a2a/stream` | `?thread=<str>&since=<unix-ts>` | SSE stream (`text/event-stream`), one JSON message per `data:` frame |
 | `GET` | `/a2a/channels` | (none) | `{"channels": [...]}` (list of all named channels) |
 | `GET` | `/a2a/members` | `?channel=<name>` | `{"members": [...]}` (distinct sender names on the channel) |
 
-Messages are stored as append-only archive events, so they inherit the archive's durability and automatic secret redaction. `thread` defaults to `"general"` when omitted from `/a2a/send`. Each message object has shape `{id, ts, from, body, thread, reply_to}`.
+The bus also has mentions, a per-consumer inbox with cursors and acks, read receipts, threads with membership, history import, per-channel ACLs and admin routes (rename, delete, supersede a message). Those routes, their auth rules (the read gate on bus `GET` routes, registry tokens, the admin token) and the strict query-parameter checks are documented in [taosmd/docs/a2a-comms.md](taosmd/docs/a2a-comms.md).
+
+Messages are stored as append-only archive events, so they inherit the archive's durability and automatic secret redaction. `thread` defaults to `"general"` when omitted from `/a2a/send`. `since` is an epoch timestamp in seconds, not a message id.
 
 Three CLI commands consume the bus for monitoring (all share an id-based, exactly-once cursor and a `--exclude <sender>` filter): `taosmd a2a-poll` fetches only-new messages and updates a small state file (cron-friendly, durable across sessions); `taosmd a2a-watch` holds the SSE stream and prints one line per new message for instant in-session pickup; and `taosmd a2a-bridge --trigger <cmd>` runs a command per new message with the message JSON on stdin, which can wake a dormant agent on arrival. The bundled `taosmd-a2a` skill (`taosmd install-skill`) walks through joining a channel and setting up durable or realtime monitoring.
 
 ### Web dashboard
 
-`GET /` and `GET /ui` serve a local web dashboard, a bundled React single-page app served entirely from local assets (no CDN, works fully offline); if the assets have not been built, the server falls back to a minimal self-contained stdlib inspector page. It wears taOS's macOS-style theme with a dark and a light scheme and a toggle. The tabs:
+`GET /` and `GET /ui` serve a local web dashboard, a bundled React single-page app served entirely from local assets (no CDN, works fully offline); if the assets have not been built, the server falls back to a minimal self-contained stdlib inspector page. It wears taOS's macOS-style theme with a dark and a light scheme and a toggle. The dashboard only calls the HTTP API, so every view has an API equivalent for scripts and agents.
 
-- **Home** is an overview over `GET /stats`: stat cards (total memories, agents, projects, verified facts), a memory-growth chart, the verification-coverage donut (verified, unverified, and flagged, with the live hallucination rate, the number no other memory system surfaces), top categories and top agents and projects, and a recent-memories browse list. A scope selector switches the whole view between all memory, the reserved `user` namespace, and any individual agent.
-- **Memory** searches what an agent remembers.
-- **Explorer** renders the temporal knowledge graph as a force-directed galaxy over `GET /graph`: entities as nodes sized by connectivity, relations as edges, superseded facts faded, with pan, zoom, and click-to-detail. The force layout (`d3-force`) is bundled, so the view stays offline.
-- **Projects**, **Pending**, and **A2A channels** browse projects, the pending-review queue, and a live A2A channel monitor (history backfill plus live SSE updates).
-- **Settings** reads and writes the memory controls through `GET`/`POST /controls` (presets plus an Advanced expander).
+Keyboard: each tab in the sidebar is a button, so Tab reaches it and Enter or Space opens it. Inside a view, Tab and Shift+Tab move through the controls, Enter or Space presses a button, and the native select menus (scope, generator profile) open with Space or Alt+Down.
 
-Charts are hand-rolled SVG, every view is keyboard-navigable and ARIA-labelled, and reads stay non-destructive: the data and `/controls` endpoints are the integration surface.
+| Tab | What it does | Keyboard path | API / CLI path |
+| --- | --- | --- | --- |
+| **Home** | Overview: stat cards (total memories, agents, projects, verified facts), a memory-growth chart, the verification-coverage donut (verified, unverified, flagged, with the live hallucination rate), top categories, agents and projects, and a recent-memories list. The scope selector switches between all memory, the reserved `user` namespace and one agent. | Tab to the scope select | `GET /stats?scope=`, `GET /memories?scope=&limit=`; `taosmd claims status` for the live rate |
+| **Memory** | Searches what an agent remembers. | Type in the query and agent fields, Enter runs the search | `POST /search`, `taosmd.search()`, MCP `memory_search` |
+| **Explorer** | The temporal knowledge graph as a force-directed galaxy: entities sized by connectivity, relations as edges, superseded facts faded, a time scrubber for "as of" views, and click-to-detail on a node. The layout (`d3-force`) is bundled, so the view stays offline. | Time scrubber: Left/Down and Right/Up step a day, Page Down/Page Up a week, Home/End jump to the oldest and newest; the "current / all facts" toggle and "return to now" are buttons. Panning, zooming and selecting a node are pointer-only today (a screen-reader list names the top 30 entities). | `GET /graph?limit=&as_of=`, `GET /graph/activations` |
+| **Projects** | Lists projects, then the agent shelves in the chosen project. | Tab to a project button, Enter | `GET /projects`, `GET /shelves?project=`; `taosmd projects`, `taosmd shelves` |
+| **Pending** | Lists knowledge-graph updates waiting for review (read-only here). | Enter in the agent field reloads | `GET /pending?agent=`; resolve with `POST /pending/resolve` or `taosmd review` |
+| **A2A channels** | Live channel monitor: history backfill plus live SSE updates, and the member list. | Tab to a channel button, Enter | `GET /a2a/channels`, `GET /a2a/messages?thread=`, `GET /a2a/stream`, `GET /a2a/members`; `taosmd a2a-watch` |
+| **Settings** | Reads and writes the memory controls (presets plus an Advanced expander), and sets the generator profile globally or for one agent. | Tab to a preset or control button, Enter or Space | `GET`/`POST /controls`; `GET`/`POST /generator-profile` or `taosmd generator-profile set <id> [--agent NAME]` |
+
+Charts are hand-rolled SVG and every view is ARIA-labelled. Reads stay non-destructive: the data and `/controls` endpoints are the integration surface.
 
 ### Persistent service
 
-To run the server as a background service (systemd on Linux, launchd on macOS, or a Scheduled Task on Windows), use `--install-service`:
+To run the server as a background service (a systemd user unit on Linux or a launchd LaunchAgent on macOS), use `--install-service`. On Windows the same flag prints the PowerShell commands that register a Scheduled Task (`scripts/install-service.ps1`) instead of installing it for you:
 
 ```bash
 taosmd serve --install-service            # install with defaults
@@ -881,6 +925,22 @@ taosmd reconcile --check          # dry-run: report missing counts without modif
 ```
 
 `--check` exits non-zero when any turn is missing, so you can run it from a cron health-check. The repair path re-adds only turns that are genuinely absent; it never resurrects turns that were intentionally superseded by a correction. Safe to run after a crash or periodically via cron.
+
+### Review pending decisions
+
+Knowledge-graph updates that were deferred (for example a regex-extracted fact that contradicts a stored one) wait in a pending queue until someone decides:
+
+```bash
+taosmd review                                   # interactive walk through the queue
+taosmd review --list [--json] [--subject NAME]  # print it and exit
+taosmd review --resolve ID --action accept|reject|modify [--note TEXT]
+```
+
+The same queue is `GET /pending` and `POST /pending/resolve` over HTTP, `memory_pending_list` / `memory_pending_resolve` over MCP, and `taosmd.list_pending_decisions()` / `taosmd.resolve_pending_decision()` in Python.
+
+### Schema migrations, store upgrades and re-embedding
+
+Stores migrate their own schema when they open. `taosmd migrate --status` or `--check` (exit non-zero when anything is pending) is the deploy pre-flight; `--probe` is a read-only format check; `--convert-vectors` converts an older vector store to float32 after a verified backup; and `--import-legacy SRC [--apply]` copies a legacy `./data` tree into the data dir (a dry run unless `--apply` is given). `taosmd reindex [--agent NAME] [--check]` re-embeds an agent's vectors from the archive under the currently configured embedder. Details, exit codes and the upgrade order are in [docs/migrations.md](docs/migrations.md).
 
 ### Hidden rows: list and restore
 

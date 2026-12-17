@@ -14,17 +14,16 @@ You are setting up taOSmd (a local-first AI memory system) on this machine.
 
 2. Recommend a profile and confirm it with the user:
    - Minimal: fastest and lightest. Plain retrieval, no rerank, no self-verify, no claims gate. For weak hardware or speed-first users.
-   - Quality: arctic-embed + cross-encoder rerank + answer self-verification. Best accuracy on capable hardware.
-   - Integrity: Quality plus the verified-memory recall gate, with provenance and the audit surface. For auditable, zero-served-hallucination memory.
+   - Quality: arctic-embed + cross-encoder rerank + answer self-verification, with the verified-memory recall gate on. Best accuracy on capable hardware.
+   - Integrity: Quality with the strict recall gate, which also drops unverified claims (a small measured recall trade-off). For auditable, zero-served-hallucination memory.
    Lean Minimal on cpu/pi hardware, Quality on GPU hardware, and Integrity if the user states an audit or compliance need. The user always confirms or changes it.
 
 3. Apply the hardware tier automatically (match the model to the silicon, no consent needed) and report it.
 
 4. For every quality or integrity switch the profile turns on, ASK first and state the cost before enabling. Never enable one silently:
-   - Cross-encoder reranking (rerank): adds a reranker pass per query (latency + a model download).
+   - Cross-encoder reranking (rerank): adds a reranker pass per query, plus a one-time ONNX export of the bge-v2-m3 reranker (`scripts/export_reranker_onnx.sh`, about 2.2 GB; the model has no published ONNX file, so it is not downloaded automatically).
    - Answer self-verification (self_verify): roughly doubles answer latency (a second LLM pass).
-   - Verified-memory recall gate (prefer_verified): adds an entailment verify-pass at write time; eliminates served-hallucination at no measured accuracy cost.
-   Arctic-embed is a free, same-latency upgrade applied without asking; just report it.
+   Arctic-embed is a free, same-latency upgrade applied without asking; just report it. The verified-memory recall gate (prefer_verified) is on by default and has no query-time cost (a safe no-op until `taosmd verify` has checked some claims), so it is also applied without asking; Minimal turns it off and Integrity switches it to strict.
 
 5. Run the install scripts (`scripts/install-server.sh` or `scripts/install-client.sh`, `.ps1` on Windows) with the resolved choices, and write the switch states into `~/.taosmd/config.json`.
 

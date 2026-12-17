@@ -141,8 +141,8 @@ python benchmarks/locomo_rescore.py benchmarks/results/e059_locomo_<arm>.json \
 ```
 
 `longmemeval_rescore.py` judges with the runner's own prompts and gate by
-default (`--judge-protocol strict`; `official` needs
-`benchmarks/longmemeval_official_judge.py`). The judge model is specified with
+default (`--judge-protocol strict`). `--judge-protocol official` is planned: it needs
+`benchmarks/longmemeval_official_judge.py`, which is not in the repo yet, so today it exits with an error telling you to use `strict`. The judge model is specified with
 `--rejudge-model`; the tool points at the Ollama judge with `--judge-url`
 (default `TAOSMD_OLLAMA_URL`), and never writes over its input: the output is
 `<input>.rejudge.<model>.strict.json` unless `--out` is given. It records the

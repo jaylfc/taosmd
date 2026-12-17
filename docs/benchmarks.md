@@ -538,7 +538,7 @@ These per-workload picks are now selectable as generator profiles (balanced, fac
 
 **July 2026 factual-recall update (F-016/E-024).** granite4.1:8b on the shipped combo config scores **54.8** on the strict Qwen judge and **60.4** on the cross-family llama judge (LongMemEval oracle full-500), a statistical tie with the gemma4:12b combo (53.8 / 61.4) and MemOS-lossless (54.0 / 61.2) at 4.9 GB q4 under Apache-2.0. It failed the pre-registered LoCoMo kill criterion (0.475 vs qwen3.5:9b 0.515, external qwen3:4b judge; wins SingleHop, loses Temporal and OpenDomain), so it ships only as the `factual-recall` profile pick at the 12 and 8 GB tiers, and the `balanced` default stays qwen3.5:9b. Provenance: `benchmarks/results/20260705-screening/` (screen summary, chain status, rescore logs), `benchmarks/results/20260706-locomo-granite/`, research report F-016/E-024.
 
-Measured on Fedora 12 GB 3060 host, May 7 2026. Dual-rescore script at `/home/jay/dual_judge_rescore.sh`; full summary at `/tmp/dual_judge_rescore_summary.tsv`. The full leaderboard above (line 54+) was scored exclusively under `qwen3:4b` and is *not* retroactively rescored — every cell from May 7 onward carries both judge attributions explicitly.
+Measured on Fedora 12 GB 3060 host, May 7 2026. Dual-rescore script and full summary were kept on the bench host (not in the repo). The full leaderboard above (line 54+) was scored exclusively under `qwen3:4b` and is *not* retroactively rescored: every cell from May 7 onward carries both judge attributions explicitly.
 
 #### Generator-temperature sweep
 
@@ -568,7 +568,7 @@ Updated 12 GB tier guidance (matched-judge methodology, gemma4:e2b):
 > - **Multi-hop / Temporal** → `qwen3.5:9b` + `mem0_additive` + temp 0.2 (0.77 / 0.59)
 > - **Production default**: `qwen3.5:9b` + `mem0_additive` + temp 0.2 — best Overall and within 0.01 of best Multi-hop / Open-dom.
 
-Measured on Fedora 12 GB 3060 host, May 8-9 2026. Bench script at `/home/jay/temp_sweep_bench.sh`; full summary at `/tmp/temp_sweep_bench_summary.tsv`. `--gen-temp` flag lives on branch `feat/gen-temp-flag` (commit `2bd1b21`) for reproduction.
+Measured on Fedora 12 GB 3060 host, May 8-9 2026. Bench script and full summary were kept on the bench host (not in the repo). `--gen-temp` flag lives on branch `feat/gen-temp-flag` (commit `2bd1b21`) for reproduction.
 
 #### Subset 200 → full 1540 validation
 

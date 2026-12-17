@@ -6,7 +6,7 @@ This file is for AI agents (Claude Code, OpenClaw, Cursor, Hermes, or any coding
 
 **Do not overwrite an existing `AGENTS.md` or `CLAUDE.md`.** If one already exists in this project:
 
-1. Read it first and check for any existing memory system instructions (Mem0, Zep, MemGPT/Letta, OpenClaw's built-in memory, LangChain memory modules, or any other `remember()`/`memorize()` calls).
+1. Read it first and check for any existing memory system instructions: a third-party memory library or service, your framework's built-in memory module, or any other `remember()`/`memorize()` calls.
 2. If you find an existing memory system, **stop and ask the user** whether it should be disabled, removed, or kept alongside taOSmd. Running two memory systems in parallel without coordination will cause duplicate storage and conflicting retrieval results.
 3. Only proceed once the user has confirmed what to do with any existing memory integrations.
 
@@ -24,7 +24,7 @@ taOSmd is a persistent memory system. It gives you structured, searchable memory
 - **Session Catalogue**: LLM-derived timeline directory over the archive, organised by topic
 - **Crystal Store**: compact session digests with lessons learned
 
-97.0% Recall@5 on LongMemEval-S (a retrieval metric, like-for-like with MemPalace 96.6% and agentmemory 95.2%), measured locally on a low-end reference stack. Recall@5 counts a question as found when at least one of its evidence sessions is in the top 5. Separately, the end-to-end Judge baseline on LongMemEval oracle (corrected, post-PR #176) is 42.8% under a strict Qwen judge / 51.2% under llama3.1:8b with the shipped qwen3.5:9b generator; the shipped `factual-recall` generator profile (granite4.1:8b at the 12 and 8 GB tiers) lifts it to 54.8 / 60.4 on the same LongMemEval oracle set under the same judges, a statistical tie with the prior gemma4:12b pick (53.8 / 61.4), parity with MemOS-lossless (54.0 / 61.2). Runs entirely locally, no cloud dependencies.
+97.0% Recall@5 on LongMemEval-S (a retrieval metric, like-for-like with the 96.6% and 95.2% that other local memory systems publish), measured locally on a low-end reference stack. Recall@5 counts a question as found when at least one of its evidence sessions is in the top 5. Separately, the end-to-end Judge baseline on LongMemEval oracle (corrected, post-PR #176) is 42.8% under a strict Qwen judge / 51.2% under llama3.1:8b with the shipped qwen3.5:9b generator; the shipped `factual-recall` generator profile (granite4.1:8b at the 12 and 8 GB tiers) lifts it to 54.8 / 60.4 on the same LongMemEval oracle set under the same judges, a statistical tie with the prior gemma4:12b pick (53.8 / 61.4), parity with the strongest lossless baseline we compared head-to-head (54.0 / 61.2). Runs entirely locally, no cloud dependencies.
 
 ---
 
@@ -43,7 +43,7 @@ This installs the embedding models (all-MiniLM-L6-v2 ONNX, 90MB, plus snowflake-
 ```bash
 git clone https://github.com/jaylfc/taosmd.git
 cd taosmd && pip install -e .
-huggingface-cli download onnx-models/all-MiniLM-L6-v2-onnx --local-dir models/minilm-onnx
+hf download onnx-models/all-MiniLM-L6-v2-onnx --local-dir models/minilm-onnx
 ollama pull qwen3:4b
 ```
 
@@ -219,7 +219,7 @@ sessions = await pipeline.catalog.search_topic("the topic")
 await pipeline.close()
 ```
 
-The catalogue is what the shipped Librarian layer uses to route uncertain queries. Keep it current.
+Keep it current: the catalogue is what you browse when structured retrieval comes up short (see below). It is not consulted by `search()` or `answer_context()`, which retrieve from vector memory, the knowledge graph and the archive only; the per-agent Librarian setting controls how many candidates each of those layers returns, not which layers are used.
 
 ---
 
@@ -317,7 +317,7 @@ async def chat_with_memory(messages: list[dict]) -> str:
 
 ## Data Location
 
-All data is stored in `~/.taosmd/` by default:
+All data is stored in `~/.taosmd/` by default (set `TAOSMD_DATA_DIR`, or pass `--data-dir` to the CLI, to move it):
 
 | File | Contents |
 |------|---------|
@@ -327,8 +327,16 @@ All data is stored in `~/.taosmd/` by default:
 | `archive-index.db` | FTS5 index over the archive |
 | `session-catalog.db` | Session catalogue with topic classification |
 | `crystals.db` | Session digests and lessons |
+| `sessions/` | Per-session split files written by the catalogue pipeline |
+| `claims.db` | Extracted claims and their verification status (Provable Memory) |
+| `insights.db` | Cross-memory reflection insights |
+| `tasks.db` | The dependency-aware task graph |
+| `collections.db` | Indexed folders (collections) and their grants |
+| `a2a-mentions.db`, `a2a-receipts.db` | A2A bus mention index and read receipts (bus messages themselves live in the archive) |
+| `agents.json` | The agent registry |
+| `config.json` | Settings written by setup and the CLI (recipe, controls, endpoints, tokens) |
 
-The archive directory contains one `.jsonl.gz` file per day. The nightly cron installed by setup (3 AM) compresses old archive files (`compress_old_files()`) and runs `CatalogPipeline.index_yesterday()` to catalogue, crystallize, and update the knowledge graph for the previous day. Never delete these files: they are the source of truth.
+The archive directory holds one file per day under year and month folders (`archive/YYYY/MM/DD.jsonl`), gzipped to `DD.jsonl.gz` once the day is over. The nightly cron installed by setup (3 AM) compresses old archive files (`compress_old_files()`) and runs `CatalogPipeline.index_yesterday()` to catalogue, crystallize, and update the knowledge graph for the previous day. Never delete these files: they are the source of truth.
 
 ---
 
@@ -341,12 +349,22 @@ A GPU machine (e.g. x86 + NVIDIA) gives ~10x speed on LLM extraction. Not requir
 ollama pull qwen3:4b
 ```
 
-Then point taOSmd at it by passing the URL where you construct the LLM-backed pieces (there is no `TAOSMD_LLM_URL` environment variable):
+Then point taOSmd at it. Set it once for every stage that reads the URL from configuration (the nightly cron, `CatalogPipeline`, crystallize, reflect, query expansion and `taosmd verify`):
+
+```bash
+export TAOSMD_LLM_URL=http://<gpu-machine>:11434
+# optional: TAOSMD_LLM_BACKEND=openai for an OpenAI-compatible server (default ollama)
+# or put {"llm_endpoint": {"url": "http://<gpu-machine>:11434"}} in ~/.taosmd/config.json
+```
+
+or pass the URL where you construct the LLM-backed pieces:
 
 ```python
 pipeline = CatalogPipeline(..., llm_url="http://<gpu-machine>:11434")
 crystal = await crystals.crystallize(..., llm_url="http://<gpu-machine>:11434")
 ```
+
+LLM fact extraction in `process_conversation_turn` only calls an LLM when you pass `llm_url=` to it explicitly; otherwise it runs the regex extractor.
 
 ---
 

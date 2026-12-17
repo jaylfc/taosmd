@@ -2,14 +2,17 @@
 
 Project rule: every working session connects to the A2A bus before doing
 anything else, so coordination with the other agents is realtime rather than
-archaeological. The server address is never written in this repo; the CLI
-resolves it in this precedence order: an explicit `--server` flag, then
-`TAOSMD_SERVER_URL`, then `server_url` in the user config file, then the
-local default `http://127.0.0.1:7900`.
+archaeological. The server address is never written in this repo; the
+streaming commands (`a2a-watch`, `a2a-bridge`) resolve it in this precedence
+order: an explicit `--server` flag, then `TAOSMD_SERVER_URL`, then `server_url`
+in the user config file, then the local default `http://127.0.0.1:7900`.
+`a2a-poll` uses `--server`, then the same env var and config key, and with
+neither set reads the local archive in-process.
 
 1. LIVE WATCHER (in-session): run `taosmd a2a-watch --exclude @taOSmd-dev` as a
    MANAGED background task so every new bus message wakes the session. It
-   streams all channels over SSE and reconnects on drops. CRITICAL: launch it
+   streams all channels over SSE and reconnects on drops (a `401` or `403`
+   from the bus stops it with an error, since it sends no registry token). CRITICAL: launch it
    with the harness's background-task mechanism (Claude Code: the Bash tool's
    `run_in_background: true`, which returns a task ID and delivers
    `<task-notification>` events). Do NOT launch it as a plain shell `&`

@@ -116,11 +116,19 @@ taosmd migrate              # apply pending migrations to the data dir
 taosmd migrate --status --json
 taosmd migrate --probe     # read-only store format probe, exit code is the verdict
 taosmd migrate --probe --json
+taosmd migrate --convert-vectors [--json]   # guarded float32 vector conversion
+taosmd migrate --import-legacy SRC [--apply]   # see below
 ```
+
+`--data-dir` (also accepted before the subcommand) selects the data dir for
+every form; it defaults to `$TAOSMD_DATA_DIR`, then `~/.taosmd`.
 
 `--status` runs the same detect walk the runner would, so an unstamped store
 whose schema is already complete is reported as needing only a stamp, with an
 empty pending list, rather than appearing to face a replay of every step.
+A vector store that still holds JSON embeddings (or whose marker contradicts
+its rows) shows a `convert:` note and counts as pending for `--check`; plain
+`taosmd migrate` neither runs nor stamps that conversion.
 
 `--status` and `--probe` open each database read-only and immutable, so they
 create no `-wal` or `-shm` files and do not switch a database's journal mode.
@@ -149,11 +157,58 @@ and do not affect the exit code. From Python, `taosmd.store_probe.probe_store(di
 returns the same report (overall state plus per-database path, state,
 `user_version`, `latest`, reason).
 
-`--check` is the deploy pre-flight: it writes nothing and exits non-zero when
-any database in the data directory is behind, so a rollout can refuse to start
-against a store it would silently need to upgrade. Databases that do not exist
+`--check` is the deploy pre-flight: it writes nothing and exits 1 when
+any database in the data directory is behind (a pending schema step, a missing
+stamp, or a vector store that needs its float32 conversion), so a rollout can
+refuse to start against a store it would silently need to upgrade. Databases that do not exist
 yet are reported as absent and are not treated as pending work by `--check`,
 since each store builds its own on first open.
+
+## Converting vectors to float32
+
+Dense embeddings are stored as base64 little-endian float32 (about 4x smaller
+than JSON text). A store written by an older release holds JSON embeddings:
+it is still read as it is, mixed stores are searched row by row, and opening a
+store never converts it or rewrites its marker, so releases that only read JSON
+can still open it. Conversion is explicit and one-way:
+
+```
+taosmd migrate --convert-vectors          # human-readable result
+taosmd migrate --convert-vectors --json   # machine-readable result
+```
+
+It works on `vector-memory.db` in the data dir and cannot be combined with
+`--status`, `--check` or `--probe` (exit 2, nothing changed). The sequence is:
+
+1. detect the store format (already converted: nothing to do; unknown or
+   newer: refuse; a marker that conflicts with the rows, for example a
+   binary-quant or late-interaction store, is refused before anything changes);
+2. take an exclusive lock so no other process is using the store;
+3. check free space for the backup and for the conversion;
+4. write a verified backup with the sqlite backup API to
+   `backups/vector-memory.<UTC time>.pre-f32.db` next to the store;
+5. convert in one transaction, in bounded batches;
+6. before committing, re-read every row from the backup: the new float32
+   values must equal the cast of the originals, every other column must be
+   unchanged, and 20 stored vectors used as queries must return identical
+   top-10 results;
+7. commit, run an integrity check, and keep the backup.
+
+Any failure rolls back and leaves the store byte-identical. **Malformed rows**
+(an embedding that is not valid JSON or base64 float32, is empty, has a
+non-finite element, or has the wrong length for the store) are left exactly as
+they are and listed in the output (and under `malformed` in the JSON). If more
+than 1% of rows are unreadable the run is refused. At search time such rows
+are skipped with a one-off warning rather than breaking the store; they are
+never deleted or rewritten.
+
+| code | meaning |
+|------|---------|
+| 0 | converted, or already current |
+| 2 | refused, nothing touched (conflicting flags, a live writer, not enough free space, too many malformed rows, a mode conflict) |
+| 3 | unknown or newer store format, nothing touched |
+| 4 | failed and restored, the store is identical to before |
+| 1 | unexpected error (the message names the backup path when one exists) |
 
 ## Release metadata trailer rule
 
@@ -164,6 +219,11 @@ since each store builds its own on first open.
 `taosmd migrate --import-legacy SRC [--data-dir DEST] [--apply]` copy-verifies
 a legacy 0.4 data directory into the current data dir. It is a dry run unless
 `--apply` is given, so it lists what would be copied and changes nothing.
+It cannot be combined with `--probe` or `--check` (exit 2); run those without
+`--import-legacy` to inspect the data dir.
+
+The stores it recognises are the databases in the migration registry, the
+`archive/` and `agent-memory/` directories and `agents.json`.
 
 Every store is copied into DEST under a temp name and verified before anything
 is renamed into place: SQLite databases via SQLite's online backup API plus
@@ -172,6 +232,36 @@ by sha256. Only after every item verifies are the temps renamed into place. On
 any failure only the temp copies this run made are removed and the command
 exits non-zero. The source is never modified, moved, renamed, or deleted.
 
-After a successful import the gate D legacy `./data` warning stops firing for
-that source, because the resolved data dir now holds the stores. The warning
-fires only while the data dir lacks the stores.
+The import refuses, with exit 2 and nothing written, when: SRC is the same as
+DEST; SRC holds none of the recognised stores; DEST already holds one of the
+stores being imported (it never overwrites or merges); DEST exists and is not a
+directory; a source database has a non-empty `-wal` or a hot journal (stop the
+writer first); or there is less than twice the source size free. The free-space
+check runs against the nearest existing ancestor of DEST before DEST is created,
+so a refusal leaves no empty directory behind.
+
+### The legacy `./data` warning
+
+Version 0.4 wrote CLI stores to `./data` under the current working directory;
+the default is now `$TAOSMD_DATA_DIR`, else `~/.taosmd`. When you run the CLI
+from a directory that still contains such a `./data` tree and you did not pass
+`--data-dir`, it logs one warning per process listing the legacy stores found
+(`archive/`, `agent-memory/`, `agents.json` and the databases) together with the
+exact `taosmd migrate --import-legacy ./data` command. It never moves anything.
+After a successful import the warning stops firing for that source, because the
+resolved data dir now holds the stores; it fires only while the data dir lacks
+them. It does not fire while `--import-legacy` itself is running.
+
+The agent registry has its own, matching guard: a registry opened through the
+default data dir also warns once if it finds a stranded `./data/agents.json`,
+and moves nothing.
+
+### Agent registry and a non-default data dir
+
+`agents.json` lives in the served data dir. When you serve a non-default data
+dir (`TAOSMD_DATA_DIR` or `--serve-data-dir`) that has no `agents.json` yet but
+`~/.taosmd/agents.json` exists, the registry is copied once into the served dir
+(never moved) with a `migrated_from` field, so gates, fan-out, stats and
+librarian settings carry over. If both files exist the served one wins and a
+single warning is logged when they differ; records are never merged. A default
+registry that is valid JSON but not an object is skipped with a warning.
