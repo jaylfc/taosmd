@@ -683,10 +683,15 @@ def test_mcp_budget_cap_message_uses_constant(tmp_path, monkeypatch):
         return await mcp.call_tool(name, args)
 
     try:
-        with pytest.raises(Exception, match=str(MAX_BUDGET_TOKENS)):
+        with pytest.raises(Exception) as exc_info:
             asyncio.run(call("memory_answer_context", {
                 "query": "q", "agent": "a",
                 "budget_tokens": MAX_BUDGET_TOKENS + 1}))
+        # The MCP SDK wraps the tool's ValueError (UnexpectedToolError in mcp
+        # 2.x: "Error executing tool memory_answer_context"); the real cap
+        # message interpolating MAX_BUDGET_TOKENS lives on the wrapped cause.
+        cause = getattr(exc_info.value, "__cause__", exc_info.value) or exc_info.value
+        assert str(MAX_BUDGET_TOKENS) in str(cause), str(cause)
     finally:
         for s in list(taosmd_api._stores_cache.values()):
             for store in (s.get("archive"), s.get("vector"), s.get("kg")):
