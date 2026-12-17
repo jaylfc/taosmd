@@ -29,14 +29,19 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BENCHMARKS = REPO_ROOT / "benchmarks"
 
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+# Heredoc delimiters may contain hyphens (e.g. <<'MY-EOF') and the file may
+# end right after the delimiter line with no trailing newline.
+_DELIM = r"[A-Za-z_][A-Za-z0-9_-]*"
 _REF_BRACE = re.compile(r"\$\{([#!]?)(" + _NAME + r")[^}]*\}")
 _REF_PLAIN = re.compile(r"\$(" + _NAME + r")")
-_HEREDOC_QUOTED = re.compile(r"<<-?['\"](" + _NAME + r")['\"].*?\n\1\s*\n", re.S)
+_HEREDOC_QUOTED = re.compile(r"<<-?['\"](" + _DELIM + r")['\"].*?\n\1\s*(?:\n|$)", re.S)
 _COMMAND_SUB = re.compile(r"\$\([^()]*\)")
 _KEYWORD_RE = re.compile(r"\b(local|export|declare|readonly|global|typeset)\b")
 _ASSIGN_RE = re.compile(r"\b(" + _NAME + r")=")
 _FOR_RE = re.compile(r"\bfor\s+(" + _NAME + r")\s+in\b")
 _READ_RE = re.compile(r"\bread\b")
+# read options that take a value argument which is not an assigned name.
+_READ_OPTIONS_WITH_VALUE = frozenset({"p", "u", "t", "n", "d"})
 
 # Shell parameters and special variables: never flagged as undefined.
 SPECIALS = (
@@ -67,9 +72,9 @@ SPECIALS = (
 )
 
 # Environment inputs: names read from the environment that the script itself
-# never assigns. Each entry carries a one-line reason. The ${VAR:-default}
-# and ${VAR:?} forms are the signs of an intended input; every name below is
-# referenced in one of those forms in at least one script.
+# never assigns. Each entry carries a one-line reason. Intended inputs are
+# typically read with a ${VAR:-default} or ${VAR:?} fallback, though a plain
+# $VAR read also qualifies; the invariant is that no script assigns them.
 ENV_INPUTS: dict[str, str] = {
     "HOME": "standard login variable holding the user's home directory, used only as a default path component",
     "LOCOMO_DATASET": "LoCoMo dataset path injected from the environment with a shipped default",
@@ -123,8 +128,20 @@ def _strip_inline_comment(line: str) -> str:
 
 
 def _strip(text: str) -> str:
+    """Text scanned for assignments: quoted heredoc bodies and command
+    substitutions are removed, since neither assigns a variable in this
+    shell (a NAME= inside $(...) runs in a subshell)."""
     text = _HEREDOC_QUOTED.sub("", text)
     text = _strip_command_subs(text)
+    return "\n".join(_strip_inline_comment(line) for line in text.splitlines())
+
+
+def _reference_text(text: str) -> str:
+    """Text scanned for variable references. Quoted heredoc bodies are literal
+    text and are removed. Command substitutions and backtick substitutions are
+    kept, so ${BAR} in FOO=$(git rev-parse ${BAR}) is counted as a reference
+    to BAR."""
+    text = _HEREDOC_QUOTED.sub("", text)
     return "\n".join(_strip_inline_comment(line) for line in text.splitlines())
 
 
@@ -148,22 +165,39 @@ def _assignments(text: str) -> set[str]:
         # Keyword declarations without a literal value: local FOO, export FOO,
         # declare -a FOO, typeset FOO. Record the first bare name after any
         # leading option flags.
+        # Keyword declarations without a literal value: local FOO, export FOO,
+        # declare -a FOO, typeset FOO. Record every bare name after any leading
+        # option flags, not just the first one.
         for match in _KEYWORD_RE.finditer(line):
             tokens = line[match.end() :].split()
             index = 0
-            while index < len(tokens) and tokens[index].startswith("-") and len(tokens[index]) > 1:
+            while (
+                index < len(tokens)
+                and tokens[index].startswith("-")
+                and len(tokens[index]) > 1
+            ):
                 index += 1
-            if index < len(tokens) and re.fullmatch(_NAME, tokens[index]):
-                found.add(tokens[index])
+            while index < len(tokens):
+                token = tokens[index]
+                if token[0] in "<>|":
+                    break
+                if re.fullmatch(_NAME, token):
+                    found.add(token)
+                index += 1
         for match in _FOR_RE.finditer(line):
             found.add(match.group(1))
         for match in _READ_RE.finditer(line):
             tail = line[match.end() :].split()
             index = 0
-            while index < len(tail) and tail[index].startswith("-") and len(tail[index]) > 1:
-                index += 1
             while index < len(tail):
                 token = tail[index]
+                if token.startswith("-") and len(token) > 1:
+                    # Skip the option and, when it takes one, its argument
+                    # (read -p prompt NAME: prompt is not an assigned name).
+                    index += 1
+                    if token[1:] in _READ_OPTIONS_WITH_VALUE and index < len(tail):
+                        index += 1
+                    continue
                 if token[0] in "<>|":
                     break
                 if re.fullmatch(_NAME, token):
@@ -172,13 +206,16 @@ def _assignments(text: str) -> set[str]:
     return found
 
 
-def _check_script(path: Path) -> tuple[int, list[str]]:
+def _check_script(path: Path) -> tuple[int, list[str], str]:
     proc = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)
-    text = _strip(path.read_text())
+    text = path.read_text()
     undefined = sorted(
-        _references(text) - _assignments(text) - SPECIALS - set(ENV_INPUTS)
+        _references(_reference_text(text))
+        - _assignments(_strip(text))
+        - SPECIALS
+        - set(ENV_INPUTS)
     )
-    return proc.returncode, undefined
+    return proc.returncode, undefined, proc.stderr
 
 
 _SCRIPTS = sorted(BENCHMARKS.glob("*.sh"))
@@ -186,13 +223,13 @@ _SCRIPTS = sorted(BENCHMARKS.glob("*.sh"))
 
 @pytest.mark.parametrize("script", _SCRIPTS, ids=lambda script: script.name)
 def test_bash_n_passes_for_every_benchmark_script(script: Path) -> None:
-    rc, _undefined = _check_script(script)
-    assert rc == 0, f"bash -n failed for {script.name}"
+    rc, _undefined, stderr = _check_script(script)
+    assert rc == 0, f"bash -n failed for {script.name}: {stderr}"
 
 
 @pytest.mark.parametrize("script", _SCRIPTS, ids=lambda script: script.name)
 def test_no_undefined_shell_variables(script: Path) -> None:
-    _rc, undefined = _check_script(script)
+    _rc, undefined, _stderr = _check_script(script)
     assert not undefined, (
         f"{script.name}: {len(undefined)} variable(s) referenced but never "
         "assigned in the file, and not shell parameters, special variables, "
@@ -216,14 +253,81 @@ class TestDeletedStop4Assignment:
         """
         original = BENCHMARKS / "promptx_chain.sh"
         tampered = tmp_path / "promptx_chain.sh"
-        stop_line = "STOP4=$'\\nQuestion:|||\\n\\n'\n"
         text = original.read_text()
-        assert stop_line in text, "STOP4 assignment not found in the real script"
-        tampered.write_text(text.replace(stop_line, "", 1))
+        stop_index = next(
+            (
+                i
+                for i, line in enumerate(text.splitlines(keepends=True))
+                if re.match(r"^\s*STOP4=", line)
+            ),
+            None,
+        )
+        assert stop_index is not None, "STOP4 assignment not found in the real script"
+        lines = text.splitlines(keepends=True)
+        del lines[stop_index]
+        tampered.write_text("".join(lines))
 
-        rc, undefined = _check_script(tampered)
+        rc, undefined, _stderr = _check_script(tampered)
         assert rc == 0, "bash -n unexpectedly failed for the tampered copy"
-        assert undefined == ["STOP4"], f"expected STOP4 to be the only undefined variable, got {undefined}"
+        assert undefined == ["STOP4"], (
+            f"expected STOP4 to be the only undefined variable, got {undefined}"
+        )
+
+
+def test_quoted_heredoc_at_eof_without_trailing_newline_is_not_scanned(
+    tmp_path: Path,
+) -> None:
+    """A quoted heredoc with a hyphenated delimiter at EOF and no trailing
+    newline must not be scanned: the body is literal text, so a $VAR inside
+    it is not a reference and must not be reported undefined (issue 1)."""
+    script = tmp_path / "eof_heredoc.sh"
+    script.write_text("#!/usr/bin/env bash\n<<'MY-EOF'\necho $NEVER_ASSIGNED_IN_HEREDOC\nMY-EOF")
+    rc, undefined, _stderr = _check_script(script)
+    assert rc == 0, f"bash -n failed: {_stderr}"
+    assert undefined == [], f"expected no undefined variables, got {undefined}"
+
+
+def test_command_substitution_contents_count_as_references(tmp_path: Path) -> None:
+    """${BAR} inside FOO=$(git rev-parse ${BAR}) is a real reference, so BAR
+    must be reported undefined when it is never assigned (issue 2)."""
+    script = tmp_path / "command_sub.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        "FOO=$(git rev-parse ${BAR})\n"
+        "echo \"$FOO\"\n"
+    )
+    rc, undefined, _stderr = _check_script(script)
+    assert rc == 0, f"bash -n failed: {_stderr}"
+    assert undefined == ["BAR"], f"expected only BAR undefined, got {undefined}"
+
+
+def test_export_and_local_record_every_bare_name(tmp_path: Path) -> None:
+    """export/local/declare followed by several bare names assigns every one
+    of them, not just the first (issue 6)."""
+    script = tmp_path / "multi_name.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        "export ALPHA BETA\n"
+        "echo \"$BETA\"\n"
+    )
+    rc, undefined, _stderr = _check_script(script)
+    assert rc == 0, f"bash -n failed: {_stderr}"
+    assert undefined == [], f"expected no undefined variables, got {undefined}"
+
+
+def test_read_prompt_option_value_is_not_recorded_as_a_name(tmp_path: Path) -> None:
+    """read -p prompt NAME: prompt is the option's argument, not an assigned
+    variable, so only NAME counts as an assignment (issue 6)."""
+    script = tmp_path / "read_prompt.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        "read -p prompt GREETING\n"
+        "echo \"$GREETING\"\n"
+        "echo \"$prompt\"\n"
+    )
+    rc, undefined, _stderr = _check_script(script)
+    assert rc == 0, f"bash -n failed: {_stderr}"
+    assert undefined == ["prompt"], f"expected only prompt undefined, got {undefined}"
 
 
 class TestHashInsideExpansion:
