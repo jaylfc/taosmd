@@ -24,7 +24,8 @@ taosmd serve --host 127.0.0.1 --port 7900 --install-service
 taosmd serve --serve-data-dir /mnt/data/taosmd --install-service
 ```
 
-This writes `~/.config/systemd/user/taosmd.service`, runs
+This writes `~/.config/systemd/user/taosmd.service` (`Restart=on-failure`,
+`RestartSec=5`, `WantedBy=default.target`), runs
 `systemctl --user daemon-reload`, then `systemctl --user enable --now taosmd.service`.
 
 ### Status
@@ -48,10 +49,12 @@ taosmd serve --uninstall-service
 ```
 
 Runs `systemctl --user disable --now taosmd.service` and removes the unit file.
+A unit that was never enabled is not an error.
 
 ### Change host / port / data-dir
 
-Uninstall and reinstall with the new flags:
+Uninstall and reinstall with the new flags (running `--install-service` again
+also rewrites the unit file in place):
 
 ```bash
 taosmd serve --uninstall-service
@@ -74,7 +77,8 @@ taosmd serve --port 7900 --install-service
 taosmd serve --serve-data-dir ~/.taosmd --install-service
 ```
 
-This writes `~/Library/LaunchAgents/com.taosmd.serve.plist` and loads it with
+This writes `~/Library/LaunchAgents/com.taosmd.serve.plist` (`RunAtLoad` and
+`KeepAlive` both on), unloads any previous instance, and loads the new one with
 `launchctl load -w`.
 
 ### Status
@@ -118,17 +122,21 @@ PowerShell script shipped at `scripts/install-service.ps1`.
 
 ### Install
 
-Open an elevated PowerShell prompt in the taosmd repo directory:
+Open a PowerShell prompt in the taosmd repo directory (elevation is not
+needed: the task runs as the current user at the limited run level):
 
 ```powershell
 .\scripts\install-service.ps1
-# With a custom port or data directory:
+# With a custom port, bind address or data directory:
 .\scripts\install-service.ps1 -Port 8080
+.\scripts\install-service.ps1 -BindHost 0.0.0.0
 .\scripts\install-service.ps1 -DataDir C:\Users\you\.taosmd
 ```
 
-The script registers a Scheduled Task named `taosmd-serve` that runs at logon
-and restarts automatically on failure.  It starts the task immediately so you
+The bind-address parameter is `-BindHost` (PowerShell reserves `-Host`).  The
+script registers a Scheduled Task named `taosmd-serve` that runs at logon
+and restarts on failure (up to three times, one minute apart).  Running it
+again replaces the existing task.  It starts the task immediately so you
 do not need to log out.
 
 The CLI will print these instructions when you run `--install-service` on
@@ -173,6 +181,12 @@ set, every data and A2A endpoint requires an `Authorization: Bearer <token>`
 header and returns `401` otherwise. The `/health`, `/version`, `/`, and `/ui`
 endpoints always stay public so monitoring probes, capability probes, and the
 browser dashboard keep working.
+
+A service started by systemd or launchd does not inherit your shell
+environment, so a `TAOSMD_TOKEN` exported in your shell never reaches it. Use
+`taosmd config set-token` so the token is stored in the server config, and set
+`TAOSMD_DATA_DIR` (or pass `--serve-data-dir` at install time) if the service
+must use a non-default data directory.
 
 On a trusted private network (a home LAN, a Tailscale network), the network
 boundary is typically sufficient as the access control. For any public-facing or

@@ -7,7 +7,7 @@ This is the configuration surface for embedding taOSmd as the memory app in taOS
 Every control is defined once in `taosmd/controls.py`. The standalone dashboard, this handoff, and the taOS app all read that registry through one API, so they cannot drift. The taOS app should render its settings UI generically from the schema rather than hard-coding controls.
 
 - `GET /controls` returns `{ "settings": {...}, "schema": { "controls": [...], "presets": [...] } }`. `settings` is the resolved current value for every control id. Each `schema.controls` entry carries `id`, `label`, `category`, `scope`, `type` (`bool` / `choice` / `int`), `config_key`, `default`, `choices`, `int_range`, `cost`, `pros`, `cons`, `description`, and `benchmarks_anchor`. Render the cost, pros, and cons next to each control; they are written for end users.
-- `POST /controls` accepts one of: `{ "preset": "minimal|quality|integrity" }`, `{ "values": { "<id>": <value>, ... } }`, or a bare `{ "<id>": <value> }`. It validates each value, persists the live ones, and returns `{ "settings": {...}, "errors": { "<id>": "<message>" } }`. A bad value returns HTTP 400 with the offending ids in `errors`; the good settings are left untouched. An unknown preset or empty body returns HTTP 400 with `{ "error": ... }`.
+- `POST /controls` accepts one of: `{ "preset": "minimal|quality|integrity" }`, `{ "values": { "<id>": <value>, ... } }`, or a bare `{ "<id>": <value> }`. It validates each value, persists the live ones, and returns `{ "settings": {...}, "errors": { "<id>": "<message>" } }`. Each id is validated and applied on its own: a bad value returns HTTP 400 with the offending ids in `errors`, but any valid ids in the same request are still persisted (`settings` shows the resolved result). An unknown preset or empty body returns HTTP 400 with `{ "error": ... }`.
 - Scope is the contract for whether a control is a live toggle. `runtime` controls are live: a `POST` takes effect on the next search. `store` controls (the embedder, binary quantization, late-interaction) change how memories are indexed, so they need a re-index of the existing store and `POST /controls` rejects them with a clear message. `consumer` controls (`self_verify`) are applied in the app's own answer-generation, not in taOSmd core. Render `store` and `consumer` controls as informational state, never as live switches that would silently do nothing.
 
 ## Controls by scope
@@ -32,7 +32,9 @@ The generator profile also has its own dedicated surface beyond `/controls`:
 - CLI: `taosmd generator-profile list` / `show <id>` / `set <id> [--agent NAME]`.
 - Resolution precedence at answer time: explicit model pin > per-agent profile > global profile (default `balanced`) > recipe generator > retrieval-only (see `taosmd/generator_profiles.py::resolve_generator`).
 
-The cost, pros, and cons for each are in the schema and mirrored in the README Configuration and controls section. Headline evidence: `prefer_verified` eliminates served-hallucination (0.040 to 0.000) at no measured accuracy cost, tri-judge confirmed (E-018); `reranker` plus `self_verify` is the F-013 end-to-end LongMemEval-S Judge configuration (the originally published 74.6% was inflated by the pre-#176 judge-parser bug, N-017; the corrected full-500 baseline is 42.8% qwen3.5:9b / 51.2% llama3.1:8b, and the granite4.1:8b factual-recall combo reaches 54.8 / 60.4, parity with MemOS-lossless and the earlier gemma4:12b combo's 53.8 / 61.4, F-016); `arctic-embed-s` is +0.057 judged retrieval over MiniLM (F-010).
+The cost, pros, and cons for each are in the schema and mirrored in the README Configuration and controls section. Headline evidence: `prefer_verified` eliminates served-hallucination (0.040 to 0.000) at no measured accuracy cost, tri-judge confirmed (E-018); `reranker` plus `self_verify` is the F-013 end-to-end LongMemEval-S Judge configuration (the originally published 74.6% was inflated by the pre-#176 judge-parser bug, N-017; the corrected full-500 baseline is 42.8% qwen3.5:9b / 51.2% llama3.1:8b, and the granite4.1:8b factual-recall combo reaches 54.8 / 60.4, a statistical tie with the earlier gemma4:12b combo's 53.8 / 61.4, F-016); `arctic-embed-s` is +0.057 judged retrieval over MiniLM (F-010).
+
+The bundled dashboard's Settings view is built on this same API: runtime controls are switches (`role="switch"`), radio groups and preset buttons that you reach with Tab and operate with Space or Enter, and each applies through `POST /controls`. The CLI has no `taosmd controls` command, so scripted changes go through `GET`/`POST /controls` directly. Whatever you build in the taOS app should use native, labelled form controls driven by the schema in the same way.
 
 ## Presets (one-tap bundles of the live controls)
 
@@ -43,6 +45,25 @@ The cost, pros, and cons for each are in the schema and mirrored in the README C
 | Integrity | `bge-v2-m3` | `strict` | `rrf` | 2 | Maximum purity: strict gate, auditable, zero-served-hallucination recall. |
 
 The recall gate is on globally by default; Minimal turns it off, Quality keeps it on, and Integrity uses the strict variant.
+
+## Deployment settings (config.json and environment)
+
+Separate from the `/controls` registry, a handful of deployment settings are read from `config.json` in the data directory (`$TAOSMD_DATA_DIR`, default `~/.taosmd`) with an environment override. None of them has an HTTP route, a CLI command or a UI: set them by editing `config.json`, by exporting the environment variable, or from Python through the matching `taosmd.config.set_*` function (the memory model also has `taosmd memory-model get|set [--clear]`). The environment value wins over `config.json`; an unset key keeps the historical behaviour.
+
+| Setting (`config.json` key) | Environment variable | Default | What it does |
+|---|---|---|---|
+| `llm_endpoint.url` / `llm_endpoint.backend` | `TAOSMD_LLM_URL` / `TAOSMD_LLM_BACKEND` | `http://localhost:11434` / `ollama` | Base URL and dialect (`ollama` for native `/api/generate`, `openai` for an OpenAI-compatible `/v1/chat/completions` server such as a gateway, llama.cpp or vLLM) used by the librarian stages: catalogue enrichment, crystallise, reflect, query expansion and the LLM reranker. `taosmd verify --ollama-url` overrides the URL for that one command. |
+| `llm.band` | `TAOSMD_LLM_BAND` | `background` | Job band sent as the `X-Taos-Band` header, only when an LLM endpoint URL was explicitly configured (a gateway); the job id the gateway returns is logged. |
+| `embed_device` | `TAOSMD_EMBED_DEVICE` | `auto` | Device for local sentence-transformer and ColBERT embedders and the cross-encoder: `auto`, `cpu` or `cuda:0` to `cuda:7`. An invalid value logs a warning and falls back to `auto`. |
+| `embed_route.url` | `TAOSMD_EMBED_ROUTE_URL` | `http://localhost:7832` | Remote QMD embed server used when `embed_mode="qmd"`; lets taOS route embeddings through its gateway. |
+| `gpu.require_lease` | `TAOSMD_GPU_REQUIRE_LEASE` | `false` | When on, local GPU models fall back to CPU unless a taOS GPU lease is held. Standalone installs are unaffected while it is off. |
+| `gpu.lease_url` | `TAOSMD_GPU_LEASE_URL` | unset | Lease service base URL. With `gpu.require_lease` on and no URL configured, opening the vector store raises a `ValueError` naming this setting; there is no localhost fallback. |
+| `memory_model` | none | unset | Global `provider:model` pin for the librarian and answer generator. Beats every generator profile (see precedence above). |
+| `generator_profile` | none | `balanced` | Global generator profile id (also settable through `/generator-profile` and `taosmd generator-profile set`). |
+| `collections.allowed_roots` | `TAOSMD_COLLECTIONS_ALLOWED_ROOTS` | empty (collections off) | See [collections.md](collections.md). |
+| `server_token` / `admin_token` | `TAOSMD_TOKEN` / `TAOSMD_ADMIN_TOKEN` | unset | Bearer tokens for `taosmd serve`; see [serve-service.md](serve-service.md). Set with `taosmd config set-token` and `taosmd config set-admin-token`. |
+
+The LLM endpoint is used by the catalogue, crystal and reflect jobs and, at query time, only by the optional LLM query-expansion and LLM-reranker steps. Product search retrieves from the vector store, knowledge graph and archive only: the session catalogue, crystals and the Librarian are not consulted when answering a query (the Librarian only sets the search fan-out).
 
 ## Install-time profiles vs runtime controls
 
@@ -68,7 +89,7 @@ Embedder, reranker, and judge run as CPU ONNX on every tier; GPU or NPU VRAM is 
 ## Changes from the prior handoff
 
 - The cross-encoder reranker is `bge-v2-m3` only. The earlier note listing `ms-marco-MiniLM` was wrong; only `bge-v2-m3` is wired in the retrieval path.
-- `prefer_verified` is now on by default, not opt-in. The tri-judge confirm at n=250 (E-018) reproduced zero served-hallucination under all three judges at no measured accuracy or recall cost, and Jay signed off on the flip. It is a safe no-op until the verify-pass is populated.
+- `prefer_verified` is now on by default, not opt-in. The tri-judge confirm at n=250 (E-018) reproduced zero served-hallucination under all three judges at no measured accuracy or recall cost, and the flip was signed off. It is a safe no-op until the verify-pass is populated.
 - Late-interaction is a store-level choice (a re-index), not a per-query toggle. The settings UI should present it as a setup option, not a live switch.
 
 ## What not to default on

@@ -453,6 +453,59 @@ MCP:
 a2a_members(channel="CHANNEL")
 ```
 
+On a channel the caller may not read (see "Channel ACL" below) this route
+returns `403`.
+
+**Messages that mention me (plus their reply chains):**
+
+```
+GET SERVER_URL/a2a/mentions?reader=AGENT_NAME&since=UNIX_TS&limit=50
+```
+
+With a registry verifier configured, the reader is the verified token `sub`
+(`401` without a Bearer token, `403` on `reader` mismatch). Without one,
+`reader` is required.
+
+**What still needs my attention (server-side cursor and acks):**
+
+```
+GET  SERVER_URL/a2a/inbox?consumer=AGENT_NAME&limit=50
+GET  SERVER_URL/a2a/inbox/unhandled?consumer=AGENT_NAME
+POST SERVER_URL/a2a/inbox/advance   {"to_id": 123}
+POST SERVER_URL/a2a/ack             {"message_id": 123}
+```
+
+The inbox holds messages past the consumer's cursor that are addressed to it
+(an `@handle` mention, a thread named after the consumer, or a direct
+`recipient`); the consumer's own posts are left out, and kinds `alarm`, `ack`,
+`receipt` and `digest` are excluded unless named in `include_kinds`. Reading
+does not move the cursor: call `/a2a/inbox/advance` for that. `unhandled` is the
+inbox minus messages the consumer has already acked. An ack is stored on the
+message envelope as an `acked_by` list (idempotent, never a new bus message).
+With a registry verifier the consumer is the verified token `sub` and the two
+POST routes return `401` without a token; without one, `consumer` is a required
+query parameter on the two GET routes and the POST routes still need a verified
+token.
+
+**Who has posted where (per-sender census):**
+
+```
+GET SERVER_URL/a2a/census
+```
+
+Response: `{"census": {"agentA": {"total": N, "channels": {"general": N, ...}}, ...}}`
+
+**Thread list and per-thread history:**
+
+```
+GET SERVER_URL/a2a/threads?principal=AGENT_NAME
+GET SERVER_URL/a2a/threads/THREAD/messages?before=MESSAGE_ID&limit=50
+```
+
+Both are read-only. `before` / `after` take a message id (recommended) or an
+epoch timestamp; the page is returned oldest-first. `limit` defaults to 50 and
+is clamped to 200.
+
 ---
 
 ## Thread membership
@@ -464,9 +517,9 @@ zero-loss: removal marks a row inactive rather than deleting it. Threads with
 no membership rows are open to all (backward compatibility with channels whose
 membership has not yet been asserted).
 
-The caller (`agent` field in the request body) is added as owner on thread
-creation. Adding or removing a member requires the caller to be an owner, and
-the last owner cannot be removed. `PermissionError` denials return HTTP 403.
+The caller (the verified token `sub`) is added as owner on thread creation.
+Adding or removing a member requires the caller to be an owner, and the last
+owner cannot be removed. Permission denials return HTTP 403.
 
 `participants` is validated per element, not just as a container: every element
 must be a non-empty string, and duplicates are collapsed before any membership
@@ -483,10 +536,8 @@ configured, they return `401` (`a2a thread membership requires a verified
 token`). A token that fails verification, or lacks an active `a2a_send` grant
 when grants are configured, returns `403`. The body `agent` field is optional;
 when present it must equal the token `sub` (`403 agent does not match token`)
-and it is never used for authorization. Separately, `a2a_create_thread` only
-checks for existing membership rows, not for an existing conversation archive,
-so a principal who has never posted can claim ownership of a live channel name
-(see `docs/a2a-membership-auth-assessment.md`).
+and it is never used for authorization. For the history of the ownership-claim
+weakness this closed, see `docs/a2a-membership-auth-assessment.md`.
 
 **Posting to a thread with membership rows.** `POST /a2a/send` and `POST /a2a/import`
 (per envelope thread; one failing envelope refuses the whole batch) require the
@@ -507,14 +558,28 @@ under one lock, so a member removed mid-request cannot land a post.
 `POST /a2a/threads` on a thread that already has messages or membership rows returns
 `409` (`thread already exists`), so an existing open thread such as `general` cannot be
 claimed. A caller that also sends the configured admin token in `X-Taosmd-Admin-Token`
-(alongside its registry token) may convert an existing thread.
+(alongside its registry token) may convert an existing thread that has message
+history but no membership rows; a thread that already has membership rows is
+refused even then.
 
-**No read path is gated by membership yet** -- the four endpoints above (create,
-list, add, remove) are the only code paths that read or write the membership
-store. The A2A read API (`/a2a/messages`, `/a2a/threads`, `/a2a/stream`,
-`/a2a/mentions`) does not consult membership; any principal can read any thread
-that carries membership rows. Binding ownership to the caller's token and
-gating read endpoints on membership are tracked separately.
+**Membership read gate.** When a registry verifier is configured, a thread with
+membership rows is readable only by its active members, identified by the
+verified token `sub` (a caller with no verified identity is a non-member).
+Threads with no membership rows stay open, and a standalone server with no
+verifier does not apply the gate. The gate applies to:
+
+- `GET /a2a/threads/{thread}/messages` (and the bare `GET /a2a/threads/{thread}`
+  form) and `GET /a2a/threads/{thread}/members`: `403` (`thread membership: read
+  denied`);
+- `GET /a2a/messages`, `GET /a2a/stream`, `GET /a2a/threads`, `GET /a2a/mentions`,
+  `GET /a2a/inbox` and `GET /a2a/inbox/unhandled`: rows of threads the caller
+  may not read are left out and the response is still `200`;
+- `GET /a2a/messages/{id}/receipts` and `GET /a2a/receipts`: `403`, decided on
+  the channel of the message.
+
+`GET /a2a/channels`, `GET /a2a/census` and `GET /a2a/members` use the channel
+ACL only, not membership, so they still list a members-only thread's name,
+senders and counts.
 
 ## Reference
 
@@ -522,9 +587,36 @@ gating read endpoints on membership are tracked separately.
 
 | Method | Path | Parameters | Response |
 |--------|------|------------|----------|
-| `POST` | `/a2a/send` | body JSON `{"from", "body", "thread"?, "reply_to"?}` | `{"id", "from", "thread", "reply_to"}` |
-| `POST` | `/a2a/import` | body JSON `{"envelopes": [{"from", "body", "thread"?, "kind"?, "reply_to"?}]}` | `{"imported", "deduped", "total"}`; idempotent batch import with dedup; each envelope's `from` must match the verified registry token `sub`; grant check mirrors `/a2a/send`; a verified token is required in every mode (no token, or no registry verifier configured, returns `401`) |
-| `GET`  | `/a2a/messages` | `?thread=&since=&limit=&fields=&format=` | `{"messages": [...]}`; `fields=id,sender,body` projects each message down to those keys; `format=ndjson` emits one message per line (`application/x-ndjson`) |
+| `POST` | `/a2a/send` | body JSON `{"from", "body", "thread"?, "reply_to"?, "kind"?, "refs"?, "blocks"?, "alarm_key"?, "alarm_fingerprint"?}`; `thread` defaults to `general`; `kind` is one of `chat` (default), `alarm`, `ack`, `digest`, `receipt`, `review`, `system` (else `400`); `refs` is a list of at most 8 objects whose `kind` is `doc`, `report`, `spec` or `log`; `blocks` is a list of objects and needs a non-empty `body`; body, refs and blocks together are capped at 64 KB | `{"id", "from", "thread", "reply_to", "kind"}` plus `refs` / `blocks` when sent; a suppressed duplicate alarm returns `{"deduped": true, "kind": "alarm"}` |
+| `POST` | `/a2a/import` | body JSON `{"envelopes": [{"from", "body", "thread"?, "kind"?, "reply_to"?, "recipient"?, "refs"?, "blocks"?}]}`; at most 100 envelopes per batch, each at most 64 KB | `{"imported", "deduped", "total"}`; idempotent batch import with dedup; each envelope's `from` must match the verified registry token `sub`; grant check mirrors `/a2a/send`; a verified token is required in every mode (no token, or no registry verifier configured, returns `401`) |
+| `GET`  | `/a2a/messages` | `?thread=&since=&limit=&fields=&format=` | `{"messages": [...]}`; `since` is an epoch timestamp in seconds, not a message id (values below 1e9 are `400`); `fields=id,sender,body` projects each message down to those keys (unknown names are ignored); `format=ndjson` emits one message per line (`application/x-ndjson`; any other value is `400`) |
+
+| `GET`  | `/a2a/stream` | `?thread=&since=` | SSE stream (`text/event-stream`); omit `thread` for every channel; `since` defaults to now and follows the same epoch rule as `/a2a/messages`; a `: keepalive` comment frame is sent about once a second |
+| `GET`  | `/a2a/channels` | n/a | `{"channels": [...]}` |
+| `GET`  | `/a2a/census` | n/a | `{"census": {sender: {"total", "channels": {channel: count}}}}` |
+| `GET`  | `/a2a/members` | `?channel=<name>` (required) | `{"members": [...]}` |
+| `GET`  | `/a2a/mentions` | `?since=&limit=&reader=` | `{"messages": [...]}`; messages that mention the reader plus their reply chains, each with a `thread_root`; with a registry verifier the reader is the verified token `sub` (`401` without a Bearer token, `403` on a `reader` mismatch), otherwise `reader` is required |
+| `GET`  | `/a2a/inbox` | `?consumer=&limit=&include_kinds=&exclude_acked_by=` | `{"messages": [...]}`; messages past the consumer's cursor addressed to it, oldest-first, `limit` default 50; `include_kinds` is a comma list that widens the default (which excludes `alarm`, `ack`, `receipt`, `digest`); `exclude_acked_by` omits messages already acked by the named principal so the caller's result set is limited to messages that still need attention; with a registry verifier the consumer is the token `sub` (`401` without a token, `403` if `consumer` differs), otherwise `consumer` is required |
+| `POST` | `/a2a/inbox/advance` | body JSON `{"to_id": int}` | `{"ok": true}` (principal derived from the verified registry token `sub`; no standalone `?consumer=` fallback) |
+| `POST` | `/a2a/ack` | body JSON `{"message_id": int}` | `{"id", "acked_by", "ok"}` (principal derived from the verified registry token `sub`; no standalone `?consumer=` fallback) |
+| `GET`  | `/a2a/inbox/unhandled` | `?consumer=&limit=` | `{"messages": [...]}`; the inbox minus messages the consumer has acked (ack filter applied before `limit`); same consumer rules as `/a2a/inbox` |
+| `POST` | `/a2a/threads` | body JSON `{"thread", "participants", "agent"?}` | `{"thread", "created", "active_members"}`; create a thread (the verified token `sub` becomes owner, participants become members; a verified token is required, `401` without one; `409` if the thread already exists, unless the admin override header is sent) |
+| `GET`  | `/a2a/threads` | `?principal=` | `{"threads": [...]}`; sender-derived filter: returns only threads this principal has sent to |
+| `GET`  | `/a2a/threads/{thread}/messages` | `?before=&after=&limit=` | `{"thread", "messages": [...]}`; oldest-first cursor-paginated in both directions (`before` walks older, `after` newer); cursors are a message id (integer, recommended) or an epoch timestamp (float of 1e9 or more); `limit` default 50, clamped to 200; `GET /a2a/threads/{thread}` is the same route |
+| `GET`  | `/a2a/threads/{thread}/members` | n/a | `{"members": [{"principal_id", "role", "created_at"}, ...]}`; active members (owners + members), empty for open/legacy threads with no membership rows |
+| `POST` | `/a2a/threads/{thread}/members` | body JSON `{"principal_id", "agent"?}` | `{"thread", "principal_id", "added"}`; add a member (caller must be owner; returns `{"added": false, "already_member": true}` if already present; 403 if caller is not an owner) |
+| `DELETE` | `/a2a/threads/{thread}/members/{principal}` | body JSON `{"agent"?}` | `{"thread", "principal_id", "removed", "archived": true}` (`{"removed": false, "not_found": true}` if the principal was not a member); remove a member (caller must be owner; last owner cannot be removed; 403 if caller is not an owner) |
+| `POST` | `/a2a/receipts` | body JSON `{"message_id": int}` | `{"ok": true}`; record delivery for the verified token `sub` (`401` without one) |
+| `PATCH` | `/a2a/receipts` | body JSON `{"message_id": int}` | `{"ok": true}`; record a seen mark for the verified token `sub` (`401` without one) |
+| `GET`  | `/a2a/messages/{id}/receipts` | n/a | `{"delivered": [...], "read": [...]}`; see "Read receipts" |
+| `GET`  | `/a2a/receipts` | `?message_id=&agent=` (both required) | a single receipt, or `404 receipt not found`; see "Read receipts" |
+| `POST` | `/a2a/alarms/{key}/clear` | path-encoded alarm key | `{"cleared": true, "key": str}` |
+| `POST` | `/a2a/admin/delete-channel` | body JSON `{"channel": str}` | `{"deleted": true, "channel": str}`; admin, requires the admin token (403 if no admin or server token is set) |
+| `POST` | `/a2a/admin/rename-channel` | body JSON `{"from": str, "to": str}` | `{"renamed": true, "from": str, "to": str}`; admin, same token rule |
+| `POST` | `/a2a/admin/supersede-message` | body JSON `{"id": int}` | `{"superseded": true, "id": int}`; admin, same token rule |
+| `POST` | `/a2a/admin/prune-receipts` | body JSON `{"ttl_days"?: number}` (default 30) | `{"pruned": int}`; deletes receipt rows older than the cutoff; admin, same token rule |
+| `POST` | `/a2a/admin/set-channel-acl` | body JSON `{"channel": str, "read"?: [str], "post"?: [str], "clear"?: bool}` | `{"channel", "acl": {"read": [...], "post": [...]}}`; admin, same token rule; supplied dimensions merge into the existing entry; `clear` must be a real boolean (400 otherwise) |
+| `GET`  | `/a2a/admin/channel-acl` | `?channel=<name>` | `{"channel", "acl": {"read": [...], "post": [...]}}`; the resolved ACL; admin, same token rule |
 
 `limit` on `GET /a2a/messages` is bounded below as well as parsed. A negative
 value is rejected with `400 'limit' must not be negative`, and a non-integer
@@ -533,33 +625,15 @@ messages. Omitting the parameter, including passing it empty, falls through to
 the default page size rather than to an unbounded read. The floor matters
 because SQLite treats `LIMIT -1` as unbounded, so a cap written as
 `min(limit, N)` clamps only above and `?limit=-1` would return the whole feed.
-| `GET`  | `/a2a/stream` | `?thread=&since=` | SSE stream (`text/event-stream`) |
-| `GET`  | `/a2a/channels` | — | `{"channels": [...]}` |
-| `GET`  | `/a2a/members` | `?channel=<name>` | `{"members": [...]}` |
-| `GET`  | `/a2a/inbox` | `?consumer=&limit=&include_kinds=&exclude_acked_by=` | `{"messages": [...]}`; `exclude_acked_by` omits messages already acked by the named principal so the caller's result set is limited to messages that still need attention |
-| `POST` | `/a2a/inbox/advance` | body JSON `{"to_id": int}` | `{"ok": true}` (principal derived from the verified registry token `sub`; no standalone `?consumer=` fallback) |
-| `POST` | `/a2a/ack` | body JSON `{"message_id": int}` | `{"id", "acked_by", "ok"}` (principal derived from the verified registry token `sub`; no standalone `?consumer=` fallback) |
-| `GET`  | `/a2a/inbox/unhandled` | `?consumer=&limit=` | `{"messages": [...]}` |
-| `POST` | `/a2a/threads` | body JSON `{"thread", "participants", "agent"}` | `{"thread", "created", "active_members"}`; create a thread (caller becomes owner, participants become members; ownership is self-asserted from the `agent` body field, see notes) |
-| `GET`  | `/a2a/threads` | `?principal=` | `{"threads": [...]}`; sender-derived filter: returns only threads this principal has sent to |
-| `GET`  | `/a2a/threads/{thread}/messages` | `?before=&after=&limit=` | `{"thread", "messages": [...]}`; oldest-first cursor-paginated |
-| `GET`  | `/a2a/threads/{thread}/members` | n/a | `{"members": [...]}`; active members (owners + members), empty for open/legacy threads with no membership rows |
-| `POST` | `/a2a/threads/{thread}/members` | body JSON `{"principal_id", "agent"}` | `{"thread", "principal_id", "added"}`; add a member (caller must be owner; returns `{"added": false, "already_member": true}` if already present; 403 if caller is not an owner) |
-| `DELETE` | `/a2a/threads/{thread}/members/{principal}` | body JSON `{"agent"}` | `{"thread", "principal_id", "removed", "archived": true}`; remove a member (caller must be owner; last owner cannot be removed; 403 if caller is not an owner) |
-| `POST` | `/a2a/alarms/{key}/clear` | path-encoded alarm key | `{"cleared": true, "key": str}` |
-| `POST` | `/a2a/admin/delete-channel` | body JSON `{"channel": str}` | `{"deleted": true, "channel": str}`; admin, requires the admin token (403 if no admin or server token is set) |
-| `POST` | `/a2a/admin/rename-channel` | body JSON `{"from": str, "to": str}` | `{"renamed": true, "from": str, "to": str}`; admin, same token rule |
-| `POST` | `/a2a/admin/supersede-message` | body JSON `{"id": int}` | `{"superseded": true, "id": int}`; admin, same token rule |
-| `POST` | `/a2a/admin/set-channel-acl` | body JSON `{"channel": str, "read"?: [str], "post"?: [str], "clear"?: bool}` | `{"channel", "acl": {"read": [...], "post": [...]}}`; admin, same token rule; supplied dimensions merge into the existing entry; `clear` must be a real boolean (400 otherwise) |
-| `GET`  | `/a2a/admin/channel-acl` | `?channel=<name>` | `{"channel", "acl": {"read": [...], "post": [...]}}`; the resolved ACL; admin, same token rule |
 
 ### Channel ACL (post gate)
 
 A channel can carry an access-control list with two dimensions, `read` and
 `post`, each a list of agent ids. A missing entry or dimension is `["*"]`,
 which is open to everyone (verified or not), so existing deployments do not
-change. Set one with `POST /a2a/admin/set-channel-acl`; inspect it with
-`GET /a2a/admin/channel-acl?channel=`.
+change. Set one with `POST /a2a/admin/set-channel-acl` (stored under `channel_acl` in
+`config.json`); inspect it with `GET /a2a/admin/channel-acl?channel=`. Both need
+the admin token.
 
 Rules:
 
@@ -570,7 +644,7 @@ Rules:
   verified identity (no verifier configured, no token, bad token) is denied
   with `403`, and this check runs before registry auth, so an unauthenticated
   post to a restricted channel is `403` even in enforce mode.
-- A malformed entry in `config.json` (a list, string or number instead of an
+- A malformed entry in the `channel_acl` section of `config.json` (a list, string or number instead of an
   object, or a dimension that is not a list of strings) denies both read and
   post.
 - The ACL of a renamed channel follows the rename: the entries of the old and
@@ -623,7 +697,7 @@ result or raising `InvalidURL` / `UnicodeEncodeError`.
 
 ### Admin token (separate from the data plane)
 
-The admin routes above (and `POST /shelves`, `POST /shelves/{id}/archive`,
+The admin routes above (including `GET /a2a/admin/channel-acl` and `POST /a2a/admin/prune-receipts`, and also `POST /shelves`, `POST /shelves/{id}/archive`,
 `POST /shelves/{id}/unarchive`) are gated by a dedicated admin token that is
 distinct from the data-plane `server_token`. Set it with `admin_token` in
 `~/.taosmd/config.json`, the `TAOSMD_ADMIN_TOKEN` environment variable, or
@@ -638,7 +712,11 @@ endpoints stay open (no `server_token`) while the admin surface is gated, so an
 operator can run admin operations without a data-plane lockout. When both are
 set, the data plane is gated by the `server_token` and the admin surface by the
 `admin_token`; a caller holding only the `server_token` cannot run admin ops.
-If neither token is set, the admin surface fails closed (403).
+If neither token is set, the admin surface fails closed (`403`); a wrong or
+missing token is `401`. Send it as `Authorization: Bearer <admin token>`. The
+separate `X-Taosmd-Admin-Token` header carries the same token on
+`POST /a2a/threads` only, alongside the registry Bearer token, to allow
+converting an existing thread.
 
 ### Registry auth (verify-and-warn)
 
@@ -670,7 +748,7 @@ mode a missing token (or missing grant) is logged as a warning and the read goes
 on, while a presented token that fails verification is still refused (`403`, or
 `401` for a failed human assertion), as on send. With no verifier (standalone) reads stay open. The
 read-only viewer served at `/ui` sends no token, so it needs verify-and-warn or a
-standalone server. A Bearer equal to the configured `server_token` is not a registry token and counts as a missing one (open with a warning in verify-and-warn mode, `401` in enforce mode). If the grants feed has never loaded, a presented token is refused. Once a grants list has loaded, a failed refresh keeps the last good list, the same as on send, so a grant revoked during a registry outage still reads until a refresh succeeds. Do not combine enforce mode with `server_token`: the server-token check runs first and accepts only the server Bearer, and the read gate does not count that Bearer as a registry token, so every bus read is refused. The `a2a-watch` and `a2a-bridge` commands cannot send a registry token yet, so deployments that use them must keep enforce mode off until they can. Refusal bodies are fixed text; the detail goes to the server log. The verified identity feeds the thread membership read gate.
+standalone server. A Bearer equal to the configured `server_token` is not a registry token and counts as a missing one (open with a warning in verify-and-warn mode, `401` in enforce mode). If the grants feed has never loaded, a presented token is refused. Once a grants list has loaded, a failed refresh keeps the last good list, the same as on send, so a grant revoked during a registry outage still reads until a refresh succeeds. Do not combine enforce mode with `server_token`: the server-token check runs first and accepts only the server Bearer, and the read gate does not count that Bearer as a registry token, so every bus read is refused. The `a2a-watch` and `a2a-bridge` commands cannot send a registry token yet, so deployments that use them must keep enforce mode off until they can; a `401` or `403` on their stream stops them with an error instead of retrying. Refusal bodies are fixed text; the detail goes to the server log. The verified identity feeds the thread membership read gate.
 
 `POST /a2a/import` writes history, so it does not follow verify-and-warn: it
 requires a verified token in both modes and when no verifier is configured,
@@ -684,11 +762,13 @@ extra is missing. Independent of registry auth, when the server has
 `Authorization: Bearer <token>` header.
 
 Each message in `/a2a/messages` and the SSE stream has shape:
-`{"id", "ts", "from", "body", "thread", "reply_to"}`
+`{"id", "ts", "from", "body", "thread", "reply_to", "kind"}`, plus `refs`,
+`blocks` and `acked_by` when present.
 
 Alarm dedup: `POST /a2a/send` with `kind="alarm"`, `alarm_key`, and optional
-`alarm_fingerprint` suppresses duplicate alarms within the module-level min
-interval, returning `{"deduped": true, "kind": "alarm"}`. The dedup state is
+`alarm_fingerprint` (default: a hash of the body) suppresses a duplicate
+(same key and fingerprint) within a 5 second window, returning
+`{"deduped": true, "kind": "alarm"}`. The dedup state is
 stored in `a2a_alarm_state` and survives restarts. Use
 `POST /a2a/alarms/{key}/clear` to re-arm a key.
 
@@ -699,7 +779,7 @@ Each channel in `/a2a/channels` has shape:
 
 A verified registry token with `principal_type="human"` from the trusted issuer is a
 human principal. Its `sub` is spelled `human:<user_id>` and a message `from` must equal it.
-A human `from` (a `human:` prefix, or an id in the static `human_principal_ids` list) needs
+A human `from` (a `human:` prefix, or an id in the static `human_principal_ids` list, also settable with the comma-separated `TAOSMD_HUMAN_PRINCIPAL_IDS` environment variable) needs
 that human's verified assertion in every mode, warn included: no token or no verifier is
 `401` and nothing is written; an agent token, or a token for another subject, is `403`.
 This applies to `/a2a/send`, `/a2a/import` and the task `created_by` field.
@@ -734,7 +814,8 @@ seen mark. Both write endpoints derive the agent identity from the verified
 registry token's `sub` claim, never from the request body.
 
 The two read endpoints enforce privacy by default when a registry verifier is
-configured:
+configured, and answer `401` (no receipt data) to a caller without a verified
+token:
 
 - `GET /a2a/receipts?message_id=X&agent=Y` returns the single receipt for
   `(X, Y)` only when the verified caller is `Y` or the sender of message `X`.
@@ -746,25 +827,22 @@ configured:
   filters the result to that caller's own rows only. In standalone mode all
   rows are returned.
 
-For the single-receipt endpoint, a caller reading their own receipt on a missing message gets 404; any other verified caller gets 403, because an unknown sender cannot authorise a cross-agent read. For the listing endpoint an empty result is returned.
+For the single-receipt endpoint, a caller reading their own receipt on a missing message gets 404; any other verified caller gets 403, because an unknown sender cannot authorise a cross-agent read. For the listing endpoint an empty result is returned. Both read endpoints also
+apply the channel ACL and thread membership read gate to the message's channel
+(`403` when denied). Delivered marks are also written automatically for SSE
+subscribers whose Bearer token identifies them. Old receipt rows are removed with
+`POST /a2a/admin/prune-receipts`.
 
 ### Strict query parameters
 
-Every `GET /a2a/*` endpoint rejects unknown query parameters **that carry a
-value** with HTTP 400. The error response names both the offending parameter(s)
+Every `GET /a2a/*` endpoint rejects unknown query parameters with HTTP 400. The error response names both the offending parameter(s)
 and the accepted set, so a misspelt cursor (e.g. `after=9` or `since_id=3` on
 `/a2a/messages`, which only accepts `since` as a timestamp) is reported
 immediately rather than silently ignored.
 
-The qualifier is load-bearing and is not a hedge. Dispatch parses the query with
-`parse_qs` at its default `keep_blank_values=False`, so a parameter with an empty
-value never reaches the validator at all: `?bogus=1` is a 400, while `?bogus=`
-and a bare `?bogus` are both accepted and ignored. That applies uniformly to all
-ten endpoints and is long-standing behaviour rather than anything these handlers
-choose. It matters in practice because a client interpolating an unset cursor
-emits exactly `since_id=`. Making the unqualified sentence true would mean
-switching to `keep_blank_values=True` repo-wide, which changes how every
-endpoint reads its parameters and is deliberately not done here.
+Parameter names are percent-decoded before they are checked, and a parameter
+with an empty value is rejected the same way: `?bogus=1`, `?bogus=` and a bare
+`?bogus` are all `400`, while `?%73ince=` is the accepted name `since`.
 
 This mirrors the controller proxy (taOS #2390): an unknown query
 parameter is a 400, never a silent no-op. The accepted set is:
@@ -773,21 +851,29 @@ parameter is a 400, never a silent no-op. The accepted set is:
 |----------|--------------------------|
 | `GET /a2a/messages` | `thread`, `since`, `limit`, `fields`, `format` |
 | `GET /a2a/mentions` | `since`, `limit`, `reader` |
+| `GET /a2a/inbox` | `consumer`, `limit`, `include_kinds`, `exclude_acked_by` |
+| `GET /a2a/inbox/unhandled` | `consumer`, `limit` |
 | `GET /a2a/stream` | `thread`, `since` |
 | `GET /a2a/threads` | `principal` |
 | `GET /a2a/threads/{thread}/messages` | `before`, `after`, `limit` |
 | `GET /a2a/channels` | (none) |
+| `GET /a2a/threads/{thread}/members` | (none) |
 | `GET /a2a/members` | `channel` |
 | `GET /a2a/census` | (none) |
 | `GET /a2a/messages/{id}/receipts` | (none) |
 | `GET /a2a/receipts` | `message_id`, `agent` |
+| `GET /a2a/admin/channel-acl` | `channel` |
 
 ### MCP tools
 
 | Tool | Arguments | Returns |
 |------|-----------|---------|
-| `a2a_channels` | — | `list[dict]` — channel summaries |
-| `a2a_members` | `channel` | `list[str]` — sorted sender names |
-| `a2a_send` | `channel, sender, body, reply_to=None` | send receipt dict |
-| `a2a_read` | `channel, since=None, limit=50` | `list[dict]` — messages oldest-first |
+| `a2a_channels` | n/a | `list[dict]`: channel summaries |
+| `a2a_members` | `channel` | `list[str]`: sorted sender names |
+| `a2a_send` | `channel, sender, body, reply_to=None, refs=None, blocks=None` | send receipt dict |
+| `a2a_read` | `channel, since=None, limit=50` | `list[dict]`: messages oldest-first |
 | `a2a_join` | `channel, agent` | send receipt dict |
+
+The MCP tools run in-process (or against the configured remote server) and
+cover send, read, join, members and channels only. Inbox, ack, mentions,
+census, threads, receipts, membership and the admin routes are HTTP-only.

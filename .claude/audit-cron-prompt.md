@@ -23,10 +23,10 @@ line and stop.
 Read the REAL shared account usage, never a local estimate (a local ccusage
 estimate read 16 percent when the true shared figure was 78).
 
-- **Source: `/home/jay/.taos-usage/current.json`**, written every 10 min by
+- **Source: `~/.taos-usage/current.json`**, written every 10 min by
   `~/.taos-usage/watch.sh` from the system crontab at minutes 6,16,26,36,46,56.
   Shape `{five_hour:{utilization,resets_at}, seven_day:{...}}`.
-- **NEVER read `/home/jay/.taos-usage.json`** (the old Pi path) and never report
+- **NEVER read `~/.taos-usage.json`** (the old Pi path) and never report
   its numbers even with a staleness caveat: a stale number quoted with a caveat
   still anchors a decision. If you want to retire this, name which sense you are
   falsifying (it is a CONSUMER-side claim; a producer-side fact cannot retire it).

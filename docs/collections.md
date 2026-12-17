@@ -4,8 +4,10 @@ A collection is a named container of content indexed from one folder. Point
 it at a repo's `docs/` (or any documentation folder inside an allowed root),
 index it, grant agents access, and they can query it alongside their
 conversation memory. Phase 1 indexes docs-shaped files (md, txt, markdown,
-rst, plus anything another registered loader claims, such as `*.chat.json`);
-the code path is Phase 2.
+rst, plus anything another registered loader claims, such as `*.chat.json`).
+The `codebase` and `mixed` kinds are accepted when you create a collection,
+but they index the same docs-shaped files today; code-aware indexing is
+listed under Planned at the end of this page.
 
 ## Enable the feature (off by default)
 
@@ -14,12 +16,16 @@ operator opts in by listing the directories collections may be created
 under:
 
 ```json
-// ~/.taosmd/config.json
-{ "collections": { "allowed_roots": ["/srv/docs", "/home/jay/repos"] } }
+// <data dir>/config.json  (default ~/.taosmd/config.json)
+{ "collections": { "allowed_roots": ["/srv/docs", "/home/you/repos"] } }
 ```
 
-Or via the environment: `TAOSMD_COLLECTIONS_ALLOWED_ROOTS=/srv/docs:/home/jay/repos`.
-A collection's `source_path` must resolve inside one of these roots
+Or via the environment: `TAOSMD_COLLECTIONS_ALLOWED_ROOTS=/srv/docs:/home/you/repos`
+(separated by `:` on Linux and macOS, `;` on Windows). The environment variable
+wins over `config.json` when it is non-empty. There is no CLI or HTTP route to
+set the roots: edit the file, export the variable, or call
+`taosmd.config.set_collections_allowed_roots([...])` from Python. A
+collection's `source_path` must resolve inside one of these roots
 (symlink escapes are rejected), checked at create time and again at every
 index. An empty list means collections are off.
 
@@ -38,8 +44,21 @@ taosmd collections grant col-ab12cd34ef56 my-agent
 # attach to a project for discovery (taOS prj-* id or git fingerprint)
 taosmd collections link col-ab12cd34ef56 --type git --id abc123def456
 
-taosmd collections list
+# take a link or a grant away again
+taosmd collections unlink col-ab12cd34ef56 --type git --id abc123def456
+taosmd collections revoke col-ab12cd34ef56 my-agent
+
+taosmd collections list [--project abc123def456]
 ```
+
+`--kind` is `docs`, `codebase` or `mixed`; `create` also takes an optional
+`--embedder`. The CLI runs against the local data dir directly; over HTTP,
+create, index and delete need the admin token (see below).
+
+Grant and revoke use the same spelling of the agent id: surrounding whitespace
+is trimmed on both, so a padded id that was granted can always be revoked, and
+the match is otherwise exact and case-sensitive. `DELETE /collections/{id}/grants/{agent}`
+reports `"revoked": true` only when a grant was actually removed.
 
 Statuses: `created -> indexing -> ready | error` (and `archived` after a
 delete). Re-indexing is incremental: unchanged files are skipped by content
@@ -134,11 +153,14 @@ anyone presenting the server's bearer token can manage grants (and could
 grant themselves access); collection access is therefore exactly as strong
 as the server token. Treat the token as the security boundary and grants
 as the per-agent scoping mechanism inside it. Only create/index/delete sit
-behind the separate admin token, because those touch the server's
-filesystem.
+behind the admin token, because those touch the server's filesystem. The admin
+token is `admin_token` (`taosmd config set-admin-token`, or `TAOSMD_ADMIN_TOKEN`)
+when set, otherwise the server token is accepted for them too; with neither
+configured they answer `403`.
 
-Over MCP: `memory_list_collections` lists them; `memory_search` takes a
-`collection` parameter.
+Over MCP: `memory_list_collections` lists them (optional `project` filter);
+`memory_search` takes a single `collection` id. The MCP tools cannot create,
+index, grant or revoke: use the CLI or HTTP for those.
 
 ## HTTP surface
 
@@ -188,7 +210,8 @@ DELETE /collections/{id}/grants/{agent}
 POST   /search                     with collection/collections/collections_only
 ```
 
-Admin (dedicated admin token, fail-closed):
+Admin (admin token, falling back to the server token; `403` when neither is
+configured, `401` for a wrong token):
 
 ```text
 POST   /collections                {"name", "kind", "source_path", "embedder"?}
@@ -212,7 +235,7 @@ wipe surface.
 
 The remote QMD embed URL used by ``embed_mode="qmd"`` is read from the
 ``TAOSMD_EMBED_ROUTE_URL`` environment variable, falling back to
-``embed_route.url`` in ``~/.taosmd/config.json``, and defaulting to
+``embed_route.url`` in ``config.json`` in the data dir, and defaulting to
 ``http://localhost:7832`` when both are unset:
 
 ```json
@@ -220,3 +243,9 @@ The remote QMD embed URL used by ``embed_mode="qmd"`` is read from the
 ```
 
 Nothing changes when the key is unset: the default is today's URL, byte for byte.
+
+## Planned
+
+Not shipped yet: code-aware indexing for the `codebase` and `mixed` kinds
+(Phase 2). Until it lands those kinds index the
+same docs-shaped files as `docs`.
