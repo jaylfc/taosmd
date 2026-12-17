@@ -312,8 +312,16 @@ def _read_question_ids(path: str) -> list[str]:
 
 def select_question_ids(dataset: list[dict], ids: list[str]) -> list[dict]:
     """The dataset items for ``ids``, in file order. Raises ValueError when any
-    id is absent."""
+    id is absent or listed more than once."""
     by_id = {str(item.get("question_id", "")): item for item in dataset}
+    counts: dict[str, int] = {}
+    for qid in ids:
+        counts[qid] = counts.get(qid, 0) + 1
+    dupes = [qid for qid, c in counts.items() if c > 1]
+    if dupes:
+        raise ValueError("--question-ids lists duplicate ids: "
+                         + ", ".join(dupes[:10])
+                         + (" ..." if len(dupes) > 10 else ""))
     missing = [qid for qid in ids if qid not in by_id]
     if missing:
         raise ValueError("--question-ids lists ids not in the dataset: "
@@ -1905,7 +1913,8 @@ def build_parser() -> argparse.ArgumentParser:
                              "benchmarks/longmemeval_rescore.py.")
     parser.add_argument("--question-ids", default=None, metavar="FILE",
                         help="Run exactly the question ids listed in FILE, one per line, "
-                             "in file order. Refuses any id not in the dataset.")
+                             "in file order. Bypasses --limit and --type. "
+                             "Refuses any id not in the dataset and any duplicate id.")
     openai_reader.add_cli_flags(parser)
     return parser
 

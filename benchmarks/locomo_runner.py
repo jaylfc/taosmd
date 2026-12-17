@@ -1283,12 +1283,23 @@ def locomo_question_id(conv_id: str, index: int) -> str:
     return f"{conv_id}:{index}"
 
 
-def select_questions(conversations: list[dict], ids: list[str]):
+def select_questions(conversations: list[dict], ids: list[str],
+                     all_conversations: list[dict] | None = None):
     """The (conversation, [qa, ...]) pairs for ``ids``, in file order.
 
     Conversations are ordered by their first listed id and QAs within one by
-    their position in the file. Raises ValueError when any id is absent.
+    their position in the file. Raises ValueError when any id is duplicated,
+    absent from the dataset, or -- when ``all_conversations`` is the full
+    dataset -- present in it but outside the ``conversations`` slice.
     """
+    counts: dict[str, int] = {}
+    for qid in ids:
+        counts[qid] = counts.get(qid, 0) + 1
+    dupes = [qid for qid, c in counts.items() if c > 1]
+    if dupes:
+        raise ValueError("--question-ids lists duplicate ids: "
+                         + ", ".join(dupes[:10])
+                         + (" ..." if len(dupes) > 10 else ""))
     order = {qid: pos for pos, qid in enumerate(ids)}
     found: set[str] = set()
     selected = []
@@ -1305,6 +1316,23 @@ def select_questions(conversations: list[dict], ids: list[str]):
             selected.append((chosen[0][0], conv, [qa for _, qa in chosen]))
     missing = [qid for qid in ids if qid not in found]
     if missing:
+        if all_conversations is not None:
+            full_qids = {
+                locomo_question_id(conv.get("sample_id", "unknown"), index)
+                for conv in all_conversations
+                for index, qa in enumerate(conv.get("qa", []) or [])
+            }
+            outside = [qid for qid in missing if qid in full_qids]
+            not_in_dataset = [qid for qid in missing if qid not in full_qids]
+            if outside:
+                raise ValueError("--question-ids lists ids outside the "
+                                 "--conversations slice: "
+                                 + ", ".join(outside[:10])
+                                 + (" ..." if len(outside) > 10 else ""))
+            if not_in_dataset:
+                raise ValueError("--question-ids lists ids not in the dataset: "
+                                 + ", ".join(not_in_dataset[:10])
+                                 + (" ..." if len(not_in_dataset) > 10 else ""))
         raise ValueError("--question-ids lists ids not in the dataset: "
                          + ", ".join(missing[:10])
                          + (" ..." if len(missing) > 10 else ""))
@@ -1803,13 +1831,14 @@ async def run(args: argparse.Namespace) -> int:
     if not dataset_path.exists():
         print(f"ERROR: dataset not found: {dataset_path}", file=sys.stderr)
         return 2
-    conversations = json.loads(dataset_path.read_text())[: args.conversations]
+    all_conversations = json.loads(dataset_path.read_text())
+    conversations = all_conversations[: args.conversations]
 
     forced_questions = None
     if getattr(args, "question_ids", None):
         try:
             ids = _read_question_ids(args.question_ids)
-            selected = select_questions(conversations, ids)
+            selected = select_questions(conversations, ids, all_conversations)
         except (OSError, ValueError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
@@ -2333,8 +2362,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         "unchanged.")
     p.add_argument("--question-ids", default=None, metavar="FILE",
                    help="Run exactly the question ids listed in FILE, one per line, "
-                        "in file order. An id is '<sample_id>:<qa index>'. Refuses "
-                        "any id not in the dataset.")
+                        "in file order. An id is '<sample_id>:<qa index>'. "
+                        "Bypasses --limit, --per-conv-limit and --category. "
+                        "Refuses any id not in the dataset, any id outside the "
+                        "--conversations slice, and any duplicate id.")
     p.add_argument("--retrieval-top-k", type=int, default=None,
                    help="Override top-K used in retrieval independently from --top-k. "
                         "If not set, falls back to --top-k. Useful for widening the "
