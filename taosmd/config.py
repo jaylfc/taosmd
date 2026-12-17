@@ -115,6 +115,9 @@ _DEFAULT_QMD_URL = "http://localhost:7832"
 
 # Key under which the embedder device setting is stored.
 _EMBED_DEVICE_KEY = "embed_device"  # "auto", "cpu", "cuda:N"
+# Whitelist shared by get_embed_device and set_embed_device: "auto", "cpu",
+# and "cuda:N" for GPU indices 0-7 (matches what SentenceTransformer accepts).
+_VALID_EMBED_DEVICES = {"auto", "cpu"} | {f"cuda:{i}" for i in range(8)}
 
 MANAGED_BY_STANDALONE = "standalone"
 MANAGED_BY_TAOS = "taos"
@@ -1100,13 +1103,32 @@ def get_embed_device(data_dir=None) -> str:
     1. TAOSMD_EMBED_DEVICE environment variable
     2. embed_device key in ~/.taosmd/config.json
     3. "auto" (default)
+
+    An invalid env or config value logs one warning naming the bad value and
+    falls back to "auto"; it never reaches SentenceTransformer.
     """
     env = os.environ.get("TAOSMD_EMBED_DEVICE")
     if env and env.strip():
-        return env.strip()
+        device = env.strip()
+        if device in _VALID_EMBED_DEVICES:
+            return device
+        logger.warning(
+            "taosmd: invalid TAOSMD_EMBED_DEVICE %r: not in %s, falling back to 'auto'",
+            device,
+            sorted(_VALID_EMBED_DEVICES),
+        )
+        return "auto"
     val = _read(data_dir).get(_EMBED_DEVICE_KEY)
     if isinstance(val, str) and val.strip():
-        return val.strip()
+        device = val.strip()
+        if device in _VALID_EMBED_DEVICES:
+            return device
+        logger.warning(
+            "taosmd: invalid embed_device %r in config: not in %s, falling back to 'auto'",
+            device,
+            sorted(_VALID_EMBED_DEVICES),
+        )
+        return "auto"
     return "auto"
 
 
@@ -1121,7 +1143,6 @@ def set_embed_device(device: str, *, clear: bool = False, data_dir=None) -> None
     Raises:
         ValueError: When clear=False and device is not a valid value.
     """
-    valid_devices = {"auto", "cpu"} | {f"cuda:{i}" for i in range(8)}
     data = _read(data_dir)
     if clear:
         data.pop(_EMBED_DEVICE_KEY, None)
@@ -1130,7 +1151,7 @@ def set_embed_device(device: str, *, clear: bool = False, data_dir=None) -> None
     if not isinstance(device, str) or not device.strip():
         raise ValueError("device must be a non-empty string (or pass clear=True)")
     device = device.strip()
-    if device not in valid_devices:
+    if device not in _VALID_EMBED_DEVICES:
         raise ValueError(f"device must be 'auto', 'cpu', or 'cuda:N' (N=0-7), got {device!r}")
     data[_EMBED_DEVICE_KEY] = device
     _write(data, data_dir)
