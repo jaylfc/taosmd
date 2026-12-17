@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import re
+from pathlib import Path
 from typing import Iterable
 
 import httpx
@@ -81,6 +82,8 @@ async def llm_listwise_rerank(
     top_k: int = 5,
     timeout: float = 60.0,
     no_think_prefix: bool = False,
+    *,
+    data_dir: str | Path | None = None,
 ) -> list[dict]:
     """Listwise rerank a candidate list and return the top-k.
 
@@ -115,6 +118,7 @@ async def llm_listwise_rerank(
             no_think=not no_think_prefix,
             timeout=timeout,
             thinking_fallback=False,
+            data_dir=data_dir,
         )).strip()
     except Exception as e:
         logger.debug("LLM listwise rerank failed: %s; trusting upstream order", e)
