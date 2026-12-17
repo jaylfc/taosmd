@@ -227,12 +227,18 @@ def test_two_distinct_hits_same_line_both_restored(monkeypatch, data_dir):
     ])}
     _ingest_sessions(data_dir, sessions=big)
     shared = "shared line"
-    standalone = {"text": shared, "source": "vector", "timestamp": 0,
-                  "confidence": 0.4, "metadata": {"role": "assistant"}}
+    # Semantically distinct hits (different provenance) that render the same
+    # line, so the test discriminates block dedup from line dedup.
+    standalone_a = {"text": shared, "source": "vector", "timestamp": 0,
+                    "confidence": 0.4,
+                    "metadata": {"role": "assistant", "source": "recent"}}
+    standalone_b = {"text": shared, "source": "vector", "timestamp": 0,
+                    "confidence": 0.4,
+                    "metadata": {"role": "assistant", "source": "archive"}}
     long_hit = _row(data_dir, "x" * 1000)
 
     async def fake_search(query, **kw):
-        return [long_hit, dict(standalone), dict(standalone)]
+        return [long_hit, standalone_a, standalone_b]
 
     monkeypatch.setattr(taosmd_api, "search", fake_search)
     out = asyncio.run(taosmd.answer_context(
@@ -648,6 +654,39 @@ def test_mcp_rejects_bad_limit_and_budget(tmp_path, monkeypatch):
             with pytest.raises(Exception):
                 asyncio.run(call("memory_answer_context", {
                     "query": "q", "agent": "a", **bad}))
+    finally:
+        for s in list(taosmd_api._stores_cache.values()):
+            for store in (s.get("archive"), s.get("vector"), s.get("kg")):
+                if store and hasattr(store, "close"):
+                    try:
+                        loop.run(store.close())
+                    except Exception:
+                        pass
+        loop.close()
+
+
+def test_mcp_budget_cap_message_uses_constant(tmp_path, monkeypatch):
+    """The MCP cap error message interpolates MAX_BUDGET_TOKENS, not a
+    hard-coded value, so a future constant change is reflected in the message
+    (issue #838 nit)."""
+    pytest.importorskip("mcp")
+    from taosmd import mcp_server
+
+    d = tmp_path / "taosmd-mcp-cap-data"
+    d.mkdir()
+    monkeypatch.setattr(taosmd_api, "_stores_cache", {})
+    mcp = mcp_server.build_server(data_dir=str(d))
+    loop = mcp._taosmd_service_loop
+    _patch_embedder(loop.run(taosmd_api._ensure_stores(str(d))))
+
+    async def call(name, args):
+        return await mcp.call_tool(name, args)
+
+    try:
+        with pytest.raises(Exception, match=str(MAX_BUDGET_TOKENS)):
+            asyncio.run(call("memory_answer_context", {
+                "query": "q", "agent": "a",
+                "budget_tokens": MAX_BUDGET_TOKENS + 1}))
     finally:
         for s in list(taosmd_api._stores_cache.values()):
             for store in (s.get("archive"), s.get("vector"), s.get("kg")):
