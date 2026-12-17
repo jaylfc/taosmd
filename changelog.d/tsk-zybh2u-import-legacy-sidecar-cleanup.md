@@ -1,2 +1,3 @@
 ### Fixed
-- `taosmd migrate --import-legacy`: when a temp copy's own `unlink` fails, its `-wal`/`-shm` sidecars are still removed and each remaining path is reported; the temp itself is reported as kept instead of skipping its sidecars entirely.
+
+- `taosmd migrate --import-legacy`: cleanup after a failed import no longer strands SQLite sidecar files. When removing a temp database copy in the data dir failed, the cleanup skipped that copy's `-wal` and `-shm` sidecars entirely, leaving files behind that the error output did not mention. The sidecars are now removed even when the temp itself cannot be, the temp is reported as kept, and every path that is still there is listed. If the import reports kept files, remove those paths by hand once the cause (usually permissions) is fixed, then run the import again. The source tree is never touched.

@@ -1,5 +1,3 @@
-### Fixed
-- Clarified in the ``ingest`` docs that a duplicate reports ``vector_id`` only
-  when the existing vector row is visible -- a superseded turn's retry carries
-  ``vector_id: None``. Removed a stray closing parenthesis from the ``/ingest``
-  docs row in ``taosmd/http_server.py``.
+### Documentation
+
+- The `ingest` docs now say that a duplicate result reports `vector_id` only when the existing vector row is still visible: a retry of a turn that has since been superseded reports `vector_id: None`. Without that, a client retrying an ingest could read the `None` as a failed vector write. A stray closing parenthesis was also removed from the `/ingest` row of the endpoint table in `taosmd/http_server.py`. Documentation only: behaviour did not change.
