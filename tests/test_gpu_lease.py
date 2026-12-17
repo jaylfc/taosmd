@@ -39,6 +39,18 @@ class TestGpuLeaseClient:
             client = GpuLeaseClient("http://localhost:8000/lease")
             assert client.claim() is True
 
+    def test_check_and_claim_true_on_ok_200(self):
+        """200 with {"ok": true} grants the lease through check() and claim()."""
+        import json
+        with patch("urllib.request.urlopen") as mock_urlopen:
+            mock_resp = MagicMock()
+            mock_resp.status = 200
+            mock_resp.read.return_value = json.dumps({"ok": True}).encode()
+            mock_urlopen.return_value.__enter__.return_value = mock_resp
+            client = GpuLeaseClient("http://localhost:8000/lease")
+            assert client.check() is True
+            assert client.claim() is True
+
     def test_renew_returns_true(self):
         """renew() returns True when lease service accepts."""
         import json
@@ -158,4 +170,12 @@ class TestResolveDevice:
             pass
         fake_client = NoCheck()
         result = resolve_device("auto", True, fake_client)
+        assert result == "cpu"
+
+    def test_require_lease_cuda_no_check_method_fail_closed(self):
+        """With require_lease and cuda, fake client without check -> cpu (fail closed)."""
+        class NoCheck:
+            pass
+        fake_client = NoCheck()
+        result = resolve_device("cuda:0", True, fake_client)
         assert result == "cpu"

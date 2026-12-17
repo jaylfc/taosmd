@@ -230,7 +230,7 @@ class TestEmbedDeviceUnderLease:
         def check(self):
             return self.held
 
-    def _run(self, tmp_path, monkeypatch, held):
+    def _run(self, tmp_path, monkeypatch, held, embed_device="auto"):
         from taosmd.vector_memory import VectorMemory
 
         device_capture = {}
@@ -239,7 +239,7 @@ class TestEmbedDeviceUnderLease:
             db_path=tmp_path / "vm.db",
             embed_mode="local",
             local_model="test-model",
-            embed_device="auto",
+            embed_device=embed_device,
             gpu_require_lease=True,
             lease_client=self._Lease(held),
         )
@@ -252,3 +252,11 @@ class TestEmbedDeviceUnderLease:
 
     def test_auto_without_lease_falls_back_to_cpu(self, tmp_path, monkeypatch):
         assert self._run(tmp_path, monkeypatch, held=False) == "cpu"
+
+    def test_cuda_with_lease_held_reaches_st_as_cuda(self, tmp_path, monkeypatch):
+        """Explicit cuda:0 with the lease held reaches SentenceTransformer as cuda:0."""
+        assert self._run(tmp_path, monkeypatch, held=True, embed_device="cuda:0") == "cuda:0"
+
+    def test_cuda_without_lease_becomes_cpu(self, tmp_path, monkeypatch):
+        """Explicit cuda:0 without the lease falls back to cpu."""
+        assert self._run(tmp_path, monkeypatch, held=False, embed_device="cuda:0") == "cpu"
