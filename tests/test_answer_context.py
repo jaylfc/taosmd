@@ -779,7 +779,13 @@ def test_archive_sourced_hit_joins_its_session_with_role_and_date(monkeypatch, d
     _ingest_sessions(data_dir, sessions=sessions)
     stores = asyncio.run(taosmd_api._ensure_stores(data_dir))
     row = asyncio.run(stores["archive"].search_fts("wonderful", limit=3))[0]
-    hit = taosmd_api._format_hit(retrieval._adapt_archive([row])[0])
+    # The adapter now carries the full turn text. Force the 80 character summary
+    # form (what older rows and remote sources still send) so the lift from
+    # data_json in answer_context stays covered.
+    adapted = retrieval._adapt_archive([row])[0]
+    assert adapted["text"] == long_turn
+    adapted["text"] = row["summary"]
+    hit = taosmd_api._format_hit(adapted)
     assert hit["source"] == "archive" and hit["text"] != long_turn
 
     async def fake_search(query, **kw):
