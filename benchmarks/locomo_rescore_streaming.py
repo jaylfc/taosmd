@@ -129,7 +129,10 @@ async def call_judge(client, url, model, rec, timeout) -> tuple[str, object]:
     # check because the response now begins with "Okay, the user is asking…".
     # Leaving thinking-mode on here gives a clean yes/no reply in the same
     # ~7-10s per judgement that the full external-judge run relied on.
-    payload = {"model": model, "prompt": prompt, "stream": False}
+    # Greedy decoding: without options Ollama samples at the model default
+    # (0.7 to 0.8), and the same prompt then flips between YES and NO.
+    payload = {"model": model, "prompt": prompt, "stream": False,
+               "options": {"temperature": 0.0}}
     try:
         resp = await client.post(f"{url}/api/generate", json=payload, timeout=timeout)
         resp.raise_for_status()

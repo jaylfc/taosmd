@@ -235,7 +235,10 @@ async def _call_ollama_judge(
     # "/no_think" soft prefix prepended to the prompt — exactly what the runner
     # uses via --no-think-prefix. Harmless for non-thinking judges (gemma4:e2b).
     prompt = "/no_think\n\n" + prompt
-    payload = {"model": model, "prompt": prompt, "stream": False}
+    # Greedy decoding: without options Ollama samples at the model default
+    # (0.7 to 0.8), and the same prompt then flips between YES and NO.
+    payload = {"model": model, "prompt": prompt, "stream": False,
+               "options": {"temperature": 0.0}}
     try:
         resp = await client.post(f"{ollama_url}/api/generate", json=payload, timeout=timeout)
         resp.raise_for_status()
