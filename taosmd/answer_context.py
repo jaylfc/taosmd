@@ -612,16 +612,16 @@ async def answer_context(
             block.whole = True
 
     # Restore standalone hits that were shadowed only by session blocks that
-    # ended up dropped for budget (issue 3): keep the hit if its line is not in
-    # the chosen context and it still fits.
+    # ended up dropped for budget (issue 3): dedup by block, not by rendered
+    # line. A shadowed standalone hit is a distinct hit, so it is kept out of
+    # the context only when it does not fit the budget -- never merely because
+    # another chosen block happens to render the same line (that block may
+    # itself have been dropped for budget, or the line deserves to appear under
+    # its own hit). ``chosen`` is the record of the blocks actually chosen.
     if shadowed_standalone:
-        shown_now = {t.line() for b in chosen for t in b.turns}
         for block in shadowed_standalone:
-            if any(t.line() in shown_now for t in block.turns):
-                continue
             if fits(chosen + [block]):
                 chosen.append(block)
-                shown_now.update(t.line() for t in block.turns)
             else:
                 dropped.append(block)
 
