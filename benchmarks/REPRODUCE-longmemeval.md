@@ -142,15 +142,16 @@ python benchmarks/locomo_rescore.py benchmarks/results/e059_locomo_<arm>.json \
 
 `longmemeval_rescore.py` judges with the runner's own prompts and gate by
 default (`--judge-protocol strict`; `official` needs
-`benchmarks/longmemeval_official_judge.py`), points at the Ollama judge with
-`--judge-url` (default `TAOSMD_OLLAMA_URL`), and never writes over its input:
-the output is `<input>.rejudge.<model>.strict.json` unless `--out` is given. It
-records the judge model, the Ollama digest when one is reported, the protocol
-and the sha256 of each judge prompt, and a summary with overall and per-type
-accuracy, abstention accuracy and the false-abstention rate on answerable
-questions. If a judge call fails it stops with exit 1; the same command
-continues from the first unjudged row. Only rows with `schema_version` 2 and a
-saved `question_id` and `gold_answer` can be rescored.
+`benchmarks/longmemeval_official_judge.py`). The judge model is specified with
+`--rejudge-model`; the tool points at the Ollama judge with `--judge-url`
+(default `TAOSMD_OLLAMA_URL`), and never writes over its input: the output is
+`<input>.rejudge.<model>.strict.json` unless `--out` is given. It records the
+judge model, the Ollama digest when one is reported, the protocol and the sha256
+of each judge prompt, and a summary with overall and per-type accuracy,
+abstention accuracy and the false-abstention rate on answerable questions. If a
+judge call fails it stops with exit 1; the same command continues from the first
+unjudged row. Only rows with `schema_version` 2 and a saved `question_id` and
+`gold_answer` can be rescored.
 
 `--reasoning-effort` takes `off`, `low`, `high` or `xhigh` and is sent as the
 top-level `reasoning_effort` field only when given. Per the E-059 amendment,

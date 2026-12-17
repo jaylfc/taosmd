@@ -81,23 +81,36 @@ def test_local_entailment_verifier_fail_closed_on_error():
 
 
 def test_reflect_no_duplicate_except():
-    """reflect.py must not have duplicate except Exception blocks."""
+    """reflect.py must not have two except handlers catching the same type.
+
+    Walks every Try node in taosmd/reflect.py and asserts that within a single
+    try statement no two handlers catch the same exception type (e.g. two
+    ``except Exception`` blocks, which would shadow the first).
+    """
+    import ast
     from pathlib import Path
+
     reflect_path = Path(__file__).parent.parent.parent / "taosmd" / "reflect.py"
-    content = reflect_path.read_text()
+    tree = ast.parse(reflect_path.read_text())
 
-    # Count occurrences of "except Exception as e:" in _synthesize_cluster method
-    # The duplicate is at lines 266-268 in the original file
-    # We should only have ONE such block in the try/except around llm_complete
-    lines = content.split("\n")
-    in_synthesize = False
-    except_count = 0
-    for i, line in enumerate(lines):
-        if "async def _synthesize_cluster" in line:
-            in_synthesize = True
-        elif in_synthesize and line.strip().startswith("async def "):
-            in_synthesize = False
-        elif in_synthesize and "except Exception as e:" in line:
-            except_count += 1
-
-    assert except_count == 1, f"Duplicate except Exception block found ({except_count} occurrences in _synthesize_cluster)"
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Try):
+            continue
+        seen = []
+        for handler in node.handlers:
+            exc = handler.type
+            if exc is None:
+                sig = "<bare except>"
+            elif isinstance(exc, ast.Name):
+                sig = exc.id
+            elif isinstance(exc, ast.Tuple):
+                sig = tuple(
+                    elt.id if isinstance(elt, ast.Name) else ast.dump(elt)
+                    for elt in exc.elts
+                )
+            else:
+                sig = ast.dump(exc)
+            assert sig not in seen, (
+                f"reflect.py try at line {node.lineno} catches {sig!r} more than once"
+            )
+            seen.append(sig)

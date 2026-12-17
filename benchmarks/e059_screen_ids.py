@@ -41,8 +41,16 @@ def allocate(counts: dict, n: int, minimum: int = MIN_PER_STRATUM) -> dict:
     Returns an allocation per stratum that sums to ``n`` (or to the total size
     when ``n`` is at least that). Ties break on the stratum name so the result
     depends only on the counts, ``n`` and ``minimum``.
+
+    Refuses ``n`` below the sum of the per-stratum minimums: that allocation is
+    infeasible, so fail loud instead of silently drawing strata below the floor.
     """
     total = sum(counts.values())
+    floor = minimum * len(counts)
+    if n < floor:
+        raise ValueError(f"--n {n} is below the per-stratum minimum sum of "
+                         f"{floor} ({len(counts)} strata x {minimum}); "
+                         "allocation is infeasible")
     if n >= total:
         return dict(counts)
     ideal = {k: n * c / total for k, c in counts.items()}
