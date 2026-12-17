@@ -1,6 +1,6 @@
 ### Fixed
 
-- GPU lease gate (`taosmd/gpu_lease.py`, `resolve_device`): when a lease is required (`require_lease` on, set through `TAOSMD_GPU_LEASE_URL` / the `gpu_lease` config and the embed device settings), a lease client that has no `check()` method is now treated as "no lease held" for an explicit GPU device such as `cuda:0`, so the model loads on CPU. Before this, that case raised `AttributeError` while loading the embedder, even though the `auto` device already fell back to CPU for the same client. Both paths now behave the same way: no proof of a lease means no GPU.
+- GPU lease gate (`taosmd/gpu_lease.py`, `resolve_device`): when a lease is required (`gpu.require_lease` true in config, set with `taosmd.config.set_gpu_require_lease(True)`, or the `TAOSMD_GPU_REQUIRE_LEASE` environment variable, which wins over config), a lease client that has no `check()` method is now treated as "no lease held" for an explicit GPU device such as `cuda:0`, so the model loads on CPU. Before this, that case raised `AttributeError` while loading the embedder, even though the `auto` device already fell back to CPU for the same client. Both paths now behave the same way: no proof of a lease means no GPU.
 
   Why: the gate exists so a shared GPU is only used while a lease is held. A gate that crashes on an unexpected client is neither safe nor predictable; failing closed to CPU keeps the process working and keeps it off the GPU.
 
