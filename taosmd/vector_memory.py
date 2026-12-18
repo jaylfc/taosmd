@@ -21,7 +21,7 @@ import numpy as np
 from . import _db, migrations
 from .api import _is_lfs_pointer
 from .gpu_lease import resolve_device
-from .config import get_gpu_lease_url
+from .config import get_gpu_lease_url, _config_path
 
 logger = logging.getLogger(__name__)
 
@@ -480,9 +480,11 @@ class VectorMemory:
             from .gpu_lease import GpuLeaseClient
             lease_url = get_gpu_lease_url(data_dir)
             if lease_url is None:
+                config_path = _config_path(data_dir)
                 raise ValueError(
                     "gpu.require_lease is on but gpu.lease_url is not configured: "
-                    "set gpu.lease_url (or TAOSMD_GPU_LEASE_URL) to the lease URL"
+                    f"set gpu.lease_url (or TAOSMD_GPU_LEASE_URL) to the lease URL "
+                    f"(config read from {config_path})"
                 )
             self._lease_client = GpuLeaseClient(lease_url)
         # Score retrieval by sign-bit Hamming similarity instead of full-precision
