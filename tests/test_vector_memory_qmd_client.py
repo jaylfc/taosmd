@@ -154,25 +154,46 @@ def test_qmd_embed_default_url_matches_master(tmp_path, monkeypatch):
 
 
 def test_embed_route_env_beats_config_beats_default(tmp_path, monkeypatch):
-    """TAOSMD_EMBED_ROUTE_URL wins over config; config wins over the default."""
+    """TAOSMD_EMBED_ROUTE_URL wins over config; config wins over default."""
     monkeypatch.delenv("TAOSMD_EMBED_ROUTE_URL", raising=False)
     from taosmd import config as cfg
 
     data_dir = tmp_path / "taosmd"
     data_dir.mkdir()
     cfg.set_embed_route(url="http://config-gateway:5555", data_dir=str(data_dir))
-    monkeypatch.setenv("TAOSMD_EMBED_ROUTE_URL", "http://env-gateway:6666")
 
-    async def go():
+    async def go(capture=None):
         vm = VectorMemory(
             db_path=str(tmp_path / "v.db"),
             embed_mode="qmd",
             data_dir=str(data_dir),
         )
         await vm.init()
+
+        if capture is not None:
+
+            class _Resp:
+                status_code = 200
+
+                def json(self):
+                    return {"embedding": [0.1] * 384}
+
+            async def fake_post(url, **kwargs):
+                capture["url"] = str(url)
+                return _Resp()
+
+            vm._http.post = fake_post  # type: ignore[assignment]
+            await vm.embed("hello world")
         await vm.close()
         return vm._qmd_url
 
+    # config wins over default when the env var is unset
+    captured: dict = {}
+    assert asyncio.run(go(capture=captured)) == "http://config-gateway:5555"
+    assert captured["url"] == "http://config-gateway:5555/embed"
+
+    # env wins over config
+    monkeypatch.setenv("TAOSMD_EMBED_ROUTE_URL", "http://env-gateway:6666")
     assert asyncio.run(go()) == "http://env-gateway:6666"
 
 
@@ -233,3 +254,27 @@ def test_set_embed_route_clear_without_url(tmp_path, monkeypatch):
     cfg.set_embed_route(clear=True, data_dir=str(data_dir))
 
     assert cfg.get_embed_route(data_dir=str(data_dir)) == "http://localhost:7832"
+
+
+def test_embed_route_env_wins_after_clear(tmp_path, monkeypatch):
+    """TAOSMD_EMBED_ROUTE_URL still wins after set_embed_route(clear=True)."""
+    monkeypatch.delenv("TAOSMD_EMBED_ROUTE_URL", raising=False)
+    from taosmd import config as cfg
+
+    data_dir = tmp_path / "taosmd"
+    data_dir.mkdir()
+    monkeypatch.setenv("TAOSMD_EMBED_ROUTE_URL", "http://env-gateway:6666")
+    cfg.set_embed_route(url="http://config-gateway:5555", data_dir=str(data_dir))
+    cfg.set_embed_route(clear=True, data_dir=str(data_dir))
+
+    async def go():
+        vm = VectorMemory(
+            db_path=str(tmp_path / "v.db"),
+            embed_mode="qmd",
+            data_dir=str(data_dir),
+        )
+        await vm.init()
+        await vm.close()
+        return vm._qmd_url
+
+    assert asyncio.run(go()) == "http://env-gateway:6666"
