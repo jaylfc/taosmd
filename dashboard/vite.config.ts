@@ -10,4 +10,9 @@ export default defineConfig({
     emptyOutDir: true,
     assetsDir: "assets",
   },
+  test: {
+    environment: "jsdom",
+    setupFiles: ["./tests/setup.ts"],
+    include: ["src/**/*.test.{ts,tsx}"],
+  },
 });

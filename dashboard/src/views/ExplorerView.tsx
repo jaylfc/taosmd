@@ -257,7 +257,9 @@ export function ExplorerView() {
         </h1>
         <p className="mt-1 text-sm" style={{ color: "var(--muted)" }}>
           The knowledge graph: entities and how they connect. Drag to pan, scroll to zoom,
-          click an entity for detail. Use the time scrubber below to travel to any past state.
+          click an entity for detail. Arrow keys pan, plus/minus zoom, Tab moves focus between
+          entities, Enter opens details, Escape clears selection. Use the time scrubber below to
+          travel to any past state.
         </p>
       </div>
 
@@ -380,6 +382,7 @@ export function ExplorerView() {
             onSelect={setSelected}
             selectedId={selected?.id}
             activatedIds={activatedIds}
+            onClear={() => setSelected(null)}
             asOfLabel={asOfLabel}
           />
 

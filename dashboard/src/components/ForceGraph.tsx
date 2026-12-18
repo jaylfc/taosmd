@@ -35,6 +35,7 @@ export function ForceGraph({
   onSelect,
   selectedId,
   activatedIds,
+  onClear,
   height = 480,
   asOfLabel,
 }: {
@@ -43,11 +44,20 @@ export function ForceGraph({
   onSelect: (n: GraphNode) => void;
   selectedId?: string | null;
   activatedIds?: Set<string>;
+  /** Clear the selection (Escape). */
+  onClear?: () => void;
   height?: number;
   /** When set (history view), names the point in time the graph is drawn as of. */
   asOfLabel?: string | null;
 }) {
   const H = height;
+  const PAN_STEP = 40;
+  const ZOOM_STEP = 1.15;
+
+  const [t, setT] = useState({ x: 0, y: 0, k: 1 });
+  const [hover, setHover] = useState<SimNode | null>(null);
+  const [focusedIdx, setFocusedIdx] = useState(-1);
+  const pan = useRef<{ sx: number; sy: number; ox: number; oy: number } | null>(null);
 
   // Static layout: settle the force simulation once per data set, then render.
   // No perpetual animation, so it is cheap and reduced-motion safe. d3's
@@ -81,13 +91,16 @@ export function ForceGraph({
     return { simNodes, renderEdges, posById };
   }, [nodes, edges, H]);
 
-  const [t, setT] = useState({ x: 0, y: 0, k: 1 });
-  const [hover, setHover] = useState<SimNode | null>(null);
-  const pan = useRef<{ sx: number; sy: number; ox: number; oy: number } | null>(null);
-
   useEffect(() => {
     setT({ x: 0, y: 0, k: 1 });
   }, [layout]);
+
+  const panBy = (dx: number, dy: number) => {
+    setT((p) => ({ ...p, x: p.x + dx / p.k, y: p.y + dy / p.k }));
+  };
+  const zoomBy = (factor: number) => {
+    setT((p) => ({ ...p, k: Math.min(4, Math.max(0.3, p.k * factor)) }));
+  };
 
   const onWheel = (e: React.WheelEvent) => {
     const factor = e.deltaY < 0 ? 1.1 : 1 / 1.1;
@@ -108,6 +121,65 @@ export function ForceGraph({
     pan.current = null;
   };
 
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    switch (e.key) {
+      case "ArrowLeft":
+        e.preventDefault();
+        panBy(-PAN_STEP, 0);
+        return;
+      case "ArrowRight":
+        e.preventDefault();
+        panBy(PAN_STEP, 0);
+        return;
+      case "ArrowUp":
+        e.preventDefault();
+        panBy(0, -PAN_STEP);
+        return;
+      case "ArrowDown":
+        e.preventDefault();
+        panBy(0, PAN_STEP);
+        return;
+      case "=":
+      case "+":
+        e.preventDefault();
+        zoomBy(ZOOM_STEP);
+        return;
+      case "-":
+        e.preventDefault();
+        zoomBy(1 / ZOOM_STEP);
+        return;
+      case "Enter": {
+        e.preventDefault();
+        if (focusedIdx >= 0 && focusedIdx < layout.simNodes.length) {
+          onSelect(layout.simNodes[focusedIdx]);
+        }
+        return;
+      }
+      case "Escape": {
+        e.preventDefault();
+        onClear?.();
+        return;
+      }
+      case "Tab": {
+        e.preventDefault();
+        if (layout.simNodes.length === 0) return;
+        const next = e.shiftKey
+          ? (focusedIdx - 1 + layout.simNodes.length) % layout.simNodes.length
+          : (focusedIdx + 1) % layout.simNodes.length;
+        setFocusedIdx(next);
+        document.getElementById(`node-${layout.simNodes[next].id}`)?.focus();
+        return;
+      }
+    }
+  };
+
+  const onNodeFocus = (i: number) => () => {
+    setFocusedIdx(i);
+  };
+  const onNodeBlur = (i: number) => () => {
+    if (focusedIdx === i) setFocusedIdx(-1);
+  };
+
   const asOfSuffix = asOfLabel ? ` as of ${asOfLabel}` : "";
   const label = `Knowledge graph${asOfSuffix} with ${layout.simNodes.length} entities and ${layout.renderEdges.length} relations`;
 
@@ -116,18 +188,27 @@ export function ForceGraph({
       className="relative overflow-hidden rounded-lg"
       style={{ background: "var(--surface-2)", border: "1px solid var(--border)", height: H }}
     >
+      <span
+        id="kg-instructions"
+        className="sr-only"
+      >
+        Keyboard: arrow keys pan, plus and minus zoom, Tab moves focus between entities, Enter opens the focused entity's details, Escape clears the selection.
+      </span>
       <svg
         width="100%"
         height={H}
         viewBox={`0 0 ${W} ${H}`}
         role="img"
         aria-label={label}
+        aria-describedby="kg-instructions"
+        tabIndex={0}
         onWheel={onWheel}
         onPointerDown={onBgDown}
         onPointerMove={onMove}
         onPointerUp={onUp}
         onPointerLeave={onUp}
-        style={{ cursor: pan.current ? "grabbing" : "grab", touchAction: "none" }}
+        onKeyDown={onKeyDown}
+        style={{ cursor: pan.current ? "grabbing" : "grab", touchAction: "none", outline: "none" }}
       >
         <g transform={`translate(${t.x},${t.y}) scale(${t.k})`}>
           {layout.renderEdges.map((e, i) => {
@@ -148,15 +229,23 @@ export function ForceGraph({
               />
             );
           })}
-          {layout.simNodes.map((n) => {
+          {layout.simNodes.map((n, i) => {
             const p = layout.posById[n.id];
             const r = 5 + Math.sqrt(n.degree || 0) * 2.2;
             const sel = selectedId === n.id;
             return (
               <g
                 key={n.id}
+                id={`node-${n.id}`}
+                role="button"
+                tabIndex={focusedIdx === i ? 0 : -1}
+                aria-label={`${n.name}, ${n.type}, ${n.degree} links${sel ? ", selected" : ""}`}
+                aria-selected={sel}
+                data-node-id={n.id}
                 transform={`translate(${p.x},${p.y})`}
-                style={{ cursor: "pointer" }}
+                style={{ cursor: "pointer", outline: "none" }}
+                onFocus={onNodeFocus(i)}
+                onBlur={onNodeBlur(i)}
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={(e) => {
                   e.stopPropagation();

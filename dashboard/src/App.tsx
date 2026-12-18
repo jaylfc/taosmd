@@ -14,17 +14,24 @@ interface NavItemProps {
   id: View;
   label: string;
   active: boolean;
+  focused: boolean;
   onClick: () => void;
+  onKeyDown: (e: React.KeyboardEvent) => void;
+  onFocus: () => void;
 }
 
-function NavItem({ id, label, active, onClick }: NavItemProps) {
+function NavItem({ id, label, active, focused, onClick, onKeyDown, onFocus }: NavItemProps) {
   return (
     <button
       role="tab"
       aria-selected={active}
+      aria-current={focused ? "true" : undefined}
       aria-controls={`panel-${id}`}
       id={`tab-${id}`}
+      tabIndex={focused ? 0 : -1}
       onClick={onClick}
+      onKeyDown={onKeyDown}
+      onFocus={onFocus}
       className="flex w-full items-center gap-2.5 rounded px-3 py-2 text-sm font-medium transition-colors duration-150 text-left"
       style={{
         background: active ? "var(--accent-dim)" : "transparent",
@@ -110,6 +117,7 @@ const NAV: { id: View; label: string }[] = [
 
 export function App() {
   const [view, setView] = useState<View>("home");
+  const [focusedIdx, setFocusedIdx] = useState(0);
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   // The blocking bootstrap in index.html has already applied the correct scheme
@@ -122,18 +130,32 @@ export function App() {
       .catch(() => {});
   }, []);
 
-  // Keyboard nav for tabs
+  // Keyboard nav for tabs (roving tabindex: only the focused tab is in the page
+  // tab sequence; arrow keys move between tabs, Home/End jump to the ends).
   const handleNavKeyDown = (e: React.KeyboardEvent, idx: number) => {
     if (e.key === "ArrowDown" || e.key === "ArrowRight") {
       e.preventDefault();
-      const next = NAV[(idx + 1) % NAV.length];
-      setView(next.id);
-      document.getElementById(`tab-${next.id}`)?.focus();
+      const next = (idx + 1) % NAV.length;
+      setFocusedIdx(next);
+      setView(NAV[next].id);
+      document.getElementById(`tab-${NAV[next].id}`)?.focus();
     } else if (e.key === "ArrowUp" || e.key === "ArrowLeft") {
       e.preventDefault();
-      const prev = NAV[(idx - 1 + NAV.length) % NAV.length];
-      setView(prev.id);
-      document.getElementById(`tab-${prev.id}`)?.focus();
+      const prev = (idx - 1 + NAV.length) % NAV.length;
+      setFocusedIdx(prev);
+      setView(NAV[prev].id);
+      document.getElementById(`tab-${NAV[prev].id}`)?.focus();
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      setFocusedIdx(0);
+      setView(NAV[0].id);
+      document.getElementById(`tab-${NAV[0].id}`)?.focus();
+    } else if (e.key === "End") {
+      e.preventDefault();
+      const last = NAV.length - 1;
+      setFocusedIdx(last);
+      setView(NAV[last].id);
+      document.getElementById(`tab-${NAV[last].id}`)?.focus();
     }
   };
 
@@ -212,14 +234,15 @@ export function App() {
               id={item.id}
               label={item.label}
               active={view === item.id}
+              focused={focusedIdx === idx}
               onClick={() => {
                 setView(item.id);
                 setSidebarOpen(false);
+                setFocusedIdx(idx);
+                document.getElementById(`tab-${item.id}`)?.focus();
               }}
-              {...{
-                onKeyDown: (e: React.KeyboardEvent) =>
-                  handleNavKeyDown(e, idx),
-              }}
+              onKeyDown={(e: React.KeyboardEvent) => handleNavKeyDown(e, idx)}
+              onFocus={() => setFocusedIdx(idx)}
             />
           ))}
         </nav>
