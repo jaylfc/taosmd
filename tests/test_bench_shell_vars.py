@@ -171,12 +171,15 @@ def _assignments(text: str) -> set[str]:
         for match in _KEYWORD_RE.finditer(line):
             tokens = line[match.end() :].split()
             index = 0
-            while (
-                index < len(tokens)
-                and tokens[index].startswith("-")
-                and len(tokens[index]) > 1
-            ):
+            print_only = False
+            while index < len(tokens) and tokens[index].startswith("-") and len(tokens[index]) > 1:
+                if "p" in tokens[index][1:]:
+                    # -p displays variables (declare -p VAR, export -p, readonly
+                    # -p); the names that follow are queried, not assigned.
+                    print_only = True
                 index += 1
+            if print_only:
+                continue
             while index < len(tokens):
                 token = tokens[index]
                 if token[0] in "<>|":
@@ -192,11 +195,16 @@ def _assignments(text: str) -> set[str]:
             while index < len(tail):
                 token = tail[index]
                 if token.startswith("-") and len(token) > 1:
-                    # Skip the option and, when it takes one, its argument
-                    # (read -p prompt NAME: prompt is not an assigned name).
+                    # Skip the option and, when it (or a combined cluster ending
+                    # in one) takes a value argument, that argument (read -p
+                    # prompt NAME / read -rp prompt NAME: prompt is the -p
+                    # value, not an assigned name).
                     index += 1
-                    if token[1:] in _READ_OPTIONS_WITH_VALUE and index < len(tail):
-                        index += 1
+                    for option in token[1:]:
+                        if option in _READ_OPTIONS_WITH_VALUE:
+                            if index < len(tail):
+                                index += 1
+                            break
                     continue
                 if token[0] in "<>|":
                     break
@@ -328,6 +336,35 @@ def test_read_prompt_option_value_is_not_recorded_as_a_name(tmp_path: Path) -> N
     rc, undefined, _stderr = _check_script(script)
     assert rc == 0, f"bash -n failed: {_stderr}"
     assert undefined == ["prompt"], f"expected only prompt undefined, got {undefined}"
+
+
+def test_read_combined_options_treat_prompt_value_as_option_argument(tmp_path: Path) -> None:
+    """read -rp prompt VAR: prompt is the -p option's argument, not an assigned
+    name, so only VAR counts as an assignment (combined short options)."""
+    script = tmp_path / "read_combined_prompt.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        "read -rp prompt VAR\n"
+        "echo \"$VAR\"\n"
+        "echo \"$prompt\"\n"
+    )
+    rc, undefined, _stderr = _check_script(script)
+    assert rc == 0, f"bash -n failed: {_stderr}"
+    assert undefined == ["prompt"], f"expected only prompt undefined, got {undefined}"
+
+
+def test_declare_p_does_not_record_named_variable_as_assigned(tmp_path: Path) -> None:
+    """declare -p VAR displays VAR; it does not assign it, so VAR must be
+    reported undefined when never assigned elsewhere (issue 7)."""
+    script = tmp_path / "declare_p.sh"
+    script.write_text(
+        "#!/usr/bin/env bash\n"
+        "declare -p VAR\n"
+        "echo \"$VAR\"\n"
+    )
+    rc, undefined, _stderr = _check_script(script)
+    assert rc == 0, f"bash -n failed: {_stderr}"
+    assert undefined == ["VAR"], f"expected only VAR undefined, got {undefined}"
 
 
 class TestHashInsideExpansion:
