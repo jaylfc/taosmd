@@ -9,6 +9,7 @@ creates (and owns) its own httpx.AsyncClient when none is passed in qmd mode.
 from __future__ import annotations
 
 import asyncio
+import json
 
 from taosmd.vector_memory import VectorMemory
 
@@ -150,3 +151,85 @@ def test_qmd_embed_default_url_matches_master(tmp_path, monkeypatch):
 
     captured = asyncio.run(go())
     assert captured["url"] == "http://localhost:7832/embed"
+
+
+def test_embed_route_env_beats_config_beats_default(tmp_path, monkeypatch):
+    """TAOSMD_EMBED_ROUTE_URL wins over config; config wins over the default."""
+    monkeypatch.delenv("TAOSMD_EMBED_ROUTE_URL", raising=False)
+    from taosmd import config as cfg
+
+    data_dir = tmp_path / "taosmd"
+    data_dir.mkdir()
+    cfg.set_embed_route(url="http://config-gateway:5555", data_dir=str(data_dir))
+    monkeypatch.setenv("TAOSMD_EMBED_ROUTE_URL", "http://env-gateway:6666")
+
+    async def go():
+        vm = VectorMemory(
+            db_path=str(tmp_path / "v.db"),
+            embed_mode="qmd",
+            data_dir=str(data_dir),
+        )
+        await vm.init()
+        await vm.close()
+        return vm._qmd_url
+
+    assert asyncio.run(go()) == "http://env-gateway:6666"
+
+
+def test_embed_route_explicit_qmd_url_beats_config(tmp_path, monkeypatch):
+    """An explicitly passed qmd_url wins over the configured route."""
+    monkeypatch.delenv("TAOSMD_EMBED_ROUTE_URL", raising=False)
+    from taosmd import config as cfg
+
+    data_dir = tmp_path / "taosmd"
+    data_dir.mkdir()
+    cfg.set_embed_route(url="http://config-gateway:5555", data_dir=str(data_dir))
+
+    async def go():
+        vm = VectorMemory(
+            db_path=str(tmp_path / "v.db"),
+            embed_mode="qmd",
+            qmd_url="http://explicit:7777",
+            data_dir=str(data_dir),
+        )
+        await vm.init()
+        await vm.close()
+        return vm._qmd_url
+
+    assert asyncio.run(go()) == "http://explicit:7777"
+
+
+def test_embed_route_whitespace_url_falls_back_to_default(tmp_path, monkeypatch):
+    """A whitespace-only embed_route.url is treated as unset → default URL."""
+    monkeypatch.delenv("TAOSMD_EMBED_ROUTE_URL", raising=False)
+
+    data_dir = tmp_path / "taosmd"
+    data_dir.mkdir()
+    (data_dir / "config.json").write_text(
+        json.dumps({"embed_route": {"url": "   "}})
+    )
+
+    async def go():
+        vm = VectorMemory(
+            db_path=str(tmp_path / "v.db"),
+            embed_mode="qmd",
+            data_dir=str(data_dir),
+        )
+        await vm.init()
+        await vm.close()
+        return vm._qmd_url
+
+    assert asyncio.run(go()) == "http://localhost:7832"
+
+
+def test_set_embed_route_clear_without_url(tmp_path, monkeypatch):
+    """set_embed_route(clear=True) works with no url argument."""
+    monkeypatch.delenv("TAOSMD_EMBED_ROUTE_URL", raising=False)
+    from taosmd import config as cfg
+
+    data_dir = tmp_path / "taosmd"
+    data_dir.mkdir()
+    cfg.set_embed_route(url="http://config-gateway:5555", data_dir=str(data_dir))
+    cfg.set_embed_route(clear=True, data_dir=str(data_dir))
+
+    assert cfg.get_embed_route(data_dir=str(data_dir)) == "http://localhost:7832"
