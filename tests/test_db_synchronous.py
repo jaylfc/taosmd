@@ -17,6 +17,7 @@ import errno
 import logging
 import os
 import stat
+from pathlib import Path
 
 import pytest
 
@@ -478,4 +479,99 @@ async def test_directory_sync_warns_once_across_year_boundary(tmp_path, monkeypa
     assert len(dir_warnings) == 1, (
         f"expected exactly one directory warning for 2024/12 across year boundary, got {len(dir_warnings)}: "
         f"{[r.getMessage() for r in dir_warnings]}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_directory_walk_stops_at_archive_root(tmp_path, monkeypatch):
+    """The ancestor walk stops at the archive root: it never stats anything at
+    or above the archive root's parent, and queues nothing outside the archive
+    tree for directory sync (see taosmd/archive.py:430)."""
+    if getattr(os, "O_DIRECTORY", None) is None:
+        pytest.skip("directory-handle fsync is not supported on this platform")
+
+    arc = _fresh_arc(tmp_path)
+    await arc.init()
+
+    real_exists = Path.exists
+    checked: list[str] = []
+
+    def spy_exists(self):
+        checked.append(str(self))
+        return real_exists(self)
+
+    real_fsync_dir_once = ArchiveStore._fsync_dir_once
+    synced: list[str] = []
+
+    def recording_fsync_dir_once(dir_path):
+        synced.append(str(dir_path))
+        return real_fsync_dir_once(dir_path)
+
+    monkeypatch.setattr(Path, "exists", spy_exists)
+    monkeypatch.setattr(
+        ArchiveStore, "_fsync_dir_once", staticmethod(recording_fsync_dir_once)
+    )
+
+    with monkeypatch.context() as m:
+        m.setattr("time.time", lambda: 1_700_000_000.0)  # 2023-11-14 UTC
+        await arc.record(
+            event_type="conversation", data={"text": "one"}, agent_name="a"
+        )
+
+    monkeypatch.setattr(Path, "exists", real_exists)
+
+    root_parent = str(arc._archive_dir.parent)
+
+    def above_root_parent(path_str: str) -> bool:
+        return path_str != root_parent and not path_str.startswith(root_parent + os.sep)
+
+    above = [p for p in checked if above_root_parent(p)]
+    assert not above, f"exists() called above archive root's parent: {above}"
+
+    queued_outside = [p for p in synced if above_root_parent(p)]
+    assert not queued_outside, f"directory sync queued outside archive tree: {queued_outside}"
+
+
+@pytest.mark.asyncio
+async def test_second_record_same_day_adds_zero_directory_fsyncs(tmp_path, monkeypatch):
+    """A second record on the SAME day adds zero directory fsyncs: only the
+    first record of a day fsyncs the new file's parent directory and its
+    ancestors up to the archive root."""
+    if getattr(os, "O_DIRECTORY", None) is None:
+        pytest.skip("directory-handle fsync is not supported on this platform")
+
+    real_fsync = os.fsync
+    dir_calls = 0
+
+    def counting_fsync(fd):
+        nonlocal dir_calls
+        try:
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                dir_calls += 1
+        except OSError:
+            pass
+        return real_fsync(fd)
+
+    monkeypatch.setattr("taosmd.archive.os.fsync", counting_fsync)
+
+    arc = _fresh_arc(tmp_path)
+    await arc.init()
+
+    with monkeypatch.context() as m:
+        m.setattr("time.time", lambda: 1_700_000_000.0)  # 2023-11-14 UTC
+        await arc.record(
+            event_type="conversation", data={"text": "one"}, agent_name="a"
+        )
+    first_dir_calls = dir_calls
+    assert first_dir_calls >= 1, "first record of the day must fsync directories"
+
+    with monkeypatch.context() as m:
+        m.setattr("time.time", lambda: 1_700_000_000.0)  # same day
+        await arc.record(
+            event_type="conversation", data={"text": "two"}, agent_name="a"
+        )
+    second_dir_calls = dir_calls - first_dir_calls
+
+    assert second_dir_calls == 0, (
+        f"expected zero directory fsyncs for a same-day second record, got {second_dir_calls}"
     )
