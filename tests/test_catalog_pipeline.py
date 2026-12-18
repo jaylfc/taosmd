@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -254,6 +255,10 @@ class TestPipelineOpenAIGatewayTier:
             "taosmd.catalog_pipeline.httpx.AsyncClient",
             self._client(v1_models=["llama3:8b", "qwen3:4b"]),
         )
+        # split_provider() only strips known provider prefixes (ollama), so the
+        # pin must carry the "ollama:" prefix to be matched against served ids.
+        # The llm_backend and the pin's provider prefix are independent: the
+        # bare model name is what gets compared with the gateway's served ids.
         monkeypatch.setattr(
             "taosmd.catalog_pipeline.resolve_memory_model",
             lambda fallback=None, **kw: "ollama:qwen3:4b",
@@ -267,6 +272,61 @@ class TestPipelineOpenAIGatewayTier:
 
         assert tier == 2, f"Expected tier 2, got {tier}"
         assert model == "qwen3:4b", f"Expected pinned qwen3:4b, got {model!r}"
+
+    def test_detect_best_tier_openai_backend_pinned_not_served_uses_models0(
+        self, monkeypatch
+    ):
+        """backend=openai, gateway serves models that exclude the pin ->
+        tier 2 with models[0] (the pin is honoured only when actually served)."""
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.httpx.AsyncClient",
+            self._client(v1_models=["gpt-4o-mini", "gpt-3.5-turbo"]),
+        )
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.resolve_memory_model",
+            lambda fallback=None, **kw: "openai:qwen3:4b",  # pinned, not served
+        )
+        pipeline = self._make_pipeline(llm_backend="openai")
+
+        async def run():
+            return await pipeline.detect_best_tier()
+
+        tier, model = _run(run())
+
+        assert tier == 2, f"Expected tier 2, got {tier}"
+        assert model == "gpt-4o-mini", f"Expected models[0] gpt-4o-mini, got {model!r}"
+
+    def test_detect_best_tier_openai_logs_served_model_lookup_errors(
+        self, monkeypatch, caplog
+    ):
+        """A TypeError from resolve_memory_model / split_provider inside the
+        served-model lookup is logged at debug level with the exception type
+        instead of being swallowed silently; tier detection falls back to 1."""
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.httpx.AsyncClient",
+            self._client(tags=[], v1_models=["gpt-4o-mini"]),
+        )
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.resolve_memory_model",
+            lambda fallback=None, **kw: (_ for _ in ()).throw(TypeError("kaboom")),
+        )
+        pipeline = self._make_pipeline(llm_backend="openai")
+
+        caplog.set_level(logging.DEBUG, logger="taosmd.catalog_pipeline")
+
+        async def run():
+            return await pipeline.detect_best_tier()
+
+        tier, model = _run(run())
+
+        assert tier == 1, f"Expected tier 1 (no served model usable), got {tier}"
+        assert model is None
+        assert any(
+            "TypeError" in rec.getMessage() for rec in caplog.records
+        ), (
+            f"expected a debug log naming TypeError, got: "
+            f"{[rec.getMessage() for rec in caplog.records]}"
+        )
 
     def test_pinned_model_is_resolved_from_the_pipeline_data_dir(self, monkeypatch):
         """The pin is read from the pipeline's data_dir, not the default config dir."""
