@@ -489,7 +489,7 @@ The numbers above are cross-linked to their measurements in [docs/benchmarks.md]
 | `llm_endpoint.url` | `TAOSMD_LLM_URL` | `http://localhost:11434` | Base URL for the librarian LLM stages when a caller passes no `llm_url` (CatalogPipeline, the nightly cron, crystallize, reflect, query expansion, `taosmd verify`). Setting it explicitly also marks it as a gateway (see `llm.band`). |
 | `llm_endpoint.backend` | `TAOSMD_LLM_BACKEND` | `ollama` | `ollama` or `openai` (OpenAI-compatible `/v1/chat/completions`). |
 | `llm.band` | `TAOSMD_LLM_BAND` | `background` | Sent as the `X-Taos-Band` header on router calls, only when `llm_endpoint.url` or `TAOSMD_LLM_URL` is set explicitly; the job id the gateway returns is logged. |
-| `embed_device` | `TAOSMD_EMBED_DEVICE` | `auto` | Device for the sentence-transformers embedder (`embed_mode="local"`): `auto`, `cpu` or `cuda:0` to `cuda:7`. An invalid value logs one warning and falls back to `auto`. |
+| `embed_device` | `TAOSMD_EMBED_DEVICE` | `auto` | Device for the local sentence-transformers embedder (MiniLM / arctic-embed-s, and ColBERT when routed through local mode) and the cross-encoder reranker's ONNX execution provider: `auto`, `cpu` or `cuda:0` to `cuda:7`. An invalid value logs one warning and falls back to `auto`. |
 | `embed_route.url` | `TAOSMD_EMBED_ROUTE_URL` | `http://localhost:7832` | Base URL of the QMD embed server for `embed_mode="qmd"`. |
 | `gpu.require_lease` | `TAOSMD_GPU_REQUIRE_LEASE` | `false` | When true, `VectorMemory`'s local GPU models (the sentence-transformers and ColBERT embedders) run on CPU unless a GPU lease is held. Standalone installs leave this off. |
 | `gpu.lease_url` | `TAOSMD_GPU_LEASE_URL` | unset | Lease service URL used with `gpu.require_lease`. With the lease required and no URL configured, `VectorMemory` refuses to start with an error naming this setting; there is no localhost fallback. |
@@ -628,7 +628,7 @@ The `RemoteClient` class (`taosmd.remote`) mirrors the same async interface as t
 ## Key Features
 
 - **97.0% Recall@5** on LongMemEval-S (retrieval metric, like-for-like with the 96.6% and 95.2% other local memory systems publish), measured on our low-end reference stack; plus a separate end-to-end Judge number on LongMemEval oracle (retrieve, generate, grade); an earlier 74.6% figure for it was inflated by a since-fixed judge-parser bug and corrected to the 43 to 51 percent range on LongMemEval oracle with the shipped config; the shipped `factual-recall` profile (granite4.1:8b at 12/8 GB) reaches 54.8 / 60.4 on LongMemEval oracle, parity with the strongest lossless baseline we compared head-to-head ([methodology](docs/benchmarks.md#end-to-end-judge-on-longmemeval-oracle-the-generation-side-number), research report N-017, F-016)
-- **BEAM long-context benchmark**, an early, fully-provenanced local-tier number on the BEAM suite (ICLR 2026; conversations to 1M+ tokens, graded by the benchmark authors' own nugget judge): 47% at 100K and 40% at 1M with the local 9B. The published frontier-class numbers are 64 to 70% at 1M, so this is an honest local-tier result on a hard benchmark, not a leaderboard win, published with its methodology and negative results; the BEAM runner is not on master yet, it lives on branch `feat/beam-runner` ([numbers](docs/benchmarks.md#beam-long-context-memory-benchmark-mem0-nugget-judge))
+- **BEAM long-context benchmark**, an early, fully-provenanced local-tier number on the BEAM suite (ICLR 2026; conversations to 1M+ tokens, graded by the benchmark authors' own nugget judge): 47% at 100K (n=100) and 37.5% at 1M (75/200) as measured (F-014), confirmed at 40.0% (80/200) by the hardened re-run (E-017) with the empty-answer-equals-FAIL guard, both with the local 9B. The published frontier-class numbers are 64 to 70% at 1M, so this is an honest local-tier result on a hard benchmark, not a leaderboard win, published with its methodology and negative results; the BEAM runner is not on master yet, it lives on branch `feat/beam-runner` ([numbers](docs/benchmarks.md#beam-long-context-memory-benchmark-mem0-nugget-judge))
 - **Zero cloud dependencies**, runs entirely on local hardware
 - **Framework-agnostic**, Python API, CLI, [MCP server](#mcp-server), and local HTTP/REST API work with any agent framework
 - **Hybrid search**, semantic similarity + keyword overlap boosting
@@ -643,7 +643,6 @@ The `RemoteClient` class (`taosmd.remote`) mirrors the same async interface as t
 - **Provable Memory (recall gate on by default)**, because the archive keeps every source span, taOSmd can verify each extracted fact against the spans it came from, mark it supported or unsupported, and demote (never delete) the unsupported ones at recall. The `prefer_verified` gate ships on by default (a full tri-judge confirm eliminated served-hallucination at no accuracy cost) and is a safe no-op until you run the verify-pass. That makes the extraction-hallucination rate a measurable, standing number: 18.8% of regex-extracted facts on LoCoMo were not fully supported by their source, cross-family verified. Extraction-based systems that discard the source cannot measure this; we can ([methodology](docs/research-report.md))
 - **Zero-loss archive**, append-only, read-only transcript of the full picture (user + agent messages, tool calls and results, decisions, errors, plus opt-in user activity); the librarian derives memory from it, never over it
 - **Intent-aware retrieval**, a regex intent classifier boosts the best-matching layer (vector, knowledge graph or archive) when results are merged
-- **0.3ms embeddings**, ONNX Runtime on CPU (ARM or x86)
 - **Opt-in user tracking**, browsing history, app usage, search queries
 
 ## Embedding Model
@@ -705,7 +704,6 @@ hf download MongoDB/mdbr-leaf-ir --include "onnx/*" "*.json" "tokenizer*" --loca
 
 | Backend | Speed | Notes |
 |---------|-------|-------|
-| ONNX Runtime (CPU) | 0.3ms | Fastest, recommended |
 | RKNN (NPU) | 16.7ms | Works but CPU is faster for small models |
 | PyTorch (CPU) | 64ms | Heaviest, most compatible |
 
@@ -726,11 +724,11 @@ This is the author's primary deployment and the exact stack the 97.0% benchmark 
 
 | Component | Model | Purpose | Runtime |
 |-----------|-------|---------|---------|
-| **Embedding** | all-MiniLM-L6-v2 (22M params) | Semantic vector search | ONNX Runtime on ARM CPU (0.3ms/embed) |
+| **Embedding** | all-MiniLM-L6-v2 (22M params) | Semantic vector search | ONNX Runtime on ARM CPU |
 | **Embedding (alt)** | embeddinggemma-300M | Higher-quality 768-dim embeddings (vs MiniLM 384-dim) | qmd serve (llama.cpp, CPU) |
 | **Reranker** | Qwen3-Reranker-0.6B | Result reranking | qmd serve (llama.cpp, CPU); rkllama NPU build installed but not used by default |
 | **Query Expansion** | qmd-query-expansion 1.7B | Search query enrichment | qmd serve (llama.cpp, CPU) |
-| **LLM (extraction + answering)** | Qwen3-4B | Fact extraction (72% recall) + QA from context | rkllama on RK3588 NPU (17s/turn) |
+| **LLM (extraction + answering)** | Qwen3-4B | Fact extraction + QA from context | rkllama on RK3588 NPU |
 | **Vector Store** | SQLite + numpy | Cosine similarity search | CPU |
 | **Full-Text Search** | SQLite FTS5 | Keyword search over archive | CPU |
 | **Knowledge Graph** | SQLite | Temporal entity-relationship triples | CPU |
@@ -795,7 +793,7 @@ The environment variable and config key reach every stage that resolves its URL 
 |--------|------|---------|----------|
 | `GET` | `/health` | (none) | `{"status": "ok", "version": <str>, "capabilities": [<str>]}` |
 | `GET` | `/version` | (none) | `{"version", "commit", "commit_source", "built_at", "built_at_source", "capabilities"}` |
-| `POST` | `/ingest` | `{"text": str, "agent": str, "project"?: str, "timestamp"?: number\|str, "role"?: str, "source_id"?: str, "session_id"?, "turn_index"?, "session_date"?}` | `{"archived": int, "agent": str, "project": str\|null, "data_dir": str, ...}` (adds `"vector_failures": int` and `"degraded": true` when the embedder fails). A `timestamp` that is not a number or an offset-aware ISO-8601 string is a `400`. A retried `source_id` on the same shelf reports a duplicate and writes nothing new. |
+| `POST` | `/ingest` | `{"text": str, "agent": str, "project"?: str, "timestamp"?: number\|str, "role"?: str, "source_id"?: str, "session_id"?: str, "turn_index"?: int, "session_date"?: str}` | `{"archived": int, "agent": str, "project": str\|null, "data_dir": str, ...}` (adds `"vector_failures": int` and `"degraded": true` when the embedder fails). A `timestamp` that is not a number or an offset-aware ISO-8601 string is a `400`. A retried `source_id` on the same shelf reports a duplicate and writes nothing new. |
 | `POST` | `/ingest/batch` | `{"items": [{"text": str, "id"?: str, "metadata"?: obj}], "agent": str, "project"?: str}` | `{"ingested": int, "skipped": int, ...}` |
 | `POST` | `/search` | `{"query": str, "agent": str, "limit"?: int, "project"?: str, "also_include"?: [str], "mode"?: "bm25", "collection"?: str, "collections"?: [str], "collections_only"?: bool}` | `{"hits": [...]}` |
 | `GET` | `/search` | `?q=<query>&agent=<agent>&limit=<int>&project=<id>&also_include=a,b&mode=bm25&collections=a,b&collections_only=true` | `{"hits": [...]}` |
@@ -804,7 +802,7 @@ The environment variable and config key reach every stage that resolves its URL 
 | `GET` | `/shelves` | `?project=<id>` | `{"shelves": [{"agent", "facts", "last_ingest"}]}` |
 | `GET` | `/pending` | `?agent=<agent>&limit=<int>` | `{"pending": [...]}` |
 | `POST` | `/pending/resolve` | `{"id": str, "decision": "accept"\|"reject"\|"modify", "note"?: str}` | `{"ok": bool, "applied_kg": bool, "resolution": str}` |
-| `GET` / `POST` | `/controls` | `POST {"preset": id}` or `{"values": {control: value}}` | `{"settings", "schema"}` |
+| `GET` / `POST` | /controls | GET: (none); POST `{"preset": id}` or `{"values": {control: value}}` | GET `{"settings", "schema"}`; POST `{"settings", "errors"}` |
 | `GET` / `POST` | `/generator-profile` | `GET ?agent=`; `POST {"profile_id": str, "agent"?: str}` | `{"profiles", "active", "scope"}` |
 | `GET` | `/stats` | `?scope=` | dashboard overview counts |
 | `GET` | `/memories` | `?scope=&limit=` | `{"memories": [...]}` (recent memories) |
