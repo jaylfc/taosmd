@@ -1339,6 +1339,10 @@ async def run_benchmark(
               "answer to judge later).", file=sys.stderr)
         sys.exit(2)
     reader = _check_reader_args(args, context_mode, use_llm)
+    if context_mode == "product" and reader is not None:
+        # The OpenAI reader owns its context window; no local num_ctx cap is
+        # applied and no Ollama tokenize call is made on its behalf.
+        print("  NOTE: OpenAI reader manages its own context window; no local num_ctx cap is applied.", file=sys.stderr)
 
     # Parse TAOSMD_LME_STREAMS (exits on invalid value)
     streams = _parse_streams_env()
@@ -1653,22 +1657,26 @@ async def run_benchmark(
             t_llm = time.time()
             # Step 1: LLM generates answer from recalled context
             if context_mode == "product":
-                # Build the prompt for token counting
-                if guidance_as_system:
-                    prompt_for_count = PRODUCT_USER_PROMPT.format(context=full_context, question=question)
-                else:
-                    prompt_for_count = PRODUCT_PROMPT.format(guidance=prod["guidance"], context=full_context, question=question)
-                # Count tokens before calling the reader
-                prompt_tokens = await count_prompt_tokens(llm_client, prompt_for_count, REMOTE_LLM_MODEL)
-                if prompt_tokens > effective_num_ctx:
-                    overflow = True
-                    overflow_count += 1
-                    product_meta["overflow"] = True
-                    product_meta["prompt_tokens"] = prompt_tokens
-                    product_meta["num_ctx"] = effective_num_ctx
-                    print(f"    [PROMPT OVERFLOW] q={i}: prompt_tokens={prompt_tokens} > num_ctx={effective_num_ctx}, skipping reader", file=sys.stderr)
-                if prompt_tokens > max_prompt_tokens:
-                    max_prompt_tokens = prompt_tokens
+                # Count tokens and check overflow (Ollama/llama-server only).
+                # The OpenAI reader manages its own context window and reports
+                # prompt_tokens in the response; the Ollama tokenize API does
+                # not apply to it.
+                if reader is None:
+                    # Build the prompt for token counting
+                    if guidance_as_system:
+                        prompt_for_count = prod["guidance"] + "\n\n" + PRODUCT_USER_PROMPT.format(context=full_context, question=question)
+                    else:
+                        prompt_for_count = PRODUCT_PROMPT.format(guidance=prod["guidance"], context=full_context, question=question)
+                    prompt_tokens = await count_prompt_tokens(llm_client, prompt_for_count, REMOTE_LLM_MODEL)
+                    if prompt_tokens > effective_num_ctx:
+                        overflow = True
+                        overflow_count += 1
+                        product_meta["overflow"] = True
+                        product_meta["prompt_tokens"] = prompt_tokens
+                        product_meta["num_ctx"] = effective_num_ctx
+                        print(f"    [PROMPT OVERFLOW] q={i}: prompt_tokens={prompt_tokens} > num_ctx={effective_num_ctx}, skipping reader", file=sys.stderr)
+                    if prompt_tokens > max_prompt_tokens:
+                        max_prompt_tokens = prompt_tokens
                 try:
                     if not overflow:
                         if reader is not None:

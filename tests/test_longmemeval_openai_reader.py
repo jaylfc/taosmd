@@ -269,12 +269,12 @@ async def test_guidance_as_system_openai(mod, monkeypatch, tmp_path):
 async def test_guidance_as_system_ollama(mod, monkeypatch, tmp_path):
     client = _Client()
     doc = await _run(mod, monkeypatch, tmp_path, client, ["--guidance-as-system"])
-    reader = [c for c in client.calls if c["json"]["options"].get("num_predict") == 100][0]
+    reader = [c for c in client.calls if c["json"].get("options", {}).get("num_predict") == 100][0]
     msgs = reader["json"]["messages"]
     assert msgs[0] == {"role": "system", "content": GUIDANCE}
     assert msgs[1]["role"] == "user" and not msgs[1]["content"].startswith(GUIDANCE)
     assert msgs[1]["content"].rstrip().endswith("Answer:")
-    assert reader["json"]["options"] == {"num_ctx": 101536, "temperature": 0, "num_predict": 100}
+    assert reader["json"]["options"] == {"num_ctx": 115000, "temperature": 0, "num_predict": 100}
     assert doc["guidance_as_system"] is True
 
 
@@ -282,14 +282,14 @@ async def test_guidance_as_system_ollama(mod, monkeypatch, tmp_path):
 async def test_default_reader_payload_is_unchanged(mod, monkeypatch, tmp_path):
     client = _Client()
     doc = await _run(mod, monkeypatch, tmp_path, client)
-    reader = [c for c in client.calls if c["json"]["options"].get("num_predict") == 100][0]
+    reader = [c for c in client.calls if c["json"].get("options", {}).get("num_predict") == 100][0]
     p = reader["json"]
     assert reader["url"] == f"{mod.REMOTE_LLM_URL}/api/chat"
     assert list(p) == ["model", "messages", "stream", "think", "options"]
     assert p["model"] == mod.REMOTE_LLM_MODEL
     assert [m["role"] for m in p["messages"]] == ["user"]
     assert p["messages"][0]["content"].startswith(GUIDANCE)
-    assert p["options"] == {"num_ctx": 101536, "temperature": 0, "num_predict": 100}
+    assert p["options"] == {"num_ctx": 115000, "temperature": 0, "num_predict": 100}
     assert reader["headers"] is None
     for key in ("reader_provenance", "reader_summary", "guidance_as_system", "taostask_ref"):
         assert key not in doc

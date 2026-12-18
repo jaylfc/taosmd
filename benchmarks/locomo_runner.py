@@ -1238,22 +1238,26 @@ async def _process_qa_product(
         system = None
         prompt = PRODUCT_PROMPT.format(guidance=res["guidance"], context=res["context"], question=question)
 
-    # Effective num_ctx for this reader call
+    # Effective num_ctx for this reader call (Ollama/llama-server only).
     effective_num_ctx = reader_num_ctx if reader_num_ctx is not None else (reader_ctx_tokens + reader_overhead_tokens)
 
-    # Count prompt tokens before calling the reader
-    prompt_tokens = await count_prompt_tokens(client, prompt, model, gen_url)
+    # Count prompt tokens and check overflow (Ollama/llama-server only). The
+    # OpenAI reader manages its own context window and returns prompt_tokens
+    # in the response metadata; the Ollama tokenize API does not apply to it.
     overflow = False
-    if prompt_tokens > effective_num_ctx:
-        overflow = True
-        print(f"    [PROMPT OVERFLOW] q={qa.get('question', '')[:50]}: prompt_tokens={prompt_tokens} > num_ctx={effective_num_ctx}, skipping reader", file=sys.stderr)
+    prompt_tokens = 0
+    if reader is None:
+        prompt_tokens = await count_prompt_tokens(client, prompt, model, gen_url)
+        if prompt_tokens > effective_num_ctx:
+            overflow = True
+            print(f"    [PROMPT OVERFLOW] q={qa.get('question', '')[:50]}: prompt_tokens={prompt_tokens} > num_ctx={effective_num_ctx}, skipping reader", file=sys.stderr)
 
     reader_meta = None
     predicted = ""
     if not overflow:
         if reader is not None:
             predicted, reader_meta = await reader.answer(client, prompt, system=system)
-            prompt_tokens = reader_meta.get("prompt_tokens", prompt_tokens)
+            prompt_tokens = reader_meta.get("prompt_tokens") or 0
         else:
             # Use num_predict=100 like LME product mode
             predicted = await _generate(
@@ -1926,6 +1930,10 @@ async def run(args: argparse.Namespace) -> int:
     answer_neighbors = getattr(args, "answer_neighbors", None)
     product_env = None
     reader = _check_reader_args(args, product)
+    if product and reader is not None:
+        # The OpenAI reader owns its context window; no local num_ctx cap is
+        # applied and no Ollama tokenize call is made on its behalf.
+        print("  NOTE: OpenAI reader manages its own context window; no local num_ctx cap is applied.", file=sys.stderr)
     if product:
         _check_product_args(args)
         # Validate reader_num_ctx budget
@@ -2274,7 +2282,7 @@ async def run(args: argparse.Namespace) -> int:
                     if product:
                         if outcome.get("overflow"):
                             overflow_count += 1
-                        pt = outcome.get("prompt_tokens", 0)
+                        pt = outcome.get("prompt_tokens") or 0
                         if pt > max_prompt_tokens:
                             max_prompt_tokens = pt
             if product:
