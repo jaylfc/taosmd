@@ -113,10 +113,13 @@ def _escape_surrogates(text: str | None) -> str | None:
 
     SQLite's TEXT binding UTF-8-encodes strictly and rejects surrogates with
     UnicodeEncodeError. Escaped text binds cleanly and round-trips through the
-    raw JSONL line, which holds the unescaped original.
+    raw JSONL line, which holds the unescaped original. Two halves that form a
+    pair are joined first, as JSON does when the raw line is read back, so
+    record() and rebuild() index the same text.
     """
-    if text is None or not isinstance(text, str):
+    if text is None or not isinstance(text, str) or not _SURROGATE_RE.search(text):
         return text
+    text = text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
     return _SURROGATE_RE.sub(lambda match: "\\u%04x" % ord(match.group(0)), text)
 
 
@@ -559,7 +562,6 @@ class ArchiveStore:
         failure; that is acceptable (raw files are never rewritten) and a later
         ``rebuild()`` indexes it.
         """
-        # Skip user activity events if tracking is disabled
         # Refuse values the index cannot store, before any write (redact_secrets
         # already refuses a summary that is not a string).
         for field, value in (
@@ -569,6 +571,7 @@ class ArchiveStore:
                 expected = "a string" if field == "event_type" else "a string or None"
                 raise TypeError(f"archive.record() {field} must be {expected}, got {type(value).__name__}")
 
+        # Skip user activity events if tracking is disabled
         if event_type in USER_ACTIVITY_EVENTS and not self._user_tracking_enabled:
             return -1
 

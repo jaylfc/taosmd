@@ -369,3 +369,23 @@ async def test_a_row_for_a_line_nested_too_deep_does_not_stop_open_or_rebuild(tm
     assert (await arc.rebuild())["indexed"] == 1
     assert _index_ids(arc._conn) == [1]
     await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_two_halves_of_one_emoji_are_indexed_the_same_by_record_and_rebuild(tmp_path):
+    arc = _store(tmp_path)
+    await arc.init()
+    text = "pair \ud83d\ude00 lone \ud83d end"
+    await arc.record("conversation", {"text": text}, summary=text, agent_name=text, app_id=text, project=text)
+
+    def index():
+        return (
+            [tuple(r) for r in arc._conn.execute("SELECT * FROM archive_index")],
+            [tuple(r) for r in arc._conn.execute("SELECT summary, content FROM archive_fts")],
+        )
+
+    before = index()
+    assert arc._conn.execute("SELECT summary FROM archive_index").fetchone()[0] == "pair \U0001f600 lone \\ud83d end"
+    await arc.rebuild()
+    assert index() == before
+    await arc.close()
