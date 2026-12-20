@@ -19,7 +19,7 @@ If no `AGENTS.md` exists, or the existing one has no memory system instructions,
 taOSmd is a persistent memory system. It gives you structured, searchable memory across sessions:
 
 - **Knowledge Graph**: structured facts with validity windows (`User prefers local models`)
-- **Vector Memory**: hybrid semantic + keyword search (0.3ms per query on CPU)
+- **Vector Memory**: hybrid semantic + keyword search
 - **Zero-Loss Archive**: every conversation turn, verbatim, forever. Never summarised, never deleted.
 - **Session Catalogue**: LLM-derived timeline directory over the archive, organised by topic
 - **Crystal Store**: compact session digests with lessons learned

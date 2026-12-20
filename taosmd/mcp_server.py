@@ -35,6 +35,8 @@ cross-thread result so FastMCP's loop is never blocked.
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 
 from . import service
@@ -86,6 +88,47 @@ class _ContentBlock:
         self.text = text
 
 
+def _is_refusal(exc: Exception) -> bool:
+    """True for an error taOSmd raises on purpose: a ``ValueError`` (bad
+    argument) or one of its own exception types, such as an unknown agent."""
+    return isinstance(exc, ValueError) or type(exc).__module__.split(".")[0] == "taosmd"
+
+
+def _with_visible_refusals(fn):
+    """Re-raise a tool's refusals as the mcp 2.x ``ToolError``.
+
+    mcp 2.x treats any other exception as a crash and tells the client only
+    "Error executing tool <name>", so the model cannot see what to correct.
+    Unexpected errors are left alone: their text stays in the server log.
+    """
+    from mcp.server.mcpserver.exceptions import ToolError  # noqa: PLC0415
+
+    def refusal(exc: Exception) -> ToolError:
+        # str() of a KeyError subclass is the repr of its message.
+        message = exc.args[0] if len(exc.args) == 1 else exc
+        return ToolError(str(message) or type(exc).__name__)
+
+    if inspect.iscoroutinefunction(fn):
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            try:
+                return await fn(*args, **kwargs)
+            except Exception as exc:
+                if _is_refusal(exc):
+                    raise refusal(exc) from exc
+                raise
+    else:
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except Exception as exc:
+                if _is_refusal(exc):
+                    raise refusal(exc) from exc
+                raise
+    return wrapper
+
+
 class _MCPServer:
     """Compatibility shim over MCPServer (mcp 2.x) and FastMCP (mcp 1.x).
 
@@ -103,7 +146,10 @@ class _MCPServer:
         self._taosmd_service_loop = None
 
     def tool(self, *args, **kwargs):
-        return self._server.tool(*args, **kwargs)
+        register = self._server.tool(*args, **kwargs)
+        if self._backend != "2":
+            return register
+        return lambda fn: register(_with_visible_refusals(fn))
 
     async def list_tools(self):
         return await self._server.list_tools()

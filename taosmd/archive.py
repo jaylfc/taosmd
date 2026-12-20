@@ -1045,6 +1045,58 @@ class ArchiveStore:
     # Index rebuild from the raw files
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _record_digest(record: dict) -> str:
+        return hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest()
+
+    def _rows_outside(
+        self, files: list[Path]
+    ) -> tuple[dict[int, str], dict[int, tuple[str, int, str]]]:
+        """Index rows whose raw line exists, but in a file that is not scanned.
+
+        Returns ``(digests, rebased)``. ``digests`` maps row id to the digest of
+        the record it points at, for every such row. ``rebased`` maps the rows
+        whose same line is also in a scanned file to that line's identity
+        ``(name, line number, sha256)``: the same file reached through a
+        symlink, or the file at the same relative path of a copied store.
+        A row whose raw file or line is gone has nothing to compare and is left
+        out, so it is dropped as before.
+        """
+        names = {self._index_name(p) for p in files}
+        by_real = {self._index_name(os.path.realpath(p)): p for p in files}
+        by_relative = {Path(self._index_name(p.relative_to(self._archive_dir))).parts: p for p in files}
+        digests: dict[int, str] = {}
+        rebased: dict[int, tuple[str, int, str]] = {}
+        paths = [r["file_path"] for r in self._conn.execute("SELECT DISTINCT file_path FROM archive_index")]
+        for file_path in paths:
+            if self._index_name(file_path) in names:
+                continue
+            source = self._archive_file_for(file_path)
+            if source is None:
+                continue
+            twin = by_real.get(self._index_name(os.path.realpath(source)))
+            if twin is None:
+                parts = Path(self._index_name(file_path)).parts
+                twin = next((by_relative[parts[i:]] for i in range(len(parts)) if parts[i:] in by_relative), None)
+            lines = self._read_archive_lines(source)
+            twin_lines = self._read_archive_lines(twin) if twin is not None else []
+            for row in self._conn.execute(
+                "SELECT id, line_number FROM archive_index WHERE file_path = ?", (file_path,)
+            ).fetchall():
+                ln = row["line_number"]
+                if not 1 <= ln <= len(lines):
+                    continue
+                try:
+                    record = json.loads(lines[ln - 1].strip())
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                digests[row["id"]] = self._record_digest(record)
+                if ln <= len(twin_lines) and twin_lines[ln - 1].strip() == lines[ln - 1].strip():
+                    rebased[row["id"]] = (self._index_name(twin), ln, record.get("sha256") or "")
+        return digests, rebased
+
     async def rebuild(self) -> dict[str, int]:
         """Rebuild ``archive_index`` and ``archive_fts`` from the raw files.
 
@@ -1060,6 +1112,12 @@ class ArchiveStore:
         It takes the same write lock as record(), and the delete and reinsert
         run in one transaction, so a failure part way leaves the old index
         exactly as it was.
+
+        Only files under the archive directory are scanned. Index rows can point
+        at files outside it (the store was copied, or is opened through a
+        symlink). Such a row keeps its id when the same line is in a scanned
+        file. If any of their records would not come back, rebuild refuses,
+        names the count and leaves the index as it was.
 
         Returns ``{"indexed": N, "legacy": M}``; ``legacy`` counts lines that
         carry no seq.
@@ -1080,6 +1138,9 @@ class ArchiveStore:
                 )
             legacy_map = self._load_legacy_map()
             files = self._iter_archive_files()
+            outside, rebased = self._rows_outside(files)
+            for row_id, (name, line_number, sha256) in rebased.items():
+                legacy_map.setdefault((name, line_number, sha256), row_id)
 
             def parsed_lines(path: Path):
                 for line_number, line in enumerate(self._read_archive_lines(path), start=1):
@@ -1129,7 +1190,9 @@ class ArchiveStore:
                     old = self._conn.execute(
                         "SELECT file_path, line_number FROM archive_index WHERE id = ?", (seq,)
                     ).fetchone()
-                    if old is not None:
+                    if seq in rebased:
+                        index_pos[seq] = rebased[seq][:2]
+                    elif old is not None:
                         index_pos[seq] = (self._index_name(old["file_path"]), old["line_number"])
 
                 self._conn.execute("DELETE FROM archive_index")
@@ -1144,6 +1207,8 @@ class ArchiveStore:
                 deferred: list[tuple[str, int, dict]] = []
 
                 def insert(row_id: int, record: dict, file_path: str, line_number: int) -> None:
+                    if row_id in outside and outside[row_id] == self._record_digest(record):
+                        del outside[row_id]
                     summary = record.get("summary") or ""
                     derived = _redact_leaves(
                         json.loads(json.dumps(record.get("data") or {}, default=str))
@@ -1208,6 +1273,12 @@ class ArchiveStore:
                     insert(row_id, record, file_path, line_number)
                     indexed += 1
 
+                if outside:
+                    raise RuntimeError(
+                        f"rebuild refused: {len(outside)} index rows point at files outside the "
+                        "archive directory and their records are not in it. Nothing was changed; "
+                        "copy those files into the archive directory and run it again."
+                    )
                 self._raise_setting_to("archive_seq_counter", max(top, fresh))
                 self._conn.commit()
             except BaseException:

@@ -223,7 +223,7 @@ async def test_provenance_and_per_request_usage(mod, monkeypatch, tmp_path):
     assert prod["prompt_eval_count"] == 1200
     assert prod["reader"].pop("wall_ms") >= 0
     assert prod["reader"] == {"queue_wait_ms": None, "upstream_ms": None, "job_id": None,
-                              "finish_reason": "stop", "prompt_tokens": 1200, "completion_tokens": 50,
+                              "finish_reason": "stop", "prompt_tokens": 1200, "cached_tokens": None, "completion_tokens": 50,
                               "reasoning_tokens": 44, "reasoning_tokens_source": "usage",
                               "answer_tokens": 6}
     assert doc["reader_summary"]["requests"] == 1
