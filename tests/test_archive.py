@@ -811,7 +811,7 @@ async def test_record_fsync_enotsup_swallowed(tmp_path, monkeypatch):
     def raising_fsync(fd):
         raise OSError(enotsup, "Operation not supported")
 
-    monkeypatch.setattr("taosmd.archive.os.fsync", raising_fsync)
+    monkeypatch.setattr(archive_mod.os, "fsync", raising_fsync)
 
     rid = await arc.record(event_type="conversation", data={"text": "one"}, agent_name="a")
     assert rid == 1
@@ -958,3 +958,114 @@ async def test_rebuild_after_archive_move_still_rebuilds(tmp_path):
         assert after[row_id][1:] == (line_number, summary)
         assert after[row_id][0].startswith(str(new_archive))
     await arc2.close()
+
+
+def _strip_seq(archive_dir):
+    """Turn every raw line into a legacy line (written before seq existed)."""
+    for path in archive_dir.rglob("*.jsonl"):
+        records = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines()]
+        for rec in records:
+            rec.pop("seq", None)
+        path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+
+
+async def _seed(root, legacy):
+    arc = ArchiveStore(archive_dir=str(root / "archive"), index_path=str(root / "index.db"))
+    await arc.init()
+    for text in ("one", "two", "three"):
+        await arc.record("conversation", {"text": text}, agent_name="a")
+    # Ids that a plain recount would not give back.
+    arc._conn.execute("UPDATE archive_index SET id = id + 100")
+    arc._conn.execute("UPDATE archive_fts SET rowid = rowid + 100")
+    arc._conn.commit()
+    await arc.close()
+    if legacy:
+        _strip_seq(root / "archive")
+        (root / "archive" / ArchiveStore.LEGACY_ID_MAP).unlink(missing_ok=True)
+    else:
+        for path in (root / "archive").rglob("*.jsonl"):
+            records = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines()]
+            for rec in records:
+                rec["seq"] += 100
+            path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+
+
+async def _ids(arc):
+    return {r["id"]: json.loads(r["data_json"])["text"]
+            for r in arc._conn.execute("SELECT id, data_json FROM archive_index")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["seq", "legacy"])
+@pytest.mark.parametrize("how", ["symlink", "copy", "copy-compressed"])
+async def test_rebuild_of_a_linked_or_copied_store_keeps_every_id(tmp_path, how, legacy):
+    """The index still names the first location, which still exists."""
+    import gzip
+    import shutil
+
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir()
+    await _seed(old, legacy)
+    if how == "symlink":
+        new.symlink_to(old, target_is_directory=True)
+    else:
+        shutil.copytree(old, new)
+    if how == "copy-compressed":
+        for path in (new / "archive").rglob("*.jsonl"):
+            with gzip.open(str(path) + ".gz", "wb") as fh:
+                fh.write(path.read_bytes())
+            path.unlink()
+
+    arc = ArchiveStore(archive_dir=str(new / "archive"), index_path=str(new / "index.db"))
+    await arc.init()
+    assert (await arc.rebuild())["indexed"] == 3
+    assert await _ids(arc) == {101: "one", 102: "two", 103: "three"}
+    for row in arc._conn.execute("SELECT file_path FROM archive_index"):
+        assert row["file_path"].startswith(str(new))
+    # And again, now that the index names the new location.
+    await arc.rebuild()
+    assert await _ids(arc) == {101: "one", 102: "two", 103: "three"}
+    await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_refuses_when_another_record_holds_the_same_seq(tmp_path):
+    """A scanned line with the same seq is not proof that the record is kept."""
+    import shutil
+
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir()
+    await _seed(old, legacy=False)
+    shutil.copytree(old, new)
+    path = next((new / "archive").rglob("*.jsonl"))
+    lines = path.read_text(encoding="utf-8").splitlines()
+    other = json.loads(lines[1])
+    other["data"] = {"text": "a different record"}
+    lines[1] = json.dumps(other)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    arc = ArchiveStore(archive_dir=str(new / "archive"), index_path=str(new / "index.db"))
+    await arc.init()
+    with pytest.raises(RuntimeError, match="1 index rows point at files outside"):
+        await arc.rebuild()
+    assert await _ids(arc) == {101: "one", 102: "two", 103: "three"}
+    assert len(await arc.search_fts("two")) == 1
+    await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_reads_each_outside_file_once(tmp_path, monkeypatch):
+    import shutil
+
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir()
+    await _seed(old, legacy=False)
+    shutil.copytree(old, new)
+    arc = ArchiveStore(archive_dir=str(new / "archive"), index_path=str(new / "index.db"))
+    await arc.init()
+    looked_up = []
+    real = arc._archive_file_for
+    monkeypatch.setattr(arc, "_archive_file_for", lambda p: looked_up.append(p) or real(p))
+    arc._rows_outside(arc._iter_archive_files())
+    assert len(looked_up) == 1
+    await arc.close()
