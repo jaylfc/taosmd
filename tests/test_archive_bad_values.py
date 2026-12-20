@@ -208,3 +208,164 @@ async def test_escaped_rows_still_match_their_raw_lines(tmp_path):
     await store.rebuild()
     assert {r["id"]: r["line_number"] for r in store._conn.execute("SELECT * FROM archive_index")} == expected
     await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", [None, 5, ["conversation"]], ids=str)
+async def test_record_refuses_an_event_type_that_is_not_text(tmp_path, event_type):
+    arc = _store(tmp_path)
+    await arc.init()
+    with pytest.raises(TypeError, match="event_type must be a string, got"):
+        await arc.record(event_type, {"text": "x"})
+    assert not _raw_files(tmp_path / "archive")
+    await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_a_surrogate_in_the_event_type_is_stored_and_survives_a_rebuild(tmp_path):
+    arc = _store(tmp_path)
+    await arc.init()
+    rid = await arc.record("kind \ud800", {"text": "hi"}, agent_name="a")
+    await arc.rebuild()
+    row = arc._conn.execute("SELECT id, event_type FROM archive_index").fetchone()
+    assert tuple(row) == (rid, "kind \\ud800")
+    assert _read_raw_records(tmp_path / "archive")[0]["event_type"] == "kind \ud800"
+    await arc.close()
+
+
+def _line(seq, text, **changes):
+    return json.dumps({**_base_record(seq or 2, text), "seq": seq, **changes})
+
+
+BAD_LINES = {
+    "agent is a list": _line(2, "bad", agent_name=["x"]),
+    "agent is an object": _line(2, "bad", agent_name={"a": 1}),
+    "agent is a huge integer": _line(2, "bad", agent_name=2**70),
+    "type is a list": _line(2, "bad", event_type=["x"]),
+    "summary is a list": _line(2, "bad", summary=["x"]),
+    "time is a list": _line(2, "bad", timestamp=[1]),
+    "time is a huge integer": _line(2, "bad", timestamp=10**400),
+    "time is NaN": _line(2, "bad", timestamp=float("nan")),
+    "a number with 5,000 digits": '{"seq": 2, "data": {"n": ' + "9" * 5000 + "}}",
+    "nested 100,000 deep": '{"seq": 2, "data": ' + "[" * 100_000 + "]" * 100_000 + "}",
+}
+ODD_LINES = {
+    "summary is a number": _line(2, "bad", summary=5),
+    "agent is a small integer": _line(2, "bad", agent_name=5),
+    "agent is a fraction": _line(2, "bad", agent_name=5.5),
+    "agent is true": _line(2, "bad", agent_name=True),
+    "time is text": _line(2, "bad", timestamp="abc"),
+    "data is a list": _line(2, "bad", data=[1]),
+    "hash is a list": _line(None, "bad", sha256=["x"]),
+    "seq is past what SQLite holds": _line(2**70, "bad"),
+    "seq leaves no room for another": _line(2**63 - 1, "bad"),
+    "nested 400 deep": '{"seq": 2, "data": {"x": ' + "[" * 400 + "]" * 400 + "}}",
+}
+
+
+async def _rebuild_around(tmp_path, line):
+    day = tmp_path / "archive" / "2020" / "01" / "01.jsonl"
+    day.parent.mkdir(parents=True)
+    raw = "\n".join([_line(1, "first"), line, _line(3, "last")]) + "\n"
+    day.write_text(raw, encoding="utf-8")
+    arc = _store(tmp_path)
+    await arc.init()
+    report = await arc.rebuild()
+    again = await arc.rebuild()
+    assert again == report
+    assert day.read_text(encoding="utf-8") == raw
+    ids = {r["summary"]: r["id"] for r in arc._conn.execute("SELECT * FROM archive_index")}
+    assert ids["first"] == 1 and ids["last"] == 3
+    assert len(await arc.search_fts("last")) == 1
+    assert await arc.record("conversation", {"text": "later"}) < 100, "ids go on as before"
+    await arc.close()
+    return report
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("line", BAD_LINES.values(), ids=BAD_LINES.keys())
+async def test_a_line_that_cannot_be_indexed_is_skipped(tmp_path, line):
+    assert (await _rebuild_around(tmp_path, line))["indexed"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("line", ODD_LINES.values(), ids=ODD_LINES.keys())
+async def test_an_odd_line_is_indexed(tmp_path, line):
+    assert (await _rebuild_around(tmp_path, line))["indexed"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["agent_name", "app_id", "project"])
+async def test_a_number_in_a_text_column_still_matches_its_line(tmp_path, field):
+    """Older versions took numbers; SQLite stored them as text."""
+    day = tmp_path / "archive" / "2020" / "01" / "01.jsonl"
+    day.parent.mkdir(parents=True)
+    record = json.loads(_line(None, "old", **{field: 5}))
+    day.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    arc = _store(tmp_path)
+    await arc.init()
+    arc._conn.execute(
+        """INSERT INTO archive_index
+           (id, timestamp, event_type, agent_name, app_id, project, summary, file_path, line_number, data_json)
+           VALUES (12, ?, ?, ?, ?, ?, ?, ?, 1, ?)""",
+        (record["timestamp"], record["event_type"], record.get("agent_name"), record.get("app_id"),
+         record.get("project"), record["summary"], str(day), json.dumps(record["data"])))
+    await arc.rebuild()
+    assert _index_ids(arc._conn) == [12]
+    await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_a_skipped_outside_record_does_not_count_as_saved(tmp_path, monkeypatch):
+    """Rebuild refuses when the copy of an outside record cannot be indexed."""
+    import shutil
+
+    from taosmd import archive as archive_module
+
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir()
+    arc = _store(old)
+    await arc.init()
+    await arc.record("conversation", {"text": "kept"}, agent_name="a", summary="kept")
+    await arc.record("conversation", {"text": "lost"}, agent_name="a", summary="lost")
+    await arc.close()
+    shutil.copytree(old, new)
+    arc = _store(new)
+    await arc.init()
+    real = archive_module._redact_leaves
+
+    def too_deep(value):
+        if value == {"text": "lost"}:
+            raise RecursionError
+        return real(value)
+
+    monkeypatch.setattr(archive_module, "_redact_leaves", too_deep)
+    with pytest.raises(RuntimeError, match="1 index rows point at files outside"):
+        await arc.rebuild()
+    assert len(_index_ids(arc._conn)) == 2
+    await arc.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("depth", [990, 3000])
+async def test_a_row_for_a_line_nested_too_deep_does_not_stop_open_or_rebuild(tmp_path, depth):
+    """Older versions did not walk the data, so they could index such a record."""
+    day = tmp_path / "archive" / "2020" / "01" / "01.jsonl"
+    day.parent.mkdir(parents=True)
+    deep = "[" * depth + "]" * depth
+    line = _line(None, "deep", data="DEEP").replace('"DEEP"', '{"x": ' + deep + "}")
+    day.write_text(_line(1, "first") + "\n" + line + "\n", encoding="utf-8")
+    arc = _store(tmp_path)
+    await arc.init()
+    arc._conn.execute(
+        """INSERT INTO archive_index
+           (id, timestamp, event_type, agent_name, summary, file_path, line_number, data_json)
+           VALUES (9, 2.0, 'conversation', 'a', 'deep', ?, 2, ?)""",
+        (str(day), '{"x": ' + deep.replace("[]", '["changed"]') + "}"))
+    arc._conn.commit()
+    await arc.close()
+    arc = _store(tmp_path)
+    await arc.init()
+    assert (await arc.rebuild())["indexed"] == 1
+    assert _index_ids(arc._conn) == [1]
+    await arc.close()
