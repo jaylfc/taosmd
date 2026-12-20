@@ -162,7 +162,8 @@ def parse_chat_response(body: dict) -> tuple[str, dict]:
     present, else the character length of ``reasoning_content`` (its source is
     recorded). ``answer_tokens`` is completion minus reasoning only when both
     come from usage, the whole completion when there was no reasoning, and
-    None when the split is unknown.
+    None when the split is unknown. ``cached_tokens`` is the part of the prompt
+    the server took from its cache, None when it does not say.
     """
     choices = body.get("choices") or []
     choice = choices[0] if choices else {}
@@ -174,6 +175,8 @@ def parse_chat_response(body: dict) -> tuple[str, dict]:
     details = usage.get("completion_tokens_details") or {}
     reasoning_tokens = details.get("reasoning_tokens") if isinstance(details, dict) else None
     source = "usage" if reasoning_tokens is not None else None
+    prompt_details = usage.get("prompt_tokens_details") or {}
+    cached_tokens = prompt_details.get("cached_tokens") if isinstance(prompt_details, dict) else None
     reasoning_text = msg.get("reasoning_content")
     if reasoning_tokens is None and reasoning_text:
         reasoning_tokens, source = len(reasoning_text), "reasoning_content_chars"
@@ -188,6 +191,7 @@ def parse_chat_response(body: dict) -> tuple[str, dict]:
     return content, {
         "finish_reason": choice.get("finish_reason"),
         "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
         "completion_tokens": completion_tokens,
         "reasoning_tokens": reasoning_tokens,
         "reasoning_tokens_source": source,

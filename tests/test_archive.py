@@ -815,3 +815,257 @@ async def test_record_fsync_enotsup_swallowed(tmp_path, monkeypatch):
 
     rid = await arc.record(event_type="conversation", data={"text": "one"}, agent_name="a")
     assert rid == 1
+
+
+@pytest.mark.asyncio
+async def test_rebuild_refuses_rows_outside_archive_dir_and_drops_nothing(tmp_path):
+    """Index rows whose raw file exists outside the archive directory make
+    rebuild refuse, naming the count, and leave the index completely intact."""
+    archive_dir = tmp_path / "archive"
+    index_path = tmp_path / "archive-index.db"
+
+    arc = ArchiveStore(archive_dir=str(archive_dir), index_path=str(index_path))
+    await arc.init()
+    await arc.record("conversation", {"text": "inside one"}, agent_name="a")
+    await arc.record("conversation", {"text": "inside two"}, agent_name="a")
+    await arc.close()
+
+    outside = tmp_path / "outside" / "stray.jsonl"
+    outside.parent.mkdir(parents=True)
+    outside.write_text('{"text": "stray"}\n', encoding="utf-8")
+    outside_bytes = outside.read_bytes()
+
+    arc2 = ArchiveStore(archive_dir=str(archive_dir), index_path=str(index_path))
+    await arc2.init()
+    arc2._conn.execute(
+        """INSERT INTO archive_index
+           (id, timestamp, event_type, agent_name, app_id, project, summary, file_path, line_number, data_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            99,
+            1.0,
+            "conversation",
+            "stray",
+            None,
+            None,
+            "stray",
+            str(outside),
+            1,
+            json.dumps({"text": "stray"}, default=str),
+        ),
+    )
+    arc2._conn.execute(
+        "INSERT INTO archive_fts (rowid, summary, content) VALUES (?, ?, ?)",
+        (99, "stray", "stray"),
+    )
+    arc2._conn.commit()
+
+    with pytest.raises(RuntimeError, match="1 index rows point at files outside"):
+        await arc2.rebuild()
+
+    # Nothing was changed: every row is still present, raw file untouched.
+    still = arc2._conn.execute("SELECT COUNT(*) FROM archive_index").fetchone()[0]
+    assert still == 3
+    assert {
+        r["id"] for r in arc2._conn.execute("SELECT id FROM archive_index")
+    } == {1, 2, 99}
+    assert outside.read_bytes() == outside_bytes
+    await arc2.close()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_after_compress_old_files_still_rebuilds(tmp_path):
+    """Compressed days leave .jsonl index names behind: the index name rule
+    (.jsonl and .jsonl.gz are the same file) means rebuild still succeeds and
+    keeps every row unchanged."""
+    import os
+    import time
+
+    archive_dir = tmp_path / "archive"
+    index_path = tmp_path / "archive-index.db"
+
+    arc = ArchiveStore(archive_dir=str(archive_dir), index_path=str(index_path))
+    await arc.init()
+    await arc.record("conversation", {"text": "day one"}, agent_name="a")
+    await arc.record("conversation", {"text": "day two"}, agent_name="a")
+    before = {
+        r["id"]: (r["file_path"], r["line_number"], r["summary"])
+        for r in arc._conn.execute(
+            "SELECT id, file_path, line_number, summary FROM archive_index"
+        )
+    }
+    jsonl = next(archive_dir.rglob("*.jsonl"))
+    os.utime(jsonl, (time.time() - 3 * 86400, time.time() - 3 * 86400))
+    assert await arc.compress_old_files(days_old=1) == 1
+    gz_path = jsonl.with_suffix(".jsonl.gz")
+    assert not jsonl.exists() and gz_path.exists()
+
+    report = await arc.rebuild()
+    assert report == {"indexed": 2, "legacy": 0}
+    after = {
+        r["id"]: (r["file_path"], r["line_number"], r["summary"])
+        for r in arc._conn.execute(
+            "SELECT id, file_path, line_number, summary FROM archive_index"
+        )
+    }
+    assert after == before
+    await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_after_archive_move_still_rebuilds(tmp_path):
+    """The archive directory moved; index rows re-based to the new location
+    resolve inside it: rebuild succeeds and keeps every row unchanged."""
+    import shutil
+
+    old_archive = tmp_path / "archive"
+    old_index = tmp_path / "archive-index.db"
+    new_archive = tmp_path / "moved" / "archive"
+    new_index = tmp_path / "moved" / "archive-index.db"
+
+    arc = ArchiveStore(archive_dir=str(old_archive), index_path=str(old_index))
+    await arc.init()
+    await arc.record("conversation", {"text": "moved one"}, agent_name="a")
+    await arc.record("conversation", {"text": "moved two"}, agent_name="a")
+    before = {
+        r["id"]: (r["file_path"], r["line_number"], r["summary"])
+        for r in arc._conn.execute(
+            "SELECT id, file_path, line_number, summary FROM archive_index"
+        )
+    }
+    await arc.close()
+
+    shutil.move(str(old_archive), str(new_archive))
+    shutil.move(str(old_index), str(new_index))
+
+    arc2 = ArchiveStore(archive_dir=str(new_archive), index_path=str(new_index))
+    await arc2.init()
+    arc2._conn.execute(
+        "UPDATE archive_index SET file_path = replace(file_path, ?, ?)",
+        (str(old_archive), str(new_archive)),
+    )
+    arc2._conn.commit()
+    report = await arc2.rebuild()
+    assert report == {"indexed": 2, "legacy": 0}
+    after = {
+        r["id"]: (r["file_path"], r["line_number"], r["summary"])
+        for r in arc2._conn.execute(
+            "SELECT id, file_path, line_number, summary FROM archive_index"
+        )
+    }
+    assert set(after) == {1, 2}
+    for row_id, (path, line_number, summary) in before.items():
+        assert after[row_id][1:] == (line_number, summary)
+        assert after[row_id][0].startswith(str(new_archive))
+    await arc2.close()
+
+
+def _strip_seq(archive_dir):
+    """Turn every raw line into a legacy line (written before seq existed)."""
+    for path in archive_dir.rglob("*.jsonl"):
+        records = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines()]
+        for rec in records:
+            rec.pop("seq", None)
+        path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+
+
+async def _seed(root, legacy):
+    arc = ArchiveStore(archive_dir=str(root / "archive"), index_path=str(root / "index.db"))
+    await arc.init()
+    for text in ("one", "two", "three"):
+        await arc.record("conversation", {"text": text}, agent_name="a")
+    # Ids that a plain recount would not give back.
+    arc._conn.execute("UPDATE archive_index SET id = id + 100")
+    arc._conn.execute("UPDATE archive_fts SET rowid = rowid + 100")
+    arc._conn.commit()
+    await arc.close()
+    if legacy:
+        _strip_seq(root / "archive")
+        (root / "archive" / ArchiveStore.LEGACY_ID_MAP).unlink(missing_ok=True)
+    else:
+        for path in (root / "archive").rglob("*.jsonl"):
+            records = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines()]
+            for rec in records:
+                rec["seq"] += 100
+            path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+
+
+async def _ids(arc):
+    return {r["id"]: json.loads(r["data_json"])["text"]
+            for r in arc._conn.execute("SELECT id, data_json FROM archive_index")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True], ids=["seq", "legacy"])
+@pytest.mark.parametrize("how", ["symlink", "copy", "copy-compressed"])
+async def test_rebuild_of_a_linked_or_copied_store_keeps_every_id(tmp_path, how, legacy):
+    """The index still names the first location, which still exists."""
+    import gzip
+    import shutil
+
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir()
+    await _seed(old, legacy)
+    if how == "symlink":
+        new.symlink_to(old, target_is_directory=True)
+    else:
+        shutil.copytree(old, new)
+    if how == "copy-compressed":
+        for path in (new / "archive").rglob("*.jsonl"):
+            with gzip.open(str(path) + ".gz", "wb") as fh:
+                fh.write(path.read_bytes())
+            path.unlink()
+
+    arc = ArchiveStore(archive_dir=str(new / "archive"), index_path=str(new / "index.db"))
+    await arc.init()
+    assert (await arc.rebuild())["indexed"] == 3
+    assert await _ids(arc) == {101: "one", 102: "two", 103: "three"}
+    for row in arc._conn.execute("SELECT file_path FROM archive_index"):
+        assert row["file_path"].startswith(str(new))
+    # And again, now that the index names the new location.
+    await arc.rebuild()
+    assert await _ids(arc) == {101: "one", 102: "two", 103: "three"}
+    await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_refuses_when_another_record_holds_the_same_seq(tmp_path):
+    """A scanned line with the same seq is not proof that the record is kept."""
+    import shutil
+
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir()
+    await _seed(old, legacy=False)
+    shutil.copytree(old, new)
+    path = next((new / "archive").rglob("*.jsonl"))
+    lines = path.read_text(encoding="utf-8").splitlines()
+    other = json.loads(lines[1])
+    other["data"] = {"text": "a different record"}
+    lines[1] = json.dumps(other)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    arc = ArchiveStore(archive_dir=str(new / "archive"), index_path=str(new / "index.db"))
+    await arc.init()
+    with pytest.raises(RuntimeError, match="1 index rows point at files outside"):
+        await arc.rebuild()
+    assert await _ids(arc) == {101: "one", 102: "two", 103: "three"}
+    assert len(await arc.search_fts("two")) == 1
+    await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_reads_each_outside_file_once(tmp_path, monkeypatch):
+    import shutil
+
+    old, new = tmp_path / "old", tmp_path / "new"
+    old.mkdir()
+    await _seed(old, legacy=False)
+    shutil.copytree(old, new)
+    arc = ArchiveStore(archive_dir=str(new / "archive"), index_path=str(new / "index.db"))
+    await arc.init()
+    looked_up = []
+    real = arc._archive_file_for
+    monkeypatch.setattr(arc, "_archive_file_for", lambda p: looked_up.append(p) or real(p))
+    arc._rows_outside(arc._iter_archive_files())
+    assert len(looked_up) == 1
+    await arc.close()

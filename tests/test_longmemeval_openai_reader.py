@@ -223,7 +223,7 @@ async def test_provenance_and_per_request_usage(mod, monkeypatch, tmp_path):
     assert prod["prompt_eval_count"] == 1200
     assert prod["reader"].pop("wall_ms") >= 0
     assert prod["reader"] == {"queue_wait_ms": None, "upstream_ms": None, "job_id": None,
-                              "finish_reason": "stop", "prompt_tokens": 1200, "completion_tokens": 50,
+                              "finish_reason": "stop", "prompt_tokens": 1200, "cached_tokens": None, "completion_tokens": 50,
                               "reasoning_tokens": 44, "reasoning_tokens_source": "usage",
                               "answer_tokens": 6}
     assert doc["reader_summary"]["requests"] == 1
@@ -274,7 +274,7 @@ async def test_guidance_as_system_ollama(mod, monkeypatch, tmp_path):
     assert msgs[0] == {"role": "system", "content": GUIDANCE}
     assert msgs[1]["role"] == "user" and not msgs[1]["content"].startswith(GUIDANCE)
     assert msgs[1]["content"].rstrip().endswith("Answer:")
-    assert reader["json"]["options"] == {"num_ctx": 101536, "temperature": 0, "num_predict": 100}
+    assert reader["json"]["options"] == {"num_ctx": 115000, "temperature": 0, "num_predict": 100}
     assert doc["guidance_as_system"] is True
 
 
@@ -285,11 +285,11 @@ async def test_default_reader_payload_is_unchanged(mod, monkeypatch, tmp_path):
     reader = [c for c in client.calls if c["json"]["options"].get("num_predict") == 100][0]
     p = reader["json"]
     assert reader["url"] == f"{mod.REMOTE_LLM_URL}/api/chat"
-    assert list(p) == ["model", "messages", "stream", "think", "options"]
+    assert list(p) == ["model", "messages", "stream", "think", "truncate", "options"]
     assert p["model"] == mod.REMOTE_LLM_MODEL
     assert [m["role"] for m in p["messages"]] == ["user"]
     assert p["messages"][0]["content"].startswith(GUIDANCE)
-    assert p["options"] == {"num_ctx": 101536, "temperature": 0, "num_predict": 100}
+    assert p["options"] == {"num_ctx": 115000, "temperature": 0, "num_predict": 100}
     assert reader["headers"] is None
     for key in ("reader_provenance", "reader_summary", "guidance_as_system", "taostask_ref"):
         assert key not in doc
