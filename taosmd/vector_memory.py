@@ -1089,8 +1089,9 @@ class VectorMemory:
             rec = self._parse_mode(recorded)
             conflict = {k: v for k, v in rec.items() if cur.get(k) != v}
             if conflict:
+                logger.error("store mode mismatch: %s", self._db_path)
                 raise StoreModeMismatch(
-                    f"vector store at {self._db_path} was built with {recorded} "
+                    f"vector store at {Path(self._db_path).name} was built with {recorded} "
                     f"but is being opened with {current} (conflict on {conflict}). "
                     f"The storage format or embedding space is incompatible. "
                     f"Re-embed from the archive in the new mode (the archive is "
@@ -1116,8 +1117,9 @@ class VectorMemory:
         )
         legacy_format = {"late_interaction": "0", "binary_quant": "0"}
         if has_rows and any(cur.get(k) != v for k, v in legacy_format.items()):
+            logger.error("store mode mismatch: %s", self._db_path)
             raise StoreModeMismatch(
-                f"vector store at {self._db_path} has existing rows and no mode "
+                f"vector store at {Path(self._db_path).name} has existing rows and no mode "
                 f"marker, so its format is assumed dense, but is being opened with "
                 f"{current}. Re-embed from the archive in the new mode rather than "
                 f"mixing storage formats."

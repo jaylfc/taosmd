@@ -92,3 +92,39 @@ def test_legacy_store_with_rows_no_marker_refuses_nondense(tmp_path):
     # Reopening dense is fine (legacy assumed dense, matches).
     vm2 = _build(tmp_path / "vm.db")
     asyncio.run(vm2.close())
+
+
+def test_mismatch_message_names_file_not_parent_dir(tmp_path):
+    # Embedder conflict on reopen (first raise site): only the file name may
+    # appear in the exception message, never the full store path.
+    db = tmp_path / "some" / "deep" / "dir" / "store.db"
+    vm = VectorMemory(db_path=str(db), embed_mode="onnx",
+                      onnx_path="models/minilm-onnx")
+    asyncio.run(vm.init())
+    asyncio.run(vm.close())
+    with pytest.raises(StoreModeMismatch) as exc:
+        asyncio.run(VectorMemory(db_path=str(db), embed_mode="onnx",
+                                 onnx_path="models/arctic-embed-s").init())
+    msg = str(exc.value)
+    assert db.name in msg
+    assert str(db) not in msg
+    assert str(db.parent) not in msg
+
+
+def test_mismatch_message_names_file_not_parent_dir_no_marker(tmp_path):
+    # Existing rows, no marker, reopened non-dense (second raise site).
+    db = tmp_path / "some" / "deep" / "dir" / "store.db"
+    vm = VectorMemory(db_path=str(db), embed_mode="qmd")
+    asyncio.run(vm.init())
+    vm._conn.execute("DELETE FROM store_meta WHERE key='mode'")
+    vm._conn.execute(
+        "INSERT INTO vector_memory (text, embedding, created_at) VALUES ('x', '[]', 1.0)"
+    )
+    vm._conn.commit()
+    asyncio.run(vm.close())
+    with pytest.raises(StoreModeMismatch) as exc:
+        asyncio.run(VectorMemory(db_path=str(db), binary_quant=True).init())
+    msg = str(exc.value)
+    assert db.name in msg
+    assert str(db) not in msg
+    assert str(db.parent) not in msg

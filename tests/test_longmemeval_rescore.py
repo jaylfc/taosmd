@@ -497,3 +497,23 @@ async def test_missing_input_exits_2_with_error_line(tmp_path, capsys):
     assert exc.value.code == 2
     err = capsys.readouterr().err
     assert err.strip().startswith("ERROR:")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rejudge", [[], {"m": "x"}, {"m": {"provenance": "x"}}])
+async def test_malformed_rejudge_in_existing_output_exits_2(tmp_path, capsys, rejudge):
+    """A non-dict rejudge block, or a non-dict entry/provenance, exits 2 via
+    _die (an ERROR line naming the file), not an AttributeError traceback."""
+    src = _write_input(tmp_path)
+    out = rescore.default_out_path(src, "m", "strict")
+    sha = hashlib.sha256(src.read_bytes()).hexdigest()
+    doc = {"results": [], "rescore_source": {"file": src.name, "sha256": sha},
+           "rejudge": rejudge}
+    out.write_text(json.dumps(doc))
+    with pytest.raises(SystemExit) as exc:
+        await rescore.rescore(src, model="m", client=_FakeClient([]), out=out)
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert err.strip().startswith("ERROR:")
+    assert out.name in err
+    assert "--out" in err
