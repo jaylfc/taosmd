@@ -101,6 +101,25 @@ def _fts_match_query(text: str) -> str | None:
     return " OR ".join(quoted)
 
 
+# Code points SQLite TEXT columns cannot store: lone surrogates (and half of a
+# surrogate pair). The raw JSONL line is the source of truth and keeps the
+# original text byte-for-byte (JSON round-trips surrogates losslessly); this
+# only sanitises the derived index copy so it can be bound. Nothing is dropped.
+_SURROGATE_RE = re.compile(r"[\uD800-\uDFFF]")
+
+
+def _escape_surrogates(text: str | None) -> str | None:
+    """Return ``text`` with lone surrogates escaped as backslash-u-XXXX.
+
+    SQLite's TEXT binding UTF-8-encodes strictly and rejects surrogates with
+    UnicodeEncodeError. Escaped text binds cleanly and round-trips through the
+    raw JSONL line, which holds the unescaped original.
+    """
+    if text is None or not isinstance(text, str):
+        return text
+    return _SURROGATE_RE.sub(lambda match: "\\u%04x" % ord(match.group(0)), text)
+
+
 # Event types
 EVENT_CONVERSATION = "conversation"       # Agent chat message (user or agent)
 EVENT_TOOL_CALL = "tool_call"             # Agent tool invocation + result
@@ -487,6 +506,22 @@ class ArchiveStore:
         if event_type in USER_ACTIVITY_EVENTS and not self._user_tracking_enabled:
             return -1
 
+        # Refuse values the index cannot store, before any write: summary is
+        # already refused (redact_secrets requires a string). Agent, app and
+        # project must be strings or None, so an integer too big for SQLite's
+        # 64-bit range (e.g. agent_name=2**70) is refused here instead of
+        # overflowing inside the transaction after the raw line is written.
+        for field, value in (
+            ("agent_name", agent_name),
+            ("app_id", app_id),
+            ("project", project),
+        ):
+            if value is not None and not isinstance(value, str):
+                raise TypeError(
+                    f"archive.record() {field} must be a string or None, "
+                    f"got {type(value).__name__}"
+                )
+
         # Deep-copy caller's data so we never mutate it. A bare deepcopy can
         # raise on values that cannot be copied (e.g. threading.Lock() -> "cannot
         # pickle '_thread.lock' object"); on ANY Exception fall back to a
@@ -588,21 +623,32 @@ class ArchiveStore:
                     """INSERT INTO archive_index
                        (id, timestamp, event_type, agent_name, app_id, project, summary, file_path, line_number, data_json)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (seq, ts, event_type, agent_name, app_id, project, summary, file_path, line_count, json.dumps(derived, default=str)),
+                    (
+                        seq,
+                        ts,
+                        event_type,
+                        _escape_surrogates(agent_name),
+                        _escape_surrogates(app_id),
+                        _escape_surrogates(project),
+                        _escape_surrogates(summary),
+                        file_path,
+                        line_count,
+                        json.dumps(derived, default=str),
+                    ),
                 )
 
                 # Index in FTS for full-text search
                 # Build searchable content from data fields (use fully redacted derived)
-                content_parts = [summary]
+                content_parts = [_escape_surrogates(summary)]
                 for key in ("content", "text", "msg", "query", "tool", "result", "error"):
                     val = derived.get(key)
                     if val and isinstance(val, str):
-                        content_parts.append(val)
+                        content_parts.append(_escape_surrogates(val))
                 content_text = " ".join(content_parts)
                 if content_text.strip():
                     self._conn.execute(
                         "INSERT INTO archive_fts (rowid, summary, content) VALUES (?, ?, ?)",
-                        (seq, summary, content_text),
+                        (seq, _escape_surrogates(summary), content_text),
                     )
 
                 # Counter and legacy-map watermark move in the same transaction
@@ -1203,7 +1249,7 @@ class ArchiveStore:
                 # by an unmapped line that happens to sort earlier.
                 assigned: set[int] = set()
                 fresh = top
-                indexed = legacy = 0
+                indexed = legacy = skipped = 0
                 deferred: list[tuple[str, int, dict]] = []
 
                 def insert(row_id: int, record: dict, file_path: str, line_number: int) -> None:
@@ -1223,25 +1269,25 @@ class ArchiveStore:
                             row_id,
                             record.get("timestamp") or 0.0,
                             record.get("event_type") or "",
-                            record.get("agent_name"),
-                            record.get("app_id"),
-                            record.get("project"),
-                            summary,
+                            _escape_surrogates(record.get("agent_name")),
+                            _escape_surrogates(record.get("app_id")),
+                            _escape_surrogates(record.get("project")),
+                            _escape_surrogates(summary),
                             file_path,
                             line_number,
                             json.dumps(derived, default=str),
                         ),
                     )
-                    content_parts = [summary]
+                    content_parts = [_escape_surrogates(summary)]
                     for key in ("content", "text", "msg", "query", "tool", "result", "error"):
                         val = derived.get(key)
                         if val and isinstance(val, str):
-                            content_parts.append(val)
+                            content_parts.append(_escape_surrogates(val))
                     content_text = " ".join(content_parts)
                     if content_text.strip():
                         self._conn.execute(
                             "INSERT INTO archive_fts (rowid, summary, content) VALUES (?, ?, ?)",
-                            (row_id, summary, content_text),
+                            (row_id, _escape_surrogates(summary), content_text),
                         )
 
                 for path in files:
@@ -1260,7 +1306,15 @@ class ArchiveStore:
                             deferred.append((file_path, line_number, record))
                             continue
                         assigned.add(seq)
-                        insert(seq, record, file_path, line_number)
+                        try:
+                            insert(seq, record, file_path, line_number)
+                        except (UnicodeEncodeError, OverflowError):
+                            # One bad line must not stop the rebuild: index what
+                            # can be indexed, count the rest, and leave the raw
+                            # line untouched. A genuine crash (_redact_leaves,
+                            # IO, ...) still aborts and rolls the rebuild back.
+                            skipped += 1
+                            continue
                         indexed += 1
 
                 for file_path, line_number, record in deferred:
@@ -1270,9 +1324,20 @@ class ArchiveStore:
                         fresh += 1
                         row_id = fresh
                     assigned.add(row_id)
-                    insert(row_id, record, file_path, line_number)
+                    try:
+                        insert(row_id, record, file_path, line_number)
+                    except (UnicodeEncodeError, OverflowError):
+                        skipped += 1
+                        continue
                     indexed += 1
 
+                if skipped:
+                    logger.warning(
+                        "rebuild skipped %d archive lines whose values the index cannot store "
+                        "(lone surrogates or integers outside SQLite's range); their raw lines "
+                        "are untouched and every other line was indexed",
+                        skipped,
+                    )
                 if outside:
                     raise RuntimeError(
                         f"rebuild refused: {len(outside)} index rows point at files outside the "
