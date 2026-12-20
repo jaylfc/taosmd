@@ -544,8 +544,9 @@ def test_embed_device_config(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         cfg.set_embed_device("cuda:-1", data_dir=str(data_dir))
 
-    with pytest.raises(ValueError):
-        cfg.set_embed_device("cuda:x", data_dir=str(data_dir))
+    for bad in ("cuda:x", "cuda:", "cuda: 8", "cuda:+8"):
+        with pytest.raises(ValueError):
+            cfg.set_embed_device(bad, data_dir=str(data_dir))
 
     # Clear with no device arg should fail
     with pytest.raises(TypeError):

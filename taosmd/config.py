@@ -128,10 +128,7 @@ def _valid_embed_device(device: str) -> bool:
     head, sep, tail = device.partition(":")
     if not sep or head != "cuda":
         return False
-    try:
-        return int(tail) >= 0
-    except ValueError:
-        return False
+    return tail.isascii() and tail.isdigit()
 
 MANAGED_BY_STANDALONE = "standalone"
 MANAGED_BY_TAOS = "taos"
