@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import shutil
 import sqlite3
 from pathlib import Path
@@ -418,3 +419,80 @@ def test_a_row_is_compared_with_text_an_older_version_wrote(stored, raw, same):
     record = {**_record("x"), "data": {"text": raw, "nested": [{"text": raw}]}}
     row = _row(record, {"text": stored, "nested": [{"text": stored}], "acked_by": ["b"]})
     assert ArchiveStore._row_is_record(row, record) is same
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_seq", [None, 1])
+async def test_an_outdated_entry_never_takes_an_id_a_row_gives_another_line(tmp_path, first_seq):
+    root = tmp_path / "old"
+    records = [_record("no row", first_seq), _record("has row")]
+    await _seed(root, records, [5, 8])
+    _drift(root, "DELETE FROM archive_index WHERE id = 5")
+    (root / "archive" / ArchiveStore.LEGACY_ID_MAP).unlink(missing_ok=True)
+    _add_entry(root, 1, 8, records[0])
+    got = await _rebuild(root, times=2)
+    assert got["has row"] == 8
+    assert got["no row"] == first_seq if first_seq else got["no row"] > 8
+
+
+async def _damaged_store(root: Path, rng: random.Random) -> tuple[Path, set[str], dict[str, int]]:
+    """A store with missing, drifted and outdated evidence: (root, texts, ids the index holds)."""
+    rows, row_id = [], 0
+    for day in range(1, rng.randint(2, 3) + 1):
+        path = root / "archive" / "2020" / "01" / f"{day:02}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        records = []
+        for k in range(rng.randint(1, 5)):
+            row_id += 1
+            pick = rng.random()
+            seq = row_id if pick < 0.5 else rng.randint(1, row_id - 1) if pick < 0.65 and row_id > 1 else None
+            ts = 1000.0 + (row_id if rng.random() < 0.8 else 0)
+            record = _record(f"d{day}k{k}", seq, rng.random() < 0.5, ts)
+            records.append(record)
+            rows.append((row_id, record, str(path), len(records)))
+        path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    arc = await _open(root)
+    held = {}
+    for ident, record, path, line in rows:
+        pick = rng.random()
+        if pick < 0.12:
+            continue  # the row is lost
+        arc._conn.execute(
+            """INSERT INTO archive_index
+               (id, timestamp, event_type, agent_name, summary, file_path, line_number, data_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (ident, record["timestamp"], record["event_type"], record["agent_name"], record["summary"],
+             path, rng.randint(1, 6) if pick < 0.24 else line, json.dumps(record["data"])))
+        held[record["summary"]] = ident
+    arc._raise_setting_to("archive_seq_counter", row_id)  # record() always does this
+    arc._conn.commit()
+    await arc.close()
+    if rng.random() < 0.35:  # outdated map entries
+        entries = []
+        for _ in range(rng.randint(1, 2)):
+            _, record, path, line = rng.choice(rows)
+            entries.append({"file_path": path, "line_number": line, "sha256": record.get("sha256") or "",
+                            "id": rng.randint(1, row_id + 2)})
+        (root / "archive" / ArchiveStore.LEGACY_ID_MAP).write_text("".join(json.dumps(e) + "\n" for e in entries))
+    if rng.random() < 0.4:
+        new = root.with_name(root.name + "-moved")
+        shutil.move(str(root), str(new))
+        root = new
+    return root, {record["summary"] for _, record, _, _ in rows}, held
+
+
+@pytest.mark.asyncio
+async def test_rebuild_of_random_damaged_stores(tmp_path):
+    """Nothing is lost or doubled, a held id stays, and a second rebuild changes nothing."""
+    # The later seeds are the ones below 2,500 in which an outdated map entry
+    # names an id that the index gives to another line.
+    for seed in (*range(60), 644, 861, 938, 1188, 1521, 1557, 1796, 2065, 2150, 2181):
+        root, texts, held = await _damaged_store(tmp_path / f"s{seed}", random.Random(seed))
+        arc = await _open(root)
+        await arc.rebuild()
+        rows = arc._conn.execute("SELECT id, data_json FROM archive_index").fetchall()
+        await arc.close()
+        got = {json.loads(r["data_json"])["text"]: r["id"] for r in rows}
+        assert len(rows) == len(texts) and set(got) == texts, f"seed {seed}: a record was lost or doubled"
+        assert {t: got[t] for t in held} == held, f"seed {seed}: an id the index holds moved"
+        assert await _rebuild(root) == got, f"seed {seed}: the second rebuild changed ids"

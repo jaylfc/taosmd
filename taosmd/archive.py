@@ -1315,7 +1315,11 @@ class ArchiveStore:
                     return row_id
                 identity = (file_path, line_number, record.get("sha256") or "")
                 row_id, digest = entries.get(identity, (None, ""))
-                if row_id is not None and (not digest or digest == self._record_digest(record)):
+                if (
+                    row_id is not None
+                    and row_id not in owners  # the index gives it to another line
+                    and (not digest or digest == self._record_digest(record))
+                ):
                     return row_id
                 return moved.get(identity)
 
