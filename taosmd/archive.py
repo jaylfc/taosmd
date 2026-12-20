@@ -1281,7 +1281,6 @@ class ArchiveStore:
                     self._read_int_setting("archive_seq_counter"),
                     int(self._conn.execute("SELECT COALESCE(MAX(id), 0) FROM archive_index").fetchone()[0] or 0),
                     max(legacy_map.values(), default=0),
-                    max((row_id for row_id, _ in entries.values()), default=0),
                 )
                 seen_seqs: set[int] = set()
                 contested: set[int] = set(legacy_map.values())  # seqs a mapped legacy line also holds
