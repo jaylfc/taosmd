@@ -1,7 +1,34 @@
 ### Added
-- archive: secrets in raw archive lines are now sealed instead of stripped. Each record with a secret gets its own data key, the spans are AES-256-GCM encrypted into the line (a `seal` header, `enc_paths` and `enc_spans`, `secret_schema: 2`; the format version, algorithm id, line key, seq, agent, app, project, event type, timestamp and a digest of the redacted text are all authenticated, and reveal is all or nothing), and the data key is wrapped to a local hybrid X25519 + ML-KEM-768 key (HPKE X-Wing) kept under `keys/`. Every readable view still shows the redacted form, and `ArchiveStore.reveal()` returns the original text.
-- archive: sealing has its own state (`ready`, `spooled`, `unavailable`) that never fails archive init. Where the hybrid wrap cannot run, data keys are spooled under a local key and re-wrapped when it can; only if nothing can seal is the secret redacted, and the line says so. `/health` gains a `sealing` field with that state only.
+
+- Archive: secrets in raw archive lines are now sealed (encrypted) instead of being stripped for good.
+
+  WHY: the archive is the word-for-word record, but a password or token in a message was replaced by `[REDACTED:<kind>]` before it was written, so the original text was lost, including ordinary words that only looked like a secret.
+
+  WHAT: each record with a secret gets its own key. The secret is encrypted into the same line with AES-256-GCM, and that key is locked with a hybrid X25519 + ML-KEM-768 key kept in `keys/`, beside `archive-index.db`. The line number, time, event type, agent, app, project and the visible text are all protected: if one is changed, the secret does not open.
+
+  WHAT YOU SEE: nothing different. Search, the dashboard, the API and exports still show the redacted text.
+
+- If the hybrid lock cannot run on a machine, the record's key is locked with a local AES-256 key and moved to the hybrid lock by itself later. If that fails too, the secret is redacted as before and the line is marked `"sealing": "unavailable"`. A message is never refused because of sealing.
+
+- `/health` has a new field `sealing`: `ready`, `spooled` (the hybrid lock does not work, or some keys still wait to be moved to it), `unavailable` or `unknown` (no store open yet).
 
 ### Changed
-- dependency: `cryptography` is now `>=50.0.0` (core, the `registry` extra and the dev group). 47 has the ML-KEM classes but cannot run them. There is no ready-made wheel for musl armv7, Intel Macs or 32-bit Windows; there the package has to be built from source.
-- archive: the raw line now seals or redacts secrets in every string leaf of the record, not only `content`, `text`, `msg`, `query`, `body` and `summary`.
+
+- Secrets are now found in every text field of a record, not only `content`, `text`, `msg`, `query`, `body` and the summary.
+- `cryptography` 50.0.0 or newer is required (it was 42). Version 47 has the ML-KEM classes but cannot run them.
+
+### How to use
+
+Nothing to switch on. To read a sealed record, pass the raw archive line, as a dict, to `await archive.reveal(line)` in Python. There is no HTTP, MCP or bus route for it, on purpose. `archive.sealing_status()` gives the state, the reason, how to fix it, and how many records were sealed, spooled and redacted since the store was opened.
+
+### Upgrade notes
+
+- Back up the new `keys/` folder with the rest of your data. Without it the sealed secrets cannot be opened.
+- Treat `keys/` like a private key. Anyone with a copy of both the archive and `keys/` can read the sealed secrets.
+- Lines written before this change stay as they are; what was redacted then cannot be recovered.
+- To go back to an older version, install it: it reads the new lines and shows the redacted text. Keep `keys/`.
+
+### Known limitations
+
+- There is no ready-made `cryptography` wheel for Intel Macs, 32-bit Windows or 32-bit ARM with musl (Alpine); there it has to be built from source.
+- The reason and the counts are available in Python only, not on `/health` or in the dashboard.

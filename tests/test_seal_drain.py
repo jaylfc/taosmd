@@ -509,3 +509,31 @@ def test_a_big_hybrid_log_is_hashed_in_small_steps(kw, monkeypatch, tmp_path):
     it.close()
     # The wrap takes 5 steps; hashing the log it made takes one step per 1500 bytes.
     assert steps >= s._hybrid_log(ko.kid).stat().st_size // 1500, steps
+
+
+def test_health_says_spooled_until_every_waiting_entry_is_moved(kw, monkeypatch, tmp_path):
+    """A working hybrid wrap does not hide secrets still held by the local key."""
+    keys = tmp_path / "keys"
+    _big_spool(kw, monkeypatch, keys, 3)
+    kw._reset_process_state()
+    s = kw.Sealer(keys)
+    s.open()
+    assert s.state == "ready" and s.status()["spooled_entries"] == 3
+    assert kw.process_sealing_state() == "spooled"
+    s.rewrap_spool()
+    assert s.status()["spooled_entries"] == 0
+    assert kw.process_sealing_state() == "ready"
+    s.close()
+    assert kw.process_sealing_state() == "unknown"
+
+
+def test_health_says_spooled_when_the_wrap_logs_cannot_be_listed(kw, monkeypatch, tmp_path):
+    s = kw.Sealer(tmp_path / "keys")
+    s.open()
+    assert kw.process_sealing_state() == "ready"
+
+    def broken(path):
+        raise PermissionError("no listing")
+
+    monkeypatch.setattr(kw, "_scan", broken)
+    assert kw.process_sealing_state() == "spooled"

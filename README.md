@@ -762,7 +762,8 @@ altogether, secrets are redacted (removed) instead, and `sealing` is `unavailabl
 musl armv7 (for example Alpine on 32-bit ARM) is **unsupported**: PyPI has no
 cryptography wheel for it. Back up the `keys/` folder next to `archive-index.db` with
 the rest of your data: sealed secrets open only with it, and anything that copies the
-data directory must treat it like a private key.
+data directory must treat it like a private key. Anyone with a copy of both the archive
+and `keys/` can read the sealed secrets, whether they are `spooled` or `ready`.
 
 ### RK3588 NPU (Orange Pi / Rock 5 / Radxa)
 

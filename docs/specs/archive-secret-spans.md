@@ -237,6 +237,15 @@ an orphan wrap but never a sealed line whose DEK cannot be opened. The archive l
 is never rewritten: whether a DEK is spooled or hybrid is read from the wrap logs,
 not from the line.
 
+### Who can read a sealed secret
+
+Until its re-wrap, anyone who has a copy of both the archive and the `keys/` folder
+(the spool key and the spool log) can read a spooled secret. After the re-wrap the same
+is true of the archive and the hybrid private key, which is also in `keys/` today. So
+sealing protects the archive on its own, for example a copied archive or index; it does
+not protect a copy of the whole data directory. Old copies count too: someone who kept
+the spool key and log from before the re-wrap can still open those secrets.
+
 ### Keys
 
 `keys/install_key.json` (0600): `{v, alg: "MLKEM768+X25519", x25519_private,
@@ -274,7 +283,8 @@ key locks, index locks, sealer locks).
 
 Sealing has its own state: `ready`, `spooled` (with a reason code) or
 `unavailable`. Archive init never raises for it, and a failure to seal never loses
-a turn. The state follows the last real outcome (a transient hybrid failure spools,
+a turn. `/health` also says `spooled` while any
+spool log is still on disk, even when new secrets get the hybrid wrap again. The state follows the last real outcome (a transient hybrid failure spools,
 and hybrid is retried at least every 5 s, so one fault does not demote a process for
 its life). Hybrid is `ready` only when a wrap to the public key opens with the private
 key at init; an intact public key beside a damaged private key is `spooled`. The

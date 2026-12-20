@@ -219,6 +219,7 @@ def describe(reason: str | None) -> tuple[str, str]:
 
 _PROC_LOCK = threading.Lock()
 _PROC_STATES: dict[int, str] = {}
+_PROC_DIRS: dict[int, Path] = {}
 _LOGGED: set[str] = set()
 _TOKENS = itertools.count(1)
 
@@ -226,6 +227,7 @@ _TOKENS = itertools.count(1)
 def _reset_process_state() -> None:
     with _PROC_LOCK:
         _PROC_STATES.clear()
+        _PROC_DIRS.clear()
         _LOGGED.clear()
     _MLKEM_CACHE.clear()
 
@@ -233,19 +235,34 @@ def _reset_process_state() -> None:
 def _drop_state(token: int) -> None:
     with _PROC_LOCK:
         _PROC_STATES.pop(token, None)
+        _PROC_DIRS.pop(token, None)
 
 
 def process_sealing_state() -> str:
     """Worst sealing state of any live Sealer in this process, or ``unknown``.
 
     The enum only: no reason, count or path (this feeds an unauthenticated route).
-    A Sealer that is closed or garbage collected no longer counts.
+    A Sealer that is closed or garbage collected no longer counts. ``ready`` also
+    means nothing waits under a local spool key: while a spool log is on disk (or
+    the logs cannot be listed) the answer is ``spooled``.
     """
     with _PROC_LOCK:
         states = list(_PROC_STATES.values())
+        dirs = set(_PROC_DIRS.values())
     if not states:
         return "unknown"
-    return max(states, key=lambda s: _STATE_RANK.get(s, 2))
+    worst = max(states, key=lambda s: _STATE_RANK.get(s, 2))
+    if worst == "ready" and any(_spool_waiting(d) for d in dirs):
+        return "spooled"
+    return worst
+
+
+def _spool_waiting(keys_dir: Path) -> bool:
+    """True when a spool log exists: it is deleted only once every entry has moved."""
+    try:
+        return any(n.startswith("spool-") and n.endswith(".jsonl") for n in _scan(keys_dir / WRAPS_DIR))
+    except OSError:
+        return True
 
 
 def _log_once(reason: str) -> None:
@@ -1042,6 +1059,7 @@ class Sealer:
         self.state, self.reason = state, reason
         with _PROC_LOCK:
             _PROC_STATES[self._token] = state
+            _PROC_DIRS[self._token] = self.keys_dir
         if reason is not None:
             _log_once(reason)
 
