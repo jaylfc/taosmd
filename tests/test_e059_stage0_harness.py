@@ -281,6 +281,36 @@ def test_longmemeval_select_question_ids_refuses_duplicate_question_ids(lme):
     assert "q1" in err
 
 
+def test_locomo_duplicate_id_message_lists_all_with_count(locomo):
+    """12 distinct duplicated ids: the message must list every one (uncapped)
+    and print the total count."""
+    conversations = [_conv(f"c{i}", 1) for i in range(1, 13)]
+    ids = []
+    for i in range(1, 13):
+        ids.extend([f"c{i}:0", f"c{i}:0"])
+    with pytest.raises(ValueError) as exc:
+        locomo.select_questions(conversations, ids)
+    err = str(exc.value)
+    assert "12 duplicate ids" in err, err
+    for i in range(1, 13):
+        assert f"c{i}:0" in err, err
+
+
+def test_longmemeval_duplicate_id_message_lists_all_with_count(lme):
+    """12 distinct duplicated ids: the message must list every one (uncapped)
+    and print the total count."""
+    dataset = [{"question_id": f"d{i}", "question": f"q{i}"} for i in range(1, 13)]
+    ids = []
+    for i in range(1, 13):
+        ids.extend([f"d{i}", f"d{i}"])
+    with pytest.raises(ValueError) as exc:
+        lme.select_question_ids(dataset, ids)
+    err = str(exc.value)
+    assert "12 duplicate ids" in err, err
+    for i in range(1, 13):
+        assert f"d{i}" in err, err
+
+
 def test_longmemeval_runner_refuses_duplicate_question_ids(lme, tmp_path, monkeypatch, capsys):
     ids = tmp_path / "ids.txt"
     ids.write_text("q1\nq1\n")
