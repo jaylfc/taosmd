@@ -406,6 +406,10 @@ class VectorMemory:
     Supports:
     - QMD NPU embeddings (Qwen3-Embed-0.6B on RK3588)
     - sentence-transformers CPU embeddings (all-MiniLM-L6-v2, same as MemPalace)
+
+    The QMD remote route is resolved once in ``__init__`` (env/config, qmd mode
+    only; an explicit qmd_url wins). A later ``set_embed_route`` call does not
+    change a live instance.
     """
 
     def _st_device_kwargs(self) -> dict:
@@ -439,14 +443,6 @@ class VectorMemory:
         lease_client=None,  # injected GpuLeaseClient; None => real client from config URL
     ):
         self._db_path = str(db_path)
-        # Resolve the QMD remote embed URL from config when the caller does not
-        # pass one explicitly, so taOS can route embeddings through its gateway.
-        # Unset keeps today's default (http://localhost:7832) unchanged.
-        if qmd_url is None:
-            from .config import get_embed_route  # noqa: PLC0415
-
-            qmd_url = get_embed_route(data_dir)
-        self._qmd_url = qmd_url
         self._onnx_path = onnx_path
         self._data_dir = str(data_dir) if data_dir is not None else None
         # When a ColBERT model is specified, route through the local (sentence-
@@ -457,6 +453,15 @@ class VectorMemory:
             local_model = colbert_model
             late_interaction = True
         self._embed_mode = embed_mode
+        # Resolve the QMD remote embed route from config once, in __init__, and
+        # only in qmd mode: a later set_embed_route does not change a live
+        # instance, and local/onnx modes never touch the config. Unset keeps
+        # today's default (http://localhost:7832) unchanged.
+        if self._embed_mode == "qmd" and qmd_url is None:
+            from .config import get_embed_route  # noqa: PLC0415
+
+            qmd_url = get_embed_route(data_dir)
+        self._qmd_url = qmd_url
         self._local_model_name = local_model
         self._data_dir = data_dir
         self._lease_client = lease_client
