@@ -956,7 +956,10 @@ class ArchiveStore:
                 has_seq = isinstance(seq, int) and not isinstance(seq, bool)
             except (json.JSONDecodeError, TypeError, AttributeError):
                 pass
-            if has_seq:
+            if has_seq and seq == row["id"]:
+                # A line whose seq is its row id is already uniquely identified
+                # by that seq; a rebuild would give it the same id, so there is
+                # nothing to remember for it.
                 continue
             name = self._index_name(row["file_path"])
             if known.get((name, ln, sha256)) == row["id"]:
