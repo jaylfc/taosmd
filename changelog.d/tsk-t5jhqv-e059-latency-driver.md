@@ -4,7 +4,11 @@
 
   WHY: the registered tie-break is the lowest median time of the single reader call over the same 60 questions. The runners already saved that time and the token counts for every question, but nothing ran the settings one at a time in a fair order or compared the results.
 
-  WHAT it does: `run` takes the first 30 ids of each E-059 screen file and runs all six settings on each question, one request at a time, after one untimed warm-up per setting. The order changes per question so each setting goes first equally often. Settings with the same reasoning effort share the start of their prompt, so each of a pair also comes before the other equally often; otherwise one would keep the benefit of a warm prefix cache. `summary` prints p50, p95, mean tokens and the longest gateway queue wait per setting, fastest first.
+  WHAT it does: `run` takes the first 30 ids of each E-059 screen file and runs all six settings on each question, one request at a time, after one untimed warm-up per setting. The order changes per question so each setting goes first equally often. Settings with the same reasoning effort share the start of their prompt, so each of a pair also comes before the other equally often; otherwise one would keep the benefit of a warm prefix cache.
+
+  An unrelated, untimed request goes out before every run so the engine no longer holds the previous prompt. A run is rejected, and redone next time, when its reply says that more than 32 prompt tokens came from the cache or does not say at all. `summary` prints p50, p95, the largest cached token count, mean tokens and the longest gateway queue wait per setting, fastest first.
+
+- Benchmark results from the OpenAI-compatible reader record `cached_tokens` for each question: how much of the prompt the server took from its cache, or `null` when it does not report it.
 
 ### How to use
 
@@ -16,4 +20,4 @@
 
 ### Known limitations
 
-The `off` and `xhigh` settings share no prompt prefix with another setting, so turn the engine's prefix cache off during the run for a fully even comparison. Benchmark tooling only: the library, the runners and the results format are unchanged.
+The server must report `usage.prompt_tokens_details.cached_tokens`; without it every run is rejected. Nothing else may use the engine during the run. Benchmark tooling only: the library is unchanged, and older results files stay readable.

@@ -16,6 +16,14 @@ from benchmarks import openai_reader
 REPO = Path(__file__).resolve().parent.parent
 
 
+@pytest.fixture(autouse=True)
+def cleared(monkeypatch):
+    """Record the untimed requests instead of sending them."""
+    sent = []
+    monkeypatch.setattr(lat, "clear_prompt", lambda gateway, model: sent.append(model))
+    return sent
+
+
 @pytest.fixture
 def ids_dir(tmp_path):
     d = tmp_path / "ids"
@@ -26,7 +34,8 @@ def ids_dir(tmp_path):
 
 
 def _doc(dataset: str, wall_ms: float, **extra) -> str:
-    meta = {"wall_ms": wall_ms, "prompt_tokens": 100, "completion_tokens": 10, **extra}
+    meta = {"wall_ms": wall_ms, "prompt_tokens": 100, "completion_tokens": 10,
+            "cached_tokens": 4, **extra}
     row = {"reader": meta} if dataset == "locomo" else {"product": {"reader": meta}}
     return json.dumps({"results": [row]})
 
@@ -66,7 +75,7 @@ def test_command_uses_flags_the_runners_define():
         assert cmd[cmd.index("--gen-temp") + 1] == "0.0"
 
 
-def test_run_warms_up_resumes_and_retries_failures(ids_dir, tmp_path, monkeypatch, capsys):
+def test_run_warms_up_resumes_and_retries_failures(ids_dir, tmp_path, monkeypatch, capsys, cleared):
     calls, fail = [], {"high-t0"}
 
     def fake_run(cmd, **kw):
@@ -82,8 +91,8 @@ def test_run_warms_up_resumes_and_retries_failures(ids_dir, tmp_path, monkeypatc
     out = tmp_path / "out"
     argv = _run_args(ids_dir, out, "--limit", "2")
     assert lat.main(argv) == 1  # two failures, reported, the rest kept
-    assert len(calls) == 6 + 12
-    assert "2 runs failed" in capsys.readouterr().err
+    assert len(calls) == len(cleared) == 6 + 12
+    assert "2 runs rejected" in capsys.readouterr().err
     assert {p.name.split("_")[1] for p in out.glob("q*.json")} == {"lme", "locomo"}
 
     calls.clear()
@@ -105,6 +114,29 @@ def test_exit_zero_without_a_timed_reader_call_is_a_failure(ids_dir, tmp_path, m
     out = tmp_path / "out"
     assert lat.main(_run_args(ids_dir, out, "--limit", "1")) == 1
     assert not list(out.rglob("*.json"))
+
+
+@pytest.mark.parametrize("cached, why", [(900, "900 prompt tokens"), (None, "did not report")])
+def test_a_run_that_reused_the_prompt_cache_is_rejected(
+        ids_dir, tmp_path, monkeypatch, capsys, cached, why):
+    def fake_run(cmd, **kw):
+        Path(cmd[cmd.index("--out") + 1]).write_text(_doc("lme", 5.0, cached_tokens=cached))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(lat.subprocess, "run", fake_run)
+    out = tmp_path / "out"
+    assert lat.main(_run_args(ids_dir, out, "--limit", "1")) == 1
+    assert why in capsys.readouterr().out
+    assert not list(out.glob("*.json"))
+
+
+def test_unreachable_gateway_stops_the_warm_up(ids_dir, tmp_path, monkeypatch, capsys):
+    def down(gateway, model):
+        raise ConnectionRefusedError("refused")
+
+    monkeypatch.setattr(lat, "clear_prompt", down)
+    assert lat.main(_run_args(ids_dir, tmp_path / "out", "--limit", "1")) == 1
+    assert "ConnectionRefusedError" in capsys.readouterr().err
 
 
 def _fill(out: Path, skip: str | None = None):
@@ -143,7 +175,8 @@ def test_wall_ms_covers_the_whole_http_call():
 
         def json(self):
             return {"choices": [{"message": {"content": "a"}}],
-                    "usage": {"prompt_tokens": 7, "completion_tokens": 3}}
+                    "usage": {"prompt_tokens": 7, "completion_tokens": 3,
+                              "prompt_tokens_details": {"cached_tokens": 2}}}
 
     class Client:
         async def post(self, url, **kw):
@@ -153,4 +186,4 @@ def test_wall_ms_covers_the_whole_http_call():
     _, meta = asyncio.run(openai_reader.openai_chat(
         Client(), "http://x", model="m", messages=[], temperature=0.0))
     assert 195 <= meta["wall_ms"] < 1500
-    assert (meta["prompt_tokens"], meta["completion_tokens"]) == (7, 3)
+    assert (meta["prompt_tokens"], meta["cached_tokens"], meta["completion_tokens"]) == (7, 2, 3)

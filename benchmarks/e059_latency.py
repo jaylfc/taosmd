@@ -13,9 +13,10 @@ One question, one combo, one runner process at a time. Combo order rotates per
 question and is reversed in every second block of six questions. The rotation
 puts each combo first equally often; the reversal matters because combos with
 the same reasoning effort share a prompt prefix, so in a fixed cyclic order
-one of each pair would nearly always find the prefix cache warm. Combos with
-no partner (off, xhigh) never do, so turn the engine's prefix cache off for
-the run when possible.
+one of each pair would nearly always find the prefix cache warm. To keep the
+cache out of every timing, an unrelated untimed request goes out before each
+run, so the engine no longer holds the previous prompt, and a run whose reply
+reports reused prompt tokens (or does not report them at all) is not accepted.
 """
 
 from __future__ import annotations
@@ -26,6 +27,8 @@ import os
 import subprocess
 import sys
 import time
+import urllib.request
+import uuid
 from pathlib import Path
 
 _REPO = Path(__file__).resolve().parent.parent
@@ -35,6 +38,9 @@ if str(_REPO) not in sys.path:
 from benchmarks import openai_reader  # noqa: E402
 
 PER_DATASET = 30
+#: Prompt tokens a timed run may take from the cache: room for the chat
+#: template's fixed opening, far below any shared guidance or context.
+MAX_CACHED_TOKENS = 32
 ID_FILES = (("lme", "e059_longmemeval_ids.txt"),
             ("locomo", "e059_locomo_ids_1540set.txt"))
 
@@ -108,24 +114,63 @@ def reader_meta(path: Path) -> dict | None:
         return None
 
 
+def clear_prompt(gateway: str, model: str) -> None:
+    """Send a short unrelated request so the engine drops the last prompt."""
+    body = {"model": model, "max_tokens": 1, "temperature": 0.0, "stream": False,
+            "reasoning_effort": "off",
+            "messages": [{"role": "user", "content": f"{uuid.uuid4().hex} Reply with ok."}]}
+    req = urllib.request.Request(
+        f"{gateway.rstrip('/')}/v1/chat/completions", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        resp.read()
+
+
+def cache_problem(meta: dict) -> str | None:
+    """Why a timing cannot be used, or None when the prompt was read in full."""
+    cached = meta.get("cached_tokens")
+    if cached is None:
+        return "the server did not report cached_tokens"
+    if cached > MAX_CACHED_TOKENS:
+        return f"{cached} prompt tokens came from the cache (limit {MAX_CACHED_TOKENS})"
+    return None
+
+
+def timed_meta(path: Path) -> dict | None:
+    """The reader block of an accepted timed run."""
+    meta = reader_meta(path)
+    return meta if meta is not None and cache_problem(meta) is None else None
+
+
 def result_path(out: Path, i: int, dataset: str, combo: str) -> Path:
     return out / f"q{i:02d}_{dataset}_{combo}.json"
 
 
-def _run_one(target: Path, dataset: str, qid: str, combo: str, args) -> bool:
-    """Run one question; ``target`` appears only once its timing is readable."""
+def _run_one(target: Path, dataset: str, qid: str, combo: str, args, *,
+             timed: bool = True) -> str | None:
+    """Run one question; returns the problem, or None when it succeeded.
+
+    ``target`` appears only once its timing is accepted.
+    """
     ids_file = target.with_suffix(".id.txt")
     ids_file.write_text(qid + "\n", encoding="utf-8")
     partial = target.with_suffix(".partial")
     partial.unlink(missing_ok=True)
     cmd = command(dataset, combo, ids_file, partial, gateway=args.gateway,
                   model=args.model, taostask_ref=args.taostask_ref)
+    try:
+        clear_prompt(args.gateway, args.model)
+    except OSError as exc:
+        return f"the request before the run failed: {type(exc).__name__}: {exc}"
     with open(target.with_suffix(".log"), "w", encoding="utf-8") as log:
         rc = subprocess.run(cmd, cwd=_REPO, stdout=log, stderr=subprocess.STDOUT).returncode
-    if rc != 0 or reader_meta(partial) is None:
-        return False
+    meta = reader_meta(partial)
+    if rc != 0 or meta is None:
+        return f"runner exit {rc}, no usable timing; see {target.with_suffix('.log').name}"
+    if timed and (problem := cache_problem(meta)):
+        return problem
     os.replace(partial, target)
-    return True
+    return None
 
 
 def run(args) -> int:
@@ -145,26 +190,26 @@ def run(args) -> int:
     out = Path(args.out)
     warm = out / "warmup"
     warm.mkdir(parents=True, exist_ok=True)
-    todo = [s for s in steps if reader_meta(result_path(out, s[0], s[1], s[3])) is None]
+    todo = [s for s in steps if timed_meta(result_path(out, s[0], s[1], s[3])) is None]
     if not todo:
         print("nothing to do: every run is already timed")
         return 0
     ds, qid = questions[0]
     for combo in COMBOS:  # untimed: kept out of the summary
-        if not _run_one(warm / f"{combo}.json", ds, qid, combo, args):
-            print(f"ERROR: warm-up failed for {combo}; see {warm / combo}.log", file=sys.stderr)
+        if problem := _run_one(warm / f"{combo}.json", ds, qid, combo, args, timed=False):
+            print(f"ERROR: warm-up failed for {combo}: {problem}", file=sys.stderr)
             return 1
     failed, t0 = 0, time.monotonic()
     for n, (i, ds, qid, combo) in enumerate(todo, 1):
         target = result_path(out, i, ds, combo)
-        ok = _run_one(target, ds, qid, combo, args)
-        failed += not ok
+        problem = _run_one(target, ds, qid, combo, args)
+        failed += problem is not None
         left = (time.monotonic() - t0) / n * (len(todo) - n) / 60
-        note = f"{reader_meta(target)['wall_ms']:.0f} ms" if ok else "FAILED, see its .log"
+        note = f"REJECTED, {problem}" if problem else f"{reader_meta(target)['wall_ms']:.0f} ms"
         print(f"[{n}/{len(todo)}] q{i:02d} {ds} {combo}: {note} (about {left:.0f} min left)",
               flush=True)
     if failed:
-        print(f"ERROR: {failed} runs failed; run the same command again to retry them",
+        print(f"ERROR: {failed} runs rejected; run the same command again to retry them",
               file=sys.stderr)
         return 1
     return 0
@@ -176,7 +221,7 @@ def summary(args) -> int:
     rows, short = [], []
     for combo in COMBOS:
         metas = [m for p in sorted(out.glob(f"q[0-9][0-9]_*_{combo}.json"))
-                 if (m := reader_meta(p)) is not None]
+                 if (m := timed_meta(p)) is not None]
         if len(metas) != expected:
             short.append(f"{combo} {len(metas)}/{expected}")
         wall = [m["wall_ms"] for m in metas]
@@ -190,6 +235,7 @@ def summary(args) -> int:
                      "p50_ms": openai_reader._percentile(wall, 0.5),
                      "p95_ms": openai_reader._percentile(wall, 0.95),
                      "mean_prompt_tokens": mean("prompt_tokens"),
+                     "max_cached_tokens": max((m["cached_tokens"] for m in metas), default=None),
                      "mean_completion_tokens": mean("completion_tokens"),
                      "max_queue_wait_ms": max(queue, default=None)})
     rows.sort(key=lambda r: (r["p50_ms"] is None, r["p50_ms"]))
