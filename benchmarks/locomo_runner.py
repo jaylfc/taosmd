@@ -65,13 +65,16 @@ from taosmd import api as _api  # noqa: E402
 from taosmd.answer_context import answer_context as _answer_context  # noqa: E402
 from benchmarks.product_context import (  # noqa: E402
     PRODUCT_AGENT,
-    DEFAULT_READER_OVERHEAD,
+    PRODUCT_NUM_PREDICT,
     PRODUCT_PROMPT,
     PRODUCT_USER_PROMPT,
+    PromptOverflowError,
     check_ingest,
     count_in,
     new_product_dir,
+    is_prompt_overflow,
     product_environment,
+    reader_window,
     require_healthy,
     product_meta as _product_meta,
     reader_ctx_problem,
@@ -292,7 +295,10 @@ async def _ollama_generate(client: httpx.AsyncClient, url: str, model: str,
                            num_predict: int | None = None,
                            stop: list[str] | None = None,
                            num_ctx: int | None = None,
-                           system: str | None = None) -> str:
+                           system: str | None = None,
+                           usage: dict | None = None) -> str:
+    # ``usage`` (product mode) asks Ollama to refuse an oversized prompt
+    # instead of cutting it, and receives the server's own prompt token count.
     # ``system`` (--guidance-as-system) goes in Ollama's top-level system
     # field; None leaves the payload byte-identical.
     #
@@ -343,9 +349,21 @@ async def _ollama_generate(client: httpx.AsyncClient, url: str, model: str,
         payload["think"] = False
     if system is not None:
         payload["system"] = system
+    if usage is not None:
+        payload["truncate"] = False
     resp = await client.post(f"{url}/api/generate", json=payload)
+    if usage is not None:
+        _raise_on_overflow(resp)
     resp.raise_for_status()
-    return (resp.json().get("response") or "").strip()
+    body = resp.json()
+    if usage is not None:
+        usage["prompt_tokens"] = body.get("prompt_eval_count")
+    return (body.get("response") or "").strip()
+
+
+def _raise_on_overflow(resp) -> None:
+    if resp.status_code >= 400 and is_prompt_overflow(resp.status_code, resp.text):
+        raise PromptOverflowError(resp.text.strip()[:300])
 
 
 async def _llama_server_generate(client: httpx.AsyncClient, url: str, model: str,
@@ -356,7 +374,8 @@ async def _llama_server_generate(client: httpx.AsyncClient, url: str, model: str
                                  repeat_penalty: float | None = None,
                                  num_predict: int | None = None,
                                  stop: list[str] | None = None,
-                                 system: str | None = None) -> str:
+                                 system: str | None = None,
+                                 usage: dict | None = None) -> str:
     """OpenAI-compatible generator for llama-server (TurboQuant fork).
 
     Used when ``--llm-backend llama-server`` is set so Qwen3.6-35B-A3B can
@@ -395,8 +414,13 @@ async def _llama_server_generate(client: httpx.AsyncClient, url: str, model: str
     if repeat_penalty is not None:
         payload["repeat_penalty"] = repeat_penalty
     resp = await client.post(f"{url}/v1/chat/completions", json=payload)
+    if usage is not None:
+        _raise_on_overflow(resp)
     resp.raise_for_status()
-    return openai_reader.parse_chat_response(resp.json())[0]
+    body = resp.json()
+    if usage is not None:
+        usage["prompt_tokens"] = (body.get("usage") or {}).get("prompt_tokens")
+    return openai_reader.parse_chat_response(body)[0]
 
 
 async def _generate(backend: str, client: httpx.AsyncClient, url: str, model: str,
@@ -408,7 +432,8 @@ async def _generate(backend: str, client: httpx.AsyncClient, url: str, model: st
                     num_predict: int | None = None,
                     stop: list[str] | None = None,
                     num_ctx: int | None = None,
-                    system: str | None = None) -> str:
+                    system: str | None = None,
+                    usage: dict | None = None) -> str:
     """Dispatch a generation call to the configured backend.
 
     ``backend`` is either ``"ollama"`` (default — POSTs to ``{url}/api/generate``)
@@ -423,7 +448,9 @@ async def _generate(backend: str, client: httpx.AsyncClient, url: str, model: st
     ``num_ctx`` sets the Ollama context window for the call (None leaves
     Ollama's default); llama-server's window is fixed by its own ``-c``.
     ``system`` (--guidance-as-system) is sent as a system message; None
-    leaves either payload byte-identical. The ``openai`` backend does not
+    leaves either payload byte-identical. ``usage`` is filled with the server's
+    ``prompt_tokens``, and a prompt too long for the window then raises
+    PromptOverflowError. The ``openai`` backend does not
     come through here: product mode calls ``openai_reader`` directly so each
     request's usage is recorded.
     """
@@ -438,6 +465,7 @@ async def _generate(backend: str, client: httpx.AsyncClient, url: str, model: st
             num_predict=num_predict,
             stop=stop,
             system=system,
+            usage=usage,
         )
     return await _ollama_generate(
         client, url, model, prompt,
@@ -450,6 +478,7 @@ async def _generate(backend: str, client: httpx.AsyncClient, url: str, model: st
         stop=stop,
         num_ctx=num_ctx,
         system=system,
+        usage=usage,
     )
 
 
@@ -1197,27 +1226,37 @@ async def _process_qa_product(
         system = None
         prompt = PRODUCT_PROMPT.format(guidance=res["guidance"], context=res["context"], question=question)
     reader_meta = None
+    usage: dict = {}
+    overflow = False
     if reader is not None:
         predicted, reader_meta = await reader.answer(client, prompt, system=system)
+        usage["prompt_tokens"] = reader_meta.get("prompt_tokens")
     else:
-        predicted = await _generate(
-            llm_backend, client, gen_url, model,
-            prompt,
-            temperature=gen_temp,
-            thinking_mode=thinking_mode,
-            no_think_prefix=no_think_prefix,
-            force_empty_think=force_empty_think,
-            repeat_penalty=repeat_penalty,
-            num_predict=num_predict,
-            stop=stop,
-            num_ctx=reader_ctx_tokens + reader_overhead_tokens,
-            system=system,
-        )
+        try:
+            predicted = await _generate(
+                llm_backend, client, gen_url, model,
+                prompt,
+                temperature=gen_temp,
+                thinking_mode=thinking_mode,
+                no_think_prefix=no_think_prefix,
+                force_empty_think=force_empty_think,
+                repeat_penalty=repeat_penalty,
+                num_predict=num_predict,
+                stop=stop,
+                num_ctx=reader_ctx_tokens + reader_overhead_tokens,
+                system=system,
+                usage=usage,
+            )
+        except PromptOverflowError as exc:
+            # A sizing fault, not a reader answer: no text was cut and no
+            # answer was written. The row says so and the summary counts it.
+            predicted, overflow = "", True
+            print(f"    [PROMPT OVERFLOW] {conv_id}: {question[:50]!r}: {exc}", file=sys.stderr)
     gen_ms = (time.time() - t1) * 1000.0
     judge = (
         await _judge(client, gen_url, model, question, reference, predicted,
                      backend=llm_backend, raise_on_error=True)
-        if inline_judge else 0.0
+        if inline_judge and not overflow else 0.0
     )
     wanted = {info["evidence"][e] for e in evidence if e in info["evidence"]}
     row = {
@@ -1238,6 +1277,9 @@ async def _process_qa_product(
         "empty_retry_fired": 0,
         "empty_retry_still_empty": 0,
         "product": _product_meta(res),
+        "prompt_tokens": usage.get("prompt_tokens"),
+        # None on the openai backend: its gateway is not checked for this.
+        "overflow": overflow if reader is None else None,
     }
     if reader_meta is not None:
         row["reader"] = reader_meta
@@ -1846,14 +1888,27 @@ async def run(args: argparse.Namespace) -> int:
     product = context_mode == "product"
     reader_ctx_tokens = getattr(args, "reader_ctx_tokens", None)
     reader_overhead = getattr(args, "reader_overhead_tokens", None)
-    if reader_overhead is None:
-        reader_overhead = DEFAULT_READER_OVERHEAD
+    reader_num_ctx = getattr(args, "reader_num_ctx", None)
+    num_predict = args.num_predict
     answer_limit = getattr(args, "answer_limit", None)
     answer_neighbors = getattr(args, "answer_neighbors", None)
     product_env = None
     reader = _check_reader_args(args, product)
+    if reader_num_ctx is not None and (not product or args.llm_backend != "ollama"):
+        print("ERROR: --reader-num-ctx needs --context product and --llm-backend ollama; "
+              "other servers set their own window.", file=sys.stderr)
+        return 2
     if product:
         _check_product_args(args)
+        try:
+            reader_overhead, reader_num_ctx = reader_window(
+                reader_ctx_tokens, reader_overhead, reader_num_ctx)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        if num_predict is None and reader is None and not args.thinking_mode:
+            # Thinking runs stay uncapped: the cap would cut the reasoning.
+            num_predict = PRODUCT_NUM_PREDICT
 
     if args.category == "all":
         include_cats = {1, 2, 3, 4}
@@ -1924,7 +1979,7 @@ async def run(args: argparse.Namespace) -> int:
         "no_think_prefix": args.no_think_prefix,
         "few_shot": args.few_shot,
         "repeat_penalty": args.repeat_penalty,
-        "num_predict": args.num_predict,
+        "num_predict": num_predict,
         "stop": stop_list,
         "anti_hedge_prompt": args.anti_hedge_prompt,
         "empty_retry": args.empty_retry,
@@ -2026,7 +2081,7 @@ async def run(args: argparse.Namespace) -> int:
                         gen_temp=args.gen_temp,
                         inline_judge=not args.no_inline_judge,
                         repeat_penalty=args.repeat_penalty,
-                        num_predict=args.num_predict,
+                        num_predict=num_predict,
                         stop=stop_list,
                         guidance_as_system=bool(getattr(args, "guidance_as_system", False)),
                         reader=reader,
@@ -2061,7 +2116,7 @@ async def run(args: argparse.Namespace) -> int:
                         emem_edu_filter_model=args.emem_edu_filter_model or args.emem_edu_extract_model,
                         inline_judge=not args.no_inline_judge,
                         repeat_penalty=args.repeat_penalty,
-                        num_predict=args.num_predict,
+                        num_predict=num_predict,
                         stop=stop_list,
                         anti_hedge=args.anti_hedge_prompt,
                         empty_retry=args.empty_retry,
@@ -2245,6 +2300,11 @@ async def run(args: argparse.Namespace) -> int:
             "context_mode", "reader_ctx_tokens", "reader_overhead_tokens", "answer_limit",
             "answer_neighbors")})
         meta["product_environment"] = product_env
+        # The window is ours to set only on Ollama.
+        meta["reader_num_ctx"] = reader_num_ctx if args.llm_backend == "ollama" else None
+        meta["overflow_count"] = (
+            sum(1 for r in results if r.get("overflow")) if reader is None else None)
+        meta["max_prompt_tokens"] = max((r.get("prompt_tokens") or 0 for r in results), default=0)
     if reader is not None:
         meta["reader_provenance"] = reader.provenance()
         meta["reader_summary"] = openai_reader.summarize(
@@ -2283,6 +2343,16 @@ async def run(args: argparse.Namespace) -> int:
             f"({still_empty} still empty/abstaining after retry) "
             f"out of {len(results)} answers"
         )
+
+    if product:
+        print(f"\nreader window: {meta['reader_num_ctx'] or 'set by the server'}  "
+              f"largest prompt: {meta['max_prompt_tokens']} tokens  "
+              f"prompts that did not fit: "
+              f"{'not checked' if meta['overflow_count'] is None else meta['overflow_count']}")
+        if meta["overflow_count"]:
+            print(f"  WARNING: {meta['overflow_count']} questions were not answered because the prompt "
+                  "did not fit and count as wrong. Lower --reader-ctx-tokens or raise the window.",
+                  file=sys.stderr)
 
     print(f"\nwrote {out_path}")
 
@@ -2601,9 +2671,14 @@ def _build_parser() -> argparse.ArgumentParser:
                         "Ollama num_ctx is this plus --reader-overhead-tokens. "
                         "Required with --context product.")
     p.add_argument("--reader-overhead-tokens", type=int, default=None,
-                   help="Product mode: tokens added to --reader-ctx-tokens for the "
-                        "guidance, question, answer and template when sizing num_ctx "
-                        "(default 1536).")
+                   help="Product mode: tokens kept free in "
+                        "the Ollama window beyond --reader-ctx-tokens, for the guidance, question, "
+                        "answer and template (default: the larger of 1536 and 15 percent of "
+                        "the budget).")
+    p.add_argument("--reader-num-ctx", type=int, default=None,
+                   help="Product mode on Ollama: the exact num_ctx to use. The run refuses to "
+                        "start when the budget plus the overhead does not fit in it "
+                        "(default: budget plus overhead).")
     p.add_argument("--answer-limit", type=int, default=None,
                    help="Product mode: hits fetched per question (default: the product default).")
     p.add_argument("--answer-neighbors", type=int, default=None,
