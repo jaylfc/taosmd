@@ -106,6 +106,13 @@ target module even when the mocked call is never reached, so those tests fail wi
 `ModuleNotFoundError` rather than skip. Match CI locally with `uv sync --extra onnx` before
 running that subset.
 
+## Dashboard
+
+The `dashboard` CI job runs the component tests, the type check and the build. Match it
+locally in `dashboard/` with `npm ci --ignore-scripts && npm test && npm run build`. The
+build writes `taosmd/webui/`, which is what users get, so a change under `dashboard/src/`
+has to commit the rebuilt files too. CI builds but does not compare them.
+
 ## Documentation drift gate
 
 A pull request that changes feature code, an A2A handler, or contributor-surface files

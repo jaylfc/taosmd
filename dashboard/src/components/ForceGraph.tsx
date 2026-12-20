@@ -29,12 +29,21 @@ interface SimNode extends GraphNode, SimulationNodeDatum {}
 
 const W = 1000;
 
+const PAN_STEP = 40;
+const PAN_KEYS: Record<string, [number, number] | undefined> = {
+  ArrowLeft: [-1, 0],
+  ArrowRight: [1, 0],
+  ArrowUp: [0, -1],
+  ArrowDown: [0, 1],
+};
+
 export function ForceGraph({
   nodes,
   edges,
   onSelect,
   selectedId,
   activatedIds,
+  onClear,
   height = 480,
   asOfLabel,
 }: {
@@ -43,6 +52,8 @@ export function ForceGraph({
   onSelect: (n: GraphNode) => void;
   selectedId?: string | null;
   activatedIds?: Set<string>;
+  /** Escape: clear the selection. */
+  onClear?: () => void;
   height?: number;
   /** When set (history view), names the point in time the graph is drawn as of. */
   asOfLabel?: string | null;
@@ -108,14 +119,38 @@ export function ForceGraph({
     pan.current = null;
   };
 
+  // Pan, zoom and clear from the keyboard. Tab is left alone so focus can
+  // always leave the graph; entities are chosen in the picker above it.
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const pan = PAN_KEYS[e.key];
+    if (pan) setT((p) => ({ ...p, x: p.x + pan[0] * PAN_STEP, y: p.y + pan[1] * PAN_STEP }));
+    else if (e.key === "+" || e.key === "=") setT((p) => ({ ...p, k: Math.min(4, p.k * 1.15) }));
+    else if (e.key === "-") setT((p) => ({ ...p, k: Math.max(0.3, p.k / 1.15) }));
+    else if (e.key === "0") setT({ x: 0, y: 0, k: 1 });
+    else if (e.key === "Escape") onClear?.();
+    else return;
+    e.preventDefault();
+  };
+
   const asOfSuffix = asOfLabel ? ` as of ${asOfLabel}` : "";
   const label = `Knowledge graph${asOfSuffix} with ${layout.simNodes.length} entities and ${layout.renderEdges.length} relations`;
 
   return (
     <div
+      id="knowledge-graph"
+      role="application"
+      aria-label="Knowledge graph view"
+      aria-describedby="knowledge-graph-keys"
+      tabIndex={0}
+      onKeyDown={onKeyDown}
       className="relative overflow-hidden rounded-lg"
       style={{ background: "var(--surface-2)", border: "1px solid var(--border)", height: H }}
     >
+      <p id="knowledge-graph-keys" className="sr-only">
+        Arrow keys move the view, plus and minus zoom, 0 resets it, Escape clears the selection.
+        Use the Entity list above the graph to open an entity.
+      </p>
       <svg
         width="100%"
         height={H}
