@@ -11,6 +11,7 @@ import logging
 import sys
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 # onnxruntime is an optional extra; import lazily in mock helper
@@ -92,6 +93,35 @@ def _unpatch_tokenizer(original):
     original.stop()
 
 
+def _make_onnx_model_dir(tmp_path, include_model: bool = True) -> str:
+    """Create a tmp_path model dir holding a placeholder model.onnx and a
+    config.json whose Dense head config declares a 1-dim output, returning
+    its path. Tests pass this path as onnx_path so none of them depends on
+    the repo-relative default model dir or the cwd."""
+    model_dir = tmp_path / "onnx-model"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    if include_model:
+        # Non-empty and not a Git LFS pointer: _is_lfs_pointer must say False.
+        (model_dir / "model.onnx").write_bytes(b"placeholder onnx model")
+    (model_dir / "modules.json").write_text(
+        json.dumps([{"type": "sentence_transformers.models.Dense", "path": "dense"}])
+    )
+    dense_dir = model_dir / "dense"
+    dense_dir.mkdir(parents=True, exist_ok=True)
+    (dense_dir / "config.json").write_text(json.dumps({"in_features": 384, "out_features": 1}))
+    return str(model_dir)
+
+
+def _configure_onnx_session(mock_ort) -> None:
+    """Configure the mocked ONNX session so the load-time probe succeeds:
+    the graph exposes sentence_embedding and its first embedding is 1-dim,
+    matching the declared output of the fixture model dir."""
+    output = MagicMock()
+    output.name = "sentence_embedding"
+    mock_ort._session_instance.get_outputs.return_value = [output]
+    mock_ort._session_instance.run.return_value = [np.array([[0.5]])]
+
+
 def test_default_is_cpu_without_config(tmp_path):
     """No config -> providers == ['CPUExecutionProvider'] exactly as today."""
     from taosmd.vector_memory import VectorMemory
@@ -101,6 +131,8 @@ def test_default_is_cpu_without_config(tmp_path):
 
     mock_ort = _ORTMock()
     mock_ort.set_available_providers(["CPUExecutionProvider"])
+    model_dir = _make_onnx_model_dir(tmp_path)
+    _configure_onnx_session(mock_ort)
     original_ort = _patch_onnxruntime(mock_ort)
     original_tokenizer, _ = _patch_tokenizer()
     
@@ -108,7 +140,7 @@ def test_default_is_cpu_without_config(tmp_path):
         vm = VectorMemory(
             db_path=str(data_dir / "vm.db"),
             embed_mode="onnx",
-            onnx_path="models/minilm-onnx",
+            onnx_path=model_dir,
             data_dir=str(data_dir),
         )
         _run(vm.init())
@@ -140,6 +172,8 @@ def test_configured_cuda_used_when_available(tmp_path, caplog):
     # Mock onnxruntime to capture the providers argument and simulate CUDA available
     mock_ort = _ORTMock()
     mock_ort.set_available_providers(["CPUExecutionProvider", "CUDAExecutionProvider"])
+    model_dir = _make_onnx_model_dir(tmp_path)
+    _configure_onnx_session(mock_ort)
     original_ort = _patch_onnxruntime(mock_ort)
     original_tokenizer, _ = _patch_tokenizer()
     
@@ -147,7 +181,7 @@ def test_configured_cuda_used_when_available(tmp_path, caplog):
         vm = VectorMemory(
             db_path=str(data_dir / "vm.db"),
             embed_mode="onnx",
-            onnx_path="models/minilm-onnx",
+            onnx_path=model_dir,
             data_dir=str(data_dir),
         )
         _run(vm.init())
@@ -182,6 +216,8 @@ def test_unavailable_provider_falls_back_to_cpu(tmp_path, caplog):
     # Mock onnxruntime to simulate CUDA NOT available
     mock_ort = _ORTMock()
     mock_ort.set_available_providers(["CPUExecutionProvider"])
+    model_dir = _make_onnx_model_dir(tmp_path)
+    _configure_onnx_session(mock_ort)
     original_ort = _patch_onnxruntime(mock_ort)
     original_tokenizer, _ = _patch_tokenizer()
     
@@ -191,7 +227,7 @@ def test_unavailable_provider_falls_back_to_cpu(tmp_path, caplog):
         vm = VectorMemory(
             db_path=str(data_dir / "vm.db"),
             embed_mode="onnx",
-            onnx_path="models/minilm-onnx",
+            onnx_path=model_dir,
             data_dir=str(data_dir),
         )
         _run(vm.init())
@@ -225,6 +261,8 @@ def test_provider_not_in_store_marker(tmp_path):
     # Test without provider config
     mock_ort1 = _ORTMock()
     mock_ort1.set_available_providers(["CPUExecutionProvider"])
+    model_dir = _make_onnx_model_dir(tmp_path)
+    _configure_onnx_session(mock_ort1)
     original_ort1 = _patch_onnxruntime(mock_ort1)
     original_tokenizer1, _ = _patch_tokenizer()
     
@@ -232,7 +270,7 @@ def test_provider_not_in_store_marker(tmp_path):
         vm1 = VectorMemory(
             db_path=str(data_dir / "vm1.db"),
             embed_mode="onnx",
-            onnx_path="models/minilm-onnx",
+            onnx_path=model_dir,
         )
         _run(vm1.init())
         mode1 = vm1._conn.execute("SELECT value FROM store_meta WHERE key='mode'").fetchone()["value"]
@@ -247,6 +285,7 @@ def test_provider_not_in_store_marker(tmp_path):
 
     mock_ort2 = _ORTMock()
     mock_ort2.set_available_providers(["CPUExecutionProvider", "CUDAExecutionProvider"])
+    _configure_onnx_session(mock_ort2)
     original_ort2 = _patch_onnxruntime(mock_ort2)
     original_tokenizer2, _ = _patch_tokenizer()
     
@@ -254,7 +293,7 @@ def test_provider_not_in_store_marker(tmp_path):
         vm2 = VectorMemory(
             db_path=str(data_dir / "vm2.db"),
             embed_mode="onnx",
-            onnx_path="models/minilm-onnx",
+            onnx_path=model_dir,
             data_dir=str(data_dir),
         )
         _run(vm2.init())
@@ -323,13 +362,15 @@ def test_gpu_mem_limit_json_int(tmp_path, caplog):
 
     # Mock onnxruntime to capture providers
     mock_ort = _ORTMock()
+    model_dir = _make_onnx_model_dir(tmp_path)
+    _configure_onnx_session(mock_ort)
     original_ort = _patch_onnxruntime(mock_ort)
     original_tokenizer, _ = _patch_tokenizer()
     try:
         vm = VectorMemory(
             db_path=str(data_dir / "vm.db"),
             embed_mode="onnx",
-            onnx_path="models/minilm-onnx",
+            onnx_path=model_dir,
             data_dir=str(data_dir),
         )
         _run(vm.init())
@@ -372,15 +413,18 @@ def test_gpu_mem_limit_rejects_nonpositive(tmp_path, caplog):
             json.dumps({"models": {"embedder_provider": "CUDAExecutionProvider", "embedder_gpu_mem_mb": val}})
         )
 
+        model_dir = _make_onnx_model_dir(tmp_path)
+
         # Mock onnxruntime
         mock_ort = _ORTMock()
+        _configure_onnx_session(mock_ort)
         original_ort = _patch_onnxruntime(mock_ort)
         original_tokenizer, _ = _patch_tokenizer()
         try:
             vm = VectorMemory(
                 db_path=str(data_dir / "vm.db"),
                 embed_mode="onnx",
-                onnx_path="models/minilm-onnx",
+                onnx_path=model_dir,
                 data_dir=str(data_dir),
             )
             _run(vm.init())
@@ -426,6 +470,8 @@ def test_cpu_retry_when_configured_provider_fails(tmp_path, caplog):
         "CPUExecutionProvider",
     ]
     mock_ort.raise_on([expected])
+    model_dir = _make_onnx_model_dir(tmp_path)
+    _configure_onnx_session(mock_ort)
     original_ort = _patch_onnxruntime(mock_ort)
     original_tokenizer, _ = _patch_tokenizer()
 
@@ -435,7 +481,7 @@ def test_cpu_retry_when_configured_provider_fails(tmp_path, caplog):
         vm = VectorMemory(
             db_path=str(data_dir / "vm.db"),
             embed_mode="onnx",
-            onnx_path="models/minilm-onnx",
+            onnx_path=model_dir,
             data_dir=str(data_dir),
         )
         _run(vm.init())
@@ -480,6 +526,8 @@ def test_both_attempts_fail_qmd_fallback_one_warning(tmp_path, caplog):
         "CPUExecutionProvider",
     ]
     mock_ort.raise_on([cuda_providers, ["CPUExecutionProvider"]])
+    model_dir = _make_onnx_model_dir(tmp_path)
+    _configure_onnx_session(mock_ort)
     original_ort = _patch_onnxruntime(mock_ort)
     original_tokenizer, _ = _patch_tokenizer()
 
@@ -489,7 +537,7 @@ def test_both_attempts_fail_qmd_fallback_one_warning(tmp_path, caplog):
         vm = VectorMemory(
             db_path=str(data_dir / "vm.db"),
             embed_mode="onnx",
-            onnx_path="models/minilm-onnx",
+            onnx_path=model_dir,
             data_dir=str(data_dir),
         )
         _run(vm.init())
@@ -528,6 +576,8 @@ def test_lfs_pointer_degrades_with_warning_naming_it(tmp_path, caplog):
 
     mock_ort = _ORTMock()
     mock_ort.set_available_providers(["CPUExecutionProvider", "CUDAExecutionProvider"])
+    model_dir = _make_onnx_model_dir(tmp_path)
+    _configure_onnx_session(mock_ort)
     original_ort = _patch_onnxruntime(mock_ort)
     original_tokenizer, _ = _patch_tokenizer()
 
@@ -536,7 +586,7 @@ def test_lfs_pointer_degrades_with_warning_naming_it(tmp_path, caplog):
             vm = VectorMemory(
                 db_path=str(data_dir / "vm.db"),
                 embed_mode="onnx",
-                onnx_path="models/minilm-onnx",
+                onnx_path=model_dir,
                 data_dir=str(data_dir),
             )
             mock_ort.InferenceSession.side_effect = RuntimeError("INVALID_PROTOBUF")
@@ -566,6 +616,8 @@ def test_structural_onnx_error_without_ort_module_reraised(tmp_path):
 
     mock_ort = _ORTMock()
     mock_ort.set_available_providers(["CPUExecutionProvider", "CUDAExecutionProvider"])
+    model_dir = _make_onnx_model_dir(tmp_path)
+    _configure_onnx_session(mock_ort)
     original_ort = _patch_onnxruntime(mock_ort)
     original_tokenizer, _ = _patch_tokenizer()
 
@@ -577,7 +629,7 @@ def test_structural_onnx_error_without_ort_module_reraised(tmp_path):
                 vm = VectorMemory(
                     db_path=str(data_dir / "vm.db"),
                     embed_mode="onnx",
-                    onnx_path="models/minilm-onnx",
+                    onnx_path=model_dir,
                     data_dir=str(data_dir),
                 )
                 with pytest.raises(InvalidProtobuf, match="model parse failed"):
@@ -601,6 +653,8 @@ def test_structural_onnx_runtime_error_reraised_before_cpu_retry(tmp_path):
 
     mock_ort = _ORTMock()
     mock_ort.set_available_providers(["CPUExecutionProvider", "CUDAExecutionProvider"])
+    model_dir = _make_onnx_model_dir(tmp_path)
+    _configure_onnx_session(mock_ort)
     # Make every InferenceSession attempt fail with a structural model error.
     mock_ort.InferenceSession.side_effect = RuntimeError("Model file is not a valid ONNX model")
     original_ort = _patch_onnxruntime(mock_ort)
@@ -611,7 +665,7 @@ def test_structural_onnx_runtime_error_reraised_before_cpu_retry(tmp_path):
             vm = VectorMemory(
                 db_path=str(data_dir / "vm.db"),
                 embed_mode="onnx",
-                onnx_path="models/minilm-onnx",
+                onnx_path=model_dir,
                 data_dir=str(data_dir),
             )
             with pytest.raises(RuntimeError, match="not a valid ONNX model"):
@@ -636,6 +690,8 @@ def test_missing_model_file_degrades_not_raised(tmp_path):
 
     mock_ort = _ORTMock()
     mock_ort.set_available_providers(["CPUExecutionProvider", "CUDAExecutionProvider"])
+    model_dir = _make_onnx_model_dir(tmp_path, include_model=False)
+    _configure_onnx_session(mock_ort)
     mock_ort.InferenceSession.side_effect = FileNotFoundError("No such file or directory: model.onnx")
     original_ort = _patch_onnxruntime(mock_ort)
     original_tokenizer, _ = _patch_tokenizer()
@@ -645,7 +701,7 @@ def test_missing_model_file_degrades_not_raised(tmp_path):
             vm = VectorMemory(
                 db_path=str(data_dir / "vm.db"),
                 embed_mode="onnx",
-                onnx_path="models/minilm-onnx",
+                onnx_path=model_dir,
                 data_dir=str(data_dir),
             )
             _run(vm.init())
@@ -667,6 +723,8 @@ def test_invalid_protobuf_reraised_before_cpu_retry(tmp_path):
 
     mock_ort = _ORTMock()
     mock_ort.set_available_providers(["CPUExecutionProvider", "CUDAExecutionProvider"])
+    model_dir = _make_onnx_model_dir(tmp_path)
+    _configure_onnx_session(mock_ort)
 
     class InvalidProtobuf(RuntimeError):
         pass
@@ -681,7 +739,7 @@ def test_invalid_protobuf_reraised_before_cpu_retry(tmp_path):
             vm = VectorMemory(
                 db_path=str(data_dir / "vm.db"),
                 embed_mode="onnx",
-                onnx_path="models/minilm-onnx",
+                onnx_path=model_dir,
                 data_dir=str(data_dir),
             )
             with pytest.raises(InvalidProtobuf):
@@ -705,6 +763,8 @@ def test_provider_failure_still_retries_on_cpu(tmp_path, caplog):
 
     mock_ort = _ORTMock()
     mock_ort.set_available_providers(["CPUExecutionProvider", "CUDAExecutionProvider"])
+    model_dir = _make_onnx_model_dir(tmp_path)
+    _configure_onnx_session(mock_ort)
     cuda_providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
     # Provider-specific failure on CUDA attempt, CPU succeeds.
     def _side_effect(model_path, providers=None, **kwargs):
@@ -721,7 +781,7 @@ def test_provider_failure_still_retries_on_cpu(tmp_path, caplog):
         vm = VectorMemory(
             db_path=str(data_dir / "vm.db"),
             embed_mode="onnx",
-            onnx_path="models/minilm-onnx",
+            onnx_path=model_dir,
             data_dir=str(data_dir),
         )
         _run(vm.init())
@@ -745,6 +805,8 @@ def test_cpu_retry_failure_logs_error(tmp_path, caplog):
 
     mock_ort = _ORTMock()
     mock_ort.set_available_providers(["CPUExecutionProvider", "CUDAExecutionProvider"])
+    model_dir = _make_onnx_model_dir(tmp_path)
+    _configure_onnx_session(mock_ort)
     cuda_providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
     def _side_effect(model_path, providers=None, **kwargs):
         mock_ort.last_providers = providers
@@ -760,7 +822,7 @@ def test_cpu_retry_failure_logs_error(tmp_path, caplog):
         vm = VectorMemory(
             db_path=str(data_dir / "vm.db"),
             embed_mode="onnx",
-            onnx_path="models/minilm-onnx",
+            onnx_path=model_dir,
             data_dir=str(data_dir),
         )
         _run(vm.init())
@@ -791,6 +853,9 @@ def test_config_resolution_error_falls_back_with_one_warning(tmp_path, caplog):
     original_ort = _patch_onnxruntime(mock_ort)
     original_tokenizer, _ = _patch_tokenizer()
 
+    model_dir = _make_onnx_model_dir(tmp_path)
+    _configure_onnx_session(mock_ort)
+
     try:
         caplog.set_level(logging.WARNING)
         caplog.clear()
@@ -798,7 +863,7 @@ def test_config_resolution_error_falls_back_with_one_warning(tmp_path, caplog):
             vm = VectorMemory(
                 db_path=str(data_dir / "vm.db"),
                 embed_mode="onnx",
-                onnx_path="models/minilm-onnx",
+                onnx_path=model_dir,
                 data_dir=str(data_dir),
             )
             _run(vm.init())
@@ -828,13 +893,16 @@ def test_config_resolution_error_still_gets_a_real_cpu_retry(tmp_path, caplog):
     original_ort = _patch_onnxruntime(mock_ort)
     original_tokenizer, _ = _patch_tokenizer()
 
+    model_dir = _make_onnx_model_dir(tmp_path)
+    _configure_onnx_session(mock_ort)
+
     try:
         caplog.set_level(logging.DEBUG)
         with patch("taosmd.generator_profiles.resolve_model", side_effect=RuntimeError("bad config")):
             vm = VectorMemory(
                 db_path=str(data_dir / "vm.db"),
                 embed_mode="onnx",
-                onnx_path="models/minilm-onnx",
+                onnx_path=model_dir,
                 data_dir=str(data_dir),
             )
             _run(vm.init())
