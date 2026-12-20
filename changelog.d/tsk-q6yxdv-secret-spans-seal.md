@@ -28,6 +28,7 @@ Nothing to switch on. To read a sealed record, pass the raw archive line, as a d
 ### Upgrade notes
 
 - Backups: a copy you want to restore from must include the new `keys/` folder, and must then be protected like the keys themselves. A copy to share or keep off-site should leave `keys/` out; it shows the redacted text only and cannot open the sealed secrets. When you restore, put `keys/` back beside `archive-index.db` before you start taosmd.
+- Make a backup with taosmd stopped, or from a file system snapshot, so that `keys/` and `archive/` are from the same moment. An older `keys/` cannot open the secrets of newer records.
 - Treat `keys/` like a private key. Anyone with a copy of both the archive and `keys/` can read the sealed secrets.
 - Lines written before this change stay as they are; what was redacted then cannot be recovered.
 - To go back to an older version, install it: it reads the new lines and shows the redacted text. Keep `keys/`.
@@ -35,5 +36,6 @@ Nothing to switch on. To read a sealed record, pass the raw archive line, as a d
 ### Known limitations
 
 - Deleting `archive-index.db` resets `redacted_total`.
+- Only values are covered. A secret used as a field name in `data` stays readable, as before this change.
 - There is no ready-made `cryptography` wheel for Intel Macs, 32-bit Windows or 32-bit ARM with musl (Alpine); there it has to be built from source.
 - The dashboard does not show the sealing state yet. The reason and the fix are available in Python only.

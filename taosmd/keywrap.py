@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import errno
 import hashlib
 import itertools
 import json
@@ -85,6 +86,11 @@ HYBRID_RETRY_SECONDS = 5.0
 REWRAP_BATCH = 200
 HYBRID_TAIL_BYTES = 4096  # the part of the hybrid log a resumed verify must find unchanged
 HYBRID_SEGMENT_BYTES = 8 << 20  # one hashed segment of the hybrid log: the size of a hashing step
+
+# Errors that mean "this file system has no directory sync", not "the sync failed".
+_DIR_SYNC_SKIP = tuple(
+    e for e in (errno.EINVAL, errno.EBADF, getattr(errno, "ENOTSUP", None)) if e is not None
+)
 
 _BIN = getattr(os, "O_BINARY", 0)  # Windows: no newline translation of raw key bytes
 _os_write = os.write  # a seam: tests make writes short or failing
@@ -368,21 +374,68 @@ def _scan(path: Path) -> list[str]:
         return []
 
 
-def _fsync_dir(path: Path) -> None:
+# Directories whose last sync failed, so an entry in them may not survive a power
+# loss. A failed sync does not fail a wrap: the only thing left to do then would be
+# to blank the secret, a sure loss in place of a possible one. It is logged and
+# tried again at the next sync, and no spool file or key is deleted until the
+# directories of the hybrid wraps that replace it are synced (``_dirs_durable``).
+_DIRS_UNSYNCED: set[Path] = set()
+_DIRS_WARNED: set[Path] = set()
+
+
+def _sync_dir_once(path: Path) -> bool:
+    """fsync a directory. True when done, gone, or not a thing this platform can do."""
+    if getattr(os, "O_DIRECTORY", None) is None:  # Windows
+        return True
     try:
-        fd = os.open(str(path), os.O_RDONLY)
-    except OSError:
-        return
+        fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        return exc.errno in _DIR_SYNC_SKIP
     try:
         os.fsync(fd)
-    except OSError:
-        pass
+        return True
+    except OSError as exc:
+        return exc.errno in _DIR_SYNC_SKIP
     finally:
         os.close(fd)
 
 
+def _fsync_dir(path: Path) -> bool:
+    """Sync ``path``, and every directory whose sync failed before. False when ``path`` failed."""
+    for d in {path, *tuple(_DIRS_UNSYNCED)}:
+        if _sync_dir_once(d):
+            _DIRS_UNSYNCED.discard(d)
+            _DIRS_WARNED.discard(d)
+        else:
+            _DIRS_UNSYNCED.add(d)
+            if d not in _DIRS_WARNED:
+                _DIRS_WARNED.add(d)
+                logger.warning("a sync of a key directory failed; it is tried again at the next key write")
+    return path not in _DIRS_UNSYNCED
+
+
+def _dirs_durable(keys_dir: Path) -> bool:
+    """Are the directories that lead to the hybrid log and the install key on disk?
+
+    Synced here without conditions, so a sync that failed in an earlier process
+    counts too.
+    """
+    ok = [_fsync_dir(d) for d in (keys_dir / WRAPS_DIR, keys_dir, keys_dir.parent)]
+    return all(ok) and not any(d in _DIRS_UNSYNCED for d in keys_dir.parents)
+
+
 def _ensure_dir(path: Path) -> None:
+    """Make ``path`` (0700) and sync the parent of every directory this created."""
+    parents = []
+    d = path
+    while d != d.parent and not _exists(d):
+        d = d.parent
+        parents.append(d)
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for p in reversed(parents):
+        _fsync_dir(p)
     if os.name == "posix":
         try:
             os.chmod(path, 0o700)
@@ -1066,6 +1119,8 @@ class Sealer:
         self._spool_counts: dict[str, int] = {}
         self._index = _LogIndex()
         self._mu = threading.RLock()  # one wrap or re-wrap step at a time per Sealer
+        self._spooled_here = False  # this process wrote a spool wrap that no drain has looked at
+        self.drain_due = False  # ... and hybrid has worked since: the spool can be drained now
         _SEALERS.add(self)
         self._token = next(_TOKENS)
         self._finalizer = weakref.finalize(self, _drop_state, self._token)
@@ -1343,14 +1398,28 @@ class Sealer:
         with self._mu:
             return self._wrap(dek, dek_id, line_key)
 
-    def rewrap_step(self, it):
+    def rewrap_step(self, it, timeout: float | None = None):
         """The next step of a ``rewrap_iter`` generator, or None when it is done.
 
         One step at a time per Sealer, so a re-wrap running in a worker thread never
-        interleaves with a wrap's changes to the in-memory key and counters.
+        interleaves with a wrap's changes to the in-memory key and counters. With
+        ``timeout`` it raises LockTimeout, and takes no step, when another wrap or
+        step is still busy after that many seconds.
         """
-        with self._mu:
+        if not self._mu.acquire(timeout=-1 if timeout is None else max(timeout, 0)):
+            raise LockTimeout("another key operation is still running")
+        try:
             return next(it, None)
+        finally:
+            self._mu.release()
+
+    def take_drain_due(self) -> bool:
+        """True once after hybrid wraps work again and this process left spool wraps behind."""
+        with self._mu:
+            due, self.drain_due = self.drain_due, False
+            if due:
+                self._spooled_here = False
+            return due
 
     def _wrap(self, dek: bytes, dek_id: str, line_key: str | None = None) -> str:
         """Wrap ``dek`` and persist the wrap (fsynced). Returns ``"hybrid"`` or ``"spool"``.
@@ -1371,6 +1440,7 @@ class Sealer:
                 self.counts["hybrid"] += 1
                 self._open_reason = None
                 self._set("ready", None)
+                self.drain_due = self._spooled_here
                 return "hybrid"
             except SealingUnavailable as exc:
                 why = exc.reason
@@ -1403,6 +1473,7 @@ class Sealer:
             self._set("unavailable", reason)
             raise SealingUnavailable(reason) from None
         self.counts["spooled"] += 1
+        self._spooled_here = True
         self._set("spooled", why or "wrap_failed")
         return "spool"
 
@@ -1923,6 +1994,10 @@ class Sealer:
                       or not self._segments_hold(keys, binding["segs"])):
                     # The hybrid log is not what the verify read (hashed again, from 0, every
                     # segment): nothing is deleted and the next pass verifies again.
+                    keep = True
+                elif not _dirs_durable(self.keys_dir):
+                    # The hybrid wraps were read back, but a power loss could still
+                    # take the directory entry of their log: the spool stays.
                     keep = True
                 else:
                     _crash("rewrap_before_unlink_file")

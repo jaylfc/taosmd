@@ -382,8 +382,10 @@ def test_a_forked_child_gets_the_locks(kw, tmp_path):
 def test_rewrap_verify_does_not_hold_the_spool_lock(kw, monkeypatch, tmp_path):
     keys = tmp_path / "keys"
     h = _spool_some(kw, monkeypatch, keys, n=6)
-    real = h._opens_to
+    # _opens_to runs while wrapping; only the verify calls _matching_entry directly.
+    real = h._matching_entry
     seen = []
+    monkeypatch.setattr(h, "_opens_to", lambda idx, dek_id, dek: real(idx, dek_id, dek) is not None)
 
     def probing(idx, dek_id, dek):
         result = {}
@@ -401,9 +403,9 @@ def test_rewrap_verify_does_not_hold_the_spool_lock(kw, monkeypatch, tmp_path):
         seen.append(result["ok"])
         return real(idx, dek_id, dek)
 
-    monkeypatch.setattr(h, "_opens_to", probing)
+    monkeypatch.setattr(h, "_matching_entry", probing)
     h.rewrap_spool(batch=2)
-    assert seen and all(seen)
+    assert seen == [True] * 6
 
 
 def test_spool_lock_timeout_is_retried_before_redacting(kw, monkeypatch, tmp_path):
@@ -719,21 +721,21 @@ def test_a_log_that_grows_after_verification_is_not_deleted(kw, monkeypatch, tmp
     keys = tmp_path / "keys"
     h = _spool_some(kw, monkeypatch, keys, n=2)
     (log,) = _spool_logs(keys)
-    real = h._opens_to
+    # _opens_to runs while wrapping; only the verify calls _matching_entry directly.
+    real = h._matching_entry
     state = {"n": 0}
+    monkeypatch.setattr(h, "_opens_to", lambda idx, dek_id, dek: real(idx, dek_id, dek) is not None)
 
     def growing(idx, dek_id, dek):
         state["n"] += 1
-        if state["n"] == 1:  # during the verify of the first pass
-            pass
-        if state["n"] == 2:
+        if state["n"] == 2:  # the last entry of the verify
             with open(log, "ab") as f:
                 f.write(b"\n")  # something appended to the closed file after it was read
         return real(idx, dek_id, dek)
 
-    # count only the verify-phase calls: the append phase also calls _opens_to
-    monkeypatch.setattr(h, "_opens_to", growing)
+    monkeypatch.setattr(h, "_matching_entry", growing)
     h.rewrap_spool(batch=100)
+    assert state["n"] == 2
     assert log.exists() and list((keys / "spool").glob("*.key"))
 
 

@@ -205,12 +205,12 @@ The job queue is single-process. All agents queue against the same embedding ser
 
 Disk: the shared stores grow with every agent's writes. Run `taosmd agent list` (add `--json` for scripts) to see per-agent chunk counts and last ingest, and spot the agents that are running away.
 
-Backups: back up the entire data directory as one unit. The shared stores (`vector-memory.db`, `knowledge-graph.db`, `archive-index.db`), `agents.json` and the `archive/` directory must stay consistent with each other; partial backups risk dangling references.
+Backups: back up the entire data directory as one unit. The shared stores (`vector-memory.db`, `knowledge-graph.db`, `archive-index.db`), `agents.json` and the `archive/` directory must stay consistent with each other; partial backups risk dangling references. Stop taosmd before you copy, or copy from a file system snapshot: a copy taken while taosmd writes can hold files from different moments.
 
 The `keys/` folder opens the secrets sealed in the archive, so decide which kind of copy you are making:
 
-- **A full restore copy** holds the whole data directory, `keys/` included. It can open every sealed secret after a restore, and so can anyone who gets hold of it: protect it like the keys themselves, also when you move it to another disk or machine.
-- **A copy to share or keep off-site** leaves `keys/` out. It shows the redacted text only. It cannot open the sealed secrets, so it is not enough for a full restore unless you also hold a copy of `keys/` somewhere else.
+- **A full restore copy** holds the whole data directory, `keys/` included. It can open every sealed secret after a restore, and so can anyone who gets hold of it: protect it like the keys themselves, also when you move it to another disk or machine. `keys/` and `archive/` must be from the same moment: an older `keys/` does not hold the keys of newer records, and those secrets can then never be opened. Before you delete the original, open the copy and check that a sealed record still opens with `await archive.reveal(line)`.
+- **A copy to share or keep off-site** leaves `keys/` out. It shows secret values as redacted text and cannot open them, so it is not enough for a full restore unless you also hold a copy of `keys/` from the same moment somewhere else. Only values are covered: a secret used as a field name in `data` is neither redacted nor sealed and is readable in every copy.
 
 When you restore, put `keys/` back beside `archive-index.db` before you start taosmd.
 

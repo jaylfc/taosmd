@@ -335,6 +335,10 @@ class ArchiveStore:
     # most this long. Whatever is not drained stays on disk for the next open.
     INIT_DRAIN_SECONDS = 1.0
     CLOSE_DRAIN_SECONDS = 5.0
+    # A drain with a time limit waits this much longer for the step it is in. After
+    # that the step (a stalled disk, say) is left to its worker thread, so open and
+    # close always return; nothing is deleted before it was verified.
+    STEP_GRACE_SECONDS = 5.0
     # close() waits at most this long for records still being written.
     INFLIGHT_WAIT_SECONDS = 5.0
 
@@ -461,11 +465,21 @@ class ArchiveStore:
         if task is not None:
             await asyncio.gather(task, return_exceptions=True)
 
+    def _drain_if_due(self) -> None:
+        """Start a re-wrap when the hybrid wrap works again after this store spooled keys."""
+        task, sealer = self._rewrap_task, self._sealer
+        if self._closing or sealer is None or not sealer.drain_due:
+            return
+        if task is not None and not task.done() and task.get_loop() is asyncio.get_running_loop():
+            return  # still at work; the next record with a secret looks again
+        if sealer.take_drain_due():
+            self._rewrap_task = asyncio.ensure_future(self._background_rewrap())
+
     async def _background_rewrap(self) -> None:
         try:
             await self.rewrap_spool()
         except Exception:
-            logger.warning("could not re-wrap spooled secret keys on open", exc_info=True)
+            logger.warning("could not re-wrap spooled secret keys in the background", exc_info=True)
 
     async def close(self) -> None:
         self._closing = True
@@ -826,6 +840,9 @@ class ArchiveStore:
         ts = time.time()
         # Find secrets on the ORIGINAL text of every string leaf (summary and
         # all of data). ``derived`` is the redacted copy used for the index and FTS.
+        # The summary is first read the way JSON gives it back from the raw line (two
+        # surrogate halves are one character), so the span offsets fit the stored text.
+        summary = json.loads(json.dumps(summary))
         orig_summary = summary
         plain, red_summary, red_data, hits = self._scan_secrets(summary, data)
         if hits:
@@ -983,6 +1000,8 @@ class ArchiveStore:
                 self._legacy_map_watermark = seq
             if extra.get("sealing") == "unavailable" or extra.get("seal", {}).get("lost"):
                 self._count_redaction(ts)
+        if hits:
+            self._drain_if_due()
         return seq
 
     @property
@@ -1079,10 +1098,19 @@ class ArchiveStore:
         deadline = None if budget is None else time.monotonic() + budget
         it = sealer.rewrap_iter()
         while not self._closing:
-            if deadline is not None and time.monotonic() >= deadline:
-                report["complete"] = False
-                return report
-            step = await asyncio.to_thread(sealer.rewrap_step, it)
+            if deadline is None:
+                step = await asyncio.to_thread(sealer.rewrap_step, it)
+            else:
+                if time.monotonic() >= deadline:
+                    report["complete"] = False
+                    return report
+                left = deadline - time.monotonic() + self.STEP_GRACE_SECONDS
+                try:
+                    step = await asyncio.wait_for(asyncio.to_thread(sealer.rewrap_step, it, left), left)
+                except (asyncio.TimeoutError, keywrap.LockTimeout):
+                    logger.warning("re-wrapping secret keys is stuck; the rest is left for the next open")
+                    report["complete"] = False
+                    return report
             if step is None:
                 return report
             for k in ("rewrapped", "kept", "failed", "files_removed"):

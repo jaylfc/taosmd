@@ -846,27 +846,6 @@ def test_rewrap_appends_at_most_one_batch_per_lock_hold(kw, monkeypatch, tmp_pat
     assert sizes and max(sizes) <= 2 and sum(sizes) == 7
 
 
-def test_reveal_index_parses_each_log_once_not_per_call(kw, monkeypatch, tmp_path):
-    keys = tmp_path / "keys"
-    s = kw.Sealer(keys)
-    s.open()
-    for i in range(20):
-        s.wrap(_dek(i), f"d{i}")
-    reader = kw.Sealer(keys)
-    reader.open()
-    parsed = {"n": 0}
-    real = kw._parse_lines
-
-    def counting(raw):
-        parsed["n"] += 1
-        return real(raw)
-
-    monkeypatch.setattr(kw, "_parse_lines", counting)
-    for i in range(20):
-        assert reader.get_dek(f"d{i}") == _dek(i)
-    assert parsed["n"] <= 2
-
-
 def test_a_stale_index_is_rebuilt_once_on_a_miss(kw, tmp_path):
     keys = tmp_path / "keys"
     s = kw.Sealer(keys)

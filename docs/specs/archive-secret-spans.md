@@ -305,7 +305,19 @@ gone for good, so the number of such records and the time of the last one are ke
 number of keys waiting for a re-wrap. The count is written after the record is committed: if it
 fails, or the process dies in between, the record is safe and the count is one short. Deleting `archive-index.db` resets the total.
 
+### Directory syncs
+
+The parent of every key directory taosmd creates is synced. When a directory sync fails, the
+wrap still counts: failing it would blank the secret for good to avoid a possible loss. The
+failure is logged and tried again at the next directory sync. No spool file or key is deleted
+until `wraps/`, `keys/` and the folder above it are synced without an error.
+
 ### Re-wrap
+
+It runs on open, in the background, on close, and when a hybrid wrap succeeds after this
+process had to spool. On open and close it is limited in time, and a step that does not return
+(a stalled disk) is left behind after 5 more seconds, so open and close always go on.
+
 
 When the hybrid wrap is ready, `rewrap_spool()` runs off the event loop in bounded
 batches (200 entries) and takes NO archive lock: it only touches key files, under the
