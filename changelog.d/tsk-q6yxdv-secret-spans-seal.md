@@ -12,13 +12,16 @@
 
 - `/health` has a new field `sealing`: `ready`, `spooled` (the hybrid lock does not work, or some keys still wait to be moved to it), `unavailable` or `unknown` (no store open yet). `sealing_redacted` is true when a secret was blanked for good since the server started.
 
-- `GET /stats` has a new block `sealing`: the state, how many records had a secret blanked for good (`redacted_total`), when that last happened (`last_redacted_at`), and how many keys still wait for the hybrid lock (`waiting_for_rewrap`). The total is kept across restarts. If you set a server token, this route needs it; without one it is open, like every other route.
+- `GET /stats` has a new block `sealing`: the state, how many records had a secret blanked for good (`redacted_total`), when that last happened (`last_redacted_at`), and how many keys still wait for the hybrid lock (`waiting_for_rewrap`). `unsynced_key_dirs` is above 0 while the disk has not confirmed a new key folder. The total is kept across restarts. If you set a server token, this route needs it; without one it is open, like every other route.
+
+- A store remembers which install key it sealed with. If `keys/` is missing or holds another key, new secrets are locked with a local key until the right folder is back, and no new install key is made. When the old one is gone for good, `await archive.accept_install_key()` in Python goes on with a new key.
 
 - `taosmd migrate --import-legacy` says when the source has a `keys/` folder, which it does not copy.
 
 ### Changed
 
 - Secrets are now found in every text field of a record, not only `content`, `text`, `msg`, `query`, `body` and the summary.
+- Breaking: `archive.record()` raises `TypeError` before any write when `data` is not a dict.
 - `cryptography` 50.0.0 or newer is required (it was 42). Version 47 has the ML-KEM classes but cannot run them.
 
 ### How to use
@@ -35,7 +38,7 @@ Nothing to switch on. To read a sealed record, pass the raw archive line, as a d
 
 ### Known limitations
 
-- Deleting `archive-index.db` resets `redacted_total`.
+- Deleting `archive-index.db` resets `redacted_total` and the remembered install key.
 - Only values are covered. A secret used as a field name in `data` stays readable, as before this change.
 - There is no ready-made `cryptography` wheel for Intel Macs, 32-bit Windows or 32-bit ARM with musl (Alpine); there it has to be built from source.
 - The dashboard does not show the sealing state yet. The reason and the fix are available in Python only.

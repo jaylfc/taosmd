@@ -220,7 +220,10 @@ encoded is counted in `lost` and stays redacted while the rest are sealed.
    Entry in `keys/wraps/<recipient_kid>.jsonl`:
    `{v, alg: "HPKE-MLKEM768X25519-HKDFSHA256-A256GCM", line_key, dek_id,
    recipient_kid, wrapped_dek}`. About 1.6 KB per sealed record (base64); only
-   records with secrets are sealed. The wrap is read back before the line is written.
+   records with secrets are sealed. Every new wrap, hybrid or spool, is read back from its log
+   and opened before the line is written; one that does not give the same key is cut off
+   again and the next way in this list is used. The read can come from the page cache, so
+   this catches mistakes of taosmd and of the file system, not a disk that fails later.
 2. **Spool** (the hybrid wrap cannot run on this install, or its key fails the
    round trip). One 32-byte key per spool file, `keys/spool/<kid>.key` (0600, dir
    0700, created exclusively, fsynced, read back before first use). Entry in
@@ -305,13 +308,25 @@ gone for good, so the number of such records and the time of the last one are ke
 number of keys waiting for a re-wrap. The count is written after the record is committed: if it
 fails, or the process dies in between, the record is safe and the count is one short. Deleting `archive-index.db` resets the total.
 
+### One install key per store
+
+The id of the install key is kept in `archive_settings` (`sealing_install_key_id`) from the
+first record sealed with it. While it is set, taosmd makes no other install key and seals to no
+other: if `keys/` does not hold that key, the state is `spooled` with the reason `key_replaced`.
+So a store that ran for a while without its `keys/` loses nothing when the folder is copied back:
+spool files have names of their own and survive the copy, and the re-wrap then moves them. If the
+old key is gone for good, `await archive.accept_install_key()` gives it up; secrets sealed with it
+can then never be opened. The id goes with `archive-index.db`: without that file, a store without
+`keys/` cannot know that it had a key, and makes a new one.
+
 ### Directory syncs
 
 The parent of every key directory taosmd creates is synced. When a directory sync fails, the
 wrap still counts: failing it would blank the secret for good to avoid a possible loss. The
 failure is logged and tried again at the next directory sync. Accepted risk: if the power fails
 after a sync error and before a retry succeeds, the key folder entry can be lost and that secret
-no longer opens; its redacted record stays. The folders of the archive follow the same rule. No spool file or key is deleted
+no longer opens; its redacted record stays. The folders of the archive follow the same rule.
+`unsynced_key_dirs` in `sealing_status()` and in `GET /stats` is above 0 while a sync is owed. No spool file or key is deleted
 until `wraps/`, `keys/` and the folder above it are synced without an error.
 
 ### Re-wrap

@@ -35,7 +35,8 @@ def _cannot_seal(monkeypatch, store):
 async def test_the_total_survives_a_reopen(tmp_path, monkeypatch):
     store = await _open(tmp_path)
     assert store.sealing_summary() == {
-        "state": "ready", "redacted_total": 0, "last_redacted_at": None, "waiting_for_rewrap": 0}
+        "state": "ready", "redacted_total": 0, "last_redacted_at": None, "waiting_for_rewrap": 0,
+        "unsynced_key_dirs": 0}
     await store.record("conversation", {"content": "sealed " + TOKEN})
     assert store.sealing_summary()["redacted_total"] == 0, "a sealed secret is not a lost one"
     _cannot_seal(monkeypatch, store)
@@ -111,7 +112,7 @@ async def test_stats_show_counts_and_times_only(tmp_path, monkeypatch):
     _cannot_seal(monkeypatch, stores["archive"])
     await stores["archive"].record("conversation", {"content": "key " + TOKEN}, agent_name="agent-x")
     out = (await api.dashboard_stats(data_dir=str(tmp_path)))["sealing"]
-    assert set(out) == {"state", "redacted_total", "last_redacted_at", "waiting_for_rewrap"}
+    assert set(out) == {"state", "redacted_total", "last_redacted_at", "waiting_for_rewrap", "unsynced_key_dirs"}
     assert out["redacted_total"] == 1 and out["waiting_for_rewrap"] == 0
     assert "agent-x" not in json.dumps(out)
 

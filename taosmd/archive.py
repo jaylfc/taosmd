@@ -366,7 +366,8 @@ class ArchiveStore:
                 skip.add(os.path.join(base, sub) + os.sep)
         self._keys_skip = tuple(skip)
         self._rewrap_task: asyncio.Task | None = None
-        self._closing = False
+        self._closing = False  # stops a re-wrap between two steps
+        self._shutting = False  # close() has begun: no new background re-wrap
         self._sealer: keywrap.Sealer | None = None
         self._conn: sqlite3.Connection | None = None
         self._current_file: Any = None
@@ -444,18 +445,20 @@ class ArchiveStore:
         # Sealing has its own state and never makes init fail: Sealer.open()
         # does not raise, and a failed re-wrap only leaves the spool in place.
         self._sealer = keywrap.Sealer(self._keys_dir, refuse=self._keys_refuse)
+        self._sealer.known_kid = self._read_install_key_id()
         self._sealer.open()
         # Re-wrapping spooled keys: a bounded pass here (a process that opens the
         # store, records and exits still makes progress), the rest in a background
         # task. The re-wrap takes no archive lock (it only touches key files, under
         # the keywrap file locks), so a task left behind on a finished loop can
         # never strand a lock.
-        self._closing = False
+        self._closing = self._shutting = False
         try:
             drained = await self.rewrap_spool(budget=self.INIT_DRAIN_SECONDS)
         except Exception:
             logger.warning("could not re-wrap spooled secret keys on open", exc_info=True)
             drained = {"complete": True}
+        self._remember_install_key()
         if not drained.get("complete", True):
             self._rewrap_task = asyncio.ensure_future(self._background_rewrap())
 
@@ -468,7 +471,7 @@ class ArchiveStore:
     def _drain_if_due(self) -> None:
         """Start a re-wrap when the hybrid wrap works again after this store spooled keys."""
         task, sealer = self._rewrap_task, self._sealer
-        if self._closing or sealer is None or not sealer.drain_due:
+        if self._shutting or sealer is None or not sealer.drain_due:
             return
         if task is not None and not task.done() and task.get_loop() is asyncio.get_running_loop():
             return  # still at work; the next record with a secret looks again
@@ -480,9 +483,10 @@ class ArchiveStore:
             await self.rewrap_spool()
         except Exception:
             logger.warning("could not re-wrap spooled secret keys in the background", exc_info=True)
+        self._remember_install_key()
 
     async def close(self) -> None:
-        self._closing = True
+        self._closing = self._shutting = True
         task, self._rewrap_task = self._rewrap_task, None
         if task is not None and not task.done() and task.get_loop() is asyncio.get_running_loop():
             task.cancel()
@@ -493,6 +497,7 @@ class ArchiveStore:
             await self.rewrap_spool(budget=self.CLOSE_DRAIN_SECONDS)
         except Exception:
             logger.warning("could not re-wrap spooled secret keys on close", exc_info=True)
+        self._remember_install_key()
         self._closing = True
         # Records in flight (a wrap off the loop, a transaction) finish first.
         # A record abandoned mid-wrap on a loop that no longer runs can never finish,
@@ -696,7 +701,7 @@ class ArchiveStore:
         return self._current_file, str(path)
 
     @staticmethod
-    def _check_record_args(event_type, data, agent_name, app_id, project, summary) -> None:
+    def _check_record_args(data, summary) -> None:
         """TypeError before any write for arguments the store cannot hold.
 
         Master rejected a non-string summary before writing anything, and a value
@@ -707,10 +712,6 @@ class ArchiveStore:
             raise TypeError(f"summary must be a string, not {type(summary).__name__}")
         if not isinstance(data, dict):
             raise TypeError(f"data must be a dict, not {type(data).__name__}")
-        for name, value in (("event_type", event_type), ("agent_name", agent_name),
-                            ("app_id", app_id), ("project", project)):
-            if value is not None and not isinstance(value, (str, int, float, bytes)):
-                raise TypeError(f"{name} must be a string, number or None, not {type(value).__name__}")
 
     def _scan_secrets(self, summary: str, data: dict):
         """Find every secret on the ORIGINAL text of the summary and of every string leaf.
@@ -818,7 +819,7 @@ class ArchiveStore:
         if event_type in USER_ACTIVITY_EVENTS and not self._user_tracking_enabled:
             return -1
 
-        self._check_record_args(event_type, data, agent_name, app_id, project, summary)
+        self._check_record_args(data, summary)
         self._inflight += 1
         try:
             return await self._record_checked(event_type, data, agent_name, app_id, summary, project)
@@ -852,6 +853,9 @@ class ArchiveStore:
 
         prep = None
         if hits:
+            # Another process may have made the install key since this store was opened.
+            if self._sealer is not None and not self._sealer.known_kid and self._conn is not None:
+                self._sealer.known_kid = self._read_install_key_id()
             # The wrap (key locks, fsync) happens off the event loop and BEFORE the
             # archive write lock: a record that waits for a key lock must not make
             # plain records wait behind it. Records are ordered by the write lock as
@@ -987,6 +991,8 @@ class ArchiveStore:
                 if move_watermark:
                     self._raise_setting_to(self.LEGACY_MAP_WATERMARK_KEY, seq)
 
+                if hits and prep is not None:
+                    self._store_install_key_id()
                 self._conn.commit()
             except BaseException:
                 try:
@@ -1015,6 +1021,57 @@ class ArchiveStore:
     # ------------------------------------------------------------------
     # Sealed secrets
     # ------------------------------------------------------------------
+
+    INSTALL_KEY_ID_KEY = "sealing_install_key_id"
+
+    def _read_install_key_id(self) -> str | None:
+        row = self._conn.execute(
+            "SELECT value FROM archive_settings WHERE key = ?", (self.INSTALL_KEY_ID_KEY,)
+        ).fetchone()
+        return str(row[0]) if row and row[0] else None
+
+    def _store_install_key_id(self) -> None:
+        """Note the install key on the open transaction, once. The first one stays."""
+        kid = self._sealer.sealing_kid() if self._sealer is not None else None
+        if kid is None or self._sealer.known_kid:
+            return
+        self._conn.execute(
+            "INSERT INTO archive_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
+            (self.INSTALL_KEY_ID_KEY, kid),
+        )
+
+    def _remember_install_key(self) -> None:
+        """``_store_install_key_id`` outside a record. Never raises."""
+        if self._conn is None or self._sealer is None or self._sealer.known_kid or self._conn.in_transaction:
+            return
+        try:
+            self._store_install_key_id()
+            self._conn.commit()
+            self._sealer.known_kid = self._read_install_key_id()
+        except sqlite3.Error as exc:
+            logger.warning("could not note the install key id (%s); tried again later", type(exc).__name__)
+            try:
+                self._conn.rollback()
+            except sqlite3.Error:
+                pass
+
+    async def accept_install_key(self) -> str | None:
+        """Give up the install key this store sealed with, and go on with another.
+
+        For one case only: the state is ``key_replaced`` and the old ``keys/`` folder is
+        gone for good. Secrets sealed with the old key can then never be opened. The key
+        now in ``keys/`` is used; without one, the next secret makes a new key. Returns
+        the id that was given up. Python API only.
+        """
+        async with self._write_lock:
+            if self._conn is None:
+                raise RuntimeError("ArchiveStore is not initialised")
+            old = self._read_install_key_id()
+            self._conn.execute("DELETE FROM archive_settings WHERE key = ?", (self.INSTALL_KEY_ID_KEY,))
+            self._conn.commit()
+            self._sealer.known_kid = None
+        await asyncio.to_thread(self._sealer.reopen)
+        return old
 
     SEALING_REDACTED_KEY = "sealing_redacted_total"
     SEALING_REDACTED_AT_KEY = "sealing_redacted_last_at"
@@ -1051,7 +1108,8 @@ class ArchiveStore:
 
         ``redacted_total`` counts records in which a secret was blanked for good
         and, with ``last_redacted_at``, outlives a restart. ``waiting_for_rewrap``
-        is None when the key logs cannot be listed.
+        is None when the key logs cannot be listed. ``unsynced_key_dirs`` is not 0
+        after a directory sync failed and until a later one works.
         """
         row = self._conn.execute(
             "SELECT value FROM archive_settings WHERE key = ?", (self.SEALING_REDACTED_AT_KEY,)
@@ -1066,6 +1124,7 @@ class ArchiveStore:
             "redacted_total": self._read_int_setting(self.SEALING_REDACTED_KEY),
             "last_redacted_at": last,
             "waiting_for_rewrap": status["spooled_entries"],
+            "unsynced_key_dirs": status.get("unsynced_key_dirs", 0),
         }
 
     def sealing_status(self) -> dict:

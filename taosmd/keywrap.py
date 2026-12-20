@@ -175,6 +175,13 @@ REASONS: dict[str, tuple[str, str]] = {
         "sealed under a local spool key; earlier sealed secrets cannot be opened until the key is back.",
         _BACKUP_FIX,
     ),
+    "key_replaced": (
+        _LIMITED + "the install key is missing or is not the one this store sealed secrets with. Memory still "
+        "works. Secrets in new messages are sealed under a local spool key; earlier sealed secrets cannot be "
+        "opened until the right key is back.",
+        "Fix: copy the saved keys/ folder into place, over the current one without deleting it, and restart. "
+        "If the old key is gone for good, see ArchiveStore.accept_install_key().",
+    ),
     "roundtrip_failed": (
         _LIMITED + "the install key failed its self-test. Memory still works. Secrets in new messages are "
         "sealed under a local spool key; earlier sealed secrets may not open.",
@@ -426,6 +433,12 @@ def _dirs_durable(keys_dir: Path) -> bool:
     return all(ok) and not any(d in _DIRS_UNSYNCED for d in keys_dir.parents)
 
 
+def _unsynced_dirs(keys_dir: Path) -> int:
+    """How many directories of this key folder, or above it, still wait for a sync."""
+    return sum(1 for d in tuple(_DIRS_UNSYNCED)
+               if d == keys_dir or keys_dir in d.parents or d in keys_dir.parents)
+
+
 def _ensure_dir(path: Path) -> None:
     """Make ``path`` (0700) and sync the parent of every directory this created."""
     parents = []
@@ -543,8 +556,30 @@ def _append_lines(path: Path, entries: list[dict]) -> None:
         _fsync_dir(path.parent)
 
 
-def _append_line(path: Path, entry: dict) -> None:
+def _append_checked(path: Path, entry: dict, opens) -> None:
+    """Append one wrap, read it back from the log and open it. Caller holds the lock.
+
+    ``opens(entry)`` says whether the entry as read gives the key that was wrapped.
+    A wrap that does not is cut off again and WrapError is raised, so no line is ever
+    written for it. The read may come from the page cache: this catches mistakes of
+    ours and of the file system, not a disk that loses data later.
+    """
+    new = not _exists(path)
+    start = 0 if new else os.stat(path).st_size
     _append_lines(path, [entry])
+    try:
+        with open(path, "rb") as f:
+            f.seek(start)
+            got, bad, torn = _parse_lines(f.read())
+        if len(got) == 1 and not bad and not torn and opens(got[0]):
+            return
+    except (WrapError, OSError):
+        pass
+    if new:
+        os.unlink(path)
+    else:
+        os.truncate(path, start)
+    raise WrapError("a new wrap did not read back")
 
 
 def _parse_lines(raw: bytes) -> tuple[list[dict], int, bool]:
@@ -1110,6 +1145,9 @@ class Sealer:
         self.reason: str | None = "sealing_error"
         self.kid: str | None = None
         self._keys: _Keys | None = None
+        # The id of the install key this store sealed with, from the store itself (set by
+        # the archive). While it is set, no other key is minted or sealed to.
+        self.known_kid: str | None = None
         self._had_key = False
         self._capable = False  # hybrid can work on this install (library + ML-KEM)
         self._aes_ok = False
@@ -1137,6 +1175,15 @@ class Sealer:
 
     def close(self) -> None:
         self._finalizer()
+
+    def reopen(self) -> None:
+        """Look at the key files again, as on open."""
+        with self._mu:
+            self._hybrid_retry_at = 0.0
+            self.open()
+            # Spooled records wait for the key that is now accepted.
+            self.drain_due = False
+            self._spooled_here = True
 
     def open(self) -> None:
         try:
@@ -1183,6 +1230,10 @@ class Sealer:
                 keys.bad = reason
             self._open_reason = reason
             self._set("spooled", reason)
+            return
+        if self.known_kid and (keys is None or keys.kid != self.known_kid):
+            self._open_reason = "key_replaced"
+            self._set("spooled", "key_replaced")
             return
         if keys is not None and not _roundtrip(keys):
             keys.bad = "roundtrip_failed"  # sticky until the key file changes
@@ -1233,6 +1284,7 @@ class Sealer:
             "fix": fix,
             "counts": dict(self.counts),
             "spooled_entries": spooled,
+            "unsynced_key_dirs": _unsynced_dirs(self.keys_dir),
             "orphan_spool_keys": self._orphan_spool_keys(),
             "public_key_file": self._keys.public_file if self._keys else None,
             "reveal": bool(self._keys and self._keys.private is not None and not self._keys.bad),
@@ -1240,7 +1292,24 @@ class Sealer:
 
     # ---------------------------------------------------------------- hybrid
 
+    def sealing_kid(self) -> str | None:
+        """The id of the tested install key, once hybrid wraps to it exist. Else None."""
+        keys = self._keys
+        if keys is None or not keys.tested or keys.bad or keys.public_file == "mismatch":
+            return None
+        try:
+            return keys.kid if _exists(self._hybrid_log(keys.kid)) else None
+        except OSError:
+            return None
+
     def _ensure_hybrid(self) -> _Keys:
+        """The usable install key, and only the one this store is known to seal with."""
+        keys = self._usable_key()
+        if self.known_kid and keys.kid != self.known_kid:
+            raise SealingUnavailable("key_replaced")
+        return keys
+
+    def _usable_key(self) -> _Keys:
         """The usable install key, re-checked against the file on disk each time.
 
         A key file that changed or vanished since it was loaded is reloaded, never
@@ -1275,10 +1344,11 @@ class Sealer:
             if keys is None or keys.private is None or reason is not None:
                 raise SealingUnavailable(reason or "key_unreadable")
         else:
-            keys, reason = _load_keys(self.keys_dir, mint=not self._had_key, repair=True)
+            mint = not self._had_key and not self.known_kid
+            keys, reason = _load_keys(self.keys_dir, mint=mint, repair=True)
             if reason is not None or keys is None:
                 if keys is None and reason is None:
-                    reason = "key_unreadable"
+                    reason = "key_replaced" if self.known_kid else "key_unreadable"
                 raise SealingUnavailable(reason or "wrap_failed")
         self._keys, self.kid, self._had_key = keys, keys.kid, True
         if not _roundtrip(keys):
@@ -1307,7 +1377,7 @@ class Sealer:
         entry = self._hybrid_entry(keys, dek, dek_id, line_key)
         with _KeysLock(self.keys_dir):
             _ensure_dir(self.keys_dir / WRAPS_DIR)
-            _append_line(self._hybrid_log(keys.kid), entry)
+            _append_checked(self._hybrid_log(keys.kid), entry, lambda e: self._open_hybrid(e) == dek)
         _crash("hybrid_appended")
 
     def _open_raw(self, wrapped: bytes, info: bytes) -> bytes:
@@ -1377,7 +1447,7 @@ class Sealer:
             skid, key = self._spool_key_locked()
             nonce = os.urandom(12)
             ct = AESGCM(key).encrypt(nonce, dek, _spool_aad(V, ALG_SPOOL, line_key, dek_id, skid))
-            _append_line(
+            _append_checked(
                 self._spool_log(skid),
                 {
                     "v": V,
@@ -1388,6 +1458,7 @@ class Sealer:
                     "nonce": _b64e(nonce),
                     "wrapped_dek": _b64e(ct),
                 },
+                lambda e: self._open_spool(e) == dek,
             )
             self._spool_counts[skid] = self._spool_count(skid) + 1
             _crash("spool_appended")
