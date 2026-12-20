@@ -6,7 +6,9 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import stat
+from pathlib import Path
 
 import pytest
 
@@ -1068,4 +1070,146 @@ async def test_rebuild_reads_each_outside_file_once(tmp_path, monkeypatch):
     monkeypatch.setattr(arc, "_archive_file_for", lambda p: looked_up.append(p) or real(p))
     arc._rows_outside(arc._iter_archive_files())
     assert len(looked_up) == 1
+    await arc.close()
+
+
+def _write_repeated_seq(day: Path, seq: int, summaries: list[str]) -> None:
+    """Write two raw lines sharing one seq, one per summary."""
+    records = [
+        {
+            "timestamp": 1000.0 + index,
+            "event_type": "conversation",
+            "agent_name": "a",
+            "app_id": None,
+            "project": None,
+            "summary": summary,
+            "data": {"text": summary},
+            "seq": seq,
+        }
+        for index, summary in enumerate(summaries)
+    ]
+    day.parent.mkdir(parents=True, exist_ok=True)
+    day.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+
+
+def _id_map(arc) -> dict[int, str]:
+    return {
+        row["id"]: json.loads(row["data_json"])["text"]
+        for row in arc._conn.execute("SELECT id, data_json FROM archive_index")
+    }
+
+
+def _sidecar(root: Path) -> str:
+    path = root / "archive" / ArchiveStore.LEGACY_ID_MAP
+    return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+async def _seed_index_pointing_at_second(root: Path, seq: int = 7) -> None:
+    """Give the second of the two repeated-seq lines the seq id in the index.
+
+    This is the shape the bug breaks: the index keeps line two under seq 7,
+    so line one is the loser and its id must survive rebuilds.
+    """
+    arc = ArchiveStore(archive_dir=str(root / "archive"), index_path=str(root / "index.db"))
+    await arc.init()
+    line = root / "archive" / "2020" / "01" / "01.jsonl"
+    record = json.loads(line.read_text(encoding="utf-8").splitlines()[1])
+    arc._conn.execute(
+        """INSERT INTO archive_index
+           (id, timestamp, event_type, agent_name, app_id, project, summary, file_path, line_number, data_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            seq,
+            record["timestamp"],
+            record["event_type"],
+            record["agent_name"],
+            record["app_id"],
+            record["project"],
+            record["summary"],
+            str(line),
+            2,
+            json.dumps(record["data"], default=str),
+        ),
+    )
+    arc._conn.commit()
+    await arc.close()
+
+
+async def _rebuild_ids(root: Path) -> dict[int, str]:
+    arc = ArchiveStore(archive_dir=str(root / "archive"), index_path=str(root / "index.db"))
+    await arc.init()
+    try:
+        await arc.rebuild()
+        return _id_map(arc)
+    finally:
+        await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_repeated_seq_keeps_ids_stable(tmp_path):
+    """Two lines sharing a seq: ids and texts identical after three rebuilds of one open store."""
+    root = tmp_path
+    day = root / "archive" / "2020" / "01" / "01.jsonl"
+    _write_repeated_seq(day, 7, ["first", "second"])
+    await _seed_index_pointing_at_second(root)
+    expected = {7: "second", 8: "first"}
+    arc = ArchiveStore(archive_dir=str(root / "archive"), index_path=str(root / "index.db"))
+    await arc.init()
+    try:
+        for _ in range(3):
+            await arc.rebuild()
+            assert _id_map(arc) == expected
+    finally:
+        await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_repeated_seq_keeps_ids_across_reopen(tmp_path):
+    """Same, closing and reopening the store between rebuilds."""
+    root = tmp_path
+    day = root / "archive" / "2020" / "01" / "01.jsonl"
+    _write_repeated_seq(day, 7, ["first", "second"])
+    await _seed_index_pointing_at_second(root)
+    expected = {7: "second", 8: "first"}
+    for _ in range(3):
+        assert await _rebuild_ids(root) == expected
+
+
+@pytest.mark.asyncio
+async def test_rebuild_repeated_seq_keeps_ids_after_copytree(tmp_path):
+    """The same on a store copied with shutil.copytree while the original exists."""
+    root = tmp_path
+    day = root / "archive" / "2020" / "01" / "01.jsonl"
+    _write_repeated_seq(day, 7, ["first", "second"])
+    await _seed_index_pointing_at_second(root)
+    expected = {7: "second", 8: "first"}
+    first = await _rebuild_ids(root)
+    assert first == expected
+    # Copy the whole store (raw files and index) while the original exists.
+    shutil.copytree(root, tmp_path / "copy")
+    for _ in range(3):
+        assert await _rebuild_ids(tmp_path / "copy") == expected
+
+
+@pytest.mark.asyncio
+async def test_rebuild_no_repeated_seq_adds_no_legacy_map_entries(tmp_path):
+    """A store with no repeated seq gains no sidecar entries on rebuild."""
+    root = tmp_path
+    day = root / "archive" / "2020" / "01" / "01.jsonl"
+    _write_repeated_seq(day, 1, ["one", "two"])
+    _write_repeated_seq(day, 2, ["three", "four"])
+    # Rewrite so the two files carry distinct seqs, not a repeated pair.
+    records = [
+        json.loads(line) for line in day.read_text(encoding="utf-8").splitlines()
+    ]
+    for index, record in enumerate(records):
+        record["seq"] = index + 1
+    day.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+
+    arc = ArchiveStore(archive_dir=str(root / "archive"), index_path=str(root / "index.db"))
+    await arc.init()
+    before = _sidecar(root)
+    await arc.rebuild()
+    after = _sidecar(root)
+    assert before == after, (before, after)
     await arc.close()
