@@ -207,7 +207,12 @@ Disk: the shared stores grow with every agent's writes. Run `taosmd agent list` 
 
 Backups: back up the entire data directory as one unit. The shared stores (`vector-memory.db`, `knowledge-graph.db`, `archive-index.db`), `agents.json` and the `archive/` directory must stay consistent with each other; partial backups risk dangling references.
 
-Keep the `keys/` folder out of that backup and store a copy of it somewhere else. It holds the keys that open the secrets sealed in the archive: a backup with both lets anyone who gets it read them, and a backup without any copy of `keys/` cannot open them after a restore. Restore `keys/` beside `archive-index.db` before you start taosmd.
+The `keys/` folder opens the secrets sealed in the archive, so decide which kind of copy you are making:
+
+- **A full restore copy** holds the whole data directory, `keys/` included. It can open every sealed secret after a restore, and so can anyone who gets hold of it: protect it like the keys themselves, also when you move it to another disk or machine.
+- **A copy to share or keep off-site** leaves `keys/` out. It shows the redacted text only. It cannot open the sealed secrets, so it is not enough for a full restore unless you also hold a copy of `keys/` somewhere else.
+
+When you restore, put `keys/` back beside `archive-index.db` before you start taosmd.
 
 ## Per-agent settings
 

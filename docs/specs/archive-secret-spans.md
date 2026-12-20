@@ -247,7 +247,9 @@ not protect a copy of the whole data directory. What was checked: `taosmd migrat
 --import-legacy` copies the archive and not `keys/`, and says so; `export_day` returns the
 stored lines (redacted text plus ciphertext) and no key; the sync merge covers the vector
 and graph databases, neither the archive nor `keys/`. A copy of the data directory made by
-hand or by another program does carry both, so the docs ask for `keys/` to be stored apart. Old copies count too: someone who kept
+hand or by another program does carry both. That is right for a full restore copy, which
+must be protected like the keys themselves; a copy to share or keep off-site leaves `keys/`
+out and cannot open the sealed secrets. Old copies count too: someone who kept
 the spool key and log from before the re-wrap can still open those secrets.
 
 ### Keys
@@ -301,7 +303,7 @@ true when a secret was blanked since the process started. Reason, counts and fix
 gone for good, so the number of such records and the time of the last one are kept in
 `archive_settings` and outlive a restart; `GET /stats` shows them under `sealing`, with the
 number of keys waiting for a re-wrap. The count is written after the record is committed: if it
-fails, or the process dies in between, the record is safe and the count is one short.
+fails, or the process dies in between, the record is safe and the count is one short. Deleting `archive-index.db` resets the total.
 
 ### Re-wrap
 

@@ -760,9 +760,10 @@ secrets are sealed under a local spool key and moved to the hybrid wrap when it 
 and `/health` reports `sealing` as `spooled`. If the crypto library is missing
 altogether, secrets are redacted (removed) instead, and `sealing` is `unavailable`.
 musl armv7 (for example Alpine on 32-bit ARM) is **unsupported**: PyPI has no
-cryptography wheel for it. Back up the `keys/` folder next to `archive-index.db`, but
-store that copy apart from the backup of the rest: sealed secrets open only with it, and
-a bundle that holds both protects nothing. Anyone with a copy of both the archive
+cryptography wheel for it. Sealed secrets open only with the `keys/` folder next to
+`archive-index.db`. A backup you want to restore from needs it, and must then be protected
+like the keys themselves; leave it out of a copy you share or keep off-site (see
+[Backups](docs/multi-agent.md)). Anyone with a copy of both the archive
 and `keys/` can read the sealed secrets, whether they are `spooled` or `ready`.
 
 ### RK3588 NPU (Orange Pi / Rock 5 / Radxa)
