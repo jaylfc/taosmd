@@ -238,8 +238,14 @@ async def rescore(src, *, model: str, url: str | None = None, protocol: str = "s
         raw = src.read_bytes()
     except OSError as exc:
         _die(f"cannot read input {src} ({type(exc).__name__}): {exc}")
-    source = json.loads(raw)
-    _check_rows(source.get("results") or [])
+    try:
+        source = json.loads(raw)
+    except ValueError as exc:
+        _die(f"cannot parse input {src} as JSON ({type(exc).__name__}): {exc}")
+    results = source.get("results") if isinstance(source, dict) else None
+    if not isinstance(results, list):
+        _die(f"input {src} has no results list; rerun with the current longmemeval_runner.py.")
+    _check_rows(results)
     source_sha = hashlib.sha256(raw).hexdigest()
 
     # Compute sanitized model name for output path collision detection.
@@ -254,15 +260,22 @@ async def rescore(src, *, model: str, url: str | None = None, protocol: str = "s
                  "pass another --out to start a fresh one.")
         if not isinstance(doc, dict) or not isinstance(doc.get("results"), list):
             _die(f"{out} is not a rescore output; pass another --out.")
-        # Find the rejudge entry for this model by matching sanitized names.
-        # The output file name uses the sanitized model, but provenance stores the original.
+        # Find the rejudge entry for this model. Prefer an entry whose key
+        # equals the requested model exactly; fall back to a sanitised-name
+        # match only when no exact key exists, because sanitised names like
+        # a:b and a_b collide on the default output path while provenance
+        # stores the original model name.
         rejudge_entries = doc.get("rejudge") or {}
         prev = {}
-        for saved_model, entry in rejudge_entries.items():
-            saved_safe = re.sub(r"[^A-Za-z0-9._-]+", "_", saved_model)
-            if saved_safe == safe_model:
-                prev = entry.get("provenance") or {}
-                break
+        exact = rejudge_entries.get(model)
+        if exact is not None:
+            prev = exact.get("provenance") or {}
+        else:
+            for saved_model, entry in rejudge_entries.items():
+                saved_safe = re.sub(r"[^A-Za-z0-9._-]+", "_", saved_model)
+                if saved_safe == safe_model:
+                    prev = entry.get("provenance") or {}
+                    break
         if doc.get("rescore_source", {}).get("sha256") != source_sha:
             _die(f"{out} was made from a different input; pass another --out.")
         if prev and (prev.get("protocol") != protocol or prev.get("prompt_sha256") != prompt_sha):

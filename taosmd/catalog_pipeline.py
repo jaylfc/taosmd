@@ -157,8 +157,11 @@ class CatalogPipeline:
                         tier, model = _gp.select_catalog_model(models)
                         if model is not None:
                             return (tier, model)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug(
+                "OpenAI-compatible /v1/models probe at %s failed: %s: %s",
+                self._llm_url, type(exc).__name__, exc
+            )
 
         return (1, None)
 
@@ -194,7 +197,11 @@ class CatalogPipeline:
                     return None
                 models = [m["id"] for m in resp.json().get("data", [])]
                 return self._preferred_served_model(models)
-        except Exception:
+        except Exception as exc:
+            logger.debug(
+                "OpenAI served-model lookup at %s failed: %s: %s",
+                self._llm_url, type(exc).__name__, exc
+            )
             return None
 
     # ------------------------------------------------------------------

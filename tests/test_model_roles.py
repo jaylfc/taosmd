@@ -542,11 +542,33 @@ def test_embed_device_config(tmp_path, monkeypatch):
         cfg.set_embed_device("invalid", data_dir=str(data_dir))
 
     with pytest.raises(ValueError):
-        cfg.set_embed_device("cuda:99", data_dir=str(data_dir))  # only 0-7 allowed
+        cfg.set_embed_device("cuda:-1", data_dir=str(data_dir))
+
+    for bad in ("cuda:x", "cuda:", "cuda: 8", "cuda:+8"):
+        with pytest.raises(ValueError):
+            cfg.set_embed_device(bad, data_dir=str(data_dir))
 
     # Clear with no device arg should fail
     with pytest.raises(TypeError):
         cfg.set_embed_device(data_dir=str(data_dir))
+
+
+def test_embed_device_cuda_any_non_negative_index(tmp_path, monkeypatch):
+    """cuda:N accepts any non-negative N (not only 0-7): cuda:8 and cuda:15
+    are accepted and round-trip through get_embed_device."""
+    monkeypatch.delenv("TAOSMD_EMBED_DEVICE", raising=False)
+    from taosmd import config as cfg
+
+    data_dir = tmp_path / "taosmd"
+    data_dir.mkdir()
+
+    for n in ("8", "15"):
+        device = f"cuda:{n}"
+        cfg.set_embed_device(device, data_dir=str(data_dir))
+        assert cfg.get_embed_device(data_dir=str(data_dir)) == device
+
+    cfg.set_embed_device("auto", clear=True, data_dir=str(data_dir))
+    assert cfg.get_embed_device(data_dir=str(data_dir)) == "auto"
 
 
 def test_embed_device_invalid_env_falls_back_to_auto(tmp_path, monkeypatch, caplog):
