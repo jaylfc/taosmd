@@ -1297,9 +1297,8 @@ def select_questions(conversations: list[dict], ids: list[str],
         counts[qid] = counts.get(qid, 0) + 1
     dupes = [qid for qid, c in counts.items() if c > 1]
     if dupes:
-        raise ValueError("--question-ids lists duplicate ids: "
-                         + ", ".join(dupes[:10])
-                         + (" ..." if len(dupes) > 10 else ""))
+        raise ValueError(f"--question-ids lists {len(dupes)} duplicate ids: "
+                         + ", ".join(dupes))
     order = {qid: pos for pos, qid in enumerate(ids)}
     found: set[str] = set()
     selected = []
@@ -1325,10 +1324,8 @@ def select_questions(conversations: list[dict], ids: list[str],
             outside = [qid for qid in missing if qid in full_qids]
             not_in_dataset = [qid for qid in missing if qid not in full_qids]
             if outside:
-                raise ValueError("--question-ids lists ids outside the "
-                                 "--conversations slice: "
-                                 + ", ".join(outside[:10])
-                                 + (" ..." if len(outside) > 10 else ""))
+                raise ValueError(f"--question-ids lists {len(outside)} ids outside the "
+                                 "--conversations slice: " + ", ".join(outside))
             if not_in_dataset:
                 raise ValueError("--question-ids lists ids not in the dataset: "
                                  + ", ".join(not_in_dataset[:10])
