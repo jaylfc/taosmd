@@ -207,6 +207,8 @@ Disk: the shared stores grow with every agent's writes. Run `taosmd agent list` 
 
 Backups: back up the entire data directory as one unit. The shared stores (`vector-memory.db`, `knowledge-graph.db`, `archive-index.db`), `agents.json` and the `archive/` directory must stay consistent with each other; partial backups risk dangling references.
 
+Restore a backup to the same path it came from. The index and the record id map hold absolute paths: if the folder now has another path and the original is gone, rebuilding the archive index can give older records new ids, and anything that stored the old ids no longer finds them. No text is lost.
+
 ## Per-agent settings
 
 Each registry record also carries that agent's librarian settings (which enrichment tasks run, and the search fan-out level) and an optional generator-profile override. Set them with `taosmd librarian show|set <name>` (`--on`/`--off`, `--enable TASK`, `--disable TASK`, `--fanout off|low|med|high`, `--auto-scale on|off`) and `taosmd generator-profile set <id> --agent <name>`. The fan-out sets how many candidates each retrieval layer returns for that agent. The Librarian does not route queries to the session catalogue or crystals: product search reads the vector store, knowledge graph and archive only.

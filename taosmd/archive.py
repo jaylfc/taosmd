@@ -901,7 +901,10 @@ class ArchiveStore:
         self._legacy_map_watermark = self._read_int_setting(self.LEGACY_MAP_WATERMARK_KEY)
 
     def _extend_legacy_map(self, only_above_watermark: bool) -> int:
-        """Append map entries for index rows whose raw line has no ``seq``.
+        """Append map entries for index rows whose raw line does not give their id.
+
+        That is a line with no ``seq``, or one whose ``seq`` went to another line
+        with the same value, so its row got a different id.
 
         With ``only_above_watermark`` (the init path) only rows above the
         stored watermark are looked at, so a reopen costs one indexed query

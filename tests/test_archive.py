@@ -1132,7 +1132,7 @@ async def _seed_index_pointing_at_second(root: Path, seq: int = 7) -> None:
         ),
     )
     arc._conn.commit()
-    arc._seq_counter = seq
+    await arc.close()
 
 
 async def _rebuild_ids(root: Path) -> dict[int, str]:
@@ -1147,14 +1147,20 @@ async def _rebuild_ids(root: Path) -> dict[int, str]:
 
 @pytest.mark.asyncio
 async def test_rebuild_repeated_seq_keeps_ids_stable(tmp_path):
-    """Two lines sharing a seq: ids and texts identical after three rebuilds."""
+    """Two lines sharing a seq: ids and texts identical after three rebuilds of one open store."""
     root = tmp_path
     day = root / "archive" / "2020" / "01" / "01.jsonl"
     _write_repeated_seq(day, 7, ["first", "second"])
     await _seed_index_pointing_at_second(root)
     expected = {7: "second", 8: "first"}
-    for _ in range(3):
-        assert await _rebuild_ids(root) == expected
+    arc = ArchiveStore(archive_dir=str(root / "archive"), index_path=str(root / "index.db"))
+    await arc.init()
+    try:
+        for _ in range(3):
+            await arc.rebuild()
+            assert _id_map(arc) == expected
+    finally:
+        await arc.close()
 
 
 @pytest.mark.asyncio
