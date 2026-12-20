@@ -1173,13 +1173,13 @@ async def search(
     reranker = None
     degraded = None
     if rc.get("reranker") == "bge-v2-m3":
-        from taosmd.cross_encoder import CrossEncoderReranker  # noqa: PLC0415
+        from taosmd.cross_encoder import get_cached_reranker  # noqa: PLC0415
         from taosmd import generator_profiles as _gp  # noqa: PLC0415
         # Resolve the reranker path once under the served data dir and pass the
         # same resolved path to the loader and setup, so they never look in
         # different directories.
         ce_path = _gp.resolve_reranker_path(data_dir=stores["data_dir"])
-        ce = CrossEncoderReranker(onnx_path=ce_path, data_dir=stores["data_dir"])
+        ce = get_cached_reranker(onnx_path=ce_path, data_dir=stores["data_dir"])
         if ce.available:
             reranker = ce
         else:
