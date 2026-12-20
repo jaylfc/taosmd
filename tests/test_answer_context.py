@@ -631,10 +631,11 @@ def _pin_search(monkeypatch, text, session_id, turn_index):
 
     With _patch_embedder installed the embedder is present and top-1 ranking
     ties break in CPU-specific order; where it is not installed there is no
-    embedder at all. Either way the pin removes tie-breaking from the test.
-    answer_context passes the query to search unmodified, so ``query == text``
-    is an exact match, not a substring or token search. ``session_id``/
-    ``turn_index`` give the hit its session metadata for widening and growing.
+    embedder at all. Either way the pin removes ranking nondeterminism from
+    the test. answer_context passes the query to search unmodified, so
+    ``query == text`` is an exact match, not a substring or token search.
+    ``session_id``/``turn_index`` give the hit its session metadata for
+    widening and growing.
     """
     hit = {
         "text": text, "source": "vector", "timestamp": 0,
@@ -644,8 +645,6 @@ def _pin_search(monkeypatch, text, session_id, turn_index):
     }
 
     async def fake_search(query, **kw):
-        # The query reaches search unmodified, so the comparison is exact:
-        # only the stored text pins the hit, anything else is a miss.
         return [hit] if query == text else []
 
     monkeypatch.setattr(ac._api, "search", fake_search)
@@ -666,8 +665,8 @@ def test_http_returns_the_same_dict_as_the_library(live, monkeypatch):
 
 
 def test_different_query_pins_nothing(monkeypatch, data_dir):
-    """The pinned fake returns [] for any query other than the stored text, so
-    a different query yields no hits. This test fails if the helper always
+    """A different query yields no hits: the pinned fake returns [] for any
+    query other than the stored text. This test fails if the helper always
     returns [hit] instead of honouring its else [] branch."""
     _pin_search(monkeypatch, "stored text", "s1", 1)
     out = asyncio.run(taosmd.answer_context(
