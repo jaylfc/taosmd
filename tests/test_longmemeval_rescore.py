@@ -500,7 +500,7 @@ async def test_missing_input_exits_2_with_error_line(tmp_path, capsys):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rejudge", [[], {"m": "x"}, {"m": {"provenance": "x"}}])
+@pytest.mark.parametrize("rejudge", [[], {"m": "x"}, {"m": {"provenance": "x"}}, {"m": {"other": "data"}}])
 async def test_malformed_rejudge_in_existing_output_exits_2(tmp_path, capsys, rejudge):
     """A non-dict rejudge block, or a non-dict entry/provenance, exits 2 via
     _die (an ERROR line naming the file), not an AttributeError traceback."""
@@ -554,20 +554,19 @@ async def test_good_entry_followed_by_malformed_dies(tmp_path, capsys):
     assert err.strip().startswith("ERROR:")
     assert out.name in err
     assert "--out" in err
-
 @pytest.mark.asyncio
 
 async def test_normal_resume_still_works(tmp_path):
     """A normal resume still works after the provenance validation change."""
     src = _write_input(tmp_path)
-    async def _rescore(path, client, **kw):
-        kw.setdefault("model", "judge-a:latest")
-        kw.setdefault("url", "http://judge.invalid")
-        kw.setdefault("protocol", "strict")
-        return await rescore.rescore(path, client=client, **kw)
-    code = await _rescore(src, _FakeClient(["CORRECT", "CORRECT", "INCORRECT"]))
-    assert code == 0
+    # First run: create output file by judging all rows
+    code1 = await _rescore(src, _FakeClient(["CORRECT", "CORRECT", "INCORRECT", "CORRECT", "CORRECT"]))
+    assert code1 == 0
     out = rescore.default_out_path(src, "judge-a:latest", "strict")
+    # Second run: resume from existing output file
+    code2 = await _rescore(src, _FakeClient(["CORRECT", "CORRECT", "INCORRECT", "CORRECT", "CORRECT"]), out=out)
+    assert code2 == 0
     doc = json.loads(out.read_text())
     got = [r["rejudge"]["judge-a:latest"]["correct"] for r in doc["results"]]
+    # Match the verdict pattern from the original test
     assert got == [True, False, True, False, False]
