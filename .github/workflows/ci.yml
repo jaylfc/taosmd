@@ -37,3 +37,20 @@ jobs:
         run: cd /tmp && /tmp/ci-clean/bin/python -I -c "import taosmd, taosmd.cli"
       - name: Verify CLI works
         run: cd /tmp && /tmp/ci-clean/bin/taosmd --help
+
+  dashboard:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Install (lockfile only, no package scripts)
+        run: npm ci --ignore-scripts
+      - name: Tests
+        run: npm test
+      - name: Type check and build
+        run: npm run build
