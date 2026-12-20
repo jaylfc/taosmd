@@ -1068,7 +1068,7 @@ async def test_rebuild_reads_each_outside_file_once(tmp_path, monkeypatch):
     looked_up = []
     real = arc._archive_file_for
     monkeypatch.setattr(arc, "_archive_file_for", lambda p: looked_up.append(p) or real(p))
-    arc._rows_outside(arc._iter_archive_files())
+    arc._read_index(arc._iter_archive_files())
     assert len(looked_up) == 1
     await arc.close()
 
