@@ -458,7 +458,15 @@ def main(argv: list[str] | None = None) -> int:
                 if not line:
                     continue
                 arms += 1
-                rec = json.loads(line)
+                try:
+                    rec = json.loads(line)
+                except ValueError as exc:
+                    print(
+                        f"E-062 --check-caps ERROR: malformed line in metrics file "
+                        f"{args.metrics}: {exc}",
+                        file=sys.stderr,
+                    )
+                    return 2
                 device = rec.get("device", args.device)
                 verdict, reasons = check_caps(rec, device)
                 status = "PASS" if verdict == "PASS" else "FAIL"

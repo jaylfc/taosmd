@@ -455,6 +455,19 @@ def test_check_caps_cli_zero_arms_metrics_exits_2(tmp_path, capsys):
     assert metrics in err, err
 
 
+def test_check_caps_cli_malformed_metrics_line_exits_2(tmp_path, capsys):
+    """A metrics line that is not JSON exits 2 with an ERROR line, not a traceback."""
+    pools = _write(tmp_path / "pools.jsonl", '{"question_id":"q1"}\n')
+    metrics = _write(tmp_path / "metrics.jsonl", '{"arm":"c0",\n')
+    code = e062_rerank_bakeoff.main(
+        ["--check-caps", "--pools", pools, "--metrics", metrics]
+    )
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "ERROR" in err, err
+    assert metrics in err, err
+
+
 def test_check_caps_cli_pools_no_longer_loaded(tmp_path, capsys):
     """--check-caps no longer loads the pools file: invalid JSONL pools do not fail it."""
     pools = _write(tmp_path / "pools.jsonl", "{not valid jsonl\n")
