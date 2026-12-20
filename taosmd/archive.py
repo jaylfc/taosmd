@@ -101,6 +101,85 @@ def _fts_match_query(text: str) -> str | None:
     return " OR ".join(quoted)
 
 
+# Code points SQLite TEXT columns cannot store: lone surrogates (and half of a
+# surrogate pair). The raw JSONL line is the source of truth and keeps the
+# original text byte-for-byte (JSON round-trips surrogates losslessly); this
+# only sanitises the derived index copy so it can be bound. Nothing is dropped.
+_SURROGATE_RE = re.compile(r"[\uD800-\uDFFF]")
+
+
+def _escape_surrogates(text: str | None) -> str | None:
+    """Return ``text`` with lone surrogates escaped as backslash-u-XXXX.
+
+    SQLite's TEXT binding UTF-8-encodes strictly and rejects surrogates with
+    UnicodeEncodeError. Escaped text binds cleanly and round-trips through the
+    raw JSONL line, which holds the unescaped original. Two halves that form a
+    pair are joined first, as JSON does when the raw line is read back, so
+    record() and rebuild() index the same text.
+    """
+    if text is None or not isinstance(text, str) or not _SURROGATE_RE.search(text):
+        return text
+    text = text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
+    return _SURROGATE_RE.sub(lambda match: "\\u%04x" % ord(match.group(0)), text)
+
+
+class _NotIndexable(ValueError):
+    """A raw record holds a value the index has no column type for."""
+
+
+def _index_text(value: Any) -> str | None:
+    """A header value (type, agent, app, project, summary) as the index stores it.
+
+    Numbers become text, as SQLite's TEXT columns always stored them.
+    """
+    if value is None or isinstance(value, str):
+        return _escape_surrogates(value)
+    if isinstance(value, int) and -(2**63) <= value < 2**63:
+        return str(int(value))
+    if isinstance(value, float):
+        return str(value)
+    raise _NotIndexable(f"cannot index a {type(value).__name__} here")
+
+
+def _index_time(value: Any) -> float | str:
+    """A raw timestamp as the index stores it (text that is no number stays text)."""
+    if isinstance(value, str):
+        return _escape_surrogates(value)
+    try:
+        number = float(value)
+    except (TypeError, OverflowError):
+        raise _NotIndexable(f"cannot index this {type(value).__name__} as a time") from None
+    if number != number:  # NaN would be stored as NULL
+        raise _NotIndexable("cannot index NaN as a time")
+    return number
+
+
+def _parse_record(line: str | bytes) -> dict | None:
+    """The record on a raw line, or None when the line does not hold one.
+
+    ValueError covers broken JSON, bad UTF-8 and integers with more digits than
+    Python converts; RecursionError covers absurdly deep nesting.
+    """
+    try:
+        record = json.loads(line.strip())
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _record_seq(record: dict) -> int | None:
+    """The record's seq. One so big that no id could follow it counts as none."""
+    seq = record.get("seq")
+    if isinstance(seq, int) and not isinstance(seq, bool) and 0 < seq < 2**62:
+        return seq
+    return None
+
+
+def _record_sha(record: dict) -> str:
+    sha256 = record.get("sha256")
+    return sha256 if isinstance(sha256, str) else ""
+
+
 # Event types
 EVENT_CONVERSATION = "conversation"       # Agent chat message (user or agent)
 EVENT_TOOL_CALL = "tool_call"             # Agent tool invocation + result
@@ -483,6 +562,15 @@ class ArchiveStore:
         failure; that is acceptable (raw files are never rewritten) and a later
         ``rebuild()`` indexes it.
         """
+        # Refuse values the index cannot store, before any write (redact_secrets
+        # already refuses a summary that is not a string).
+        for field, value in (
+            ("event_type", event_type), ("agent_name", agent_name), ("app_id", app_id), ("project", project),
+        ):
+            if not isinstance(value, str) and (value is not None or field == "event_type"):
+                expected = "a string" if field == "event_type" else "a string or None"
+                raise TypeError(f"archive.record() {field} must be {expected}, got {type(value).__name__}")
+
         # Skip user activity events if tracking is disabled
         if event_type in USER_ACTIVITY_EVENTS and not self._user_tracking_enabled:
             return -1
@@ -588,21 +676,32 @@ class ArchiveStore:
                     """INSERT INTO archive_index
                        (id, timestamp, event_type, agent_name, app_id, project, summary, file_path, line_number, data_json)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (seq, ts, event_type, agent_name, app_id, project, summary, file_path, line_count, json.dumps(derived, default=str)),
+                    (
+                        seq,
+                        ts,
+                        _escape_surrogates(event_type),
+                        _escape_surrogates(agent_name),
+                        _escape_surrogates(app_id),
+                        _escape_surrogates(project),
+                        _escape_surrogates(summary),
+                        file_path,
+                        line_count,
+                        json.dumps(derived, default=str),
+                    ),
                 )
 
                 # Index in FTS for full-text search
                 # Build searchable content from data fields (use fully redacted derived)
-                content_parts = [summary]
+                content_parts = [_escape_surrogates(summary)]
                 for key in ("content", "text", "msg", "query", "tool", "result", "error"):
                     val = derived.get(key)
                     if val and isinstance(val, str):
-                        content_parts.append(val)
+                        content_parts.append(_escape_surrogates(val))
                 content_text = " ".join(content_parts)
                 if content_text.strip():
                     self._conn.execute(
                         "INSERT INTO archive_fts (rowid, summary, content) VALUES (?, ?, ?)",
-                        (seq, summary, content_text),
+                        (seq, _escape_surrogates(summary), content_text),
                     )
 
                 # Counter and legacy-map watermark move in the same transaction
@@ -765,16 +864,7 @@ class ArchiveStore:
             return 0
         best = 0
         for raw in lines:
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                rec = json.loads(raw)
-            except (json.JSONDecodeError, TypeError, UnicodeDecodeError):
-                continue
-            seq = rec.get("seq") if isinstance(rec, dict) else None
-            if isinstance(seq, int) and not isinstance(seq, bool) and seq > best:
-                best = seq
+            best = max(best, _record_seq(_parse_record(raw) or {}) or 0)
         return best
 
     def _max_seq_in_files(self) -> int:
@@ -786,16 +876,7 @@ class ArchiveStore:
             except OSError:
                 continue
             for line in lines:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    record = json.loads(line)
-                except (json.JSONDecodeError, TypeError):
-                    continue
-                seq = record.get("seq") if isinstance(record, dict) else None
-                if isinstance(seq, int) and not isinstance(seq, bool) and seq > max_seq:
-                    max_seq = seq
+                max_seq = max(max_seq, _record_seq(_parse_record(line) or {}) or 0)
         return max_seq
 
     def _iter_archive_files(self) -> list[Path]:
@@ -957,13 +1038,12 @@ class ArchiveStore:
             for row_id, (ln, record) in self._place_rows(file_rows, lines).items():
                 to_map.append((name, ln, row_id, record))
         for name, ln, row_id, record in to_map:
-            seq = record.get("seq")
-            if isinstance(seq, int) and not isinstance(seq, bool) and seq == row_id:
+            if _record_seq(record) == row_id:
                 # A line whose seq is its row id is already uniquely identified
                 # by that seq; a rebuild would give it the same id, so there is
                 # nothing to remember for it.
                 continue
-            sha256 = record.get("sha256") or ""
+            sha256 = _record_sha(record)
             digest = self._record_digest(record)
             known_id, known_digest = known.get((name, ln, sha256), (None, ""))
             if known_id == row_id and (known_digest or sha256):
@@ -1058,14 +1138,6 @@ class ArchiveStore:
     def _record_digest(record: dict) -> str:
         return hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest()
 
-    @staticmethod
-    def _parse_record(line: str) -> dict | None:
-        try:
-            record = json.loads(line.strip())
-        except (json.JSONDecodeError, TypeError):
-            return None
-        return record if isinstance(record, dict) else None
-
     def _same_relative(self, file_path: str, by_relative: dict[tuple[str, ...], Path]) -> Path | None:
         """The scanned file at the same path below the archive directory, if any."""
         parts = Path(self._index_name(file_path)).parts
@@ -1101,15 +1173,18 @@ class ArchiveStore:
         be in the row with the same value. The row may hold more: migrations add
         fields to the index and never touch the raw line.
         """
-        if (row["timestamp"], row["event_type"], row["summary"] or "") != (
-            record.get("timestamp") or 0.0, record.get("event_type") or "", record.get("summary") or "",
-        ):
-            return False
-        if any(row[key] != record.get(key) for key in ("agent_name", "app_id", "project")):
+        try:
+            if row["timestamp"] != _index_time(record.get("timestamp") or 0.0):
+                return False
+            if any((row[key] or "") != _index_text(record.get(key) or "") for key in ("event_type", "summary")):
+                return False
+            if any(row[key] != _index_text(record.get(key)) for key in ("agent_name", "app_id", "project")):
+                return False
+        except _NotIndexable:
             return False
         try:
             stored = json.loads(row["data_json"] or "{}") or {}
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             return False
         data = record.get("data") or {}
         if not isinstance(data, dict):
@@ -1117,10 +1192,13 @@ class ArchiveStore:
         if not isinstance(stored, dict) or not stored.keys() >= data.keys():
             return False
         # Rows are redacted when written, or (older rows) not at all.
-        return all(
-            stored[key] == value or cls._same_value(_redact_leaves(stored[key]), _redact_leaves(value))
-            for key, value in data.items()
-        )
+        try:
+            return all(
+                stored[key] == value or cls._same_value(_redact_leaves(stored[key]), _redact_leaves(value))
+                for key, value in data.items()
+            )
+        except RecursionError:  # nested too deep to compare, or to index
+            return False
 
     def _place_rows(self, rows: list[sqlite3.Row], lines: list[str]) -> dict[int, tuple[int, dict]]:
         """Row id -> (line number, record) for the rows of one file.
@@ -1135,7 +1213,7 @@ class ArchiveStore:
         astray: list[sqlite3.Row] = []
         for row in rows:
             ln = row["line_number"]
-            record = self._parse_record(lines[ln - 1]) if 1 <= ln <= len(lines) else None
+            record = _parse_record(lines[ln - 1]) if 1 <= ln <= len(lines) else None
             if record is not None and ln not in taken and self._row_is_record(row, record):
                 placed[row["id"]] = (ln, record)
                 taken.add(ln)
@@ -1146,10 +1224,12 @@ class ArchiveStore:
         by_time: dict[str, list[tuple[int, dict]]] = {}
         wanted = {str(row["timestamp"]) for row in astray}
         for ln, line in enumerate(lines, start=1):
-            record = self._parse_record(line) if ln not in taken else None
+            record = _parse_record(line) if ln not in taken else None
             if record is not None:
-                timestamp = record.get("timestamp") or 0.0
-                key = str(float(timestamp) if isinstance(timestamp, int) else timestamp)
+                try:
+                    key = str(_index_time(record.get("timestamp") or 0.0))
+                except _NotIndexable:
+                    continue
                 if key in wanted:
                     by_time.setdefault(key, []).append((ln, record))
         claims: dict[int, list[tuple[int, dict]]] = {}
@@ -1185,8 +1265,8 @@ class ArchiveStore:
         for twin, items in wanted.items():
             lines = self._read_archive_lines(twin)
             for ln, sha256, row_id, digest in items:
-                record = self._parse_record(lines[ln - 1]) if 1 <= ln <= len(lines) else None
-                if record is None or (record.get("sha256") or "") != sha256:
+                record = _parse_record(lines[ln - 1]) if 1 <= ln <= len(lines) else None
+                if record is None or _record_sha(record) != sha256:
                     continue
                 if digest and digest != self._record_digest(record):
                     continue
@@ -1240,7 +1320,7 @@ class ArchiveStore:
                 for row in rows:
                     ln = row["line_number"]
                     if row["id"] not in placed and 1 <= ln <= len(lines):
-                        record = self._parse_record(lines[ln - 1])
+                        record = _parse_record(lines[ln - 1])
                         if record is not None:
                             loose.add(self._record_digest(record))
         return ids, outside, loose
@@ -1299,21 +1379,15 @@ class ArchiveStore:
 
             def parsed_lines(path: Path):
                 for line_number, line in enumerate(self._read_archive_lines(path), start=1):
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        record = json.loads(line)
-                    except (json.JSONDecodeError, TypeError):
-                        continue
-                    if isinstance(record, dict):
+                    record = _parse_record(line)
+                    if record is not None:
                         yield line_number, record
 
             def known_id(file_path: str, line_number: int, record: dict) -> int | None:
                 row_id = index_ids.get((file_path, line_number))
                 if row_id is not None:
                     return row_id
-                identity = (file_path, line_number, record.get("sha256") or "")
+                identity = (file_path, line_number, _record_sha(record))
                 row_id, digest = entries.get(identity, (None, ""))
                 if (
                     row_id is not None
@@ -1322,12 +1396,6 @@ class ArchiveStore:
                 ):
                     return row_id
                 return moved.get(identity)
-
-            def stored_seq(record: dict) -> int | None:
-                seq = record.get("seq")
-                if isinstance(seq, int) and not isinstance(seq, bool) and seq > 0:
-                    return seq
-                return None
 
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -1340,7 +1408,7 @@ class ArchiveStore:
                 )
                 for path in files:
                     for _, record in parsed_lines(path):
-                        top = max(top, stored_seq(record) or 0)
+                        top = max(top, _record_seq(record) or 0)
 
                 self._conn.execute("DELETE FROM archive_index")
                 self._conn.execute("DELETE FROM archive_fts")
@@ -1350,53 +1418,59 @@ class ArchiveStore:
                 # by an unmapped line that happens to sort earlier.
                 assigned: set[int] = set()
                 fresh = top
-                indexed = legacy = 0
+                indexed = legacy = skipped = 0
                 deferred: list[tuple[str, int, dict]] = []
 
-                def insert(row_id: int, record: dict, file_path: str, line_number: int) -> None:
-                    if row_id in outside and outside[row_id] == self._record_digest(record):
-                        del outside[row_id]
-                    if loose:
-                        loose.discard(self._record_digest(record))
-                    summary = record.get("summary") or ""
-                    derived = _redact_leaves(
-                        json.loads(json.dumps(record.get("data") or {}, default=str))
-                    )
-                    if not isinstance(derived, dict):
-                        derived = {}
-                    self._conn.execute(
-                        """INSERT INTO archive_index
-                           (id, timestamp, event_type, agent_name, app_id, project, summary, file_path, line_number, data_json)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            row_id,
-                            record.get("timestamp") or 0.0,
-                            record.get("event_type") or "",
-                            record.get("agent_name"),
-                            record.get("app_id"),
-                            record.get("project"),
-                            summary,
-                            file_path,
-                            line_number,
-                            json.dumps(derived, default=str),
-                        ),
-                    )
+                def insert(row_id: int, record: dict, file_path: str, line_number: int) -> bool:
+                    """Index one record; False, with nothing written, when a value cannot be stored.
+
+                    Every value is made ready before the first INSERT, so a
+                    database error here is a real one and stops the rebuild.
+                    """
+                    try:
+                        header = (
+                            _index_time(record.get("timestamp") or 0.0),
+                            _index_text(record.get("event_type") or ""),
+                            *(_index_text(record.get(key)) for key in ("agent_name", "app_id", "project")),
+                        )
+                        summary = _index_text(record.get("summary") or "")
+                        derived = _redact_leaves(
+                            json.loads(json.dumps(record.get("data") or {}, default=str))
+                        )
+                        if not isinstance(derived, dict):
+                            derived = {}
+                        data_json = json.dumps(derived, default=str)
+                        digest = self._record_digest(record) if row_id in outside or loose else None
+                    except (_NotIndexable, RecursionError):
+                        return False
                     content_parts = [summary]
                     for key in ("content", "text", "msg", "query", "tool", "result", "error"):
                         val = derived.get(key)
                         if val and isinstance(val, str):
-                            content_parts.append(val)
+                            content_parts.append(_escape_surrogates(val))
                     content_text = " ".join(content_parts)
+                    self._conn.execute(
+                        """INSERT INTO archive_index
+                           (id, timestamp, event_type, agent_name, app_id, project, summary, file_path, line_number, data_json)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (row_id, *header, summary, file_path, line_number, data_json),
+                    )
                     if content_text.strip():
                         self._conn.execute(
                             "INSERT INTO archive_fts (rowid, summary, content) VALUES (?, ?, ?)",
                             (row_id, summary, content_text),
                         )
+                    # Only now is the record safe: tick it off.
+                    if digest is not None:
+                        if outside.get(row_id) == digest:
+                            del outside[row_id]
+                        loose.discard(digest)
+                    return True
 
                 for path in files:
                     file_path = self._index_name(path)
                     for line_number, record in parsed_lines(path):
-                        seq = stored_seq(record)
+                        seq = _record_seq(record)
                         if seq is None:
                             legacy += 1
                             deferred.append((file_path, line_number, record))
@@ -1416,8 +1490,12 @@ class ArchiveStore:
                             deferred.append((file_path, line_number, record))
                             continue
                         assigned.add(seq)
-                        insert(seq, record, file_path, line_number)
-                        indexed += 1
+                        # One bad line must not stop the rebuild: index what can
+                        # be indexed, count the rest, leave the raw line alone.
+                        if insert(seq, record, file_path, line_number):
+                            indexed += 1
+                        else:
+                            skipped += 1
 
                 for file_path, line_number, record in deferred:
                     row_id = known_id(file_path, line_number, record)
@@ -1425,9 +1503,18 @@ class ArchiveStore:
                         fresh += 1
                         row_id = fresh
                     assigned.add(row_id)
-                    insert(row_id, record, file_path, line_number)
-                    indexed += 1
+                    if insert(row_id, record, file_path, line_number):
+                        indexed += 1
+                    else:
+                        skipped += 1
 
+                if skipped:
+                    logger.warning(
+                        "rebuild skipped %d archive lines whose values the index cannot store "
+                        "(for example a list as the agent name, or a huge integer); their raw lines "
+                        "are untouched and every other line was indexed",
+                        skipped,
+                    )
                 if outside or loose:
                     raise RuntimeError(
                         f"rebuild refused: {len(outside) + len(loose)} index rows point at files outside the "

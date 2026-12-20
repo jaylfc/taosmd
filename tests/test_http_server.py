@@ -29,7 +29,7 @@ def _patch_embedder(stores: dict) -> None:
     vmem = stores["vector"]
 
     async def _fake_embed(text: str, task: str = "search_document") -> list[float]:
-        h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big")
+        h = int.from_bytes(hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()[:4], "big")
         return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
 
     vmem.embed = _fake_embed  # type: ignore[assignment]
@@ -143,6 +143,48 @@ def test_ingest_then_search_roundtrip(live_server):
     assert status == 200, body
     assert body["hits"], "expected the ingested text to be retrievable"
     assert "HTTP API" in body["hits"][0]["text"]
+
+
+def test_ingest_surrogate_text_is_stored_and_rebuilds(live_server_ctx):
+    """Lone-surrogate text ingested over HTTP is stored and survives rebuild."""
+    ctx = live_server_ctx
+    # The vector store is not part of this bug: stub its add() so the ingest
+    # path exercises the archive write over HTTP.
+    async def _fake_add(text: str, metadata: dict | None = None) -> int:
+        return 0
+
+    ctx.stores["vector"].add = _fake_add  # type: ignore[assignment]
+    try:
+        status, body = _post(
+            f"{ctx.url}/ingest",
+            {"text": "note \udcff with a lone surrogate", "agent": "http-surrogate"},
+        )
+    except Exception as exc:  # urllib surfaces a dropped connection as URLError
+        assert False, f"/ingest with lone-surrogate text failed over HTTP: {exc!r}"
+    assert status == 200, body
+    assert body["archived"] == 1
+    # Rebuild on the server's store must tolerate the stored line.
+    report = ctx.run(ctx.stores["archive"].rebuild())
+    assert report["indexed"] == 1
+    assert report["legacy"] == 0
+    # The text is still searchable.
+    status, body = _post(
+        f"{ctx.url}/search", {"query": "note", "agent": "http-surrogate"},
+    )
+    assert status == 200
+    assert body["hits"]
+
+
+def test_ingest_oversized_agent_refused_before_any_write(live_server_ctx):
+    """An agent integer too big for SQLite is refused over HTTP before any write."""
+    ctx = live_server_ctx
+    status, body = _post(
+        f"{ctx.url}/ingest",
+        {"text": "refused", "agent": 2**70},
+    )
+    assert status == 400, body
+    assert "agent" in body["error"].lower(), body
+    assert ctx.run(ctx.stores["archive"].count()) == 0
 
 
 def test_search_get_query_param(live_server):
