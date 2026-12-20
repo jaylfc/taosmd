@@ -102,7 +102,7 @@ def test_temporal_boost_reorders_by_rrf_score_not_similarity():
 # ---------------------------------------------------------------------------
 
 
-def test_adapt_kg_outgoing_source_id_is_subject():
+def test_adapt_kg_outgoing_entity_is_subject():
     from taosmd.retrieval import _adapt_kg
 
     row = {
@@ -115,11 +115,11 @@ def test_adapt_kg_outgoing_source_id_is_subject():
         "confidence": 1.0,
     }
     adapted = _adapt_kg([row])
-    assert adapted[0]["source_id"] == "person:alice"
+    assert adapted[0]["metadata"]["entity"] == "person:alice"
     assert "Alice works_at Acme" == adapted[0]["text"]
 
 
-def test_adapt_kg_incoming_source_id_is_object():
+def test_adapt_kg_incoming_entity_is_object():
     from taosmd.retrieval import _adapt_kg
 
     # Incoming query on "acme": subject_name = "Alice" (far node),
@@ -134,8 +134,8 @@ def test_adapt_kg_incoming_source_id_is_object():
         # object_name is absent in real incoming results (no join for it)
     }
     adapted = _adapt_kg([row])
-    # source_id must track the anchor (object_id), not the far node
-    assert adapted[0]["source_id"] == "org:acme"
+    # entity must track the anchor (object_id), not the far node
+    assert adapted[0]["metadata"]["entity"] == "org:acme"
     # text must include the far-node subject
     assert "Alice" in adapted[0]["text"]
 

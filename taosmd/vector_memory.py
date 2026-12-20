@@ -20,11 +20,18 @@ import numpy as np
 
 from . import _db, migrations
 from .api import _is_lfs_pointer
+from .gpu_lease import resolve_device
+from .config import get_gpu_lease_url, _config_path
 
 logger = logging.getLogger(__name__)
 
 #: (db path, row id) pairs already warned about in this process.
 _WARNED_ROWS: set = set()
+
+#: model_dirs already logged as "no module information" this process, so the
+#: debug line fires exactly once per dir even though init consults modules.json
+#: more than once (the Dense guard and the declared-output-dim probe).
+_NO_MODULE_INFO_WARNED: set = set()
 
 
 # Default token embedding dimension (all-MiniLM-L6-v2 backbone). Kept as a
@@ -169,7 +176,10 @@ def _onnx_apply_prefix(onnx_path, text: str, task: str) -> str:
     # Env override (E-010 bake-off: let any model set its prefixes explicitly,
     # independent of pooling and of directory-name detection). Active when
     # either var is present; empty string means "no prefix on that side".
-    if "TAOSMD_ONNX_QUERY_PREFIX" in os.environ or "TAOSMD_ONNX_DOC_PREFIX" in os.environ:
+    if (
+        "TAOSMD_ONNX_QUERY_PREFIX" in os.environ
+        or "TAOSMD_ONNX_DOC_PREFIX" in os.environ
+    ):
         if task == "search_query":
             return f"{os.environ.get('TAOSMD_ONNX_QUERY_PREFIX', '')}{text}"
         return f"{os.environ.get('TAOSMD_ONNX_DOC_PREFIX', '')}{text}"
@@ -269,6 +279,19 @@ class _OnnxEmbedderConfigError(RuntimeError):
     different embedder or to pooling; the caller must re-export or re-point."""
 
 
+def _log_no_module_info(modules_file: Path, msg: str, *args) -> None:
+    """Log the "no module information" debug line once per model dir.
+
+    init consults modules.json more than once (the Dense guard and the
+    declared-output-dim probe), so dedup keeps it to exactly one debug
+    record per dir for any shape other than a list of module objects.
+    """
+    if modules_file in _NO_MODULE_INFO_WARNED:
+        return
+    _NO_MODULE_INFO_WARNED.add(modules_file)
+    logger.debug("modules.json at %s " + msg, modules_file, *args)
+
+
 def _onnx_dense_head_config(model_dir: str) -> dict | None:
     """Return the Dense module config if modules.json lists a Dense head.
 
@@ -285,7 +308,28 @@ def _onnx_dense_head_config(model_dir: str) -> dict | None:
         modules = json.loads(modules_file.read_text())
     except (OSError, ValueError):
         return None
+    if not isinstance(modules, list):
+        # Any shape other than a list of module objects is "no module
+        # information": load exactly as before the Dense guard existed, with
+        # one debug log line. Never an error, never a reason to change embed
+        # mode (that would fall back to a different embedder).
+        _log_no_module_info(
+            modules_file,
+            "holds %s, not a list of module objects; treating as no module "
+            "information",
+            type(modules).__name__,
+        )
+        return None
     dense_path = None
+    if any(not isinstance(module, dict) for module in modules):
+        # A list containing any non-object entry is "no module information":
+        # one debug log line, then load exactly as before the Dense guard.
+        _log_no_module_info(
+            modules_file,
+            "holds a non-object entry, not a list of module objects; treating "
+            "as no module information",
+        )
+        return None
     for module in modules:
         if module.get("type") == "sentence_transformers.models.Dense":
             dense_path = module.get("path")
@@ -344,8 +388,15 @@ def _onnx_declared_output_dim(model_dir: str) -> int | None:
         if data.get("output_dim"):
             dim = int(data["output_dim"])
     dense_cfg = _onnx_dense_head_config(model_dir)
-    if isinstance(dense_cfg, dict) and dense_cfg.get("out_features"):
-        dim = int(dense_cfg["out_features"])
+    if isinstance(dense_cfg, dict):
+        # An unreadable out_features skips only the dimension check, never
+        # the Dense guard (_onnx_require_sentence_embedding still applies).
+        try:
+            out_features = int(dense_cfg["out_features"])
+        except (KeyError, TypeError, ValueError):
+            out_features = None
+        if out_features:
+            dim = out_features
     return dim or None
 
 
@@ -355,22 +406,45 @@ class VectorMemory:
     Supports:
     - QMD NPU embeddings (Qwen3-Embed-0.6B on RK3588)
     - sentence-transformers CPU embeddings (all-MiniLM-L6-v2, same as MemPalace)
+
+    The QMD remote route is resolved once in ``__init__`` (env/config, qmd mode
+    only; an explicit qmd_url wins). A later ``set_embed_route`` call does not
+    change a live instance.
     """
+
+    def _st_device_kwargs(self) -> dict:
+        """Device kwarg for SentenceTransformer, or none to let it choose.
+
+        'auto' is not a torch device string, so it is never passed through:
+        auto (without a lease requirement, or with a lease held) means no
+        device kwarg. Under require_lease with no lease, resolve_device gives
+        'cpu'; an explicit device is passed as is.
+        """
+        if self._embed_device == "auto" and not self._gpu_require_lease:
+            return {}
+        device = resolve_device(
+            self._embed_device, self._gpu_require_lease, self._lease_client
+        )
+        return {} if device in (None, "auto") else {"device": device}
 
     def __init__(
         self,
         db_path: str | Path = "data/vector-memory.db",
-        qmd_url: str = "http://localhost:7832",
+        qmd_url: str | None = None,
         embed_mode: str = "qmd",  # "qmd", "local", or "onnx"
         local_model: str = "all-MiniLM-L6-v2",
         onnx_path: str = "",
         binary_quant: bool = False,
         late_interaction: bool = False,
         colbert_model: str = "",
+        embed_device: str | None = None,  # "auto", "cpu", "cuda:N", None=read from config
+        data_dir: str | Path | None = None,
+        gpu_require_lease: bool | None = None,  # None=read from config
+        lease_client=None,  # injected GpuLeaseClient; None => real client from config URL
     ):
         self._db_path = str(db_path)
-        self._qmd_url = qmd_url
         self._onnx_path = onnx_path
+        self._data_dir = str(data_dir) if data_dir is not None else None
         # When a ColBERT model is specified, route through the local (sentence-
         # transformers) embed path and enable late-interaction MaxSim scoring.
         self._colbert_model = colbert_model
@@ -379,7 +453,45 @@ class VectorMemory:
             local_model = colbert_model
             late_interaction = True
         self._embed_mode = embed_mode
+        # Resolve the QMD remote embed route from config once, in __init__, and
+        # only in qmd mode: a later set_embed_route does not change a live
+        # instance, and local/onnx modes never touch the config. Unset keeps
+        # today's default (http://localhost:7832) unchanged.
+        if self._embed_mode == "qmd" and qmd_url is None:
+            from .config import get_embed_route  # noqa: PLC0415
+
+            qmd_url = get_embed_route(data_dir)
+        self._qmd_url = qmd_url
         self._local_model_name = local_model
+        self._data_dir = data_dir
+        self._lease_client = lease_client
+        # Resolve embed_device from config if not explicitly provided
+        if embed_device is None:
+            from .config import get_embed_device
+            embed_device = get_embed_device(data_dir)
+        self._embed_device = embed_device
+        # Resolve the GPU-lease gate from config if not explicitly provided.
+        if gpu_require_lease is None:
+            from .config import get_gpu_require_lease
+            gpu_require_lease = get_gpu_require_lease(data_dir)
+        self._gpu_require_lease = bool(gpu_require_lease)
+        # An explicitly injected lease_client always wins, even when no lease URL
+        # is configured: require_lease alone must not force a hard-coded fallback.
+        if lease_client is not None:
+            self._lease_client = lease_client
+        # Auto-build a GpuLeaseClient when require_lease is set and none was injected,
+        # so a held lease is actually checked instead of silently skipped.
+        if self._gpu_require_lease and self._lease_client is None:
+            from .gpu_lease import GpuLeaseClient
+            lease_url = get_gpu_lease_url(data_dir)
+            if lease_url is None:
+                config_path = _config_path(data_dir)
+                raise ValueError(
+                    "gpu.require_lease is on but gpu.lease_url is not configured: "
+                    f"set gpu.lease_url (or TAOSMD_GPU_LEASE_URL) to the lease URL "
+                    f"(config read from {config_path})"
+                )
+            self._lease_client = GpuLeaseClient(lease_url)
         # Score retrieval by sign-bit Hamming similarity instead of full-precision
         # cosine. Off by default; opt-in footprint/speed option for memory- or
         # CPU-constrained (SBC) deployments: vectors are stored as packed sign
@@ -398,9 +510,7 @@ class VectorMemory:
         # binary_quant. Shipped on LoCoMo-1540 (see docs/benchmarks.md).
         self.late_interaction = late_interaction
         if self.binary_quant and self.late_interaction:
-            raise ValueError(
-                "binary_quant and late_interaction are mutually exclusive"
-            )
+            raise ValueError("binary_quant and late_interaction are mutually exclusive")
         self._conn: sqlite3.Connection | None = None
         self._http = None
         self._owns_http = False
@@ -449,6 +559,7 @@ class VectorMemory:
         # reused as-is and is NOT closed by close().
         if http_client is None and self._embed_mode == "qmd":
             import httpx
+
             self._http = httpx.AsyncClient()
             self._owns_http = True
         else:
@@ -463,12 +574,14 @@ class VectorMemory:
                 pylate_loaded = False
                 try:
                     from pylate import models as pylate_models  # type: ignore[import-untyped]
+
                     self._pylate_model = pylate_models.ColBERT(
                         model_name_or_path=self._colbert_model
                     )
                     # Determine the projected output dimension by encoding a short
                     # probe string. pylate returns (1, seq, dim); take the last axis.
                     import numpy as np
+
                     probe_out = self._pylate_model.encode(
                         ["probe"],
                         is_query=False,
@@ -502,7 +615,10 @@ class VectorMemory:
                 if not pylate_loaded:
                     try:
                         from sentence_transformers import SentenceTransformer
-                        self._local_model = SentenceTransformer(self._colbert_model)
+
+                        self._local_model = SentenceTransformer(
+                            self._colbert_model, **self._st_device_kwargs()
+                        )
                         logger.info(
                             "Loaded ColBERT model via sentence-transformers (fallback): %s",
                             self._colbert_model,
@@ -515,31 +631,90 @@ class VectorMemory:
             else:
                 try:
                     from sentence_transformers import SentenceTransformer
-                    self._local_model = SentenceTransformer(self._local_model_name)
-                    logger.info("Loaded local embedding model: %s", self._local_model_name)
+
+                    self._local_model = SentenceTransformer(
+                        self._local_model_name, **self._st_device_kwargs()
+                    )
+                    logger.info(
+                        "Loaded local embedding model: %s", self._local_model_name
+                    )
                 except ImportError:
-                    logger.warning("sentence-transformers not installed, falling back to QMD")
+                    logger.warning(
+                        "sentence-transformers not installed, falling back to QMD"
+                    )
                     self._embed_mode = "qmd"
         elif self._embed_mode == "onnx":
-            # Resolved before the try so the failure path can name it.
             model_dir = self._onnx_path or "models/minilm-onnx"
+            provider = "CPUExecutionProvider"
+            gpu_mem_mb = None
+            # Resolve model file once: prefer <model_dir>/onnx/model.onnx if present, else <model_dir>/model.onnx
+            root_model = Path(model_dir) / "model.onnx"
+            alt_model = Path(model_dir) / "onnx" / "model.onnx"
+            if not root_model.exists() and alt_model.exists():
+                model_file = str(alt_model)
+            else:
+                model_file = str(root_model)
+            ort_mod = None
             try:
+                # Resolve embedder provider and GPU memory limit from config inside
+                # the try so a config resolution error degrades through the existing
+                # fallback (with one warning) instead of propagating.
+                from . import generator_profiles as _gp
+                provider = _gp.resolve_model(
+                    "embedder_provider", fallback="CPUExecutionProvider", data_dir=self._data_dir
+                )
+                gpu_mem_mb = _gp.resolve_model(
+                    "embedder_gpu_mem_mb", fallback=None, data_dir=self._data_dir
+                )
+                if gpu_mem_mb is not None:
+                    try:
+                        gpu_mem_mb = int(gpu_mem_mb)
+                    except (TypeError, ValueError):
+                        logger.warning(
+                            "Invalid embedder_gpu_mem_mb value %r, ignoring", gpu_mem_mb
+                        )
+                        gpu_mem_mb = None
+
+                if gpu_mem_mb is not None and gpu_mem_mb <= 0:
+                    logger.warning(
+                        "Invalid embedder_gpu_mem_mb value %r, ignoring", gpu_mem_mb
+                    )
+                    gpu_mem_mb = None
+
                 import onnxruntime as ort
                 from transformers import AutoTokenizer
-                # Find model.onnx at the dir root or under an onnx/ subdir
-                # (the layout arctic-embed and most HF ONNX exports ship).
-                model_file = f"{model_dir}/model.onnx"
-                if not Path(model_file).exists() and Path(f"{model_dir}/onnx/model.onnx").exists():
-                    model_file = f"{model_dir}/onnx/model.onnx"
+
+                ort_mod = ort
+
                 # Reject Git LFS pointer files early with an actionable message.
                 if _is_lfs_pointer(Path(model_file)):
                     raise RuntimeError(
                         f"{model_file} is a Git LFS pointer, not an ONNX model: "
                         "re-download the real file (hf download <repo> onnx/model.onnx, without --include)"
                     )
+                # Build providers list: if provider is not CPU and is available,
+                # use it with GPU memory limit (if set) and fall back to CPU.
+                # Otherwise use CPU only. Never raise for unavailable provider.
+                if provider != "CPUExecutionProvider":
+                    available = ort.get_available_providers()
+                    if provider in available:
+                        providers = [provider]
+                        if gpu_mem_mb is not None:
+                            providers[0] = (provider, {"gpu_mem_limit": gpu_mem_mb * 1024 * 1024})
+                        providers.append("CPUExecutionProvider")
+                    else:
+                        logger.warning(
+                            "Configured ONNX provider %r not available (available: %s). "
+                            "Falling back to CPUExecutionProvider.",
+                            provider, available,
+                        )
+                        providers = ["CPUExecutionProvider"]
+                else:
+                    providers = ["CPUExecutionProvider"]
+
                 self._onnx_session = ort.InferenceSession(
                     model_file,
-                    providers=["CPUExecutionProvider"],
+                    providers=providers,
                 )
                 self._onnx_tokenizer = AutoTokenizer.from_pretrained(model_dir)
                 # Refuse an export that drops a sentence_transformers Dense
@@ -553,7 +728,7 @@ class VectorMemory:
                 # here and fall back to QMD via the handler below, rather than
                 # silently returning [] for every embed afterwards.
                 probe_vec = self._embed_onnx("taosmd embedder probe", "search_document")
-                if not probe_vec:
+                if probe_vec is None or (hasattr(probe_vec, "size") and probe_vec.size == 0) or (not hasattr(probe_vec, "size") and len(probe_vec) == 0):
                     probe_inputs = self._onnx_tokenizer(
                         "taosmd embedder probe",
                         return_tensors="np",
@@ -588,20 +763,145 @@ class VectorMemory:
                 # different embedder (that would serve wrong vectors); propagate.
                 raise
             except Exception as e:
-                # Loud and actionable: a silent embedder swap corrupts retrieval.
-                # The store's vectors are tied to the embedder that wrote them, so
-                # falling back to a different embedder than the store was built
-                # with returns meaningless results. Name the dir and the fix.
+                # A provider-independent structural load error (a corrupt or
+                # invalid graph, a directory or unreadable path) cannot be fixed
+                # by retrying with a different provider, so re-raise it before
+                # any CPU retry. A missing model file or a Git LFS pointer is
+                # unavailable, not structural: it degrades as on master. Provider/init failures (for
+                # example a CUDA EP init error) still retry on CPU.
+                def _is_structural_load_error(err, ort_mod):
+                    # A Git LFS pointer is NOT re-raised: master's contract (#634)
+                    # is a warning that names the pointer file, then the normal
+                    # fallback. The pointer RuntimeError's text reaches that
+                    # warning below.
+                    model_missing = False
+                    try:
+                        model_missing = bool(model_file) and not Path(model_file).exists()
+                    except Exception:
+                        model_missing = False
+                    if isinstance(err, (IsADirectoryError, PermissionError)):
+                        return True
+                    if isinstance(err, FileNotFoundError):
+                        # onnxruntime often raises NoSuchFile (not a FileNotFoundError subclass) for
+                        # missing model files; a missing model should degrade, not hard-fail.
+                        if model_missing and type(err).__name__ == "NoSuchFile":
+                            return False
+                        # A plain FileNotFoundError for a missing model is also unavailable: degrade.
+                        if model_missing:
+                            return False
+                        return True
+                    structural_names = (
+                        "NoSuchFile",
+                        "InvalidProtobuf",
+                        "InvalidGraph",
+                    )
+                    for name in structural_names:
+                        exc_type = getattr(ort_mod, name, None) if ort_mod is not None else None
+                        if isinstance(exc_type, type) and isinstance(err, exc_type):
+                            return name != "NoSuchFile" or not model_missing
+                        if type(err).__name__ == name:
+                            return name != "NoSuchFile" or not model_missing
+                    msg = str(err)
+                    # Defensive: some runtimes surface missing-file text without a specific type.
+                    if model_missing and ("NoSuchFile" in msg or "File doesn't exist" in msg or "does not exist" in msg.lower()):
+                        return False
+                    structural_markers = (
+                        "NoSuchFile",
+                        "InvalidProtobuf",
+                        "INVALID_PROTOBUF",
+                        "InvalidGraph",
+                        "INVALID_GRAPH",
+                        "not a valid ONNX model",
+                        "Protobuf parsing failed",
+                    )
+                    return any(marker in msg for marker in structural_markers)
+
+                resolved_ort = ort_mod
+                if resolved_ort is None:
+                    try:
+                        import onnxruntime as resolved_ort
+                    except Exception:
+                        resolved_ort = None
+                if _is_structural_load_error(e, resolved_ort):
+                    raise
+                # The configured provider failed. Retry once with CPU only.
+                # A single warning names the configured provider, keeps the
+                # store-tied-embedders sentence and the setup.sh guidance, and
+                # covers both the CPU retry and the QMD fallback below.
                 logger.warning(
-                    "ONNX embedder failed to load from %s (%s). Falling back to QMD "
-                    "remote embeddings. If a local embedder was expected, its ONNX "
-                    "files are missing or unreadable; run scripts/setup.sh to fetch "
-                    "them. NOTE: a store's vectors are tied to the embedder that "
-                    "wrote them, so serving a different embedder than the store was "
-                    "built with returns meaningless retrieval.",
-                    model_dir, e,
+                    "ONNX embedder failed to load from %s with provider %r (%s). "
+                    "Retrying with CPUExecutionProvider only. The store's vectors "
+                    "are tied to the embedder that wrote them, so a silent "
+                    "embedder swap corrupts retrieval. If a local embedder was "
+                    "expected, its ONNX files are missing or unreadable; "
+                    "run scripts/setup.sh to fetch them.",
+                    model_dir, provider, e,
                 )
-                self._embed_mode = "qmd"
+                # Reset session and tokenizer for retry
+                self._onnx_session = None
+                self._onnx_tokenizer = None
+                # Retry with CPU only
+                cpu_providers = ["CPUExecutionProvider"]
+                try:
+                    # Bind the libraries here: the outer failure may have come
+                    # before the imports above (a config resolution error), and
+                    # an unbound name would turn the retry into a NameError.
+                    import onnxruntime as ort
+                    from transformers import AutoTokenizer
+
+                    # Same LFS check as the first attempt: a pointer is not a
+                    # model on any provider, so degrade instead of loading it.
+                    if _is_lfs_pointer(Path(model_file)):
+                        raise RuntimeError(
+                            f"{model_file} is a Git LFS pointer, not an ONNX model"
+                        )
+
+                    self._onnx_session = ort.InferenceSession(
+                        model_file,
+                        providers=cpu_providers,
+                    )
+                    self._onnx_tokenizer = AutoTokenizer.from_pretrained(model_dir)
+                    _onnx_require_sentence_embedding(model_dir, self._onnx_session)
+                    # Load-time probe: drive the graph once with an empty media
+                    # input.
+                    probe_vec = self._embed_onnx("taosmd embedder probe", "search_document")
+                    if probe_vec is None or (hasattr(probe_vec, "size") and probe_vec.size == 0) or (not hasattr(probe_vec, "size") and len(probe_vec) == 0):
+                        probe_inputs = self._onnx_tokenizer(
+                            "taosmd embedder probe",
+                            return_tensors="np",
+                            padding=True,
+                            truncation=True,
+                        )
+                        probe_feed = _onnx_feed(self._onnx_session, probe_inputs)
+                        fed_names = set(probe_feed)
+                        unfed = [
+                            inp.name
+                            for inp in self._onnx_session.get_inputs()
+                            if inp.name not in fed_names
+                        ]
+                        raise RuntimeError(
+                            f"ONNX embedder {model_file} cannot be driven; "
+                            f"unfed graph inputs: {unfed}"
+                        )
+                    declared_dim = _onnx_declared_output_dim(model_dir)
+                    if declared_dim is not None and len(probe_vec) != declared_dim:
+                        raise _OnnxEmbedderConfigError(
+                            f"ONNX embedder at {model_dir} declares a {declared_dim}-dim "
+                            f"output but its first embedding is {len(probe_vec)}-dim. "
+                            f"The exported graph does not match the model's Dense/"
+                            f"Normalize head; re-export with the full pipeline "
+                            f"exposing 'sentence_embedding'."
+                        )
+                    logger.info("Loaded ONNX embedding model from %s (CPU only)", model_file)
+                except Exception as e2:
+                    # Even CPU fallback failed; fall back to QMD
+                    logger.info(
+                        "ONNX embedder failed even with CPU fallback from %s (%s); "
+                        "falling back to QMD remote embeddings.",
+                        model_dir,
+                        e2,
+                    )
+                    self._embed_mode = "qmd"
 
     def _store_mode_signature(self) -> str:
         """The storage-format and vector-space mode of this instance.
@@ -649,9 +949,10 @@ class VectorMemory:
             return self._parse_mode(row["value"]).get("dense_format")
         if self.binary_quant or self.late_interaction:
             return "none"
-        has_rows = self._conn.execute(
-            "SELECT 1 FROM vector_memory LIMIT 1"
-        ).fetchone() is not None
+        has_rows = (
+            self._conn.execute("SELECT 1 FROM vector_memory LIMIT 1").fetchone()
+            is not None
+        )
         return None if has_rows else "f32"
 
     def _store_is_legacy(self) -> bool:
@@ -690,7 +991,11 @@ class VectorMemory:
             if not isinstance(vec, list) or not vec:
                 return None, "empty list"
             for x in vec:
-                if type(x) not in (int, float) or x != x or x in (float("inf"), float("-inf")):
+                if (
+                    type(x) not in (int, float)
+                    or x != x
+                    or x in (float("inf"), float("-inf"))
+                ):
                     return None, "non-numeric or non-finite element"
             return vec, ""
         try:
@@ -701,8 +1006,10 @@ class VectorMemory:
             return None, "unrecognised encoding"
         if use_numpy:
             import numpy as np
+
             return np.frombuffer(blob, dtype="<f4"), ""
         import struct
+
         return [v[0] for v in struct.iter_unpack("<f", blob)], ""
 
     def _note_bad_row(self, row_id, reason: str) -> None:
@@ -789,7 +1096,9 @@ class VectorMemory:
                     f"Re-embed from the archive in the new mode (the archive is "
                     f"zero-loss) rather than mixing them."
                 )
-            if recorded != current:  # compatible but stale (e.g. legacy marker), upgrade
+            if (
+                recorded != current
+            ):  # compatible but stale (e.g. legacy marker), upgrade
                 self._conn.execute(
                     "INSERT OR REPLACE INTO store_meta (key, value) VALUES ('mode', ?)",
                     (current,),
@@ -801,9 +1110,10 @@ class VectorMemory:
         # late-interaction or binary-quant mode, so existing rows are dense);
         # the legacy store's embedder is unknowable, so it is not enforced, the
         # marker we write now protects future embedder switches.
-        has_rows = self._conn.execute(
-            "SELECT 1 FROM vector_memory LIMIT 1"
-        ).fetchone() is not None
+        has_rows = (
+            self._conn.execute("SELECT 1 FROM vector_memory LIMIT 1").fetchone()
+            is not None
+        )
         legacy_format = {"late_interaction": "0", "binary_quant": "0"}
         if has_rows and any(cur.get(k) != v for k, v in legacy_format.items()):
             raise StoreModeMismatch(
@@ -844,11 +1154,14 @@ class VectorMemory:
     def _embed_onnx(self, text: str, task: str = "search_document") -> list[float]:
         """Embed using ONNX Runtime (fast CPU inference, no PyTorch)."""
         import numpy as np
+
         try:
             # Apply any model-specific input prefix (asymmetric embedders).
             embed_text = _onnx_apply_prefix(self._onnx_path, text[:512], task)
 
-            inputs = self._onnx_tokenizer(embed_text, return_tensors="np", padding=True, truncation=True)
+            inputs = self._onnx_tokenizer(
+                embed_text, return_tensors="np", padding=True, truncation=True
+            )
             feed = _onnx_feed(self._onnx_session, inputs)
 
             outputs = self._onnx_session.run(None, feed)
@@ -879,11 +1192,14 @@ class VectorMemory:
         except Exception as e:
             logger.warning(
                 "ONNX embedding failed for %s: %s",
-                self._onnx_path or "<onnx>", e,
+                self._onnx_path or "<onnx>",
+                e,
             )
             return []
 
-    async def embed_tokens(self, text: str, task: str = "search_document") -> list[list[float]]:
+    async def embed_tokens(
+        self, text: str, task: str = "search_document"
+    ) -> list[list[float]]:
         """Return per-token L2-normalised embeddings (ColBERT-style).
 
         Supports three backends:
@@ -894,7 +1210,7 @@ class VectorMemory:
           which returns the backbone's token output BEFORE any projection.
         - ONNX (MiniLM): extracts per-token hidden states before mean-pooling.
         """
-        is_query = (task == "search_query")
+        is_query = task == "search_query"
         if self._embed_mode == "local" and self._colbert_model:
             if self._pylate_model is not None:
                 result = self._embed_tokens_pylate(text, is_query=is_query)
@@ -912,17 +1228,21 @@ class VectorMemory:
                     )
             return result
         if not (self._embed_mode == "onnx" and self._onnx_session is not None):
-            raise RuntimeError("late_interaction requires embed_mode=onnx or a ColBERT model")
+            raise RuntimeError(
+                "late_interaction requires embed_mode=onnx or a ColBERT model"
+            )
 
         import numpy as np
 
-        # Add task prefix for models that use it (nomic-embed) — same convention
+        # Add task prefix for models that use it (nomic-embed) -- same convention
         # as _embed_onnx.
         embed_text = text[:512]
         if self._onnx_path and "nomic" in str(self._onnx_path).lower():
             embed_text = f"{task}: {embed_text}"
 
-        inputs = self._onnx_tokenizer(embed_text, return_tensors="np", padding=True, truncation=True)
+        inputs = self._onnx_tokenizer(
+            embed_text, return_tensors="np", padding=True, truncation=True
+        )
         feed = _onnx_feed(self._onnx_session, inputs)
 
         outputs = self._onnx_session.run(None, feed)
@@ -941,8 +1261,8 @@ class VectorMemory:
                 "ColBERT checkpoints with a projection head (e.g. colbertv2.0) "
                 "need a pylate-style loader, not a bare transformer export."
             )
-        mask = np.asarray(inputs["attention_mask"][0], dtype=bool)      # (seq,)
-        token_embeddings = token_embeddings[mask]                       # drop padding
+        mask = np.asarray(inputs["attention_mask"][0], dtype=bool)  # (seq,)
+        token_embeddings = token_embeddings[mask]  # drop padding
         # L2-normalise each token vector so dot product == cosine for MaxSim.
         norms = np.linalg.norm(token_embeddings, axis=1, keepdims=True)
         token_embeddings = token_embeddings / (norms + 1e-8)
@@ -955,6 +1275,7 @@ class VectorMemory:
             if hasattr(emb, "tolist"):
                 return emb.tolist()
             import numpy as np
+
             return np.mean(emb, axis=0).tolist() if emb.ndim == 2 else emb.tolist()
         except Exception as e:
             logger.debug("Local embedding failed: %s", e)
@@ -964,13 +1285,14 @@ class VectorMemory:
         """Per-token embeddings via a sentence-transformers model.
 
         NOTE: ST's output_value="token_embeddings" returns the TRANSFORMER
-        module's token output, BEFORE any Pooling/Dense module — a ColBERT
+        module's token output, BEFORE any Pooling/Dense module -- a ColBERT
         projection head is NOT applied on this path. What you get is
         backbone-token MaxSim, which is empirically strong but is not the
         model's trained ColBERT space; loading via pylate is required for
         the projected space. Vectors are L2-normalised before return.
         """
         import numpy as np
+
         try:
             token_embs = self._local_model.encode(
                 text[:512],
@@ -1000,7 +1322,9 @@ class VectorMemory:
             logger.warning("ColBERT token embedding failed: %s", e)
             return []
 
-    def _embed_tokens_pylate(self, text: str, *, is_query: bool = False) -> list[list[float]]:
+    def _embed_tokens_pylate(
+        self, text: str, *, is_query: bool = False
+    ) -> list[list[float]]:
         """Per-token embeddings via the pylate ColBERT model.
 
         pylate applies the full model including any Dense/projection head, so
@@ -1011,6 +1335,7 @@ class VectorMemory:
         paths so MaxSim dot products equal cosine similarities).
         """
         import numpy as np
+
         try:
             out = self._pylate_model.encode(
                 [text[:512]],
@@ -1061,11 +1386,12 @@ class VectorMemory:
         """Add a text passage with its embedding. Returns row ID."""
         # Redact secrets before storage
         from .secret_filter import redact_secrets
+
         text, _ = redact_secrets(text)
 
         if self.late_interaction:
             # Late-interaction mode stores the full token matrix (seq_len x dim)
-            # as a base64 float16 blob — large (a matrix per memory, not one
+            # as a base64 float16 blob -- large (a matrix per memory, not one
             # vector), but that's the point of the MaxSim probe. The shape is
             # recovered on read as nbytes/(self._token_dim*2) tokens x self._token_dim.
 
@@ -1079,7 +1405,7 @@ class VectorMemory:
             if not embedding:
                 return -1
             # In binary-quant mode store only the packed sign bits (1 bit/dim,
-            # 32x smaller) — the full-precision floats are intentionally
+            # 32x smaller) -- the full-precision floats are intentionally
             # discarded, that footprint saving is the point of the mode.
             # Dense mode stores the float vector as base64 little-endian float32.
             if self.binary_quant:
@@ -1181,12 +1507,20 @@ class VectorMemory:
                 # project. Untagged (pre-project) rows are kept so existing
                 # standalone memory is never hidden.
                 row_project = meta.get("project")
-                if project is not None and row_project is not None and row_project != project:
+                if (
+                    project is not None
+                    and row_project is not None
+                    and row_project != project
+                ):
                     continue
                 # Agent filter: skip rows positively tagged with an out-of-scope
                 # agent. Untagged rows are kept (preserves standalone behaviour).
                 row_agent = meta.get("agent")
-                if agent_set is not None and row_agent is not None and row_agent not in agent_set:
+                if (
+                    agent_set is not None
+                    and row_agent is not None
+                    and row_agent not in agent_set
+                ):
                     continue
 
             filtered.append(row)
@@ -1219,12 +1553,14 @@ class VectorMemory:
                 meta = json.loads(row["metadata_json"])
             except (json.JSONDecodeError, TypeError):
                 continue
-            out.append({
-                "id": row["id"],
-                "text": row["text"],
-                "metadata": meta,
-                "created_at": row["created_at"],
-            })
+            out.append(
+                {
+                    "id": row["id"],
+                    "text": row["text"],
+                    "metadata": meta,
+                    "created_at": row["created_at"],
+                }
+            )
         return out
 
     def existing_source_ids(self, agent: str | None = None) -> set[str]:
@@ -1251,10 +1587,57 @@ class VectorMemory:
             except (json.JSONDecodeError, TypeError):
                 continue
             inner = meta.get("metadata")
-            sid = inner.get("source_id") if isinstance(inner, dict) else None
+            sid = meta.get("source_id")
+            if sid is None:
+                sid = inner.get("source_id") if isinstance(inner, dict) else None
             if sid:
                 out.add(str(sid))
         return out
+
+    def find_row_by_source_id(
+        self,
+        source_id: str,
+        agent: str | None = None,
+        project: str | None = None,
+    ) -> dict | None:
+        """Find the existing vector row carrying ``source_id`` in its metadata.
+
+        The dedup key is (agent, project, source_id): the same source_id on two
+        different shelves (or projects) is two different turns. Rows tagged with
+        a different agent are excluded; untagged rows are included when agent is
+        None. Every physically-present row is considered (include_expired),
+        mirroring existing_source_ids(): a TTL-expired row still exists on disk.
+
+        Returns ``{"id", "text", "metadata", "created_at", "archive_span_id"}``
+        for the matching row, or None when nothing is stored under that key.
+        The archive_span_id links back to the row's archive index id (single
+        ingest and ingest_batch both stamp it on the vector metadata).
+        """
+        for row in self._load_active_rows(
+            search_agents=[agent] if agent else None, include_expired=True
+        ):
+            try:
+                meta = json.loads(row["metadata_json"])
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if not isinstance(meta, dict):
+                continue
+            sid = meta.get("source_id")
+            if sid is None:
+                inner = meta.get("metadata")
+                sid = inner.get("source_id") if isinstance(inner, dict) else None
+            if sid is None or str(sid) != source_id:
+                continue
+            if meta.get("project") != project:
+                continue
+            return {
+                "id": row["id"],
+                "text": row["text"],
+                "metadata": meta,
+                "created_at": row["created_at"],
+                "archive_span_id": meta.get("archive_span_id"),
+            }
+        return None
 
     async def search_bm25(
         self,
@@ -1287,6 +1670,7 @@ class VectorMemory:
         ranked = self._bm25_rank(query, texts)
 
         from taosmd.utils.scoring import get_bm25_params, normalize_bm25
+
         midpoint, steepness = get_bm25_params(query)
 
         out = []
@@ -1299,14 +1683,18 @@ class VectorMemory:
                 meta = json.loads(metas[idx])
             except (json.JSONDecodeError, TypeError):
                 meta = {}
-            out.append({
-                "id": ids[idx],
-                "text": texts[idx],
-                "bm25_score": round(float(raw), 4),
-                "similarity": round(normalize_bm25(float(raw), midpoint, steepness), 4),
-                "metadata": meta,
-                "created_at": created[idx],
-            })
+            out.append(
+                {
+                    "id": ids[idx],
+                    "text": texts[idx],
+                    "bm25_score": round(float(raw), 4),
+                    "similarity": round(
+                        normalize_bm25(float(raw), midpoint, steepness), 4
+                    ),
+                    "metadata": meta,
+                    "created_at": created[idx],
+                }
+            )
         return out
 
     def _bm25_rank(self, query: str, texts: list[str]) -> list[tuple[int, float]]:
@@ -1382,11 +1770,47 @@ class VectorMemory:
             return []
 
         # Extract meaningful keywords from query (3+ chars, not stop words)
-        stop = {"the", "what", "how", "did", "does", "was", "were", "are", "is",
-                "my", "your", "for", "and", "but", "not", "with", "this", "that",
-                "from", "have", "has", "had", "been", "can", "will", "would",
-                "when", "where", "which", "who", "whom", "many", "much", "long"}
-        keywords = [w.lower().strip("?.,!") for w in query.split() if len(w) > 2 and w.lower() not in stop]
+        stop = {
+            "the",
+            "what",
+            "how",
+            "did",
+            "does",
+            "was",
+            "were",
+            "are",
+            "is",
+            "my",
+            "your",
+            "for",
+            "and",
+            "but",
+            "not",
+            "with",
+            "this",
+            "that",
+            "from",
+            "have",
+            "has",
+            "had",
+            "been",
+            "can",
+            "will",
+            "would",
+            "when",
+            "where",
+            "which",
+            "who",
+            "whom",
+            "many",
+            "much",
+            "long",
+        }
+        keywords = [
+            w.lower().strip("?.,!")
+            for w in query.split()
+            if len(w) > 2 and w.lower() not in stop
+        ]
 
         # Load all *active* embeddings and compute similarity. Superseded rows
         # (valid_to IS NOT NULL) are soft-hidden from recall, mirroring the
@@ -1417,7 +1841,11 @@ class VectorMemory:
                     raw = row["embedding"]
                     if self.late_interaction:
                         blob = base64.b64decode(raw)
-                        emb = np.frombuffer(blob, dtype=np.float16).reshape(-1, self._token_dim).astype(np.float32)
+                        emb = (
+                            np.frombuffer(blob, dtype=np.float16)
+                            .reshape(-1, self._token_dim)
+                            .astype(np.float32)
+                        )
                         emb = emb if emb.size else None
                     elif self.binary_quant:
                         emb = base64.b64decode(raw)
@@ -1434,13 +1862,16 @@ class VectorMemory:
                         metas.append(row["metadata_json"])
                         created.append(row["created_at"])
                         emb_list.append(emb)
-                except (json.JSONDecodeError, TypeError, ValueError, base64.binascii.Error):
+                except (
+                    json.JSONDecodeError,
+                    TypeError,
+                    ValueError,
+                    base64.binascii.Error,
+                ):
                     continue
 
             if not (self.late_interaction or self.binary_quant) and emb_list:
-                keep = self._rows_matching_store_dim(
-                    [len(e) for e in emb_list], ids
-                )
+                keep = self._rows_matching_store_dim([len(e) for e in emb_list], ids)
                 if len(keep) != len(emb_list):
                     ids = [ids[i] for i in keep]
                     texts = [texts[i] for i in keep]
@@ -1459,7 +1890,9 @@ class VectorMemory:
                 # changes storage/speed, not ranking (see docs/benchmarks.md).
                 dim = len(query_emb)
                 query_bits = np.packbits(np.asarray(query_emb, dtype=np.float32) >= 0.0)
-                doc_bits = np.frombuffer(b"".join(emb_list), dtype=np.uint8).reshape(len(emb_list), -1)
+                doc_bits = np.frombuffer(b"".join(emb_list), dtype=np.uint8).reshape(
+                    len(emb_list), -1
+                )
                 xor = np.bitwise_xor(doc_bits, query_bits[None, :])
                 hamming = np.unpackbits(xor, axis=1).sum(axis=1).astype(np.float32)
                 similarities = 1.0 - hamming / dim
@@ -1472,7 +1905,10 @@ class VectorMemory:
                 # i.e. each query token matches its single best doc token, then
                 # average over query tokens. emb_list holds the doc matrices in
                 # the same order as ids/texts/metas, so similarities aligns 1:1.
-                qmat = np.asarray(await self.embed_tokens(query, task="search_query"), dtype=np.float32)
+                qmat = np.asarray(
+                    await self.embed_tokens(query, task="search_query"),
+                    dtype=np.float32,
+                )
                 maxsims = np.empty(len(emb_list), dtype=np.float32)
                 for i, dmat in enumerate(emb_list):
                     sim_matrix = qmat @ dmat.T  # (Q, M_d)
@@ -1484,11 +1920,17 @@ class VectorMemory:
                 emb_matrix = np.array(emb_list, dtype=np.float32)
                 # Normalise
                 query_norm = query_vec / (np.linalg.norm(query_vec) + 1e-8)
-                emb_norms = emb_matrix / (np.linalg.norm(emb_matrix, axis=1, keepdims=True) + 1e-8)
+                emb_norms = emb_matrix / (
+                    np.linalg.norm(emb_matrix, axis=1, keepdims=True) + 1e-8
+                )
                 # Dot product = cosine similarity (both normalised)
                 similarities = emb_norms @ query_norm
 
-            if hybrid and keywords and fusion in ("rrf", "bm25_rrf", "bm25_lemma_rrf", "mem0_additive"):
+            if (
+                hybrid
+                and keywords
+                and fusion in ("rrf", "bm25_rrf", "bm25_lemma_rrf", "mem0_additive")
+            ):
                 rrf_k = 60
                 n = len(ids)
                 semantic_ranks = np.argsort(np.argsort(-similarities))  # rank 0 = best
@@ -1503,6 +1945,7 @@ class VectorMemory:
                     # bm25s fallback).
                     if fusion in ("bm25_lemma_rrf", "mem0_additive"):
                         from taosmd.utils.lemmatization import lemmatize_for_bm25
+
                         bm25_texts = [lemmatize_for_bm25(t) for t in texts]
                         bm25_query = lemmatize_for_bm25(query)
                     else:
@@ -1531,15 +1974,23 @@ class VectorMemory:
                         # corpus change (add / supersede) forces a full rebuild.
                         cache_key = fusion
                         cached = self._bm25_cache.get(cache_key)
-                        if self._bm25_dirty or cached is None or cached[1] != bm25_texts:
-                            corpus_tokens = bm25s.tokenize(bm25_texts, stopwords=None, stemmer=None)
+                        if (
+                            self._bm25_dirty
+                            or cached is None
+                            or cached[1] != bm25_texts
+                        ):
+                            corpus_tokens = bm25s.tokenize(
+                                bm25_texts, stopwords=None, stemmer=None
+                            )
                             retriever = bm25s.BM25(k1=1.5, b=0.75)
                             retriever.index(corpus_tokens)
                             self._bm25_cache[cache_key] = (retriever, bm25_texts)
                             self._bm25_dirty = False
                         else:
                             retriever = cached[0]
-                        query_tokens = bm25s.tokenize([bm25_query], stopwords=None, stemmer=None)
+                        query_tokens = bm25s.tokenize(
+                            [bm25_query], stopwords=None, stemmer=None
+                        )
                         bm25_indices, bm25_raw = retriever.retrieve(query_tokens, k=n)
                         # ranks for RRF
                         keyword_ranks = np.empty(n, dtype=np.int64)
@@ -1554,7 +2005,9 @@ class VectorMemory:
                     keyword_scores = np.zeros(n, dtype=np.float32)
                     for i, text in enumerate(texts):
                         text_lower = text.lower()
-                        keyword_scores[i] = sum(1 for kw in keywords if kw in text_lower) / max(len(keywords), 1)
+                        keyword_scores[i] = sum(
+                            1 for kw in keywords if kw in text_lower
+                        ) / max(len(keywords), 1)
                     keyword_ranks = np.argsort(np.argsort(-keyword_scores))
                     bm25_raw_per_idx = None
 
@@ -1565,9 +2018,18 @@ class VectorMemory:
                     # Threshold-gates on semantic >= 0.0 (i.e. always; we
                     # over-fetch and let the reranker handle low-similarity).
                     from taosmd.utils.scoring import get_bm25_params, normalize_bm25
-                    midpoint, steepness = get_bm25_params(query, lemmatized=lemmatize_for_bm25(query) if fusion in ("bm25_lemma_rrf", "mem0_additive") else None)
+
+                    midpoint, steepness = get_bm25_params(
+                        query,
+                        lemmatized=lemmatize_for_bm25(query)
+                        if fusion in ("bm25_lemma_rrf", "mem0_additive")
+                        else None,
+                    )
                     bm25_norm = np.array(
-                        [normalize_bm25(float(s), midpoint, steepness) for s in bm25_raw_per_idx],
+                        [
+                            normalize_bm25(float(s), midpoint, steepness)
+                            for s in bm25_raw_per_idx
+                        ],
                         dtype=np.float32,
                     )
                     additive_scores = (similarities + bm25_norm) / 2.0
@@ -1585,7 +2047,9 @@ class VectorMemory:
                     ]
 
                 # RRF fusion (default for rrf, bm25_rrf, bm25_lemma_rrf)
-                rrf_scores = (1.0 / (rrf_k + semantic_ranks)) + (1.0 / (rrf_k + keyword_ranks))
+                rrf_scores = (1.0 / (rrf_k + semantic_ranks)) + (
+                    1.0 / (rrf_k + keyword_ranks)
+                )
                 top_indices = np.argsort(rrf_scores)[::-1][:limit]
                 return [
                     {
@@ -1633,7 +2097,9 @@ class VectorMemory:
             else:
                 raise
             if self.binary_quant:
-                raise RuntimeError("binary_quant=True requires numpy for packed-bit search")
+                raise RuntimeError(
+                    "binary_quant=True requires numpy for packed-bit search"
+                )
             if self.late_interaction:
                 raise RuntimeError("late_interaction requires numpy")
             parsed = []
@@ -1651,13 +2117,15 @@ class VectorMemory:
                 row, emb = parsed[i]
                 try:
                     sim = cosine_similarity(query_emb, emb)
-                    scored.append({
-                        "id": row["id"],
-                        "text": row["text"],
-                        "similarity": round(sim, 4),
-                        "metadata": json.loads(row["metadata_json"]),
-                        "created_at": row["created_at"],
-                    })
+                    scored.append(
+                        {
+                            "id": row["id"],
+                            "text": row["text"],
+                            "similarity": round(sim, 4),
+                            "metadata": json.loads(row["metadata_json"]),
+                            "created_at": row["created_at"],
+                        }
+                    )
                 except (json.JSONDecodeError, TypeError):
                     continue
             scored.sort(key=lambda x: x["similarity"], reverse=True)
@@ -1707,7 +2175,9 @@ class VectorMemory:
         """Overall vector-memory statistics."""
         return {"count": await self.count()}
 
-    def _audit(self, row_id: int, reason: str, ref: str, caller: str, at: float) -> None:
+    def _audit(
+        self, row_id: int, reason: str, ref: str, caller: str, at: float
+    ) -> None:
         self._conn.execute(
             "INSERT INTO supersede_audit (row_id, at, reason, ref, caller) "
             "VALUES (?, ?, ?, ?, ?)",
@@ -1798,12 +2268,16 @@ class VectorMemory:
         if not force:
             if agent is None:
                 raise SupersedeRefused(
-                    "supersede_matching needs an agent scope (or force=True)")
+                    "supersede_matching needs an agent scope (or force=True)"
+                )
             if len(needle) < MIN_SUPERSEDE_NEEDLE:
                 raise SupersedeRefused(
                     f"needle is shorter than {MIN_SUPERSEDE_NEEDLE} characters "
-                    "(pass force=True to override)")
-        sql = "SELECT id FROM vector_memory WHERE valid_to IS NULL AND instr(text, ?) > 0"
+                    "(pass force=True to override)"
+                )
+        sql = (
+            "SELECT id FROM vector_memory WHERE valid_to IS NULL AND instr(text, ?) > 0"
+        )
         params: list = [text_or_substring]
         if agent is not None:
             sql += " AND json_extract(metadata_json, '$.agent') = ?"
@@ -1812,7 +2286,8 @@ class VectorMemory:
         if not force and len(ids) > max_rows:
             raise SupersedeRefused(
                 f"needle matches {len(ids)} rows, more than the cap of {max_rows} "
-                "(pass force=True or a larger max_rows to override)")
+                "(pass force=True or a larger max_rows to override)"
+            )
         if not ids:
             return []
         end = ended_at if ended_at is not None else time.time()
@@ -1847,7 +2322,8 @@ class VectorMemory:
                 continue
             last = self._conn.execute(
                 "SELECT reason FROM supersede_audit WHERE row_id = ? "
-                "ORDER BY id DESC LIMIT 1", (row["id"],),
+                "ORDER BY id DESC LIMIT 1",
+                (row["id"],),
             ).fetchone()
             reason = UNKNOWN_HIDE_REASON
             if last is not None and last["reason"] != "restored":
@@ -1859,13 +2335,15 @@ class VectorMemory:
                     marker = None
                 if marker:
                     reason = f"hidden_by {marker}"
-            out.append({
-                "id": row["id"],
-                "agent": row_agent,
-                "text": row["text"][:80],
-                "valid_to": row["valid_to"],
-                "reason": reason,
-            })
+            out.append(
+                {
+                    "id": row["id"],
+                    "agent": row_agent,
+                    "text": row["text"][:80],
+                    "valid_to": row["valid_to"],
+                    "reason": reason,
+                }
+            )
         return out
 
     def _restore_rows(self, rows, caller: str) -> list[int]:
@@ -1879,8 +2357,12 @@ class VectorMemory:
             marker = meta.pop("hidden_by", None) if isinstance(meta, dict) else None
             self._conn.execute(
                 "UPDATE vector_memory SET valid_to = NULL, metadata_json = ? WHERE id = ?",
-                (json.dumps(meta) if isinstance(meta, dict) else row["metadata_json"],
-                 row["id"]),
+                (
+                    json.dumps(meta)
+                    if isinstance(meta, dict)
+                    else row["metadata_json"],
+                    row["id"],
+                ),
             )
             self._audit(row["id"], "restored", str(marker or ""), caller, now)
             restored.append(row["id"])
@@ -1900,14 +2382,19 @@ class VectorMemory:
         for rid in row_ids:
             row = self._conn.execute(
                 "SELECT id, metadata_json FROM vector_memory "
-                "WHERE id = ? AND valid_to IS NOT NULL", (rid,),
+                "WHERE id = ? AND valid_to IS NOT NULL",
+                (rid,),
             ).fetchone()
             if row is not None:
                 rows.append(row)
         return self._restore_rows(rows, caller)
 
     async def restore_all(
-        self, *, since: str | float, agent: str | None = None, caller: str = "",
+        self,
+        *,
+        since: str | float,
+        agent: str | None = None,
+        caller: str = "",
     ) -> list[int]:
         """Restore every row hidden at or after ``since``.
 
@@ -1925,9 +2412,11 @@ class VectorMemory:
                 dt = dt.replace(tzinfo=timezone.utc)
             cutoff = dt.timestamp()
         rows = [
-            r for r in self._conn.execute(
+            r
+            for r in self._conn.execute(
                 "SELECT id, metadata_json FROM vector_memory "
-                "WHERE valid_to IS NOT NULL AND valid_to >= ? ORDER BY id", (cutoff,),
+                "WHERE valid_to IS NOT NULL AND valid_to >= ? ORDER BY id",
+                (cutoff,),
             ).fetchall()
             if agent is None or self._row_agent(r["metadata_json"]) == agent
         ]

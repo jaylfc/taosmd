@@ -448,9 +448,11 @@ def test_standalone_member_thread_stays_readable(srv_standalone):
         "standalone-member-thread", [BOB], ALICE, data_dir=srv_standalone.data_dir
     ))
     # Post a message to it
-    status, raw = _call("POST", f"{srv_standalone.base}/a2a/send",
-                        {"from": ALICE, "body": "standalone-member-canary", "thread": "standalone-member-thread"})
-    assert status == 200, raw
+    # Seed through the service layer: a tokenless HTTP post to a member thread is 401.
+    srv_standalone.httpd.service_loop.run(service.a2a_send(
+        sender=ALICE, body="standalone-member-canary", thread="standalone-member-thread",
+        data_dir=srv_standalone.data_dir,
+    ))
     
     # With NO token: the message IS present on GET /a2a/messages (200)
     status, raw = _call("GET", f"{srv_standalone.base}/a2a/messages?thread=standalone-member-thread")

@@ -35,6 +35,8 @@ cross-thread result so FastMCP's loop is never blocked.
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 
 from . import service
@@ -86,6 +88,47 @@ class _ContentBlock:
         self.text = text
 
 
+def _is_refusal(exc: Exception) -> bool:
+    """True for an error taOSmd raises on purpose: a ``ValueError`` (bad
+    argument) or one of its own exception types, such as an unknown agent."""
+    return isinstance(exc, ValueError) or type(exc).__module__.split(".")[0] == "taosmd"
+
+
+def _with_visible_refusals(fn):
+    """Re-raise a tool's refusals as the mcp 2.x ``ToolError``.
+
+    mcp 2.x treats any other exception as a crash and tells the client only
+    "Error executing tool <name>", so the model cannot see what to correct.
+    Unexpected errors are left alone: their text stays in the server log.
+    """
+    from mcp.server.mcpserver.exceptions import ToolError  # noqa: PLC0415
+
+    def refusal(exc: Exception) -> ToolError:
+        # str() of a KeyError subclass is the repr of its message.
+        message = exc.args[0] if len(exc.args) == 1 else exc
+        return ToolError(str(message) or type(exc).__name__)
+
+    if inspect.iscoroutinefunction(fn):
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            try:
+                return await fn(*args, **kwargs)
+            except Exception as exc:
+                if _is_refusal(exc):
+                    raise refusal(exc) from exc
+                raise
+    else:
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except Exception as exc:
+                if _is_refusal(exc):
+                    raise refusal(exc) from exc
+                raise
+    return wrapper
+
+
 class _MCPServer:
     """Compatibility shim over MCPServer (mcp 2.x) and FastMCP (mcp 1.x).
 
@@ -103,7 +146,10 @@ class _MCPServer:
         self._taosmd_service_loop = None
 
     def tool(self, *args, **kwargs):
-        return self._server.tool(*args, **kwargs)
+        register = self._server.tool(*args, **kwargs)
+        if self._backend != "2":
+            return register
+        return lambda fn: register(_with_visible_refusals(fn))
 
     async def list_tools(self):
         return await self._server.list_tools()
@@ -165,6 +211,7 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         agent: str,
         project: str | None = None,
         role: str | None = None,
+        timestamp: float | str | None = None,
         session_id: str | None = None,
         turn_index: int | None = None,
         session_date: str | None = None,
@@ -175,17 +222,29 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         ``memory_search``. ``agent`` scopes the write to one agent's memory.
         Optional ``project`` tags the memory with a project id so agents
         working on the same project can share it (see ``memory_search``).
-        Optional ``role``, ``session_id``, ``turn_index`` and ``session_date``
-        place the turn in its session so ``memory_answer_context`` can show it
-        with its neighbours and date.
+        Optional ``role`` defaults the turn's role when the text is a bare
+        note. Optional ``timestamp`` (epoch seconds or an offset-aware
+        ISO-8601 string; a trailing "Z" is accepted, naive strings are
+        rejected) sets the turn's event time, stored next to the archive's
+        own ingestion time and exposed to later searches. ``session_id``,
+        ``turn_index`` and ``session_date`` place the turn in its session so
+        ``memory_answer_context`` can show it with its neighbours and date.
+        A retried turn is idempotent: repeating it reports ``duplicate`` and
+        writes nothing new, and a superseded turn is never resurrected --
+        supersede hides a turn but never deletes it (zero-loss).
         Returns ``{"archived", "agent", "project", "data_dir"}``.
         """
         opts = {"project": project} if project else {}
         fields = {k: v for k, v in (("role", role), ("session_id", session_id),
                                     ("turn_index", turn_index), ("session_date", session_date))
                   if v is not None}
+        call_kwargs: dict = {}
+        if timestamp is not None:
+            call_kwargs["timestamp"] = timestamp
+        if role is not None:
+            call_kwargs["role"] = role
         transcript = {"role": "unknown", "content": text, **fields} if fields else text
-        return await _dispatch(service.ingest(transcript, agent=agent, data_dir=data_dir, **opts))
+        return await _dispatch(service.ingest(transcript, agent=agent, data_dir=data_dir, **opts, **call_kwargs))
 
     @mcp.tool()
     async def memory_search(
@@ -199,13 +258,16 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         """Search an agent's memory for passages relevant to ``query``.
 
         Returns up to ``limit`` ranked hits, each with
-        ``text``/``source``/``timestamp``/``confidence``/``metadata``. Scoped
-        to ``agent``. Optional ``project`` scopes the search to one project;
-        ``also_include`` (a list of agent names, only honoured with ``project``)
-        adds those agents' memories within the project (cross-agent reads).
-        Optional ``collection`` (an id from ``memory_list_collections``) adds
-        that collection's indexed content when the agent holds a grant for
-        it; collection hits carry ``file_path`` metadata.
+        ``text``/``source``/``timestamp``/``confidence``/``metadata``/``score_kind``.
+        ``score_kind`` is one of ``"graph"`` (KG confidence), ``"cosine"``
+        (vector similarity), ``"bm25-rank"`` (BM25 rank), or ``"none"``
+        (unknown/absent). Scoped to ``agent``. Optional ``project`` scopes the
+        search to one project; ``also_include`` (a list of agent names, only
+        honoured with ``project``) adds those agents' memories within the
+        project (cross-agent reads). Optional ``collection`` (an id from
+        ``memory_list_collections``) adds that collection's indexed content when
+        the agent holds a grant for it; collection hits carry ``file_path``
+        metadata.
         """
         opts: dict = {}
         if project:
@@ -230,6 +292,7 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         neighbors: int = 2,
         now: str | None = None,
         include_facts: bool = False,
+        grow: bool = True,
     ) -> dict:
         """Build the context to answer ``query`` from, inside a token budget.
 
@@ -253,12 +316,24 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         if collection:
             opts["collections"] = [collection]
         if limit is not None:
+            from .answer_context import MAX_LIMIT  # noqa: PLC0415
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+                raise ValueError("limit must be a positive integer")
+            if limit > MAX_LIMIT:
+                raise ValueError(f"limit must be <= {MAX_LIMIT}")
             opts["limit"] = limit
         if now is not None:
             opts["now"] = now
+        if isinstance(budget_tokens, bool) or not isinstance(budget_tokens, int) or budget_tokens < 0:
+            raise ValueError("budget_tokens must be a non-negative integer")
+        from .answer_context import MAX_BUDGET_TOKENS  # noqa: PLC0415
+        # Library calls impose no upper bound on budget_tokens; the MCP
+        # server caps it at the shared MAX_BUDGET_TOKENS constant.
+        if budget_tokens > MAX_BUDGET_TOKENS:
+            raise ValueError(f"budget_tokens must be <= {MAX_BUDGET_TOKENS}")
         return await _dispatch(service.answer_context(
             query, agent=agent, data_dir=data_dir, budget_tokens=budget_tokens,
-            neighbors=neighbors, include_facts=include_facts, **opts))
+            neighbors=neighbors, include_facts=include_facts, grow=grow, **opts))
 
     @mcp.tool()
     async def memory_list_projects() -> list[dict]:

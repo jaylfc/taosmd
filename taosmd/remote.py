@@ -150,7 +150,7 @@ class RemoteClient:
         ``opts`` are the :func:`taosmd.answer_context` parameters that have a
         JSON form (``budget_tokens``, ``now``, ``neighbors``, ``limit``, ``include_facts``,
         ``project``, ``also_include``, ``mode``, ``collections``,
-        ``collections_only``). A ``tokenizer`` callable cannot cross the wire.
+        ``collections_only``, ``grow``). A ``tokenizer`` callable cannot cross the wire.
         """
         if opts.get("tokenizer") is not None:
             raise ValueError("a tokenizer callable cannot be sent to a remote server")

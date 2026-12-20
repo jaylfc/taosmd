@@ -1,0 +1,3 @@
+### Fixed
+
+- Test-suite determinism (internal, no user-visible change): every fake embedder in `tests/` now derives its vector from `hashlib.sha256` instead of Python's built-in `hash()`. Python salts `hash()` per process (`PYTHONHASHSEED`), so the fake vectors, and with them the ranking and trimmed-evidence assertions built on them, changed from one run to the next and some tests passed or failed by chance. A flaky suite hides real regressions, so the vectors are now the same in every process. `tests/test_locomo_product_mode.py` passes under `PYTHONHASHSEED=0..9`; before the fix it failed under seed 4. No library code changed.

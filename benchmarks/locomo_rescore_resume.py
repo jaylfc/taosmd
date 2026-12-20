@@ -36,7 +36,10 @@ async def judge_one(client, url, model, rec, timeout, sem):
             reference=rec.get("reference", ""),
             predicted=rec.get("predicted", ""),
         )
-        payload = {"model": model, "prompt": prompt, "stream": False}
+        # Greedy decoding: without options Ollama samples at the model default
+        # (0.7 to 0.8), and the same prompt then flips between YES and NO.
+        payload = {"model": model, "prompt": prompt, "stream": False,
+                   "options": {"temperature": 0.0}}
         try:
             resp = await client.post(f"{url}/api/generate", json=payload, timeout=timeout)
             resp.raise_for_status()

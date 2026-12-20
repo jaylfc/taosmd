@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import math
 import os
 import shutil
 import sys
@@ -27,10 +28,60 @@ PRODUCT_AGENT = "bench_eval"
 #: bounds only the context string, so the window must be larger than it.
 DEFAULT_READER_OVERHEAD = 1536
 
+#: The evidence budget is counted with an estimate, so the reader's own count
+#: can be higher. The margin therefore grows with the budget.
+READER_OVERHEAD_SHARE = 0.15
+
+#: Answer tokens a product-mode reader may write unless the run says otherwise.
+PRODUCT_NUM_PREDICT = 100
+
+
+class PromptOverflowError(RuntimeError):
+    """The server refused a prompt that does not fit the reader's window."""
+
+
+def is_prompt_overflow(status_code: int, body: str) -> bool:
+    """True when an error reply says the prompt is longer than the window.
+
+    Covers Ollama (sent ``truncate: false``) and llama-server. The wording is
+    the only signal, so an unknown wording stays an ordinary failed call.
+    """
+    text = body.lower()
+    return status_code >= 400 and any(
+        s in text for s in ("exceed_context_size", "exceeds the available context",
+                            "exceeds the context", "longer than the context"))
+
+
+def reader_window(ctx_tokens: int, overhead: int | None, num_ctx: int | None) -> tuple[int, int]:
+    """``(overhead, num_ctx)`` for the reader; ValueError when they cannot fit.
+
+    With ``num_ctx`` given, the overhead is what the budget leaves of it and
+    must be at least the default minimum, unless an explicit ``overhead`` says
+    how much to keep free.
+    """
+    if num_ctx is None:
+        if overhead is None:
+            overhead = max(DEFAULT_READER_OVERHEAD, math.ceil(ctx_tokens * READER_OVERHEAD_SHARE))
+        return overhead, ctx_tokens + overhead
+    needed = DEFAULT_READER_OVERHEAD if overhead is None else overhead
+    if ctx_tokens + needed > num_ctx:
+        raise ValueError(
+            f"--reader-ctx-tokens ({ctx_tokens}) plus {needed} tokens for the guidance, question "
+            f"and answer does not fit --reader-num-ctx ({num_ctx}). Lower the budget or raise the window.")
+    return num_ctx - ctx_tokens, num_ctx
+
 #: The guidance text from answer_context is the instruction.
 PRODUCT_PROMPT = """{guidance}
 
 {context}
+
+Question: {question}
+
+Answer:"""
+
+#: The user message when the guidance goes in a system message
+#: (``--guidance-as-system``): PRODUCT_PROMPT without its guidance line.
+PRODUCT_USER_PROMPT = """{context}
 
 Question: {question}
 

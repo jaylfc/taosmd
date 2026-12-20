@@ -746,7 +746,7 @@ async def test_status_texts_and_counts(tmp_path, kw, monkeypatch):
         await store.record("conversation", {"content": "x " + TOKEN})
         st = store.sealing_status()
         assert st["state"] == "spooled" and st["reason"] == "mlkem_unsupported"
-        assert "Memory still works" in st["message"] and "cryptography 48+" in st["message"]
+        assert "Memory still works" in st["message"] and "cryptography 50+" in st["message"]
         assert st["spooled_entries"] == 1
         blob = json.dumps(st)
         assert str(tmp_path) not in blob and TOKEN not in blob

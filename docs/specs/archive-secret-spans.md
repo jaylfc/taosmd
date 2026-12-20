@@ -382,7 +382,7 @@ development box). Not measured: real power loss, other ARM boards, Windows, macO
 API only: no HTTP, MCP or bus route. Lines without a seal (written before
 sealing, or redacted) are unchanged and stay as they are. Rebuild keeps sealed lines
 and ids (it re-derives the index from the already redacted leaves). Dependency:
-`cryptography>=48` (OpenSSL 3.5+ for ML-KEM); musl armv7 is unsupported. Anything that
+`cryptography>=50.0.0` (OpenSSL 3.5+ for ML-KEM); musl armv7 is unsupported. Anything that
 copies the data directory (backup, sync, export of the folder) must treat `keys/` like
 the install private key. Deleting a spool key is not a secure erase on SSDs,
 copy-on-write file systems or backups.

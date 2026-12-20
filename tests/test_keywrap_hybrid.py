@@ -375,7 +375,7 @@ def test_mlkem_unsupported_text_and_spool(kw, monkeypatch, tmp_path, caplog):
     assert s.state == "spooled" and s.reason == "mlkem_unsupported"
     errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
     assert len(errors) == 1
-    assert "needs cryptography 48+ and OpenSSL 3.5+" in errors[0]
+    assert "needs cryptography 50+ and OpenSSL 3.5+" in errors[0]
     assert "Memory still works" in errors[0]
     st = s.status()
     assert set(st) >= {"state", "reason", "message", "fix"}

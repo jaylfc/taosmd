@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 
 import httpx
+from unittest import mock
 
 from taosmd.llm_complete import llm_complete, set_api_family
 
@@ -287,3 +289,51 @@ def test_openai_reasoning_fallback_disabled():
         await client.aclose()
         assert text == ""
     asyncio.run(run())
+
+
+def test_ollama_gateway_no_name_error():
+    """Ensure choice is initialized on Ollama path so gateway code does not NameError."""
+    async def run():
+        calls = {"ollama_generate": 0}
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            calls["ollama_generate"] += 1
+            return httpx.Response(200, json={"response": "OLLAMA-TEXT"})
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        # Configure a gateway (mock get_llm_gateway to return a URL)
+        with mock.patch(
+            "taosmd.llm_complete.get_llm_gateway",
+            return_value="http://gateway.test",
+        ):
+            text = await llm_complete(client, OLLAMA_BASE, "m", "p", api="ollama")
+        await client.aclose()
+        assert text == "OLLAMA-TEXT"
+        assert calls["ollama_generate"] == 1
+    asyncio.run(run())
+
+
+def test_ollama_gateway_job_id_logging(caplog):
+    """Ensure gateway job-id lookup works on Ollama path without NameError."""
+    async def run():
+        calls = {"ollama_generate": 0}
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            calls["ollama_generate"] += 1
+            resp = httpx.Response(200, json={"response": "OLLAMA-TEXT"})
+            resp.headers["X-Taos-Job-Id"] = "job-123"
+            return resp
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        with mock.patch(
+            "taosmd.llm_complete.get_llm_gateway",
+            return_value="http://gateway.test",
+        ):
+            text = await llm_complete(client, OLLAMA_BASE, "m", "p", api="ollama")
+        await client.aclose()
+        assert text == "OLLAMA-TEXT"
+        assert calls["ollama_generate"] == 1
+
+    with caplog.at_level(logging.INFO, logger="taosmd.llm_complete"):
+        asyncio.run(run())
+    assert "job-123" in caplog.text

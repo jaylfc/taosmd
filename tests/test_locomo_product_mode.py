@@ -92,7 +92,7 @@ def mod(monkeypatch):
         stores = await orig(data_dir)
 
         async def fake_embed(text, task="search_document"):
-            h = hash(text) & 0xFFFFFFFF
+            h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big")
             return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
 
         stores["vector"].embed = fake_embed
@@ -128,7 +128,7 @@ def test_product_run_no_char_cut_guidance_and_records(mod, monkeypatch, tmp_path
     from taosmd.answer_context import GUIDANCE
     assert prompt.startswith(GUIDANCE)
     assert len(prompt) > 16_000
-    assert _Client.posts[0]["options"]["num_ctx"] == 100_000 + 1536
+    assert _Client.posts[0]["options"]["num_ctx"] == 115_000
     row = doc["results"][0]
     ctx = prompt[len(GUIDANCE) + 2: prompt.index("\n\nQuestion:")]
     assert row["product"]["context_sha256"] == hashlib.sha256(ctx.encode()).hexdigest()

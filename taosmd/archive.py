@@ -12,6 +12,7 @@ Storage: data/archive/YYYY/MM/DD.jsonl (one JSON line per event, gzipped after d
 from __future__ import annotations
 
 import copy
+import errno
 import gzip
 import hashlib
 import json
@@ -215,6 +216,18 @@ CREATE INDEX IF NOT EXISTS idx_a2a_import_dedup_key ON a2a_import_dedup(key);
 
 INDEX_SCHEMA = INDEX_SCHEMA + A2A_ALARM_STATE_SCHEMA + A2A_IMPORT_DEDUP_SCHEMA
 
+# Errnos for which opening or fsyncing a directory is unsupported and must be
+# skipped quietly (None, e.g. ENOTSUP on platforms without it, is filtered out).
+_DIR_FSYNC_SKIP_ERRNOS = tuple(
+    e
+    for e in (
+        errno.EINVAL,
+        errno.EBADF,
+        getattr(errno, "ENOTSUP", None),
+    )
+    if e is not None
+)
+
 
 # The file names the keys code writes under wraps/ (hybrid log per key, spool log
 # per spool key): anything else in such a directory is archive data.
@@ -297,6 +310,14 @@ class ArchiveStore:
         self._warned_files: set[str] = set()
         # Rows the last legacy-map pass could not read (see _extend_legacy_map).
         self._legacy_unreadable: int = 0
+        # Set of directory paths whose fsync failed and must be retried. A newly
+        # created file's parent is added before its first fsync attempt. On each
+        # record we retry every pending directory; a path is removed only when
+        # its fsync succeeds. This survives day, month and year boundaries.
+        self._dir_sync_pending: set[Path] = set()
+        # Track which pending directories we have already warned about, to avoid
+        # log flooding. Cleared when a directory's fsync succeeds.
+        self._dir_sync_warned: set[Path] = set()
 
     async def init(self) -> None:
         self._archive_dir.mkdir(parents=True, exist_ok=True)
@@ -491,6 +512,44 @@ class ArchiveStore:
         dt = datetime.fromtimestamp(ts, tz=timezone.utc)
         return self._archive_dir / f"{dt.year}" / f"{dt.month:02d}" / f"{dt.day:02d}.jsonl"
 
+    @staticmethod
+    def _fsync_dir_once(dir_path: Path) -> bool:
+        """fsync a directory once so a newly created file's entry survives power loss.
+
+        Returns True when the directory fsync is done or safely skippable, False
+        when it failed and must remain pending for a later retry.
+
+        Skips quietly where directory fsync is unsupported (EINVAL, EBADF, or
+        ENOTSUP when present; ENOTSUP is looked up with getattr because not
+        every platform defines it). On Windows os.O_DIRECTORY is absent, so the
+        directory fsync is skipped entirely. Open failures with unsupported
+        errnos are skipped quietly; other failures (open or fsync) return False
+        so the caller can retry and log with its own rate-limiting.
+        """
+        o_directory = getattr(os, "O_DIRECTORY", None)
+        if o_directory is None:
+            # Directory fsync is not supported on this platform (e.g. Windows).
+            return True
+        dir_fd = None
+        try:
+            dir_fd = os.open(dir_path, os.O_RDONLY | o_directory)
+        except OSError as exc:
+            if exc.errno in _DIR_FSYNC_SKIP_ERRNOS:
+                return True
+            return False
+        try:
+            os.fsync(dir_fd)
+        except OSError as exc:
+            if exc.errno in _DIR_FSYNC_SKIP_ERRNOS:
+                return True
+            # Fsync failure with a non-skippable errno: return False so the
+            # caller can retry and log with its own rate-limiting.
+            return False
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
+        return True
+
     def _ensure_file(self, ts: float) -> tuple[Any, str]:
         """Ensure the daily JSONL file is open for writing.
 
@@ -505,9 +564,42 @@ class ArchiveStore:
         if self._current_date != date_str:
             if self._current_file:
                 self._current_file.close()
+            # Queue the containing directory of every directory we are about to
+            # create, so the new directory's entry in its parent survives power
+            # loss (archive root for a new year, the year for a new month).
+            d = path.parent
+            while True:
+                if not d.exists():
+                    self._dir_sync_pending.add(d.parent)
+                if d == self._archive_dir or d.parent == d:
+                    break
+                d = d.parent
             path.parent.mkdir(parents=True, exist_ok=True)
             self._current_file = open(path, "a", encoding="utf-8")
             self._current_date = date_str
+            # New file's parent directory needs an fsync so its entry survives
+            # power loss. Add it to the pending set; we'll attempt it below
+            # along with any other pending directories.
+            self._dir_sync_pending.add(path.parent)
+        # Retry every pending directory fsync. This is cheap and usually the
+        # set is empty or has one entry. Remove a path only when its fsync
+        # succeeds.
+        still_pending: set[Path] = set()
+        for pending_path in self._dir_sync_pending:
+            if self._fsync_dir_once(pending_path):
+                # Success: clear any warning state for this directory.
+                self._dir_sync_warned.discard(pending_path)
+            else:
+                # Still failed: keep it pending.
+                still_pending.add(pending_path)
+                # Log a warning at most once per directory until it succeeds.
+                if pending_path not in self._dir_sync_warned:
+                    logger.warning(
+                        "directory sync failed for %s; will retry on next record",
+                        pending_path,
+                    )
+                    self._dir_sync_warned.add(pending_path)
+        self._dir_sync_pending = still_pending
         return self._current_file, str(path)
 
     @staticmethod
@@ -717,6 +809,19 @@ class ArchiveStore:
                 raw_written = True
                 self._seq_counter = max(self._seq_counter, seq)
                 f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError as exc:
+                    enotsup = getattr(errno, "ENOTSUP", None)
+                    skip_errnos = (errno.EINVAL, enotsup) if enotsup is not None else (errno.EINVAL,)
+                    if exc.errno not in skip_errnos:
+                        self._line_counts.pop(file_path, None)
+                        raise
+                    logger.warning(
+                        "fsync refused on %s (errno %s); archive write not durable",
+                        file_path,
+                        exc.errno,
+                    )
 
                 # Count lines for line_number. Track in memory rather than re-reading
                 # the whole daily JSONL on every write: seed from disk the first time
@@ -1280,6 +1385,58 @@ class ArchiveStore:
     # Index rebuild from the raw files
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _record_digest(record: dict) -> str:
+        return hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest()
+
+    def _rows_outside(
+        self, files: list[Path]
+    ) -> tuple[dict[int, str], dict[int, tuple[str, int, str]]]:
+        """Index rows whose raw line exists, but in a file that is not scanned.
+
+        Returns ``(digests, rebased)``. ``digests`` maps row id to the digest of
+        the record it points at, for every such row. ``rebased`` maps the rows
+        whose same line is also in a scanned file to that line's identity
+        ``(name, line number, sha256)``: the same file reached through a
+        symlink, or the file at the same relative path of a copied store.
+        A row whose raw file or line is gone has nothing to compare and is left
+        out, so it is dropped as before.
+        """
+        names = {self._index_name(p) for p in files}
+        by_real = {self._index_name(os.path.realpath(p)): p for p in files}
+        by_relative = {Path(self._index_name(p.relative_to(self._archive_dir))).parts: p for p in files}
+        digests: dict[int, str] = {}
+        rebased: dict[int, tuple[str, int, str]] = {}
+        paths = [r["file_path"] for r in self._conn.execute("SELECT DISTINCT file_path FROM archive_index")]
+        for file_path in paths:
+            if self._index_name(file_path) in names:
+                continue
+            source = self._archive_file_for(file_path)
+            if source is None:
+                continue
+            twin = by_real.get(self._index_name(os.path.realpath(source)))
+            if twin is None:
+                parts = Path(self._index_name(file_path)).parts
+                twin = next((by_relative[parts[i:]] for i in range(len(parts)) if parts[i:] in by_relative), None)
+            lines = self._read_archive_lines(source)
+            twin_lines = self._read_archive_lines(twin) if twin is not None else []
+            for row in self._conn.execute(
+                "SELECT id, line_number FROM archive_index WHERE file_path = ?", (file_path,)
+            ).fetchall():
+                ln = row["line_number"]
+                if not 1 <= ln <= len(lines):
+                    continue
+                try:
+                    record = json.loads(lines[ln - 1].strip())
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                digests[row["id"]] = self._record_digest(record)
+                if ln <= len(twin_lines) and twin_lines[ln - 1].strip() == lines[ln - 1].strip():
+                    rebased[row["id"]] = (self._index_name(twin), ln, record.get("sha256") or "")
+        return digests, rebased
+
     async def rebuild(self) -> dict[str, int]:
         """Rebuild ``archive_index`` and ``archive_fts`` from the raw files.
 
@@ -1295,6 +1452,12 @@ class ArchiveStore:
         It takes the same write lock as record(), and the delete and reinsert
         run in one transaction, so a failure part way leaves the old index
         exactly as it was.
+
+        Only files under the archive directory are scanned. Index rows can point
+        at files outside it (the store was copied, or is opened through a
+        symlink). Such a row keeps its id when the same line is in a scanned
+        file. If any of their records would not come back, rebuild refuses,
+        names the count and leaves the index as it was.
 
         Returns ``{"indexed": N, "legacy": M}``; ``legacy`` counts lines that
         carry no seq.
@@ -1315,6 +1478,9 @@ class ArchiveStore:
                 )
             legacy_map = self._load_legacy_map()
             files = self._iter_archive_files()
+            outside, rebased = self._rows_outside(files)
+            for row_id, (name, line_number, sha256) in rebased.items():
+                legacy_map.setdefault((name, line_number, sha256), row_id)
 
             def parsed_lines(path: Path):
                 for line_number, line in enumerate(self._read_archive_lines(path), start=1):
@@ -1364,7 +1530,9 @@ class ArchiveStore:
                     old = self._conn.execute(
                         "SELECT file_path, line_number FROM archive_index WHERE id = ?", (seq,)
                     ).fetchone()
-                    if old is not None:
+                    if seq in rebased:
+                        index_pos[seq] = rebased[seq][:2]
+                    elif old is not None:
                         index_pos[seq] = (self._index_name(old["file_path"]), old["line_number"])
 
                 self._conn.execute("DELETE FROM archive_index")
@@ -1379,6 +1547,8 @@ class ArchiveStore:
                 deferred: list[tuple[str, int, dict]] = []
 
                 def insert(row_id: int, record: dict, file_path: str, line_number: int) -> None:
+                    if row_id in outside and outside[row_id] == self._record_digest(record):
+                        del outside[row_id]
                     summary = record.get("summary") or ""
                     derived = _redact_leaves(
                         json.loads(json.dumps(record.get("data") or {}, default=str))
@@ -1443,6 +1613,12 @@ class ArchiveStore:
                     insert(row_id, record, file_path, line_number)
                     indexed += 1
 
+                if outside:
+                    raise RuntimeError(
+                        f"rebuild refused: {len(outside)} index rows point at files outside the "
+                        "archive directory and their records are not in it. Nothing was changed; "
+                        "copy those files into the archive directory and run it again."
+                    )
                 self._raise_setting_to("archive_seq_counter", max(top, fresh))
                 self._conn.commit()
             except BaseException:

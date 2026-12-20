@@ -124,6 +124,12 @@ class A2AAdminState:
         state["channel_aliases"][from_channel] = to_channel
         self._write(state)
 
+    def remove_alias(self, from_channel: str) -> None:
+        state = self._read()
+        if from_channel in state["channel_aliases"]:
+            del state["channel_aliases"][from_channel]
+            self._write(state)
+
     def supersede_message(self, msg_id: int) -> None:
         state = self._read()
         if msg_id not in state["superseded_messages"]:
@@ -389,6 +395,19 @@ async def a2a_admin_rename_channel(
 
     state = A2AAdminState(data_dir)
     archive = stores["archive"]
+
+    # Renaming to a name that already leads back to ``from_channel`` (e.g.
+    # renaming back after a rename) drops that alias instead of closing a cycle.
+    aliases = state.channel_aliases()
+    seen = {to_channel}
+    hop = to_channel
+    while hop in aliases and aliases[hop] not in seen:
+        nxt = aliases[hop]
+        if nxt == from_channel:
+            state.remove_alias(hop)
+            break
+        seen.add(nxt)
+        hop = nxt
 
     state.add_alias(from_channel, to_channel)
 

@@ -3,5 +3,5 @@
 - archive: sealing has its own state (`ready`, `spooled`, `unavailable`) that never fails archive init. Where the hybrid wrap cannot run, data keys are spooled under a local key and re-wrapped when it can; only if nothing can seal is the secret redacted, and the line says so. `/health` gains a `sealing` field with that state only.
 
 ### Changed
-- dependency: `cryptography` is now `>=48` (core, the `registry` extra and the dev group). musl armv7 has no wheel and is unsupported.
+- dependency: `cryptography` is now `>=50.0.0` (core, the `registry` extra and the dev group). 47 has the ML-KEM classes but cannot run them. There is no ready-made wheel for musl armv7, Intel Macs or 32-bit Windows; there the package has to be built from source.
 - archive: the raw line now seals or redacts secrets in every string leaf of the record, not only `content`, `text`, `msg`, `query`, `body` and `summary`.

@@ -1,6 +1,7 @@
 """Tests for taosmd.api — top-level ingest()/search() entry points."""
 
 from __future__ import annotations
+import hashlib
 
 import ast
 import asyncio
@@ -9,6 +10,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -29,7 +31,7 @@ def _patch_embedder(stores: dict) -> None:
     vmem = stores["vector"]
 
     async def _fake_embed(text: str, task: str = "search_document") -> list[float]:
-        h = hash(text) & 0xFFFFFFFF
+        h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big")
         return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
 
     vmem.embed = _fake_embed  # type: ignore[assignment]
@@ -124,6 +126,153 @@ def test_ingest_accepts_dict_and_iterable(isolated_data_dir):
         data_dir=str(isolated_data_dir),
     ))
     assert many["archived"] == 3
+
+
+def _search_unique(data_dir, agent, text, query=None, **ingest_kwargs):
+    _setup_stores(data_dir)
+    asyncio.run(taosmd.ingest(text, agent=agent, data_dir=str(data_dir), **ingest_kwargs))
+    q = query or text
+    return asyncio.run(taosmd.search(q, agent=agent, mode="bm25", data_dir=str(data_dir)))
+
+
+def test_ingest_event_timestamp_and_role(isolated_data_dir):
+    """kwarg timestamp/role apply to a bare string turn and are searchable."""
+    hits = _search_unique(
+        isolated_data_dir, "ts-role-agent",
+        "zqxklbm-ts-role event timestamp and role",
+        timestamp=1683500000, role="user",
+        query="zqxklbm-ts-role",
+    )
+    assert hits, "expected a hit for the ingested text"
+    assert hits[0]["timestamp"] == 1683500000.0
+    assert hits[0]["metadata"]["role"] == "user"
+
+
+def test_ingest_iso_event_timestamp_is_utc(isolated_data_dir):
+    """Offset-aware ISO strings coerce to epoch UTC; "Z" and "+02:00" shift correctly."""
+    hits_zero = _search_unique(
+        isolated_data_dir, "ts-iso-agent",
+        "zqxklbm-ts-iso zero offset",
+        timestamp="2023-05-08T00:00:00+00:00",
+        query="zqxklbm-ts-iso",
+    )
+    assert hits_zero, "expected a hit for the ingested text"
+    assert hits_zero[0]["timestamp"] == 1683504000.0
+
+    hits_z = _search_unique(
+        isolated_data_dir, "ts-z-agent",
+        "zqxklbm-ts-z trailing z",
+        timestamp="2023-05-08T00:00:00Z",
+        query="zqxklbm-ts-z",
+    )
+    assert hits_z, "expected a hit for the ingested text"
+    assert hits_z[0]["timestamp"] == 1683504000.0
+
+    hits_two = _search_unique(
+        isolated_data_dir, "ts-plus2-agent",
+        "zqxklbm-ts-plus2 plus two",
+        timestamp="2023-05-08T00:00:00+02:00",
+        query="zqxklbm-ts-plus2",
+    )
+    assert hits_two, "expected a hit for the ingested text"
+    assert hits_two[0]["timestamp"] == 1683496800.0
+
+
+def test_ingest_naive_iso_event_timestamp_raises(isolated_data_dir):
+    """A naive ISO string (no UTC offset) is rejected with ValueError."""
+    _setup_stores(isolated_data_dir)
+    with pytest.raises(ValueError, match="naive event timestamp"):
+        asyncio.run(taosmd.ingest(
+            "x", agent="test-agent", data_dir=str(isolated_data_dir),
+            timestamp="2023-05-08T00:00:00",
+        ))
+
+
+def test_ingest_event_timestamp_lives_next_to_ingestion_time(isolated_data_dir):
+    """The archive row's own timestamp is now; the JSONL data holds event_timestamp."""
+    _setup_stores(isolated_data_dir)
+    asyncio.run(taosmd.ingest(
+        "zqxklbm-ts-next event_timestamp next to ingestion time",
+        agent="test-agent", data_dir=str(isolated_data_dir),
+        timestamp=1683500000, role="user",
+    ))
+    archive_files = list((isolated_data_dir / "archive").rglob("*.jsonl"))
+    assert len(archive_files) == 1, f"expected exactly one archive jsonl file, got {len(archive_files)}"
+    line = archive_files[0].read_text().strip().splitlines()[-1]
+    event = json.loads(line)
+    assert event["data"]["event_timestamp"] == 1683500000.0
+    assert event["data"]["timestamp"] == 1683500000.0
+    assert abs(event["timestamp"] - time.time()) < 60
+
+
+def test_ingest_omitted_timestamp_role_keeps_old_shape(isolated_data_dir):
+    """Omitting both args leaves result shape and role default unchanged."""
+    _setup_stores(isolated_data_dir)
+    result = asyncio.run(taosmd.ingest(
+        "zqxklbm-ts-shape omitted args keeps old shape",
+        agent="test-agent", data_dir=str(isolated_data_dir),
+    ))
+    assert set(result) == {"archived", "agent", "project", "data_dir"}
+    assert result["archived"] == 1
+
+    hits = _search_unique(
+        isolated_data_dir, "ts-shape-agent",
+        "zqxklbm-ts-shape omitted args keeps old shape",
+        query="zqxklbm-ts-shape",
+    )
+    assert hits, "expected a hit for the ingested text"
+    assert hits[0]["metadata"]["role"] == "unknown"
+
+
+def test_ingest_turn_own_timestamp_is_coerced(isolated_data_dir):
+    """A turn carrying its own timestamp is coerced through the helper."""
+    hits = _search_unique(
+        isolated_data_dir, "ts-own-agent",
+        {"role": "assistant", "content": "zqxklbm-ts-own own timestamp coerced",
+         "timestamp": "2023-05-08T00:00:00+00:00"},
+        query="zqxklbm-ts-own",
+    )
+    assert hits, "expected a hit for the ingested text"
+    assert hits[0]["timestamp"] == 1683504000.0
+
+
+def test_ingest_bad_event_timestamp_types_raise(isolated_data_dir):
+    """bool, NaN, +/-inf, negative and other types raise ValueError from _coerce_event_ts."""
+    from taosmd.api import _coerce_event_ts
+    _setup_stores(isolated_data_dir)
+    for bad in (True, float("nan"), float("inf"), float("-inf"), -1.5, "not-a-timestamp", ["2023"], None):
+        with pytest.raises(ValueError):
+            _coerce_event_ts(bad)
+    assert _coerce_event_ts(0) == 0.0
+
+
+def test_ingest_non_iterable_transcript_raises_type_error(isolated_data_dir):
+    """A non-str/dict/iterable transcript raises TypeError before any store is created.
+
+    The unreachable raise in _normalize_transcript used to let ingest(42, ...)
+    fall through to a confusing 'NoneType is not iterable' error raised only
+    after the stores had already been created.
+    """
+    with pytest.raises(TypeError, match="transcript must be str, dict, or iterable, got int"):
+        asyncio.run(taosmd.ingest(42, agent="no-store-agent", data_dir=str(isolated_data_dir)))
+    archive_files = list((isolated_data_dir / "archive").rglob("*.jsonl"))
+    assert not archive_files, "no archive files may be created when the transcript is rejected"
+
+
+def test_ingest_role_wins_for_string_turn_keeps_dict_role(isolated_data_dir):
+    """The role kwarg defaults a bare string turn but never overrides a turn's own role."""
+    _setup_stores(isolated_data_dir)
+    asyncio.run(taosmd.ingest(
+        [{"role": "assistant", "content": "zqxklbm-ts-role dict keeps its role"},
+         "zqxklbm-ts-role bare string takes the kwarg"],
+        agent="test-agent", data_dir=str(isolated_data_dir), role="user",
+    ))
+    hits = asyncio.run(taosmd.search(
+        "zqxklbm-ts-role", agent="test-agent", mode="bm25",
+        data_dir=str(isolated_data_dir),
+    ))
+    roles = {hit["metadata"].get("role") for hit in hits}
+    assert roles == {"assistant", "user"}
 
 
 def test_ingest_requires_agent(isolated_data_dir):
@@ -1220,3 +1369,103 @@ async def _service_stats_reads_served_dir_impl(tmp_path, monkeypatch):
 def test_service_stats_reads_served_dir(tmp_path, monkeypatch):
     """service.stats must read the agent registry from the served data_dir."""
     asyncio.run(_service_stats_reads_served_dir_impl(tmp_path, monkeypatch))
+
+
+# ---------------------------------------------------------------------------
+# New tests for hit confidence and score_kind
+# ---------------------------------------------------------------------------
+
+
+def test_format_hit_archive_no_score(isolated_data_dir):
+    """_format_hit on a hit with source 'archive' and no score gives confidence 0.0 and score_kind 'none'."""
+    hit = {
+        "text": "archive entry",
+        "source": "archive",
+        "source_score": None,
+        "metadata": {},
+    }
+    formatted = taosmd_api._format_hit(hit)
+    assert formatted["confidence"] == 0.0
+    assert formatted["score_kind"] == "none"
+
+
+def test_format_hit_vector_similarity(isolated_data_dir):
+    """a vector hit with metadata similarity 0.7 gives 0.7 and 'cosine'."""
+    hit = {
+        "text": "vector entry",
+        "source": "vector",
+        "metadata": {"similarity": 0.7},
+        "source_score": None,
+    }
+    formatted = taosmd_api._format_hit(hit)
+    assert formatted["confidence"] == 0.7
+    assert formatted["score_kind"] == "cosine"
+
+
+def test_format_hit_kg_source_score(isolated_data_dir):
+    """a kg hit with source_score 1.0 gives 'graph'."""
+    hit = {
+        "text": "kg entry",
+        "source": "kg",
+        "source_score": 1.0,
+        "metadata": {},
+    }
+    formatted = taosmd_api._format_hit(hit)
+    assert formatted["confidence"] == 1.0
+    assert formatted["score_kind"] == "graph"
+
+
+def test_format_hit_explicit_score_kind_wins(isolated_data_dir):
+    """an explicit hit['score_kind'] wins over the source fallback."""
+    hit = {
+        "text": "test",
+        "source": "vector",
+        "source_score": 0.5,
+        "metadata": {},
+        "score_kind": "custom",
+    }
+    formatted = taosmd_api._format_hit(hit)
+    assert formatted["confidence"] == 0.5
+    assert formatted["score_kind"] == "custom"
+
+
+def test_search_mode_bm25_hits_carry_bm25_rank(isolated_data_dir):
+    """bm25 mode hits carry 'bm25-rank' as score_kind."""
+    stores = _setup_stores(isolated_data_dir)  # noqa: F841
+
+    # Ingest a short text so BM25 has something to search
+    asyncio.run(
+        taosmd.ingest("BM25 test phrase for bm25 mode", agent="test-agent", data_dir=str(isolated_data_dir))
+    )
+
+    results = asyncio.run(
+        taosmd.search(
+            "BM25 test phrase",
+            agent="test-agent",
+            mode="bm25",
+            data_dir=str(isolated_data_dir),
+        )
+    )
+    assert len(results) > 0, "Expected BM25 hits"
+    for hit in results:
+        assert hit["score_kind"] == "bm25-rank", (
+            f"Expected bm25-rank, got {hit['score_kind']}"
+        )
+
+
+def test_service_search_every_hit_has_float_confidence(isolated_data_dir):
+    """service.search output has a float confidence on every hit."""
+    from taosmd import service as _service
+
+    asyncio.run(
+        taosmd.ingest("service search confidence test phrase", agent="test-agent", data_dir=str(isolated_data_dir))
+    )
+
+    results = asyncio.run(
+        _service.search("test confidence", agent="test-agent", data_dir=str(isolated_data_dir))
+    )
+    assert len(results) > 0, "Expected search hits"
+    for hit in results:
+        assert isinstance(hit["confidence"], float), (
+            f"Expected float confidence, got {type(hit['confidence'])}: {hit['confidence']!r}"
+        )

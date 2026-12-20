@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
-
+from unittest.mock import AsyncMock, patch
 
 from taosmd.catalog_pipeline import CatalogPipeline
 
@@ -135,6 +136,309 @@ class TestPipelineDetectBestTier:
         assert tier in (1, 2), f"Expected tier 1 or 2, got {tier}"
         if tier == 2:
             assert model is not None, "Tier 2 should have a model name"
+
+
+class TestPipelineOpenAIGatewayTier:
+    """OpenAI-compatible gateway tier detection.
+
+    When the configured llm_endpoint backend is 'openai' (or detection finds an
+    OpenAI-compatible server), the tier must not depend on model names starting
+    with qwen3/qwen3.5: a reachable gateway serving the configured or pinned
+    memory model is enough for tier 2 or higher, so enrichment and
+    crystallization run. Ollama tiering stays exactly as now.
+    """
+
+    def setup_method(self, method):
+        import tempfile
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmpdir.name)
+
+    def teardown_method(self, method):
+        self._tmpdir.cleanup()
+
+    @staticmethod
+    def _resp(status, payload):
+        class _R:
+            def __init__(self, status, payload):
+                self.status_code = status
+                self._payload = payload
+
+            def raise_for_status(self):
+                if self.status_code >= 400:
+                    raise RuntimeError(f"HTTP {self.status_code}")
+
+            def json(self):
+                return self._payload
+
+        return _R(status, payload)
+
+    @staticmethod
+    def _client(tags=(), v1_models=None, health_status=404):
+        """Fake httpx.AsyncClient for detect_best_tier, routed by URL substring."""
+
+        class _C:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def get(self, url, **kw):
+                if "/api/tags" in url:
+                    return TestPipelineOpenAIGatewayTier._resp(
+                        200, {"models": [{"name": n} for n in tags]}
+                    )
+                if "/v1/models" in url:
+                    if v1_models is None:
+                        return TestPipelineOpenAIGatewayTier._resp(404, {})
+                    return TestPipelineOpenAIGatewayTier._resp(
+                        200, {"data": [{"id": m} for m in v1_models]}
+                    )
+                if "/health" in url:
+                    return TestPipelineOpenAIGatewayTier._resp(health_status, {})
+                return TestPipelineOpenAIGatewayTier._resp(404, {})
+
+        return _C
+
+    def _make_pipeline(self, llm_backend="openai"):
+        return CatalogPipeline(
+            archive_dir=self.tmp / "archive",
+            sessions_dir=self.tmp / "sessions",
+            catalog_db=self.tmp / "catalog.db",
+            crystals_db=self.tmp / "crystals.db",
+            kg_db=self.tmp / "kg.db",
+            llm_url="http://gateway:19999",
+            llm_backend=llm_backend,
+        )
+
+    def test_detect_best_tier_openai_backend_gateway_gives_tier_2(self, monkeypatch):
+        """Configured backend=openai + fake gateway listing only gpt-4o-mini
+        -> tier >= 2 (tier does not depend on qwen3/qwen3.5 names)."""
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.httpx.AsyncClient",
+            self._client(v1_models=["gpt-4o-mini"]),
+        )
+        pipeline = self._make_pipeline(llm_backend="openai")
+
+        async def run():
+            return await pipeline.detect_best_tier()
+
+        tier, model = _run(run())
+
+        assert tier >= 2, f"Expected tier >= 2 for openai gateway, got {tier}"
+        assert model == "gpt-4o-mini", f"Expected gpt-4o-mini, got {model!r}"
+
+    def test_detect_best_tier_ollama_no_qwen_models_keeps_tier_1(self, monkeypatch):
+        """Ollama /api/tags with only non-qwen models and no /v1/models
+        -> tier 1 (today's tier, unchanged)."""
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.httpx.AsyncClient",
+            self._client(tags=["llama3.1:8b"], v1_models=None, health_status=404),
+        )
+        pipeline = self._make_pipeline(llm_backend="ollama")
+
+        async def run():
+            return await pipeline.detect_best_tier()
+
+        tier, model = _run(run())
+
+        assert tier == 1, f"Expected tier 1 (unchanged), got {tier}"
+        assert model is None
+
+    def test_detect_best_tier_openai_backend_pinned_model_preferred(self, monkeypatch):
+        """backend=openai, gateway serves [llama3:8b, qwen3:4b] with qwen3:4b
+        pinned -> tier 2 with the pinned model id, not models[0]."""
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.httpx.AsyncClient",
+            self._client(v1_models=["llama3:8b", "qwen3:4b"]),
+        )
+        # split_provider() only strips known provider prefixes (ollama), so the
+        # pin must carry the "ollama:" prefix to be matched against served ids.
+        # The llm_backend and the pin's provider prefix are independent: the
+        # bare model name is what gets compared with the gateway's served ids.
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.resolve_memory_model",
+            lambda fallback=None, **kw: "ollama:qwen3:4b",
+        )
+        pipeline = self._make_pipeline(llm_backend="openai")
+
+        async def run():
+            return await pipeline.detect_best_tier()
+
+        tier, model = _run(run())
+
+        assert tier == 2, f"Expected tier 2, got {tier}"
+        assert model == "qwen3:4b", f"Expected pinned qwen3:4b, got {model!r}"
+
+    def test_detect_best_tier_openai_backend_pinned_not_served_uses_models0(
+        self, monkeypatch
+    ):
+        """backend=openai, gateway serves models that exclude the pin ->
+        tier 2 with models[0] (the pin is honoured only when actually served)."""
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.httpx.AsyncClient",
+            self._client(v1_models=["gpt-4o-mini", "gpt-3.5-turbo"]),
+        )
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.resolve_memory_model",
+            lambda fallback=None, **kw: "openai:qwen3:4b",  # pinned, not served
+        )
+        pipeline = self._make_pipeline(llm_backend="openai")
+
+        async def run():
+            return await pipeline.detect_best_tier()
+
+        tier, model = _run(run())
+
+        assert tier == 2, f"Expected tier 2, got {tier}"
+        assert model == "gpt-4o-mini", f"Expected models[0] gpt-4o-mini, got {model!r}"
+
+    def test_detect_best_tier_openai_logs_served_model_lookup_errors(
+        self, monkeypatch, caplog
+    ):
+        """A TypeError from resolve_memory_model / split_provider inside the
+        served-model lookup is logged at debug level with the exception type
+        instead of being swallowed silently; tier detection falls back to 1."""
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.httpx.AsyncClient",
+            self._client(tags=[], v1_models=["gpt-4o-mini"]),
+        )
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.resolve_memory_model",
+            lambda fallback=None, **kw: (_ for _ in ()).throw(TypeError("kaboom")),
+        )
+        pipeline = self._make_pipeline(llm_backend="openai")
+
+        caplog.set_level(logging.DEBUG, logger="taosmd.catalog_pipeline")
+
+        async def run():
+            return await pipeline.detect_best_tier()
+
+        tier, model = _run(run())
+
+        assert tier == 1, f"Expected tier 1 (no served model usable), got {tier}"
+        assert model is None
+        assert any(
+            "TypeError" in rec.getMessage() for rec in caplog.records
+        ), (
+            f"expected a debug log naming TypeError, got: "
+            f"{[rec.getMessage() for rec in caplog.records]}"
+        )
+
+    def test_pinned_model_is_resolved_from_the_pipeline_data_dir(self, monkeypatch):
+        """The pin is read from the pipeline's data_dir, not the default config dir."""
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.httpx.AsyncClient",
+            self._client(v1_models=["llama3:8b", "qwen3:4b"]),
+        )
+        seen = []
+
+        def fake_resolve(fallback=None, **kw):
+            seen.append(kw.get("data_dir"))
+            return "ollama:qwen3:4b" if kw.get("data_dir") == custom else "ollama:llama3:8b"
+
+        monkeypatch.setattr("taosmd.catalog_pipeline.resolve_memory_model", fake_resolve)
+        custom = str(self.tmp / "custom-data")
+        pipeline = self._make_pipeline(llm_backend="openai")
+        pipeline._data_dir = custom
+
+        tier, model = _run(pipeline.detect_best_tier())
+
+        assert tier == 2
+        assert model == "qwen3:4b", f"pin from the default dir won: {model!r}"
+        assert seen and all(d == custom for d in seen)
+
+    def test_detect_best_tier_ollama_v1_models_any_name_stays_tier_1(self, monkeypatch):
+        """backend=ollama, /api_tags and /v1_models list only llama3.1:8b and
+        nomic-embed-text (a real Ollama answers both) -> tier stays 1, the
+        any-name /v1_models rule does not apply to Ollama."""
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.httpx.AsyncClient",
+            self._client(
+                tags=["llama3.1:8b", "nomic-embed-text"],
+                v1_models=["llama3.1:8b", "nomic-embed-text"],
+                health_status=404,
+            ),
+        )
+        pipeline = self._make_pipeline(llm_backend="ollama")
+
+        async def run():
+            return await pipeline.detect_best_tier()
+
+        tier, model = _run(run())
+
+        assert tier == 1, f"Expected tier 1 (unchanged), got {tier}"
+        assert model is None
+
+    def test_detect_best_tier_ollama_v1_models_qwen_filter_tier_2(self, monkeypatch):
+        """Non-openai fallback branch: backend=ollama, /api_tags yields tier 1
+        but /v1_models lists a non-qwen model before qwen3:4b -> the old
+        qwen3/qwen3.5 name filter still promotes qwen3:4b, not models[0]."""
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.httpx.AsyncClient",
+            self._client(
+                tags=["llama3.1:8b"],
+                v1_models=["nomic-embed-text", "qwen3:4b"],
+                health_status=404,
+            ),
+        )
+        pipeline = self._make_pipeline(llm_backend="ollama")
+
+        async def run():
+            return await pipeline.detect_best_tier()
+
+        tier, model = _run(run())
+
+        assert tier == 2, f"Expected tier 2 via qwen name filter, got {tier}"
+        assert model == "qwen3:4b", f"Expected qwen3:4b (not models[0]), got {model!r}"
+
+    def test_index_day_openai_gateway_both_stages_run(self, tmp_path, monkeypatch):
+        """Fake openai gateway (gpt-4o-mini) -> tier >= 2; enrichment and
+        crystallization stages both run."""
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.httpx.AsyncClient",
+            self._client(v1_models=["gpt-4o-mini"]),
+        )
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.resolve_memory_model",
+            lambda fallback=None, **kw: "gpt-4o-mini",
+        )
+        monkeypatch.setattr(
+            "taosmd.catalog_pipeline.run_if_enabled",
+            lambda agent, task, fn, *a, fallback=None, data_dir=None, **kw: fn(
+                *a, **kw
+            ),
+        )
+
+        _write_archive(self.tmp / "archive", _make_three_events())  # 2 sessions
+
+        pipeline = self._make_pipeline(llm_backend="openai")
+
+        enrich_spy = AsyncMock()
+        with patch.object(pipeline.catalog, "enrich_session", enrich_spy):
+            crystallize_spy = AsyncMock(return_value={})
+            with patch(
+                "taosmd.catalog_pipeline.CrystalStore.crystallize",
+                new=crystallize_spy,
+            ):
+
+                async def run():
+                    await pipeline.init()
+                    result = await pipeline.index_day("2025-04-13")
+                    await pipeline.close()
+                    return result
+
+                result = _run(run())
+
+        assert result["enrich"]["tier"] >= 2, result
+        assert result["enrich"]["enriched"] == 2, result
+        assert enrich_spy.await_count == 2, "enrichment stage did not run"
+        assert result["crystallize"]["crystallized"] == 2, result
+        assert not result["crystallize"].get("skipped", False), result
+        assert crystallize_spy.await_count == 2, "crystallization stage did not run"
 
 
 class TestCrystallizeAgentScoping:

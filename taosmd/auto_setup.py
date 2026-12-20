@@ -16,6 +16,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from taosmd import generator_profiles as _gp
+
 
 DEFAULT_DATA_DIR = os.path.expanduser("~/.taosmd")
 
@@ -182,6 +184,11 @@ async def setup(data_dir: str = DEFAULT_DATA_DIR, interactive: bool = True):
             "llm_enabled": True,
             "llm_url": "http://localhost:11434",  # Ollama (GPU/CPU) or rkllama (NPU)
         },
+        "llm_endpoint": {
+            "url": "http://localhost:11434",
+            "backend": "ollama",
+        },
+        "embed_device": "auto",
         "pipeline": {
             "schedule": "0 3 * * *",
             "crystallize_enabled": True,
@@ -214,24 +221,34 @@ def _install_cron(data_dir: str):
     lessons, writes new KG triples, defers low-confidence contradictions
     to the pending-decisions queue).
     """
+    # Read llm_url and backend from config so the cron honours the configured
+    # LLM endpoint (taOS gateway, Ollama, or OpenAI-compatible).
+    from .config import get_llm_endpoint
+    endpoint = get_llm_endpoint(data_dir)
+    llm_url = endpoint["url"] if endpoint else "http://localhost:11434"
+
     # All path/user values are passed through shlex.quote so a data_dir
     # containing shell metacharacters (spaces, $, ;, &&, backticks, etc.)
     # cannot break out of the command line that /bin/sh runs for cron. The
     # quoted dir is assigned to a shell variable once and the Python snippet
     # reads it from the TAOSMD_DATA_DIR environment variable, so the path is
     # never re-interpolated inside the Python string literals.
+    # Use repr() for llm_url so the generated Python contains a valid string
+    # literal (e.g., 'http://taos-gateway:8000') instead of an unquoted URL.
     q_dir = shlex.quote(data_dir)
+    llm_url_repr = repr(llm_url)
     py_snippet = (
         "import asyncio, os; "
         "from os.path import join as j; "
         "from taosmd.archive import ArchiveStore; "
         "from taosmd.catalog_pipeline import CatalogPipeline; "
         "d = os.environ['TAOSMD_DATA_DIR']; "
+        f"llm_url = {llm_url_repr}; "
         "a = ArchiveStore(archive_dir=j(d, 'archive'), index_path=j(d, 'archive-index.db')); "
         "asyncio.run(a.init()); asyncio.run(a.compress_old_files()); asyncio.run(a.close()); "
         "p = CatalogPipeline(archive_dir=j(d, 'archive'), sessions_dir=j(d, 'sessions'), "
         "catalog_db=j(d, 'session-catalog.db'), crystals_db=j(d, 'crystals.db'), "
-        "kg_db=j(d, 'knowledge-graph.db'), data_dir=d); "
+        "kg_db=j(d, 'knowledge-graph.db'), llm_url=llm_url, data_dir=d); "
         "asyncio.run(p.init()); asyncio.run(p.index_yesterday()); asyncio.run(p.close())"
     )
     q_logfile = shlex.quote(os.path.join(data_dir, "logs", "librarian-cron.log"))
@@ -262,10 +279,14 @@ def _install_cron(data_dir: str):
 # probes Ollama (11434) first, then rkllama/qmd on RK3588 NPU (7832 or 8080).
 # Models are different formats per backend. Ollama uses GGUF via ``ollama
 # pull``; rkllama uses RKLLM files downloaded from HuggingFace.
+#
+# The config "enricher" role override is intentionally NOT reflected here: this
+# recommendation list ships the static role default. If overrides should reach
+# the recommendation, use _gp.resolve_model("enricher", fallback=..., data_dir=...).
 _RECOMMENDED_OLLAMA_MODELS = [
     "qwen3.5:9b",           # 12 GB GPU tier (production leader)
     "llama3.1:8b",          # 12 GB GPU tier (alt / EDU + KG extractor)
-    "qwen3:4b",             # 4-8 GB tier (low-end CPU / small GPU)
+    _gp.resolve_role_default("enricher"),  # 4-8 GB tier (low-end CPU / small GPU)
     "gemma4:e2b",           # judge + small-tier generator
     "gemma4:e4b",           # mid-tier generator
 ]
@@ -381,9 +402,11 @@ _EMBEDDER_DOWNLOAD = {
         '--include "onnx/model.onnx" "*.json" "tokenizer*" "vocab*" "special_tokens*" '
         "--local-dir models/arctic-embed-s"
     ),
+    # onnx/* pulls model.onnx plus onnx/model.onnx_data weights; the export
+    # must include the Dense layer and expose sentence_embedding.
     "mdbr-leaf-ir": (
         "hf download MongoDB/mdbr-leaf-ir "
-        '--include "onnx/model.onnx" "*.json" "tokenizer*" "vocab*" "special_tokens*" '
+        '--include "onnx/*" "*.json" "tokenizer*" "vocab*" "special_tokens*" '
         "--local-dir models/mdbr-leaf-ir"
     ),
 }

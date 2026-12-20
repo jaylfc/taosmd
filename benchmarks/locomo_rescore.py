@@ -16,11 +16,14 @@ Usage:
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
+from typing import NoReturn
 
 import httpx
 
@@ -235,7 +238,10 @@ async def _call_ollama_judge(
     # "/no_think" soft prefix prepended to the prompt — exactly what the runner
     # uses via --no-think-prefix. Harmless for non-thinking judges (gemma4:e2b).
     prompt = "/no_think\n\n" + prompt
-    payload = {"model": model, "prompt": prompt, "stream": False}
+    # Greedy decoding: without options Ollama samples at the model default
+    # (0.7 to 0.8), and the same prompt then flips between YES and NO.
+    payload = {"model": model, "prompt": prompt, "stream": False,
+               "options": {"temperature": 0.0}}
     try:
         resp = await client.post(f"{ollama_url}/api/generate", json=payload, timeout=timeout)
         resp.raise_for_status()
@@ -395,34 +401,232 @@ def print_scorecard(filename: str, scorecard: dict, rejudge_model: str | None = 
 
 
 # ---------------------------------------------------------------------------
+# Output / provenance / resume helpers
+# ---------------------------------------------------------------------------
+
+def _die(msg: str) -> NoReturn:
+    print(f"ERROR: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def _load_results_doc(path: Path) -> tuple[dict, bytes]:
+    """Load and validate a rescore input document.
+
+    Returns (doc, raw_bytes). Exits 2 with ERROR: on any read/parse/shape problem.
+    Used by every input path (default offline and --rejudge-model).
+    """
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        _die(f"cannot read input {path} ({type(exc).__name__}): {exc}")
+    try:
+        doc = json.loads(raw)
+    except (OSError, ValueError) as exc:
+        _die(f"invalid JSON in input {path} ({type(exc).__name__}): {exc}")
+    if not isinstance(doc, dict):
+        _die(f"input {path} must be a JSON object, not {type(doc).__name__}")
+    results = doc.get("results")
+    if not isinstance(results, list):
+        _die(f"input {path} 'results' must be a list, not {type(results).__name__}")
+    return doc, raw
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def default_out_path(src: Path, model: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", model)
+    return Path(src).with_name(f"{Path(src).stem}.rejudge.{safe}.json")
+
+
+def _write_atomic(path: Path, doc: dict) -> None:
+    # A unique temp file in the output's directory, so it can never alias the
+    # input.
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        umask = os.umask(0)
+        os.umask(umask)
+        os.fchmod(fd, 0o666 & ~umask)
+        with os.fdopen(fd, "w") as f:
+            json.dump(doc, f, indent=2)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+async def _digest(client, url: str, model: str) -> str | None:
+    """The model digest from Ollama /api/tags, or None when not reported."""
+    names = {model} if ":" in model else {model, f"{model}:latest"}
+    try:
+        resp = await client.get(f"{url}/api/tags", timeout=10)
+        if resp.status_code != 200:
+            return None
+        for m in resp.json().get("models", []):
+            if m.get("name") in names or m.get("model") in names:
+                return m.get("digest")
+    except Exception:
+        return None
+    return None
+
+
+def _provenance(model: str, url: str, source_name: str, source_sha: str, prompt_sha: str,
+                digest: str | None, digest_current: str | None) -> dict:
+    return {
+        "model": model,
+        "digest": digest if digest is not None else digest_current,
+        "digest_current": digest_current,
+        "judge_url": url,
+        "prompt_sha256": prompt_sha,
+        "rescore_source": {"file": source_name, "sha256": source_sha},
+    }
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
-def run(path: Path, rejudge_model: str | None, ollama_url: str, concurrency: int, timeout: float = 240.0):
-    with path.open() as f:
-        data = json.load(f)
+async def rescore(src, *, model: str, url: str | None = None, out=None,
+                  client=None, timeout: float = 240.0, concurrency: int = 4) -> int:
+    """Re-judge every record in ``src`` with ``model``. Returns 0 when complete,
+    1 when a judge call failed (progress is kept; rerun to continue). Exits 2 on
+    bad input."""
+    src = Path(src)
+    url = (url or os.environ.get("TAOSMD_OLLAMA_URL", "http://localhost:11434")).rstrip("/")
+    out = Path(out) if out else default_out_path(src, model)
+    if out.resolve() == src.resolve():
+        _die("--out is the input file; the input is never overwritten.")
 
+    source, raw = _load_results_doc(src)
+    rows = source["results"]
+    if not rows:
+        _die("the results file has no rows.")
+    source_sha = hashlib.sha256(raw).hexdigest()
+    prompt_sha = _sha256(JUDGE_PROMPT)
+
+    safe_model = re.sub(r"[^A-Za-z0-9._-]+", "_", model)
+
+    prev: dict = {}
+    if out.exists():
+        try:
+            doc = json.loads(out.read_text())
+        except (OSError, ValueError) as exc:
+            _die(f"cannot read the existing output {out} ({type(exc).__name__}); "
+                 "pass another --out to start a fresh one.")
+        if not isinstance(doc, dict) or not isinstance(doc.get("results"), list):
+            _die(f"{out} is not a rescore output; pass another --out.")
+        rejudge_entries = doc.get("rejudge") or {}
+        for saved_model, entry in rejudge_entries.items():
+            saved_safe = re.sub(r"[^A-Za-z0-9._-]+", "_", saved_model)
+            if saved_safe == safe_model:
+                prev = entry.get("provenance") or {}
+                break
+        saved_source = (prev.get("rescore_source") or {}).get("sha256")
+        if saved_source != source_sha:
+            _die(f"{out} was made from a different input; pass another --out.")
+        if prev and prev.get("prompt_sha256") != prompt_sha:
+            _die(f"{out} holds scores from another prompt; pass another --out.")
+        saved_model = prev.get("model")
+        if saved_model is not None and saved_model != model:
+            _die(f"{out} was judged with model {saved_model!r}, but --rejudge-model is "
+                 f"{model!r}; models differ. Pass another --out.")
+    else:
+        doc = dict(source)
+        doc["results"] = [dict(rescore_record(r)) for r in rows]
+        # Drop any existing rejudge record for the selected model.
+        for r in doc["results"]:
+            if isinstance(r.get("rejudge"), dict):
+                r["rejudge"] = {k: v for k, v in r["rejudge"].items() if k != model}
+        if isinstance(doc.get("rejudge"), dict):
+            doc["rejudge"] = {k: v for k, v in doc["rejudge"].items() if k != model}
+
+    own_client = client is None
+    if own_client:
+        limits = httpx.Limits(max_connections=concurrency + 2, max_keepalive_connections=concurrency)
+        client = httpx.AsyncClient(limits=limits)
+    try:
+        digest = await _digest(client, url, model)
+        first_digest = prev.get("digest") if prev else digest
+        if first_digest is not None and digest is not None and first_digest != digest:
+            _die(f"{out} was judged with {model} digest {first_digest}, but the judge now "
+                 f"reports {digest}; verdicts from two builds must not share a file. "
+                 "Pass another --out.")
+        prov = _provenance(model, url, src.name, source_sha, prompt_sha,
+                           first_digest, digest)
+        doc.setdefault("rejudge", {})[model] = {"provenance": prov}
+        _write_atomic(out, doc)
+
+        rows_out = doc["results"]
+        todo = [i for i, r in enumerate(rows_out)
+                if (r.get("rejudge") or {}).get(model, {}).get("correct") is None]
+        print(f"Judging {len(todo)} of {len(rows_out)} rows with {model}")
+        failed = None
+        for idx in todo:
+            r = rows_out[idx]
+            try:
+                val = await _call_ollama_judge(client, url, model, r, timeout=timeout)
+            except Exception as exc:  # noqa: BLE001
+                failed = f"row idx {r.get('idx', idx)}: {type(exc).__name__}: {exc}"
+                break
+            if val is None:
+                failed = f"row idx {r.get('idx', idx)}: judge returned no verdict"
+                break
+            r.setdefault("rejudge", {})[model] = {"correct": bool(val), "judged": True}
+            _write_atomic(out, doc)
+    finally:
+        if own_client:
+            await client.aclose()
+
+    if failed:
+        print(f"ERROR: judge call failed at {failed}. Run the same command again to continue.",
+              file=sys.stderr)
+        print(f"  partial results -> {out}")
+        return 1
+    print(f"  results -> {out}")
+    return 0
+
+
+def run(path: Path, rejudge_model: str | None, ollama_url: str, concurrency: int,
+        timeout: float = 240.0, out: Path | None = None):
+    if rejudge_model:
+        code = asyncio.run(rescore(
+            path, model=rejudge_model, url=ollama_url, out=out,
+            timeout=timeout, concurrency=concurrency,
+        ))
+        if code != 0:
+            sys.exit(code)
+        # Print scorecard from the written output.
+        out_path = Path(out) if out else default_out_path(path, rejudge_model)
+        with out_path.open() as f:
+            data = json.load(f)
+        results = data.get("results", [])
+        # Map per-model verdict to top-level judge_rejudged for scorecard compat.
+        for r in results:
+            v = (r.get("rejudge") or {}).get(rejudge_model, {}).get("correct")
+            r["judge_rejudged"] = (1.0 if v else 0.0) if v is not None else None
+        scorecard = build_scorecard(results, with_rejudge=True)
+        print_scorecard(path.name, scorecard, rejudge_model=rejudge_model)
+        return
+
+    # Offline date-tolerant mode (no judge model): preserve legacy sidecar name.
+    data, _raw = _load_results_doc(Path(path))
     results = data.get("results", [])
     if not results:
         print(f"No results found in {path}", file=sys.stderr)
         sys.exit(1)
-
     rescored = [rescore_record(r) for r in results]
-
-    if rejudge_model:
-        print(f"Re-judging {len(rescored)} items with model '{rejudge_model}' @ {ollama_url} ...")
-        rescored = asyncio.run(
-            rejudge_all(rescored, ollama_url, rejudge_model, concurrency, timeout=timeout)
-        )
-
-    scorecard = build_scorecard(rescored, with_rejudge=bool(rejudge_model))
-    print_scorecard(path.name, scorecard, rejudge_model=rejudge_model)
-
-    out_path = path.parent / (path.stem + ".rescored.json")
+    scorecard = build_scorecard(rescored, with_rejudge=False)
+    print_scorecard(path.name, scorecard, rejudge_model=None)
+    out_path = Path(out) if out else path.parent / (path.stem + ".rescored.json")
+    if out_path.resolve() == path.resolve():
+        _die("--out is the input file; the input is never overwritten.")
     sidecar = dict(data)
     sidecar["results"] = rescored
-    with out_path.open("w") as f:
-        json.dump(sidecar, f, indent=2)
+    _write_atomic(out_path, sidecar)
     print(f"\nSidecar written: {out_path}")
 
 
@@ -568,9 +772,8 @@ def self_test():
 # Entry point
 # ---------------------------------------------------------------------------
 
-if __name__ == "__main__":
+def build_parser() -> argparse.ArgumentParser:
     _default_ollama = os.environ.get("TAOSMD_OLLAMA_URL", "http://localhost:11434")
-
     parser = argparse.ArgumentParser(description="Re-judge LoCoMo results with date-tolerant scoring.")
     parser.add_argument("results_json", nargs="?", help="Path to results JSON file")
     parser.add_argument("--self-test", action="store_true", help="Run built-in self-tests and exit")
@@ -602,7 +805,18 @@ if __name__ == "__main__":
              "qwen3.5:9b can occasionally take >60s on a single call under "
              "Ollama NUM_PARALLEL>1 contention.",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--out",
+        metavar="PATH",
+        default=None,
+        help="Output path (default: <input>.rejudge.<model>.json when rejudging, "
+             "or <input>.rescored.json for offline date-tolerant mode).",
+    )
+    return parser
+
+
+if __name__ == "__main__":
+    args = build_parser().parse_args()
 
     if args.self_test:
         self_test()
@@ -613,7 +827,8 @@ if __name__ == "__main__":
             ollama_url=args.ollama_url,
             concurrency=args.concurrency,
             timeout=args.timeout,
+            out=Path(args.out) if args.out else None,
         )
     else:
-        parser.print_help()
+        build_parser().print_help()
         sys.exit(1)

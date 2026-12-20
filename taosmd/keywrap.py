@@ -9,7 +9,7 @@ the ``line_key`` of its wrap.
 Two wraps exist, tried in this order:
 
 1. Hybrid (the normal case). HPKE with the X-Wing KEM (X25519 + ML-KEM-768),
-   HKDF-SHA256 and AES-256-GCM, from the ``cryptography`` package (48+, OpenSSL
+   HKDF-SHA256 and AES-256-GCM, from the ``cryptography`` package (50+, OpenSSL
    3.5+). Nothing here invents cryptography: the library does the KEM, the key
    schedule and the AEAD. HPKE takes ``info``, not AAD, so the format version,
    algorithm id, line key, DEK id and recipient key id are bound through
@@ -142,7 +142,7 @@ class SealingUnavailable(Exception):
 
 _LIMITED = "Secret sealing is limited: "
 _OFF = "Secret sealing is off: "
-_ML = "(needs cryptography 48+ and OpenSSL 3.5+)"
+_ML = "(needs cryptography 50+ and OpenSSL 3.5+)"
 _BACKUP_FIX = "Fix: restore keys/ from backup. Do not delete it: sealed secrets open only with it."
 _DISK_FIX = "Fix: check free disk space and that the keys directory is writable, then restart."
 _REMOVED = "Secrets in new messages are being removed, not sealed, and cannot be recovered later."
@@ -150,19 +150,19 @@ _REMOVED = "Secrets in new messages are being removed, not sealed, and cannot be
 REASONS: dict[str, tuple[str, str]] = {
     "crypto_missing": (
         _OFF + "the cryptography library is not installed. Memory still works. " + _REMOVED,
-        "Fix: install cryptography 48 or newer (pip install 'cryptography>=48') and restart.",
+        "Fix: install cryptography 50 or newer (pip install 'cryptography>=50.0.0') and restart.",
     ),
     "crypto_old": (
         _LIMITED + "this system's cryptography library is too old for ML-KEM " + _ML + ". "
         "Memory still works. Secrets in new messages are sealed under a local spool key and "
         "are re-sealed to the full key once this is fixed.",
-        "Fix: upgrade cryptography to 48 or newer (pip install -U 'cryptography>=48') and restart.",
+        "Fix: upgrade cryptography to 50 or newer (pip install -U 'cryptography>=50.0.0') and restart.",
     ),
     "mlkem_unsupported": (
         _LIMITED + "this system's crypto library has no ML-KEM " + _ML + ". "
         "Memory still works. Secrets in new messages are sealed under a local spool key and "
         "are re-sealed to the full key once ML-KEM is available.",
-        "Fix: use a cryptography wheel built with OpenSSL 3.5 or newer (pip install -U 'cryptography>=48') and restart.",
+        "Fix: use a cryptography wheel built with OpenSSL 3.5 or newer (pip install -U 'cryptography>=50.0.0') and restart.",
     ),
     "key_unreadable": (
         _LIMITED + "the install key cannot be read. Memory still works. Secrets in new messages are "

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import asyncio
 
+import json
+
 from taosmd.retrieval import (
+
+    _adapt_archive,
     _adapt_catalog,
     _adapt_kg,
     _adapt_vector,
@@ -130,15 +134,166 @@ def test_adapt_kg():
     first = results[0]
     assert first["text"] == "Alice works_at Acme"
     assert first["source"] == "kg"
-    assert first["source_id"] == "person:alice"
+    assert first["source_id"] == "person:alice|works_at|org:acme"
     assert first["rank"] == 0
     assert first["source_score"] == 0.95
-    assert first["metadata"] is raw[0]
+    assert first["metadata"] == {**raw[0], "entity": "person:alice"}
 
     second = results[1]
     assert second["text"] == "Bob knows Alice"
     assert second["rank"] == 1
     assert second["source_score"] == 0.80
+    assert second["source_id"] == "person:bob|knows|person:alice"
+    assert second["metadata"] == {**raw[1], "entity": "person:bob"}
+
+
+def test_adapt_kg_unknown_direction_entity_is_none():
+    """Unknown or absent direction: the row is still returned, and only metadata.entity is None."""
+    raw = [
+        {
+            "subject_id": "person:alice",
+            "subject_name": "Alice",
+            "predicate": "works_at",
+            "object_id": "org:acme",
+            "object_name": "Acme",
+            "direction": "both",
+            "confidence": 0.9,
+        },
+        {
+            "subject_id": "person:bob",
+            "subject_name": "Bob",
+            "predicate": "knows",
+            "object_id": "person:alice",
+            "object_name": "Alice",
+            "direction": "outgoign",
+            "confidence": 0.8,
+        },
+        {
+            "subject_id": "person:carol",
+            "subject_name": "Carol",
+            "predicate": "lives_in",
+            "object_id": "city:lisbon",
+            "object_name": "Lisbon",
+            "confidence": 0.7,
+        },
+    ]
+
+    results = _adapt_kg(raw)
+
+    assert len(results) == 3
+    # 'both' is not folded into incoming: entity is None, not the direction string.
+    assert results[0]["metadata"]["entity"] is None
+    # Misspelled value: entity is None, not the bad direction value.
+    assert results[1]["metadata"]["entity"] is None
+    # Absent direction: entity is None, never guessed from subject/object.
+    assert results[2]["metadata"]["entity"] is None
+
+
+def test_adapt_kg_distinct_ids_same_subject():
+    """Three triples about one anchor entity keep distinct source ids."""
+    raw = [
+        {
+            "id": "t1",
+            "subject_id": "person:caroline",
+            "subject_name": "Caroline",
+            "predicate": "is_a",
+            "object_id": "role:counsellor",
+            "object_name": "counsellor",
+            "direction": "outgoing",
+            "confidence": 1.0,
+        },
+        {
+            "id": "t2",
+            "subject_id": "person:caroline",
+            "subject_name": "Caroline",
+            "predicate": "likes",
+            "object_id": "activity:pottery",
+            "object_name": "pottery",
+            "direction": "outgoing",
+            "confidence": 0.9,
+        },
+        {
+            "id": "t3",
+            "subject_id": "person:caroline",
+            "subject_name": "Caroline",
+            "predicate": "lives_in",
+            "object_id": "city:lisbon",
+            "object_name": "Lisbon",
+            "direction": "outgoing",
+            "confidence": 0.8,
+        },
+    ]
+
+    results = _adapt_kg(raw)
+
+    assert len(results) == 3
+    assert [r["source_id"] for r in results] == ["t1", "t2", "t3"]
+    assert len({r["source_id"] for r in results}) == 3
+
+
+def test_rrf_merge_kg_distinct_ids_no_summing():
+    """Three kg rows with distinct ids yield three hits, one rrf score each."""
+    raw = [
+        {
+            "id": "t1",
+            "subject_id": "person:caroline",
+            "subject_name": "Caroline",
+            "predicate": "is_a",
+            "object_id": "role:counsellor",
+            "object_name": "counsellor",
+            "direction": "outgoing",
+            "confidence": 1.0,
+        },
+        {
+            "id": "t2",
+            "subject_id": "person:caroline",
+            "subject_name": "Caroline",
+            "predicate": "likes",
+            "object_id": "activity:pottery",
+            "object_name": "pottery",
+            "direction": "outgoing",
+            "confidence": 0.9,
+        },
+        {
+            "id": "t3",
+            "subject_id": "person:caroline",
+            "subject_name": "Caroline",
+            "predicate": "lives_in",
+            "object_id": "city:lisbon",
+            "object_name": "Lisbon",
+            "direction": "outgoing",
+            "confidence": 0.8,
+        },
+    ]
+
+    kg_results = _adapt_kg(raw)
+    merged = _rrf_merge([kg_results])
+
+    assert len(merged) == 3
+    for i, r in enumerate(merged):
+        assert r["source_id"] == f"t{i + 1}"
+        assert r["source"] == "kg"
+        assert r["rrf_score"] == 1.0 / (60 + i)
+
+
+def test_rrf_merge_kg_duplicate_id_merges_to_one():
+    """The same row id returned twice merges into a single kg hit."""
+    row = {
+        "id": "t1",
+        "subject_id": "person:caroline",
+        "subject_name": "Caroline",
+        "predicate": "is_a",
+        "object_id": "role:counsellor",
+        "object_name": "counsellor",
+        "direction": "outgoing",
+        "confidence": 1.0,
+    }
+
+    kg_results = _adapt_kg([row, row])
+    merged = _rrf_merge([kg_results])
+
+    assert len(merged) == 1
+    assert merged[0]["source_id"] == "t1"
 
 
 def test_adapt_catalog():
@@ -193,6 +348,94 @@ def _make_result(source: str, source_id: str, rank: int, text: str = "some text"
         "source_score": 1.0,
         "metadata": {},
     }
+
+
+
+
+def test_adapt_archive_uses_full_content():
+    """Archive hit text precedence: data_json content > data_json text > summary > ''.
+    When data_json has content, it wins over summary even if summary is present."""
+
+
+    # Case 1: data_json content wins over summary (the key new behavior)
+    raw = [
+        {
+            "id": 1,
+            "summary": "So, a short summary.",
+            "data_json": json.dumps({"content": "So, a long update about the weekend. So, a long update about the project we discussed. The weekend was great and we made good progress on the taOS memory system. " + "X" * 310}),
+            "event_type": "conversation",
+            "timestamp": 1744531200.0,
+        },
+    ]
+    results = _adapt_archive(raw)
+    assert len(results) == 1
+    # data_json content wins over summary when present
+    assert results[0]["text"] == "So, a long update about the weekend. So, a long update about the project we discussed. The weekend was great and we made good progress on the taOS memory system. " + "X" * 310
+
+    # Case 2: when summary is missing, use content from data_json
+    raw2 = [{"id": 2, "summary": "", "data_json": json.dumps({"content": "full content here"}), "event_type": "conversation", "timestamp": 1.0}]
+    results2 = _adapt_archive(raw2)
+    assert results2[0]["text"] == "full content here"
+
+    # Case 3: when only summary is present (no data_json), use summary
+    raw3 = [{"id": 3, "summary": "just a summary", "data_json": "", "event_type": "conversation", "timestamp": 1.0}]
+    results3 = _adapt_archive(raw3)
+    assert results3[0]["text"] == "just a summary"
+
+    # Case 4: empty summary and empty data_json
+    raw4 = [{"id": 4, "summary": "", "data_json": "", "event_type": "conversation", "timestamp": 1.0}]
+    results4 = _adapt_archive(raw4)
+    assert results4[0]["text"] == ""
+
+
+def test_adapt_archive_truncates_at_2000():
+    """Archive hit text is cut to exactly ARCHIVE_TEXT_MAX_CHARS characters."""
+    from taosmd.retrieval import ARCHIVE_TEXT_MAX_CHARS
+    assert ARCHIVE_TEXT_MAX_CHARS == 2000
+    content = "x" * 2500
+    raw = [
+        {
+            "id": 1,
+            "summary": "",
+            "data_json": json.dumps({"content": content}),
+            "event_type": "conversation",
+            "timestamp": 1744531200.0,
+        },
+    ]
+    results = _adapt_archive(raw)
+    assert len(results) == 1
+    assert results[0]["text"] == content[:2000]
+
+def test_adapt_archive_source_score():
+    """Score-less archive hits keep source_score None (null confidence contract)."""
+    raw = [
+        {"id": 1, "summary": "s1", "data_json": json.dumps({"content": "c1"}), "event_type": "conversation", "timestamp": 1.0},
+        {"id": 2, "summary": "s2", "data_json": json.dumps({"content": "c2"}), "event_type": "conversation", "timestamp": 2.0},
+    ]
+    results = _adapt_archive(raw)
+    assert results[0]["source_score"] is None
+    assert results[1]["source_score"] is None
+    # A real FTS score is preserved when present.
+    scored = _adapt_archive([{**raw[0], "score": 0.721}])
+    assert scored[0]["source_score"] == 0.721
+
+
+def test_adapt_archive_score_kind():
+    """Archive hits do not fabricate a rank-derived score kind."""
+    raw = [
+        {"id": 1, "summary": "s1", "data_json": json.dumps({"content": "c1"}), "event_type": "conversation", "timestamp": 1.0},
+    ]
+    results = _adapt_archive(raw)
+    assert "score_kind" not in results[0]
+
+
+def test_adapt_archive_fallback_to_text_key():
+    """When summary is missing, data_json 'text' key is used."""
+    raw = [
+        {"id": 1, "summary": "", "data_json": json.dumps({"text": "full content from text key"}), "event_type": "conversation", "timestamp": 1.0},
+    ]
+    results = _adapt_archive(raw)
+    assert results[0]["text"] == "full content from text key"
 
 
 def test_rrf_merge_two_sources():
@@ -258,48 +501,104 @@ def test_rrf_intent_boost():
     assert merged_boosted[0]["source"] == "vector"
 
 
-def test_deduplicate_removes_near_duplicates():
-    results = [
-        {
-            "text": "Jay created taOS on Orange Pi",
-            "source": "vector",
-            "source_id": "1",
-            "rank": 0,
-            "source_score": 0.9,
-            "metadata": {},
-            "rrf_score": 0.02,
-        },
-        {
-            "text": "Jay created taOS on the Orange Pi 5 Plus",
-            "source": "vector",
-            "source_id": "2",
-            "rank": 1,
-            "source_score": 0.85,
-            "metadata": {},
-            "rrf_score": 0.015,
-        },
-        {
-            "text": "Completely unrelated result about Python",
-            "source": "kg",
-            "source_id": "3",
-            "rank": 0,
-            "source_score": 0.7,
-            "metadata": {},
-            "rrf_score": 0.01,
-        },
-    ]
 
-    filtered = _deduplicate(results, threshold=0.6)
 
-    # Should keep 2 results: one from the near-duplicate pair (higher rrf_score)
-    # and the unrelated result
+def test_deduplicate_drops_archive_matching_vector():
+    """Archive hit whose source_id matches a vector hit's archive_span_id is dropped."""
+    vector_hit = {
+        "text": "full vector content about taOS project",
+        "source": "vector",
+        "source_id": "vec-1",
+        "rank": 0,
+        "source_score": 0.95,
+        "metadata": {
+            "id": "vec-1",
+            "text": "full vector content about taOS project",
+            "similarity": 0.95,
+            "metadata": {"archive_span_id": "arch-1"},
+            "created_at": 0.0,
+        },
+
+        "rrf_score": 0.02,
+
+    }
+    archive_hit = {
+        "text": "truncated archive content about taOS",
+        "source": "archive",
+        "source_id": "arch-1",  # matches vector's archive_span_id
+        "rank": 0,
+        "source_score": 1.0,
+        "metadata": {"id": "arch-1", "summary": "truncated", "data_json": "{}"},
+        "rrf_score": 0.015,
+    }
+    unrelated_hit = {
+        "text": "completely different topic about Python",
+        "source": "kg",
+        "source_id": "kg-1",
+        "rank": 0,
+        "source_score": 0.8,
+        "metadata": {},
+        "rrf_score": 0.01,
+    }
+
+    results = [vector_hit, archive_hit, unrelated_hit]
+    filtered = _deduplicate(results)
+
+    # Archive hit should be dropped, vector and unrelated kept
     assert len(filtered) == 2
 
-    # The surviving near-duplicate should be the one with higher rrf_score
-    sources_ids = {r["source_id"] for r in filtered}
-    assert "1" in sources_ids, "Higher-scored near-duplicate should be kept"
-    assert "2" not in sources_ids, "Lower-scored near-duplicate should be removed"
-    assert "3" in sources_ids, "Unrelated result should be kept"
+    sources_ids = {(r["source"], r["source_id"]) for r in filtered}
+    assert ("vector", "vec-1") in sources_ids
+    assert ("kg", "kg-1") in sources_ids
+    assert ("archive", "arch-1") not in sources_ids
+
+
+def test_deduplicate_keeps_archive_no_match():
+    """Archive hit with no matching vector hit is kept."""
+    vector_hit = {
+        "text": "full vector content about taOS project",
+        "source": "vector",
+        "source_id": "vec-1",
+        "rank": 0,
+        "source_score": 0.95,
+        "metadata": {
+            "id": "vec-1",
+            "text": "full vector content about taOS project",
+            "similarity": 0.95,
+            "metadata": {"archive_span_id": "arch-1"},
+            "created_at": 0.0,
+        },
+        "rrf_score": 0.02,
+    }
+    archive_hit = {
+        "text": "different archive content, not matching",
+        "source": "archive",
+        "source_id": "arch-2",
+        "rank": 0,
+        "source_score": 1.0,
+        "metadata": {"id": "arch-2", "summary": "different", "data_json": "{}"},
+        "rrf_score": 0.015,
+    }
+    unrelated_hit = {
+        "text": "completely different topic about Python",
+        "source": "kg",
+        "source_id": "kg-1",
+        "rank": 0,
+        "source_score": 0.8,
+        "metadata": {},
+        "rrf_score": 0.01,
+    }
+
+    results = [vector_hit, archive_hit, unrelated_hit]
+    filtered = _deduplicate(results)
+
+    # All three should be kept since archive hit doesn't match vector span
+    assert len(filtered) == 3
+    sources_ids = {(r["source"], r["source_id"]) for r in filtered}
+    assert ("vector", "vec-1") in sources_ids
+    assert ("archive", "arch-2") in sources_ids
+    assert ("kg", "kg-1") in sources_ids
+
 
 
 # ---------------------------------------------------------------------------
@@ -721,6 +1020,7 @@ def test_retrieve_graph_expansion_on_appends_derived_block():
         sources=ALL_SOURCES,
         limit=5,
         graph_expansion=200,
+
     ))
 
     derived = [r for r in results if r["source"] == "kg_expansion"]
@@ -786,8 +1086,11 @@ def test_retrieve_graph_expansion_respects_token_budget():
         limit=5,
         graph_expansion=budget,
     ))
+
     derived = [r for r in results if r["source"] == "kg_expansion"]
+
     assert len(derived) == 1
+
     text = derived[0]["text"]
     assert len(text) <= budget * 4
     # Fewer than all four facts survive the budget.
@@ -800,7 +1103,9 @@ def test_retrieve_graph_expansion_respects_token_budget():
         limit=5,
         graph_expansion=200,
     ))
+
     generous_text = [r for r in generous if r["source"] == "kg_expansion"][0]["text"]
+
     assert generous_text.count("\n- ") > text.count("\n- ")
 
 
@@ -817,10 +1122,13 @@ def test_retrieve_graph_expansion_none_confidence_is_fail_open():
     ))
     assert isinstance(results, list)
     # The real turns are still served; if a derived block survives, its
-    # confidence-derived source_score is a finite float (None coerced to 0.0),
+
+    # source_score is a float or None (a score-less triple keeps None),
     # never an exception.
     for r in results:
-        assert isinstance(r.get("source_score", 0.0), float)
+
+        assert r.get("source_score") is None or isinstance(r["source_score"], float)
+
 
 
 def test_retrieve_graph_expansion_on_appends_derived_block_fast():
@@ -837,3 +1145,62 @@ def test_retrieve_graph_expansion_on_appends_derived_block_fast():
     assert len(derived) == 1, "expected exactly one derived KG-facts block in fast mode"
     assert derived[0]["derived"] is True
     assert derived[0]["text"].startswith("Related facts:")
+
+
+
+def test_end_to_end_archive_span_dedup_and_confidence(tmp_path, monkeypatch):
+    """Archive hits that duplicate a vector hit's span are dropped; others stay.
+    Two turns are ingested (archived and embedded). A third archive row is
+    recorded straight into the archive, so it has no vector row and cannot be a
+    duplicate. All three match the query by keyword. The vector hits must be
+    present, the archive hits for their spans absent, and the extra archive hit
+    present with a null score (confidence 0.0, score_kind "none").
+    """
+    import asyncio
+    import hashlib
+    from taosmd import api as taosmd_api
+    data_dir = str(tmp_path / "taosmd-data")
+    monkeypatch.setattr(taosmd_api, "_stores_cache", {})
+    orig = taosmd_api._ensure_stores
+    async def _fake_embed(text, task="search_document"):
+        bits = hashlib.sha256(text.encode("utf-8")).digest()
+        return [1.0 if bits[i // 8] >> (i % 8) & 1 else -1.0 for i in range(256)]
+    async def _ensure(data_dir=None):
+        stores = await orig(data_dir)
+        stores["vector"].embed = _fake_embed
+        return stores
+    monkeypatch.setattr(taosmd_api, "_ensure_stores", _ensure)
+    turns = [
+        {"role": "user", "content": "Zephyrquill memory system development notes"},
+        {"role": "assistant", "content": "Working on the zephyrquill memory pipeline today."},
+    ]
+    asyncio.run(taosmd_api.ingest(turns, agent="test-agent", data_dir=data_dir))
+    stores = asyncio.run(taosmd_api._ensure_stores(data_dir))
+    extra_text = "Archive only zephyrquill remark that has no vector row at all"
+    extra_id = asyncio.run(stores["archive"].record(
+        "conversation",
+        {"role": "user", "content": extra_text},
+        agent_name="test-agent",
+        summary=extra_text[:80],
+    ))
+    try:
+        hits = asyncio.run(taosmd_api.search(
+            "zephyrquill", agent="test-agent", data_dir=data_dir, limit=20))
+    finally:
+        for st in list(taosmd_api._stores_cache.values()):
+            for store in (st.get("archive"), st.get("vector"), st.get("kg")):
+                if store and hasattr(store, "close"):
+                    asyncio.run(store.close())
+    vector_hits = [h for h in hits if h.get("source") == "vector"]
+    archive_hits = [h for h in hits if h.get("source") == "archive"]
+    assert len(vector_hits) == 2
+    span_ids = {str(_user_metadata(h)["archive_span_id"]) for h in vector_hits}
+    assert len(span_ids) == 2
+    # No archive hit repeats a vector hit's span.
+    assert not [h for h in archive_hits if str(h["metadata"]["id"]) in span_ids]
+    # The archive-only row survives, with full text and a null score.
+    extra = [h for h in archive_hits if str(h["metadata"]["id"]) == str(extra_id)]
+    assert len(extra) == 1
+    assert extra[0]["text"] == extra_text
+    assert extra[0]["confidence"] == 0.0
+    assert extra[0]["score_kind"] == "none"

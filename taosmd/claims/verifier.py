@@ -7,6 +7,7 @@ from __future__ import annotations
 import re
 from typing import Protocol
 
+
 VERDICTS = ("supported", "partial", "unsupported", "contradicted")
 
 _PROMPT = (
@@ -51,15 +52,30 @@ class LocalEntailmentVerifier:
     claim is never promoted on failure.
     """
 
-    def __init__(self, client, ollama_url: str, model: str, timeout: float = 60.0):
+    def __init__(self, client, ollama_url: str, model: str, timeout: float = 60.0, backend: str = "ollama"):
         self._client = client
         self._url = ollama_url.rstrip("/")
         self._model = model
         self._timeout = timeout
+        self._backend = backend
 
     def verify(self, claim_text: str, span_texts: list[str]) -> tuple[str, str]:
         prompt = _PROMPT.format(spans="\n".join(span_texts), claim=claim_text)
         try:
+            if self._backend == "openai":
+                r = self._client.post(
+                    f"{self._url}/v1/chat/completions",
+                    json={
+                        "model": self._model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "stream": False,
+                    },
+                    timeout=self._timeout,
+                )
+                r.raise_for_status()
+                msg = r.json()["choices"][0]["message"]
+                return parse_verdict(msg.get("content") or ""), self._model
+            # Ollama: the exact request this verifier has always sent.
             r = self._client.post(
                 f"{self._url}/api/generate",
                 json={"model": self._model, "prompt": prompt, "stream": False},
@@ -69,3 +85,4 @@ class LocalEntailmentVerifier:
             return parse_verdict(r.json().get("response", "")), self._model
         except Exception:  # noqa: BLE001 - fail closed
             return "unverified", self._model
+
