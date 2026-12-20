@@ -70,3 +70,27 @@ async def test_sealed_rows_match_their_lines_after_a_move(tmp_path, monkeypatch,
             assert opened["data"] == data[0] and opened["summary"] == data[0]["content"]
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_a_secret_next_to_broken_text_is_sealed_indexed_and_opened(tmp_path):
+    """Lone surrogates are escaped in the index only; the sealed span still opens."""
+    store = await _open(tmp_path)
+    text = f"broken \ud800 key {TOKEN} pair \ud83d\ude00 end"
+    try:
+        rid = await store.record("kind \ud800", {"content": text}, summary=text, agent_name="ag\ud800")
+
+        def index():
+            return [tuple(r) for r in store._conn.execute("SELECT * FROM archive_index")]
+
+        before = index()
+        await store.rebuild()
+        assert index() == before and before[0][0] == rid
+        assert TOKEN not in "".join(store._conn.iterdump())
+        raw = _raw(tmp_path)[0]
+        assert TOKEN not in json.dumps(raw) and "seal" in raw
+        opened = await store.reveal(raw)
+        joined = json.loads(json.dumps(text))
+        assert opened["summary"] == joined and opened["data"]["content"] == joined
+    finally:
+        await store.close()
