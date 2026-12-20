@@ -413,3 +413,140 @@ def test_check_caps_cli_pass_metrics_exits_zero(tmp_path):
         ]
     )
     assert code == 0
+
+
+# --- 9. --check-caps fails closed when metrics are missing (tsk-cspc22) ---
+
+
+def test_check_caps_cli_missing_metrics_flag_exits_2(tmp_path, capsys):
+    """--check-caps without --metrics exits 2, naming the flag on stderr."""
+    pools = _write(tmp_path / "pools.jsonl", '{"question_id":"q1"}\n')
+    code = e062_rerank_bakeoff.main(["--check-caps", "--pools", pools])
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "ERROR" in err, err
+    assert "--metrics" in err, err
+
+
+def test_check_caps_cli_missing_metrics_file_exits_2(tmp_path, capsys):
+    """--check-caps with a nonexistent --metrics file exits 2, naming the file."""
+    pools = _write(tmp_path / "pools.jsonl", '{"question_id":"q1"}\n')
+    missing = str(tmp_path / "does-not-exist.jsonl")
+    code = e062_rerank_bakeoff.main(
+        ["--check-caps", "--pools", pools, "--metrics", missing]
+    )
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "ERROR" in err, err
+    assert missing in err, err
+
+
+def test_check_caps_cli_zero_arms_metrics_exits_2(tmp_path, capsys):
+    """A --metrics file with zero arms exits 2, naming the file."""
+    pools = _write(tmp_path / "pools.jsonl", '{"question_id":"q1"}\n')
+    metrics = _write(tmp_path / "metrics.jsonl", "\n   \n\n")
+    code = e062_rerank_bakeoff.main(
+        ["--check-caps", "--pools", pools, "--metrics", metrics]
+    )
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "ERROR" in err, err
+    assert "arm" in err, err
+    assert metrics in err, err
+
+
+def test_check_caps_cli_malformed_metrics_line_exits_2(tmp_path, capsys):
+    """A metrics line that is not JSON exits 2 with an ERROR line, not a traceback."""
+    pools = _write(tmp_path / "pools.jsonl", '{"question_id":"q1"}\n')
+    metrics = _write(tmp_path / "metrics.jsonl", '{"arm":"c0",\n')
+    code = e062_rerank_bakeoff.main(
+        ["--check-caps", "--pools", pools, "--metrics", metrics]
+    )
+    assert code == 2
+    err = capsys.readouterr().err
+    assert "ERROR" in err, err
+    assert metrics in err, err
+
+
+def test_check_caps_cli_pools_no_longer_loaded(tmp_path, capsys):
+    """--check-caps no longer loads the pools file: invalid JSONL pools do not fail it."""
+    pools = _write(tmp_path / "pools.jsonl", "{not valid jsonl\n")
+    metrics = _write(
+        tmp_path / "metrics.jsonl",
+        '{"arm":"c0","device":"cpu","p50_ms":500.0,"p95_ms":1000.0}\n',
+    )
+    code = e062_rerank_bakeoff.main(
+        ["--check-caps", "--pools", pools, "--metrics", metrics]
+    )
+    assert code == 0
+
+
+# --- 10. build_pools logs and counts fetch failures (tsk-cspc22) ---------
+
+
+def _questions(qids):
+    return [
+        {
+            "question_id": qid,
+            "question": f"question {qid}",
+            "question_date": "2024-01-01",
+            "question_type": "temporal",
+            "gold_sessions": [],
+            "gold_turns": [],
+        }
+        for qid in qids
+    ]
+
+
+def test_build_pools_fetch_failure_logs_qid_and_exception_type(tmp_path, capsys):
+    """build_pools logs the question id and exception type for a failed fetch."""
+    questions = _questions(["q1", "q2"])
+
+    def failing_fetch(query, top_k, data_dir):
+        if query == "question q1":
+            raise ConnectionError("boom")
+        return [{"id": "c1", "text": "alpha"}]
+
+    with (
+        patch.object(
+            e062_rerank_bakeoff, "_load_dataset_questions", return_value=questions
+        ),
+        patch.object(
+            e062_rerank_bakeoff, "_fetch_candidates", side_effect=failing_fetch
+        ),
+    ):
+        out = tmp_path / "pools.jsonl"
+        code = e062_rerank_bakeoff.build_pools("locomo", str(out), rerank_pool=2)
+    assert code == 0
+    err = capsys.readouterr().err
+    assert "q1" in err, err
+    assert "ConnectionError" in err, err
+
+
+def test_build_pools_fetch_failure_counted_in_summary(tmp_path, capsys):
+    """The build_pools summary counts fetches that failed; pools keep their structure."""
+    questions = _questions(["q1", "q2", "q3"])
+
+    def failing_fetch(query, top_k, data_dir):
+        if query in ("question q1", "question q3"):
+            raise RuntimeError("down")
+        return [{"id": "c1", "text": "alpha"}]
+
+    with (
+        patch.object(
+            e062_rerank_bakeoff, "_load_dataset_questions", return_value=questions
+        ),
+        patch.object(
+            e062_rerank_bakeoff, "_fetch_candidates", side_effect=failing_fetch
+        ),
+    ):
+        out = tmp_path / "pools.jsonl"
+        code = e062_rerank_bakeoff.build_pools("longmemeval", str(out), rerank_pool=2)
+    assert code == 0
+    pools = e062_rerank_bakeoff.load_pools(str(out))
+    assert len(pools) == 3
+    assert pools[0]["candidates"] == []
+    assert pools[1]["candidates"] == [{"id": "c1", "text": "alpha"}]
+    assert pools[2]["candidates"] == []
+    out_text, err = capsys.readouterr()
+    assert "2 fetch failures" in out_text, out_text

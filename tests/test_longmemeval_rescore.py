@@ -400,31 +400,12 @@ def test_write_atomic_failure_leaves_no_temp_file(tmp_path):
 
 @pytest.mark.asyncio
 async def test_judge_url_defaults_to_remote_llm_url(tmp_path, monkeypatch):
-    """--judge-url defaults to REMOTE_LLM_URL from longmemeval_runner."""
-    # The default URL is captured at module import time from the environment.
-    # We test the logic directly by checking the default_out_path uses the
-    # same URL that would be used when url=None is passed.
-    import benchmarks.longmemeval_runner as runner_mod
-    original_url = runner_mod.REMOTE_LLM_URL
-    try:
-        monkeypatch.setenv("TAOSMD_OLLAMA_URL", "http://custom:11434")
-        # Re-import the module to pick up the new env var
-        import importlib
-        importlib.reload(runner_mod)
-        import benchmarks.longmemeval_rescore as rescore_mod
-        importlib.reload(rescore_mod)
-
-        src = _write_input(tmp_path)
-        client = _FakeClient(["CORRECT"] * 3)
-        # Call without explicit url
-        await rescore_mod.rescore(src, model="judge-a:latest", client=client)
-        # The client should have been called with the default URL
-        assert client.gets[0] == "http://custom:11434/api/tags"
-    finally:
-        # Restore original
-        monkeypatch.setenv("TAOSMD_OLLAMA_URL", original_url)
-        importlib.reload(runner_mod)
-        importlib.reload(rescore_mod)
+    """--judge-url defaults to runner.REMOTE_LLM_URL, read at call time (no reload)."""
+    monkeypatch.setattr(runner, "REMOTE_LLM_URL", "http://custom:11434")
+    src = _write_input(tmp_path)
+    client = _FakeClient(["CORRECT"] * 3)
+    await rescore.rescore(src, model="judge-a:latest", client=client)
+    assert client.gets[0] == "http://custom:11434/api/tags"
 
 
 @pytest.mark.asyncio
@@ -440,6 +421,53 @@ async def test_resume_refuses_when_saved_model_differs_after_sanitization(tmp_pa
         await _rescore(src, client2, model="a_b")
     assert exc.value.code == 2
     assert "model" in capsys.readouterr().err.lower()
+
+
+@pytest.mark.asyncio
+async def test_resume_prefers_exact_model_key_over_sanitized(tmp_path):
+    """Output holding both 'a:b' and 'a_b': resume with 'a_b' uses the 'a_b' provenance."""
+    src = _write_input(tmp_path)
+    out = rescore.default_out_path(src, "a_b", "strict")
+    sha = hashlib.sha256(src.read_bytes()).hexdigest()
+    prompt_sha = {
+        "judge": hashlib.sha256(runner.JUDGE_PROMPT.encode()).hexdigest(),
+        "abstention": hashlib.sha256(runner.ABSTENTION_JUDGE_PROMPT.encode()).hexdigest(),
+    }
+
+    def prov(model):
+        return {"model": model, "digest": None, "digest_current": None,
+                "protocol": "strict", "prompt_sha256": prompt_sha,
+                "source_sha256": sha, "timeout": 120.0}
+
+    doc = {"results": [dict(r) for r in ROWS],
+           "rescore_source": {"file": src.name, "sha256": sha},
+           "rejudge": {"a:b": {"provenance": prov("a:b"), "summary": {}},
+                       "a_b": {"provenance": prov("a_b"), "summary": {}}}}
+    out.write_text(json.dumps(doc))
+    client = _FakeClient(["CORRECT", "CORRECT", "INCORRECT"])
+    code = await rescore.rescore(src, model="a_b", client=client, out=out)
+    assert code == 0
+    saved = json.loads(out.read_text())["rejudge"]
+    assert saved["a_b"]["provenance"]["model"] == "a_b"
+
+
+@pytest.mark.asyncio
+async def test_malformed_input_exits_2_with_error_line(tmp_path, capsys):
+    """Input that is not valid JSON, or whose results is not a list, exits 2
+    via _die (an ERROR line), not a traceback."""
+    src = tmp_path / "run.json"
+    client = _FakeClient([])
+    src.write_text("not json")
+    with pytest.raises(SystemExit) as exc:
+        await rescore.rescore(src, model="judge-a:latest", client=client)
+    assert exc.value.code == 2
+    assert capsys.readouterr().err.strip().startswith("ERROR:")
+
+    src.write_text(json.dumps({"results": "not a list"}))
+    with pytest.raises(SystemExit) as exc:
+        await rescore.rescore(src, model="judge-a:latest", client=client)
+    assert exc.value.code == 2
+    assert capsys.readouterr().err.strip().startswith("ERROR:")
 
 
 @pytest.mark.asyncio

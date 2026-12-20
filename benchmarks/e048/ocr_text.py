@@ -31,17 +31,24 @@ def _default_ocr(path: str) -> str:
 
 
 def _default_tesseract_version() -> str:
+    import pytesseract
+
+    tesseract_cmd = pytesseract.pytesseract.tesseract_cmd
+
     try:
         result = subprocess.run(
-            ["tesseract", "--version"],
+            [tesseract_cmd, "--version"],
             capture_output=True,
             text=True,
             check=True,
         )
     except FileNotFoundError as exc:
         raise RuntimeError(
-            "tesseract binary not found: install tesseract to use OCR "
-            "(tesseract --version must succeed)"
+            f"tesseract binary not found: {tesseract_cmd}"
+        ) from exc
+    except OSError as exc:
+        raise RuntimeError(
+            f"tesseract binary could not be run: {tesseract_cmd}: {exc}"
         ) from exc
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(
@@ -49,10 +56,10 @@ def _default_tesseract_version() -> str:
             f"{(exc.stderr or '').strip()}"
         ) from exc
 
-    lines = [line for line in result.stdout.splitlines() if line.strip()]
-    if not lines:
+    lines = result.stdout.splitlines()
+    if not lines or not lines[0].strip():
         raise RuntimeError("tesseract --version produced no output")
-    return lines[0].strip()
+    return lines[0]
 
 
 class OcrTextImageEmbedder(MediaEmbedder):

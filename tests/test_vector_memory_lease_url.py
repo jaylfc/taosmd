@@ -37,10 +37,15 @@ class TestVectorMemoryLeaseUrl:
     """Tests that require_lease without a configured URL raises instead of falling back to localhost."""
 
     def test_require_lease_on_no_url_no_client_raises(self, tmp_path, monkeypatch):
-        """require_lease=True, no URL, no injected client -> ValueError naming gpu.lease_url."""
+        """require_lease=True, no URL, no injected client -> ValueError naming
+        gpu.lease_url and the config dir that was read."""
         monkeypatch.delenv("TAOSMD_GPU_LEASE_URL", raising=False)
-        with pytest.raises(ValueError, match="gpu.lease_url"):
+        data_dir = tmp_path / "taosmd"
+        with pytest.raises(ValueError) as exc:
             _make_vmem(tmp_path, monkeypatch, gpu_require_lease=True)
+        msg = str(exc.value)
+        assert "gpu.lease_url" in msg
+        assert str(data_dir) in msg, f"expected the config dir {data_dir} in: {msg}"
 
     def test_require_lease_on_no_url_injected_client_used(self, tmp_path, monkeypatch):
         """require_lease=True, no URL, injected client -> no error, that client is used."""

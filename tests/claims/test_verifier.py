@@ -1,4 +1,28 @@
+import ast
+import pytest
+
 from taosmd.claims.verifier import FakeVerifier, parse_verdict, VERDICTS
+
+
+def _except_signature(exc) -> object:
+    """Signature of one except handler's caught expression.
+
+    Tuple handlers are normalised with sorted names so
+    ``except (ValueError, TypeError)`` and ``except (TypeError, ValueError)``
+    produce the same signature and count as duplicates within one Try.
+    """
+    if exc is None:
+        return "<bare except>"
+    if isinstance(exc, ast.Name):
+        return exc.id
+    if isinstance(exc, ast.Tuple):
+        return tuple(
+            sorted(
+                elt.id if isinstance(elt, ast.Name) else ast.dump(elt)
+                for elt in exc.elts
+            )
+        )
+    return ast.dump(exc)
 
 
 def test_fake_scripted():
@@ -87,7 +111,6 @@ def test_reflect_no_duplicate_except():
     try statement no two handlers catch the same exception type (e.g. two
     ``except Exception`` blocks, which would shadow the first).
     """
-    import ast
     from pathlib import Path
 
     reflect_path = Path(__file__).parent.parent.parent / "taosmd" / "reflect.py"
@@ -98,19 +121,31 @@ def test_reflect_no_duplicate_except():
             continue
         seen = []
         for handler in node.handlers:
-            exc = handler.type
-            if exc is None:
-                sig = "<bare except>"
-            elif isinstance(exc, ast.Name):
-                sig = exc.id
-            elif isinstance(exc, ast.Tuple):
-                sig = tuple(
-                    elt.id if isinstance(elt, ast.Name) else ast.dump(elt)
-                    for elt in exc.elts
-                )
-            else:
-                sig = ast.dump(exc)
+            sig = _except_signature(handler.type)
             assert sig not in seen, (
                 f"reflect.py try at line {node.lineno} catches {sig!r} more than once"
             )
+            seen.append(sig)
+
+
+def test_duplicate_except_tuple_order_normalised():
+    """except (ValueError, TypeError) and except (TypeError, ValueError) in one
+    Try count as duplicates once tuple handler names are normalised (sorted).
+    Tested on a tiny inline source string rather than reflect.py itself."""
+    source = (
+        "try:\n"
+        "    pass\n"
+        "except (ValueError, TypeError):\n"
+        "    pass\n"
+        "except (TypeError, ValueError):\n"
+        "    pass\n"
+    )
+    tree = ast.parse(source)
+    try_node = next(node for node in ast.walk(tree) if isinstance(node, ast.Try))
+
+    seen = []
+    with pytest.raises(AssertionError, match="more than once"):
+        for handler in try_node.handlers:
+            sig = _except_signature(handler.type)
+            assert sig not in seen, f"try catches {sig!r} more than once"
             seen.append(sig)
