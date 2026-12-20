@@ -30,9 +30,7 @@ class CrossEncoderReranker:
     ):
         from . import generator_profiles as _gp
         from .config import get_embed_device
-        self._onnx_path = onnx_path or _gp.resolve_model(
-            "cross_encoder_path", fallback="models/cross-encoder-onnx", data_dir=data_dir
-        )
+        self._onnx_path = onnx_path or _gp.resolve_reranker_path(data_dir=data_dir)
         # Resolve provider: explicit > config role > embed_device mapping > CPU default
         if provider is not None:
             self._provider = provider
