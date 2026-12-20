@@ -103,6 +103,25 @@ def test_catalog_model_selection_prefers_order():
     assert gp.CATALOG_MODEL_PREFERENCE[:2] == ("qwen3.5:9b", "qwen3.5:27b")
 
 
+def test_catalog_model_selection_honors_custom_tier3():
+    """A custom tier-3 set is honoured, not just CATALOG_TIER3_PREFERENCES."""
+    from taosmd import generator_profiles as gp
+
+    # default: qwen3 is tier 2 (substring matches on qwen3.5:9b / qwen3.5:27b only)
+    assert gp.select_catalog_model(["qwen3:4b"]) == (2, "qwen3:4b")
+
+    # declaring qwen3 tier-3 promotes it to tier 3
+    assert gp.select_catalog_model(["qwen3:4b"], tier3=("qwen3",)) == (3, "qwen3:4b")
+
+    # membership ignores case, like the match against served names
+    assert gp.select_catalog_model(
+        ["qwen3:4b"], preference=("qwen3",), tier3=("Qwen3",)
+    ) == (3, "qwen3:4b")
+
+    # removing qwen3.5:9b from the tier-3 set demotes it to tier 2
+    assert gp.select_catalog_model(["qwen3.5:9b"], tier3=("qwen3.5:27b",)) == (2, "qwen3.5:9b")
+
+
 def test_catalog_pipeline_detect_best_tier_uses_preference_and_configured_npu(tmp_path, monkeypatch):
     """Catalog picks from preference order and NPU model comes from config/default."""
     from taosmd.catalog_pipeline import CatalogPipeline
