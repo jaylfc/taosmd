@@ -257,7 +257,8 @@ export function ExplorerView() {
         </h1>
         <p className="mt-1 text-sm" style={{ color: "var(--muted)" }}>
           The knowledge graph: entities and how they connect. Drag to pan, scroll to zoom,
-          click an entity for detail. Use the time scrubber below to travel to any past state.
+          click an entity for detail, or pick one from the Entity list. With the graph focused, the
+          arrow keys pan and plus and minus zoom. Use the time scrubber below to travel to any past state.
         </p>
       </div>
 
@@ -374,12 +375,44 @@ export function ExplorerView() {
             </div>
           )}
 
+          <label
+            htmlFor="entity-picker"
+            className="flex flex-wrap items-center gap-2 text-sm"
+            style={{ color: "var(--muted)" }}
+          >
+            Entity
+            <select
+              id="entity-picker"
+              // A past state may not contain the selected entity.
+              value={state.graph.nodes.some((n) => n.id === selected?.id) ? selected!.id : ""}
+              onChange={(e) =>
+                setSelected(state.graph.nodes.find((n) => n.id === e.target.value) ?? null)
+              }
+              className="max-w-full rounded px-2 py-1 text-sm"
+              style={{
+                background: "var(--surface-2)",
+                border: "1px solid var(--border)",
+                color: "var(--ink)",
+              }}
+            >
+              <option value="">None selected</option>
+              {[...state.graph.nodes]
+                .sort((a, b) => a.name.localeCompare(b.name))
+                .map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.name} ({n.type}, {n.degree} links)
+                  </option>
+                ))}
+            </select>
+          </label>
+
           <ForceGraph
             nodes={state.graph.nodes}
             edges={visibleEdges}
             onSelect={setSelected}
             selectedId={selected?.id}
             activatedIds={activatedIds}
+            onClear={() => setSelected(null)}
             asOfLabel={asOfLabel}
           />
 

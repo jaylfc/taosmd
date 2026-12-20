@@ -15,16 +15,20 @@ interface NavItemProps {
   label: string;
   active: boolean;
   onClick: () => void;
+  onKeyDown: (e: React.KeyboardEvent) => void;
 }
 
-function NavItem({ id, label, active, onClick }: NavItemProps) {
+function NavItem({ id, label, active, onClick, onKeyDown }: NavItemProps) {
   return (
     <button
       role="tab"
       aria-selected={active}
       aria-controls={`panel-${id}`}
       id={`tab-${id}`}
+      // One Tab stop for the whole list; the arrow keys move inside it.
+      tabIndex={active ? 0 : -1}
       onClick={onClick}
+      onKeyDown={onKeyDown}
       className="flex w-full items-center gap-2.5 rounded px-3 py-2 text-sm font-medium transition-colors duration-150 text-left"
       style={{
         background: active ? "var(--accent-dim)" : "transparent",
@@ -124,17 +128,15 @@ export function App() {
 
   // Keyboard nav for tabs
   const handleNavKeyDown = (e: React.KeyboardEvent, idx: number) => {
-    if (e.key === "ArrowDown" || e.key === "ArrowRight") {
-      e.preventDefault();
-      const next = NAV[(idx + 1) % NAV.length];
-      setView(next.id);
-      document.getElementById(`tab-${next.id}`)?.focus();
-    } else if (e.key === "ArrowUp" || e.key === "ArrowLeft") {
-      e.preventDefault();
-      const prev = NAV[(idx - 1 + NAV.length) % NAV.length];
-      setView(prev.id);
-      document.getElementById(`tab-${prev.id}`)?.focus();
-    }
+    let target: number;
+    if (e.key === "ArrowDown" || e.key === "ArrowRight") target = (idx + 1) % NAV.length;
+    else if (e.key === "ArrowUp" || e.key === "ArrowLeft") target = (idx - 1 + NAV.length) % NAV.length;
+    else if (e.key === "Home") target = 0;
+    else if (e.key === "End") target = NAV.length - 1;
+    else return;
+    e.preventDefault();
+    setView(NAV[target].id);
+    document.getElementById(`tab-${NAV[target].id}`)?.focus();
   };
 
   return (
@@ -196,6 +198,7 @@ export function App() {
         {/* Left nav */}
         <nav
           role="tablist"
+          aria-orientation="vertical"
           aria-label="Views"
           className={`flex flex-col gap-1 shrink-0 p-3 ${
             sidebarOpen ? "" : "hidden lg:flex"
@@ -216,10 +219,7 @@ export function App() {
                 setView(item.id);
                 setSidebarOpen(false);
               }}
-              {...{
-                onKeyDown: (e: React.KeyboardEvent) =>
-                  handleNavKeyDown(e, idx),
-              }}
+              onKeyDown={(e) => handleNavKeyDown(e, idx)}
             />
           ))}
         </nav>
