@@ -789,6 +789,7 @@ def test_health_shows_the_state_enum_only(tmp_path, kw, monkeypatch, which, expe
     assert body["status"] == "ok"  # status is not degraded by this
     assert body["sealing"] == expect
     assert isinstance(body["sealing"], str)
+    assert body["sealing_redacted"] is False
     blob = json.dumps(body)
     assert str(tmp_path) not in blob and "reason" not in blob and "fix" not in blob
 

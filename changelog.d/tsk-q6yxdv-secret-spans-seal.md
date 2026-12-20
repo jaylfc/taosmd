@@ -10,7 +10,11 @@
 
 - If the hybrid lock cannot run on a machine, the record's key is locked with a local AES-256 key and moved to the hybrid lock by itself later. If that fails too, the secret is redacted as before and the line is marked `"sealing": "unavailable"`. A message is never refused because of sealing.
 
-- `/health` has a new field `sealing`: `ready`, `spooled` (the hybrid lock does not work, or some keys still wait to be moved to it), `unavailable` or `unknown` (no store open yet).
+- `/health` has a new field `sealing`: `ready`, `spooled` (the hybrid lock does not work, or some keys still wait to be moved to it), `unavailable` or `unknown` (no store open yet). `sealing_redacted` is true when a secret was blanked for good since the server started.
+
+- `GET /stats` has a new block `sealing`: the state, how many records had a secret blanked for good (`redacted_total`), when that last happened (`last_redacted_at`), and how many keys still wait for the hybrid lock (`waiting_for_rewrap`). The total is kept across restarts. If you set a server token, this route needs it; without one it is open, like every other route.
+
+- `taosmd migrate --import-legacy` says when the source has a `keys/` folder, which it does not copy.
 
 ### Changed
 
@@ -23,7 +27,7 @@ Nothing to switch on. To read a sealed record, pass the raw archive line, as a d
 
 ### Upgrade notes
 
-- Back up the new `keys/` folder with the rest of your data. Without it the sealed secrets cannot be opened.
+- Back up the new `keys/` folder, but store that copy apart from the backup of your data. Without it the sealed secrets cannot be opened after a restore; in the same bundle it protects nothing. Restore it beside `archive-index.db` before you start taosmd.
 - Treat `keys/` like a private key. Anyone with a copy of both the archive and `keys/` can read the sealed secrets.
 - Lines written before this change stay as they are; what was redacted then cannot be recovered.
 - To go back to an older version, install it: it reads the new lines and shows the redacted text. Keep `keys/`.
@@ -31,4 +35,4 @@ Nothing to switch on. To read a sealed record, pass the raw archive line, as a d
 ### Known limitations
 
 - There is no ready-made `cryptography` wheel for Intel Macs, 32-bit Windows or 32-bit ARM with musl (Alpine); there it has to be built from source.
-- The reason and the counts are available in Python only, not on `/health` or in the dashboard.
+- The dashboard does not show the sealing state yet. The reason and the fix are available in Python only.

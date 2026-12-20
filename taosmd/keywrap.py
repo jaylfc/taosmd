@@ -220,14 +220,17 @@ def describe(reason: str | None) -> tuple[str, str]:
 _PROC_LOCK = threading.Lock()
 _PROC_STATES: dict[int, str] = {}
 _PROC_DIRS: dict[int, Path] = {}
+_PROC_REDACTED = False
 _LOGGED: set[str] = set()
 _TOKENS = itertools.count(1)
 
 
 def _reset_process_state() -> None:
+    global _PROC_REDACTED
     with _PROC_LOCK:
         _PROC_STATES.clear()
         _PROC_DIRS.clear()
+        _PROC_REDACTED = False
         _LOGGED.clear()
     _MLKEM_CACHE.clear()
 
@@ -255,6 +258,20 @@ def process_sealing_state() -> str:
     if worst == "ready" and any(_spool_waiting(d) for d in dirs):
         return "spooled"
     return worst
+
+
+def note_redaction() -> None:
+    """Remember that a secret was blanked for good since this process started."""
+    global _PROC_REDACTED
+    _PROC_REDACTED = True
+
+
+def process_redacted() -> bool:
+    """True when a secret was blanked instead of sealed since this process started.
+
+    Yes or no only (it feeds an unauthenticated route); it outlives the store.
+    """
+    return _PROC_REDACTED
 
 
 def _spool_waiting(keys_dir: Path) -> bool:

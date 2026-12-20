@@ -228,7 +228,9 @@ The stores it recognises are the databases in the migration registry, the
 Every store is copied into DEST under a temp name and verified before anything
 is renamed into place: SQLite databases via SQLite's online backup API plus
 `PRAGMA integrity_check` and per-table row counts; plain files and directories
-by sha256. Only after every item verifies are the temps renamed into place. On
+by sha256. A `keys/` folder is not copied: the command says so, because secrets sealed in
+the archive open only with it. Copy it by hand before the new data dir is first opened.
+Only after every item verifies are the temps renamed into place. On
 any failure only the temp copies this run made are removed and the command
 exits non-zero. The source is never modified, moved, renamed, or deleted.
 

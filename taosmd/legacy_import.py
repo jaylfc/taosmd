@@ -362,6 +362,7 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
         if excluded:
             print(f"  excluded (not copied): {', '.join(excluded)}")
         print(f"  total: {report['total_bytes']} bytes")
+        _print_keys_note(src, dest)
         print(
             "  use --apply to copy each store into the data dir and verify it "
             "before anything is renamed into place"
@@ -508,7 +509,18 @@ def legacy_import(src: Path, dest: Path, apply: bool = False) -> int:
         f"note: {src} was not modified; remove it by hand once you are "
         f"satisfied the import is good"
     )
+    _print_keys_note(src, dest)
     return 0
+
+
+def _print_keys_note(src: Path, dest: Path) -> None:
+    """The archive is copied, its keys are not: say so before anyone deletes SRC."""
+    if (src / "keys").is_dir():
+        print(
+            f"keys: {src / 'keys'} is NOT copied. Secrets sealed in the archive cannot be opened "
+            f"without it. Copy it to {dest / 'keys'} by hand, before taosmd first opens "
+            f"{dest}, and before you remove {src}."
+        )
 
 
 def _remove_temps(temps: list[tuple[Path, Path]]) -> list[Path]:

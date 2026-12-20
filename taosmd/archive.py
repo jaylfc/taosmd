@@ -882,6 +882,8 @@ class ArchiveStore:
                 raise
             if move_watermark and seq > self._legacy_map_watermark:
                 self._legacy_map_watermark = seq
+            if extra.get("sealing") == "unavailable" or extra.get("seal", {}).get("lost"):
+                self._count_redaction(ts)
         return seq
 
     @property
@@ -895,6 +897,58 @@ class ArchiveStore:
     # ------------------------------------------------------------------
     # Sealed secrets
     # ------------------------------------------------------------------
+
+    SEALING_REDACTED_KEY = "sealing_redacted_total"
+    SEALING_REDACTED_AT_KEY = "sealing_redacted_last_at"
+
+    def _count_redaction(self, ts: float) -> None:
+        """Count a record whose secret was blanked for good. Never raises.
+
+        Runs after the record is committed, so a counter that cannot be written
+        never costs the turn.
+        """
+        keywrap.note_redaction()
+        try:
+            self._conn.execute(
+                """INSERT INTO archive_settings (key, value) VALUES (?, '1')
+                   ON CONFLICT(key) DO UPDATE SET
+                       value = CAST(CAST(archive_settings.value AS INTEGER) + 1 AS TEXT)""",
+                (self.SEALING_REDACTED_KEY,),
+            )
+            self._conn.execute(
+                """INSERT INTO archive_settings (key, value) VALUES (?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                (self.SEALING_REDACTED_AT_KEY, repr(float(ts))),
+            )
+            self._conn.commit()
+        except sqlite3.Error as exc:
+            logger.warning("could not count a redacted secret (%s); the record is saved", type(exc).__name__)
+            try:
+                self._conn.rollback()
+            except sqlite3.Error:
+                pass
+
+    def sealing_summary(self) -> dict:
+        """Counts and times for the stats route: no names, paths or text.
+
+        ``redacted_total`` counts records in which a secret was blanked for good
+        and, with ``last_redacted_at``, outlives a restart. ``waiting_for_rewrap``
+        is None when the key logs cannot be listed.
+        """
+        row = self._conn.execute(
+            "SELECT value FROM archive_settings WHERE key = ?", (self.SEALING_REDACTED_AT_KEY,)
+        ).fetchone()
+        try:
+            last = float(row[0]) if row else None
+        except (TypeError, ValueError):
+            last = None
+        status = self.sealing_status()
+        return {
+            "state": status["state"],
+            "redacted_total": self._read_int_setting(self.SEALING_REDACTED_KEY),
+            "last_redacted_at": last,
+            "waiting_for_rewrap": status["spooled_entries"],
+        }
 
     def sealing_status(self) -> dict:
         """Sealing state for logs, probes and authenticated routes.

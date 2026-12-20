@@ -760,9 +760,9 @@ secrets are sealed under a local spool key and moved to the hybrid wrap when it 
 and `/health` reports `sealing` as `spooled`. If the crypto library is missing
 altogether, secrets are redacted (removed) instead, and `sealing` is `unavailable`.
 musl armv7 (for example Alpine on 32-bit ARM) is **unsupported**: PyPI has no
-cryptography wheel for it. Back up the `keys/` folder next to `archive-index.db` with
-the rest of your data: sealed secrets open only with it, and anything that copies the
-data directory must treat it like a private key. Anyone with a copy of both the archive
+cryptography wheel for it. Back up the `keys/` folder next to `archive-index.db`, but
+store that copy apart from the backup of the rest: sealed secrets open only with it, and
+a bundle that holds both protects nothing. Anyone with a copy of both the archive
 and `keys/` can read the sealed secrets, whether they are `spooled` or `ready`.
 
 ### RK3588 NPU (Orange Pi / Rock 5 / Radxa)
@@ -805,7 +805,7 @@ The environment variable and config key reach every stage that resolves its URL 
 
 | Method | Path | Request | Response |
 |--------|------|---------|----------|
-| `GET` | `/health` | (none) | `{"status": "ok", "version": <str>, "capabilities": [<str>]}` |
+| `GET` | `/health` | (none) | `{"status": "ok", "version": <str>, "capabilities": [<str>], "sealing": <str>, "sealing_redacted": <bool>}` |
 | `GET` | `/version` | (none) | `{"version", "commit", "commit_source", "built_at", "built_at_source", "capabilities"}` |
 | `POST` | `/ingest` | `{"text": str, "agent": str, "project"?: str, "timestamp"?: number\|str, "role"?: str, "source_id"?: str, "session_id"?: str, "turn_index"?: int, "session_date"?: str}` | `{"archived": int, "agent": str, "project": str\|null, "data_dir": str, ...}` (adds `"vector_failures": int` and `"degraded": true` when the embedder fails). A `timestamp` that is not a number or an offset-aware ISO-8601 string is a `400`. A `session_id` over 200 characters or with control characters is left out of the stored turn, so session expansion cannot find it. A retried `source_id` on the same shelf reports a duplicate and writes nothing new. |
 | `POST` | `/ingest/batch` | `{"items": [{"text": str, "id"?: str, "metadata"?: obj}], "agent": str, "project"?: str}` | `{"ingested": int, "skipped": int, ...}` |
@@ -818,7 +818,7 @@ The environment variable and config key reach every stage that resolves its URL 
 | `POST` | `/pending/resolve` | `{"id": str, "decision": "accept"\|"reject"\|"modify", "note"?: str}` | `{"ok": bool, "applied_kg": bool, "resolution": str}` |
 | `GET` / `POST` | `/controls` | GET: (none); POST `{"preset": id}` or `{"values": {control: value}}` | GET `{"settings", "schema"}`; POST `{"settings", "errors"}`. Any rejected value makes the POST a `400` with the same body, and the valid values in it are still saved; an unknown preset or empty body is a `400` with `{"error"}` |
 | `GET` / `POST` | `/generator-profile` | `GET ?agent=`; `POST {"profile_id": str, "agent"?: str}` | `{"profiles", "active", "scope"}` |
-| `GET` | `/stats` | `?scope=` | dashboard overview counts |
+| `GET` | `/stats` | `?scope=` | dashboard overview counts, and `sealing`: secrets blanked for good, when last, keys waiting for a re-wrap |
 | `GET` | `/memories` | `?scope=&limit=` | `{"memories": [...]}` (recent memories) |
 | `GET` | `/graph` | `?limit=&as_of=` | knowledge-graph nodes and edges, optionally as of a past time |
 | `GET` | `/graph/activations` | `?since=&window=&limit=` | recently touched graph entities |

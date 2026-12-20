@@ -1335,6 +1335,8 @@ async def dashboard_stats(*, scope: str | None = None, data_dir=None) -> dict:
             "hallucination_rate": float(rate.get("hallucination_rate", 0.0)),
         },
         "categories": categories,
+        # Whole store, whatever the scope: counts and times only.
+        "sealing": arc.sealing_summary(),
         "top_agents": top_agents,
         "top_projects": top_projects,
         "recent_activity": recent,

@@ -1554,6 +1554,8 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                             # Reason, counts and fix text stay off this
                             # unauthenticated route; status is not degraded by it.
                             "sealing": keywrap.process_sealing_state(),
+                            # Yes or no: a secret was blanked for good since start.
+                            "sealing_redacted": keywrap.process_redacted(),
                         },
                     )
                 elif method == "GET" and path == "/version":

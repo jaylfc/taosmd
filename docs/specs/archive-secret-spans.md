@@ -243,7 +243,11 @@ Until its re-wrap, anyone who has a copy of both the archive and the `keys/` fol
 (the spool key and the spool log) can read a spooled secret. After the re-wrap the same
 is true of the archive and the hybrid private key, which is also in `keys/` today. So
 sealing protects the archive on its own, for example a copied archive or index; it does
-not protect a copy of the whole data directory. Old copies count too: someone who kept
+not protect a copy of the whole data directory. What was checked: `taosmd migrate
+--import-legacy` copies the archive and not `keys/`, and says so; `export_day` returns the
+stored lines (redacted text plus ciphertext) and no key; the sync merge covers the vector
+and graph databases, neither the archive nor `keys/`. A copy of the data directory made by
+hand or by another program does carry both, so the docs ask for `keys/` to be stored apart. Old copies count too: someone who kept
 the spool key and log from before the re-wrap can still open those secrets.
 
 ### Keys
@@ -291,8 +295,13 @@ key at init; an intact public key beside a damaged private key is `spooled`. The
 log carries one ERROR per start with the plain-language cause and fix; `/health`
 shows the state enum only (`"sealing": "ready" | "spooled" | "unavailable" |
 "unknown"`) and `status` stays `ok`; an entry ends with its store (close or garbage
-collection). Reason, counts and fix text are in
-`ArchiveStore.sealing_status()` and never go on an unauthenticated route.
+collection). `/health` also has `sealing_redacted`,
+true when a secret was blanked since the process started. Reason, counts and fix text are in
+`ArchiveStore.sealing_status()` and never go on an unauthenticated route. A blanked secret is
+gone for good, so the number of such records and the time of the last one are kept in
+`archive_settings` and outlive a restart; `GET /stats` shows them under `sealing`, with the
+number of keys waiting for a re-wrap. The count is written after the record is committed: if it
+fails, or the process dies in between, the record is safe and the count is one short.
 
 ### Re-wrap
 
