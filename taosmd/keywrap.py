@@ -556,6 +556,16 @@ def _append_lines(path: Path, entries: list[dict]) -> None:
         _fsync_dir(path.parent)
 
 
+def _set_aside(path: Path) -> None:
+    """Rename ``path`` to a free ``*.given-up`` name. Nothing is deleted or replaced."""
+    to, i = path.with_name(path.name + ".given-up"), 1
+    while _exists(to):
+        i += 1
+        to = path.with_name(f"{path.name}.given-up-{i}")
+    os.rename(path, to)
+    _fsync_dir(path.parent)
+
+
 def _append_checked(path: Path, entry: dict, opens) -> None:
     """Append one wrap, read it back from the log and open it. Caller holds the lock.
 
@@ -1175,6 +1185,32 @@ class Sealer:
 
     def close(self) -> None:
         self._finalizer()
+
+    def give_up_key(self) -> bool:
+        """Clear the way for another install key. False: the known key works, nothing is done.
+
+        Files that would block a new key are renamed to ``*.given-up``, never deleted, so
+        a key that turns up later can be put back: first the hybrid logs (they name the
+        old key), then, only if the key files still do not work, those too. Raises when
+        this install cannot judge a key (no ML-KEM) or the locks are busy.
+        """
+        with self._mu:
+            if not (self._capable and self._aes_ok):
+                raise RuntimeError("the hybrid wrap does not work on this install, so a key cannot be judged; "
+                                   "see sealing_status()")
+            with _KeysLock(self.keys_dir), _KeysLock(self.keys_dir, "spool"):
+                keys, reason = _load_keys(self.keys_dir, mint=False)
+                if reason is None:
+                    return keys is None or bool(self.known_kid) and keys.kid != self.known_kid
+                wdir = self.keys_dir / WRAPS_DIR
+                for n in _scan(wdir):
+                    if n.endswith(".jsonl") and not n.startswith("spool-"):
+                        _set_aside(wdir / n)
+                if _load_keys(self.keys_dir, mint=False)[1] is not None:
+                    for n in (PRIVATE_KEY_FILE, PUBLIC_KEY_FILE):
+                        if _exists(self.keys_dir / n):
+                            _set_aside(self.keys_dir / n)
+                return True
 
     def reopen(self) -> None:
         """Look at the key files again, as on open."""

@@ -316,7 +316,9 @@ other: if `keys/` does not hold that key, the state is `spooled` with the reason
 So a store that ran for a while without its `keys/` loses nothing when the folder is copied back:
 spool files have names of their own and survive the copy, and the re-wrap then moves them. If the
 old key is gone for good, `await archive.accept_install_key()` gives it up; secrets sealed with it
-can then never be opened. The id goes with `archive-index.db`: without that file, a store without
+can then never be opened. It also works when only the key files are gone: hybrid logs and
+unusable key files that are in the way are renamed to `*.given-up`, never deleted. When the key
+works it does nothing. The id goes with `archive-index.db`: without that file, a store without
 `keys/` cannot know that it had a key, and makes a new one.
 
 ### Directory syncs

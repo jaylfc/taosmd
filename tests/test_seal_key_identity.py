@@ -206,3 +206,62 @@ async def test_no_background_rewrap_starts_once_close_has_begun(kw, monkeypatch,
 
     monkeypatch.setattr(store, "rewrap_spool", during_close)
     await asyncio.wait_for(store.close(), 20)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["both_files_gone", "private_gone", "private_damaged", "another_key"])
+async def test_accept_works_when_only_the_key_files_are_lost(kw, tmp_path, case):
+    keys = tmp_path / "keys"
+    store = _store(tmp_path)
+    await store.init()
+    await _rec(store, "old " + TOKEN)
+    old = store._sealer.kid
+    await store.close()
+    old_log = (keys / "wraps" / f"{old}.jsonl").read_bytes()
+    if case == "private_damaged":
+        (keys / kw.PRIVATE_KEY_FILE).write_text("{}")
+    else:
+        (keys / kw.PRIVATE_KEY_FILE).unlink()
+        if case != "private_gone":
+            (keys / kw.PUBLIC_KEY_FILE).unlink()
+    if case == "another_key":
+        other = kw.Sealer(tmp_path / "other")
+        other.open()
+        other.wrap(b"o" * 32, "o")
+        for n in (kw.PRIVATE_KEY_FILE, kw.PUBLIC_KEY_FILE):
+            shutil.copy(tmp_path / "other" / n, keys / n)
+    store = _store(tmp_path)
+    await store.init()
+    await _rec(store, "a " + TOKEN)
+    assert store.sealing_status()["state"] == "spooled"
+    assert await store.accept_install_key() == old
+    await _rec(store, "b " + TOKEN)
+    await store.wait_background()
+    status = store.sealing_status()
+    assert status["state"] == "ready" and status["spooled_entries"] == 0
+    assert store._sealer.kid != old and (case != "another_key" or store._sealer.kid == other.kid)
+    assert (keys / "wraps" / f"{old}.jsonl.given-up").read_bytes() == old_log
+    if case == "private_damaged":
+        assert (keys / f"{kw.PRIVATE_KEY_FILE}.given-up").read_text() == "{}"
+    lines = [json.loads(x) for x in jsonl_lines(tmp_path / "archive")]
+    assert [(await store.reveal(x))["data"]["c"] for x in lines[1:]] == ["a " + TOKEN, "b " + TOKEN]
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_accept_leaves_a_working_key_alone(kw, monkeypatch, tmp_path):
+    store = _store(tmp_path)
+    await store.init()
+    await _rec(store, TOKEN)
+    kid = store._sealer.kid
+    assert await store.accept_install_key() is None
+    assert store._read_install_key_id() == kid
+    await store.close()
+    # A library without ML-KEM cannot read a good key: that must not cost the key.
+    monkeypatch.setattr(kw, "_mlkem_supported", lambda: False)
+    store = _store(tmp_path)
+    await store.init()
+    with pytest.raises(RuntimeError):
+        await store.accept_install_key()
+    assert store._read_install_key_id() == kid and not list((tmp_path / "keys").rglob("*.given-up"))
+    await store.close()

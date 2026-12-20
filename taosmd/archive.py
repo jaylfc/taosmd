@@ -1058,15 +1058,21 @@ class ArchiveStore:
     async def accept_install_key(self) -> str | None:
         """Give up the install key this store sealed with, and go on with another.
 
-        For one case only: the state is ``key_replaced`` and the old ``keys/`` folder is
-        gone for good. Secrets sealed with the old key can then never be opened. The key
-        now in ``keys/`` is used; without one, the next secret makes a new key. Returns
-        the id that was given up. Python API only.
+        For one case only: the old install key is gone for good, all of ``keys/`` or only
+        the key files. Secrets sealed with it can then never be opened. The key now in
+        ``keys/`` is used; without one that works, the next secret makes a new key. Old
+        key files and logs that are in the way are renamed to ``*.given-up``, not deleted.
+        Returns the id that was given up, or None when the key works and nothing was done.
+        Python API only.
         """
         async with self._write_lock:
             if self._conn is None:
                 raise RuntimeError("ArchiveStore is not initialised")
             old = self._read_install_key_id()
+            # Files first: if this stops half way the id still blocks a new key, and a
+            # second call finishes the job.
+            if not await asyncio.to_thread(self._sealer.give_up_key):
+                return None
             self._conn.execute("DELETE FROM archive_settings WHERE key = ?", (self.INSTALL_KEY_ID_KEY,))
             self._conn.commit()
             self._sealer.known_kid = None

@@ -14,7 +14,7 @@
 
 - `GET /stats` has a new block `sealing`: the state, how many records had a secret blanked for good (`redacted_total`), when that last happened (`last_redacted_at`), and how many keys still wait for the hybrid lock (`waiting_for_rewrap`). `unsynced_key_dirs` is above 0 while the disk has not confirmed a new key folder. The total is kept across restarts. If you set a server token, this route needs it; without one it is open, like every other route.
 
-- A store remembers which install key it sealed with. If `keys/` is missing or holds another key, new secrets are locked with a local key until the right folder is back, and no new install key is made. When the old one is gone for good, `await archive.accept_install_key()` in Python goes on with a new key.
+- A store remembers which install key it sealed with. If `keys/` is missing or holds another key, new secrets are locked with a local key until the right folder is back, and no new install key is made. When the old one is gone for good, `await archive.accept_install_key()` in Python goes on with a new key; old key files and logs in its way are renamed to `*.given-up`, not deleted.
 
 - `taosmd migrate --import-legacy` says when the source has a `keys/` folder, which it does not copy.
 
