@@ -26,12 +26,15 @@ from benchmarks.product_context import (
     CONTEXT_MODES,
     PRODUCT_AGENT,
     DEFAULT_READER_OVERHEAD,
+    PRODUCT_NUM_PREDICT,
     PRODUCT_PROMPT,
     PRODUCT_USER_PROMPT,
     count_in,
     check_ingest,
+    is_prompt_overflow,
     new_product_dir,
     product_environment,
+    reader_window,
     require_healthy,
     product_meta as _product_meta,
     reader_ctx_problem,
@@ -644,6 +647,10 @@ class ReaderError(RuntimeError):
     """The reader call failed (timeout, HTTP error). Never scored as an answer."""
 
 
+class ReaderOverflowError(ReaderError):
+    """The server refused the prompt because it does not fit the window."""
+
+
 async def llm_answer_product(client, context: str, question: str, guidance: str,
                              num_ctx: int, timeout: float = 600.0,
                              guidance_as_system: bool = False) -> tuple[str, int | None]:
@@ -657,6 +664,8 @@ async def llm_answer_product(client, context: str, question: str, guidance: str,
     so a prompt the server truncated or a token estimate that was too low shows
     in the results. A failed call raises :class:`ReaderError` instead of
     returning an empty answer, so a timeout is never scored as a wrong answer.
+    ``truncate: false`` makes Ollama refuse a prompt longer than ``num_ctx``
+    instead of cutting it; that raises :class:`ReaderOverflowError`.
     ``guidance_as_system`` sends the guidance as a system message and the
     context plus question as the user message (default off: unchanged).
     """
@@ -674,13 +683,18 @@ async def llm_answer_product(client, context: str, question: str, guidance: str,
                 "messages": messages,
                 "stream": False,
                 "think": False,
-                "options": _gen_options(num_ctx=num_ctx, temperature=0, num_predict=100),
+                "truncate": False,
+                "options": _gen_options(num_ctx=num_ctx, temperature=0, num_predict=PRODUCT_NUM_PREDICT),
             },
             timeout=timeout,
         )
+        if resp.status_code != 200 and is_prompt_overflow(resp.status_code, resp.text):
+            raise ReaderOverflowError(f"prompt does not fit num_ctx {num_ctx}: {resp.text.strip()[:300]}")
         if resp.status_code != 200:
             raise RuntimeError(f"HTTP {resp.status_code}")
         body = resp.json()
+    except ReaderError:
+        raise
     except Exception as exc:
         raise ReaderError(f"{type(exc).__name__}: {exc}") from exc
     return body.get("message", {}).get("content", ""), body.get("prompt_eval_count")
@@ -1250,6 +1264,7 @@ async def run_benchmark(
     context_mode = "legacy"
     reader_ctx_tokens = None
     reader_overhead = DEFAULT_READER_OVERHEAD
+    reader_num_ctx = None
     answer_limit = None
     answer_neighbors = None
     reader_timeout = 600.0
@@ -1273,8 +1288,7 @@ async def run_benchmark(
         context_mode = _resolve_context_mode(args)
         reader_ctx_tokens = getattr(args, "reader_ctx_tokens", None)
         reader_overhead = getattr(args, "reader_overhead_tokens", None)
-        if reader_overhead is None:
-            reader_overhead = DEFAULT_READER_OVERHEAD
+        reader_num_ctx = getattr(args, "reader_num_ctx", None)
         answer_limit = getattr(args, "answer_limit", None)
         answer_neighbors = getattr(args, "answer_neighbors", None)
         reader_timeout = float(getattr(args, "reader_timeout", None) or 600.0)
@@ -1286,6 +1300,10 @@ async def run_benchmark(
               "answer to judge later).", file=sys.stderr)
         sys.exit(2)
     reader = _check_reader_args(args, context_mode, use_llm)
+    if reader_num_ctx is not None and (context_mode != "product" or reader is not None):
+        print("  ERROR: --reader-num-ctx needs --context product and the Ollama reader; "
+              "other servers set their own window.", file=sys.stderr)
+        sys.exit(2)
 
     # Parse TAOSMD_LME_STREAMS (exits on invalid value)
     streams = _parse_streams_env()
@@ -1295,6 +1313,12 @@ async def run_benchmark(
     self_verify = SELF_VERIFY
     if context_mode == "product":
         _check_product_mode(args, reader_ctx_tokens, date_frame)
+        try:
+            reader_overhead, reader_num_ctx = reader_window(
+                reader_ctx_tokens, reader_overhead, reader_num_ctx)
+        except ValueError as exc:
+            print(f"  ERROR: {exc}", file=sys.stderr)
+            sys.exit(2)
         if self_verify:
             print("  NOTE: TAOSMD_SELF_VERIFY is ignored in product mode (production has no verify pass).")
             self_verify = False
@@ -1596,18 +1620,19 @@ async def run_benchmark(
                     else:
                         answer, prompt_tokens = await llm_answer_product(
                             llm_client, full_context, question, prod["guidance"],
-                            reader_ctx_tokens + reader_overhead, timeout=reader_timeout,
+                            reader_num_ctx, timeout=reader_timeout,
                             guidance_as_system=guidance_as_system)
                         product_meta["prompt_eval_count"] = prompt_tokens
                     # The openai gateway's window is its own, not num_ctx.
                     if (reader is None and prompt_tokens is not None
-                            and prompt_tokens >= reader_ctx_tokens + reader_overhead):
+                            and prompt_tokens >= reader_num_ctx):
                         product_meta["prompt_truncated"] = True
                         print(f"    [PROMPT TRUNCATED] q={i}: server read {prompt_tokens} tokens, "
-                              f"window {reader_ctx_tokens + reader_overhead}", file=sys.stderr)
+                              f"window {reader_num_ctx}", file=sys.stderr)
                 except ReaderError as exc:
                     answer, answer_error = "", str(exc)
                     product_meta["answer_error"] = answer_error
+                    product_meta["overflow"] = isinstance(exc, ReaderOverflowError)
                     answer_failures += 1
                     print(f"    [READER FAILED] q={i}: {answer_error}", file=sys.stderr)
             else:
@@ -1743,7 +1768,7 @@ async def run_benchmark(
             "context_mode": context_mode,
             "reader_ctx_tokens": reader_ctx_tokens,
             "reader_overhead_tokens": reader_overhead,
-            "reader_num_ctx": (reader_ctx_tokens or 0) + reader_overhead if context_mode == "product" else None,
+            "reader_num_ctx": reader_num_ctx if reader is None else None,
             "answer_limit": answer_limit,
             "answer_neighbors": answer_neighbors,
             "reader_timeout": reader_timeout,
@@ -1770,6 +1795,9 @@ async def run_benchmark(
         }
         # New keys only when their flag is set, so default result files keep
         # their shape.
+        if context_mode == "product" and reader is None:
+            result_doc["overflow_count"] = sum(
+                1 for r in all_results if (r.get("product") or {}).get("overflow"))
         if reader is not None:
             result_doc["reader_provenance"] = reader.provenance()
             result_doc["reader_summary"] = openai_reader.summarize(reader_answers, reader_metas)
@@ -1790,7 +1818,7 @@ async def run_benchmark(
 
     if answer_failures:
         print(
-            f"  ERROR: {answer_failures} reader calls failed (timeout or HTTP error) and were "
+            f"  ERROR: {answer_failures} reader calls failed (timeout, HTTP error or a prompt too long for the window) and were "
             "scored incorrect; the run is not a valid measurement. See answer_error per question.",
             file=sys.stderr,
         )
@@ -1864,7 +1892,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Product mode: tokens added to --reader-ctx-tokens for the guidance, "
-             "question, answer and template when sizing num_ctx (default 1536).",
+             "question, answer and template when sizing num_ctx (default: the larger of "
+             "1536 and 15 percent of the budget).",
+    )
+    parser.add_argument(
+        "--reader-num-ctx",
+        type=int,
+        default=None,
+        help="Product mode on Ollama: the exact num_ctx to use. The run refuses to start "
+             "when the budget plus the overhead does not fit in it (default: budget plus overhead).",
     )
     parser.add_argument(
         "--reader-timeout",

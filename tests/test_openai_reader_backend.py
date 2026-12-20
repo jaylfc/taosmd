@@ -387,9 +387,9 @@ def test_default_ollama_product_payload_is_unchanged(mod, tmp_path):
     _, out = _run(mod, tmp_path)
     call = [c for c in _Client.calls if c["url"].endswith("/api/generate")][0]
     p = call["json"]
-    assert list(p) == ["model", "prompt", "stream", "options", "think"]
+    assert list(p) == ["model", "prompt", "stream", "options", "think", "truncate"]
     assert p["model"] == "qwen3:4b" and p["stream"] is False and p["think"] is False
-    assert p["options"] == {"temperature": 0.2, "num_ctx": 101536}
+    assert p["options"] == {"temperature": 0.2, "num_ctx": 115000, "num_predict": 100}
     assert p["prompt"].startswith(GUIDANCE)
     assert not call["headers"]
     meta = json.loads(out.read_text())["meta"]
@@ -398,12 +398,21 @@ def test_default_ollama_product_payload_is_unchanged(mod, tmp_path):
     assert "reader" not in json.loads(out.read_text())["results"][0]
 
 
+def test_openai_product_run_does_not_claim_an_overflow_check(mod, tmp_path):
+    _, out = _run(mod, tmp_path, OPENAI)
+    doc = json.loads(out.read_text())
+    assert doc["meta"]["overflow_count"] is None and doc["meta"]["reader_num_ctx"] is None
+    assert doc["results"][0]["overflow"] is None
+    sent = [c for c in _Client.calls if c["url"].endswith("/v1/chat/completions")][0]["json"]
+    assert "truncate" not in sent
+
+
 def test_default_llama_server_product_payload_is_unchanged(mod, tmp_path):
     _run(mod, tmp_path, ["--llm-backend", "llama-server"])
     call = [c for c in _Client.calls if c["url"].endswith("/v1/chat/completions")][0]
     p = call["json"]
     assert call["url"] == "http://localhost:8085/v1/chat/completions"
-    assert list(p) == ["model", "messages", "temperature", "stream"]
+    assert list(p) == ["model", "messages", "temperature", "stream", "max_tokens"]
     assert [m["role"] for m in p["messages"]] == ["user"]
     assert p["temperature"] == 0.2 and p["stream"] is False
     assert not call["headers"]

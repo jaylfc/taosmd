@@ -127,7 +127,7 @@ async def test_product_mode_has_no_character_cut_and_uses_guidance(mod, monkeypa
     assert "Session 2023-05-20 (Sat)" in prompt
     assert prompt.rstrip().endswith("Answer:")
     # The reader window is the budget the context was built for.
-    assert client.posts[0]["options"]["num_ctx"] == 100_000 + 1536
+    assert client.posts[0]["options"]["num_ctx"] == 115_000
     # per-question record
     row = doc["results"][0]
     ctx = prompt[len(GUIDANCE) + 2: prompt.index("\n\nQuestion:")]
@@ -136,7 +136,7 @@ async def test_product_mode_has_no_character_cut_and_uses_guidance(mod, monkeypa
     assert row["product"]["sessions_dropped"] == 0
     assert row["context_chars"] == len(ctx) > mod.CONTEXT_CHARS
     assert doc["context_mode"] == "product" and doc["reader_ctx_tokens"] == 100_000
-    assert doc["reader_num_ctx"] == 101_536
+    assert doc["reader_num_ctx"] == 115_000
 
 
 @pytest.mark.asyncio
