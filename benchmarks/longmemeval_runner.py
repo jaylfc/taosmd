@@ -319,9 +319,8 @@ def select_question_ids(dataset: list[dict], ids: list[str]) -> list[dict]:
         counts[qid] = counts.get(qid, 0) + 1
     dupes = [qid for qid, c in counts.items() if c > 1]
     if dupes:
-        raise ValueError("--question-ids lists duplicate ids: "
-                         + ", ".join(dupes[:10])
-                         + (" ..." if len(dupes) > 10 else ""))
+        raise ValueError(f"--question-ids lists {len(dupes)} duplicate ids: "
+                         + ", ".join(dupes))
     missing = [qid for qid in ids if qid not in by_id]
     if missing:
         raise ValueError("--question-ids lists ids not in the dataset: "
