@@ -114,8 +114,8 @@ def _make_onnx_model_dir(tmp_path, include_model: bool = True) -> str:
 
 def _configure_onnx_session(mock_ort) -> None:
     """Configure the mocked ONNX session so the load-time probe succeeds:
-    the graph exposes sentence_embedding and its first embedding is 1-dim,
-    matching the declared output of the fixture model dir."""
+    the graph exposes sentence_embedding and returns one embedding of width 1,
+    the output width the fixture model dir declares."""
     output = MagicMock()
     output.name = "sentence_embedding"
     mock_ort._session_instance.get_outputs.return_value = [output]
