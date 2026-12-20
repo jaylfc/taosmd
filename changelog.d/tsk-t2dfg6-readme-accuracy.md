@@ -1,7 +1,13 @@
 ### Documentation
 
-- README settings table: `embed_device` now covers the local sentence-transformers embedder (MiniLM / arctic-embed-s, and ColBERT routed through local mode) and the cross-encoder reranker's ONNX execution provider, matching `taosmd/config.py::get_embed_device` and its callers in `taosmd/vector_memory.py` and `taosmd/cross_encoder.py` (config.py:1097).
-- README `/ingest` row: `session_id`, `turn_index` and `session_date` now carry type annotations (`str`, `int`, `str`) like the other fields.
-- README `/controls` row: GET returns `{"settings", "schema"}`, POST returns `{"settings", "errors"}`, matching `taosmd/http_server.py` (_handle_controls_get / _handle_controls_post).
-- README BEAM numbers: state 40.0% at 1M (80/200) as the hardened re-run (E-017) with 37.5% (75/200) as the original (F-014), citing both (research-report.md F-014 / E-017, docs/benchmarks.md BEAM table).
-- README: removed the unsourced numbers 0.3ms per embed/query, 72% fact-extraction recall and 17s/turn -- none appears with a results file in docs/research-report.md or docs/benchmarks.md.
+- README corrections, so the settings, HTTP API and performance sections say what the code does and what was measured.
+
+  - **`embed_device` setting.** It covers the local sentence-transformers and ColBERT embedders and also the cross-encoder reranker. The reranker only uses it to choose CPU or CUDA: `cuda:N` does not pick GPU N there, `auto` means CPU, and a configured `cross_encoder_provider` role wins.
+  - **`POST /ingest`.** `session_id`, `turn_index` and `session_date` now show their types. A `session_id` over 200 characters or with control characters is left out of the stored turn.
+  - **`/controls`.** GET returns `settings` and `schema`; POST returns `settings` and `errors`. A POST with any rejected value returns 400 but still saves the valid ones, so a client should read `settings` from the reply instead of assuming nothing changed.
+  - **BEAM at 1M tokens.** The README now gives the original measurement, 37.5% (75/200, F-014), beside the hardened re-run, 40.0% (80/200, E-017). Both are in `docs/research-report.md`.
+  - **Numbers removed.** 0.3ms per embed (also in AGENTS.md), 72% fact-extraction recall and 17s per turn had no results file behind them in the research report or the benchmarks page. They come back only if measured and recorded.
+
+### Upgrade notes
+
+Documentation only: no code, setting or default changed.

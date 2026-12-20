@@ -489,7 +489,7 @@ The numbers above are cross-linked to their measurements in [docs/benchmarks.md]
 | `llm_endpoint.url` | `TAOSMD_LLM_URL` | `http://localhost:11434` | Base URL for the librarian LLM stages when a caller passes no `llm_url` (CatalogPipeline, the nightly cron, crystallize, reflect, query expansion, `taosmd verify`). Setting it explicitly also marks it as a gateway (see `llm.band`). |
 | `llm_endpoint.backend` | `TAOSMD_LLM_BACKEND` | `ollama` | `ollama` or `openai` (OpenAI-compatible `/v1/chat/completions`). |
 | `llm.band` | `TAOSMD_LLM_BAND` | `background` | Sent as the `X-Taos-Band` header on router calls, only when `llm_endpoint.url` or `TAOSMD_LLM_URL` is set explicitly; the job id the gateway returns is logged. |
-| `embed_device` | `TAOSMD_EMBED_DEVICE` | `auto` | Device for the local sentence-transformers embedder (MiniLM / arctic-embed-s, and ColBERT when routed through local mode) and the cross-encoder reranker's ONNX execution provider: `auto`, `cpu` or `cuda:0` to `cuda:7`. An invalid value logs one warning and falls back to `auto`. |
+| `embed_device` | `TAOSMD_EMBED_DEVICE` | `auto` | Device for the local sentence-transformers embedder (MiniLM / arctic-embed-s, and ColBERT when routed through local mode) and the cross-encoder reranker's ONNX execution provider: `auto`, `cpu` or `cuda:0` to `cuda:7`. For the reranker, any `cuda` value only turns on CUDA: it does not pick that GPU, `auto` means CPU, and a configured `cross_encoder_provider` role wins. An invalid value logs one warning and falls back to `auto`. |
 | `embed_route.url` | `TAOSMD_EMBED_ROUTE_URL` | `http://localhost:7832` | Base URL of the QMD embed server for `embed_mode="qmd"`. |
 | `gpu.require_lease` | `TAOSMD_GPU_REQUIRE_LEASE` | `false` | When true, `VectorMemory`'s local GPU models (the sentence-transformers and ColBERT embedders) run on CPU unless a GPU lease is held. Standalone installs leave this off. |
 | `gpu.lease_url` | `TAOSMD_GPU_LEASE_URL` | unset | Lease service URL used with `gpu.require_lease`. With the lease required and no URL configured, `VectorMemory` refuses to start with an error naming this setting; there is no localhost fallback. |
@@ -704,7 +704,8 @@ hf download MongoDB/mdbr-leaf-ir --include "onnx/*" "*.json" "tokenizer*" --loca
 
 | Backend | Speed | Notes |
 |---------|-------|-------|
-| RKNN (NPU) | 16.7ms | Works but CPU is faster for small models |
+| ONNX Runtime (CPU) | not published | Recommended |
+| RKNN (NPU) | 16.7ms | Works on RK3588 |
 | PyTorch (CPU) | 64ms | Heaviest, most compatible |
 
 ## Hardware Tested
@@ -793,7 +794,7 @@ The environment variable and config key reach every stage that resolves its URL 
 |--------|------|---------|----------|
 | `GET` | `/health` | (none) | `{"status": "ok", "version": <str>, "capabilities": [<str>]}` |
 | `GET` | `/version` | (none) | `{"version", "commit", "commit_source", "built_at", "built_at_source", "capabilities"}` |
-| `POST` | `/ingest` | `{"text": str, "agent": str, "project"?: str, "timestamp"?: number\|str, "role"?: str, "source_id"?: str, "session_id"?: str, "turn_index"?: int, "session_date"?: str}` | `{"archived": int, "agent": str, "project": str\|null, "data_dir": str, ...}` (adds `"vector_failures": int` and `"degraded": true` when the embedder fails). A `timestamp` that is not a number or an offset-aware ISO-8601 string is a `400`. A retried `source_id` on the same shelf reports a duplicate and writes nothing new. |
+| `POST` | `/ingest` | `{"text": str, "agent": str, "project"?: str, "timestamp"?: number\|str, "role"?: str, "source_id"?: str, "session_id"?: str, "turn_index"?: int, "session_date"?: str}` | `{"archived": int, "agent": str, "project": str\|null, "data_dir": str, ...}` (adds `"vector_failures": int` and `"degraded": true` when the embedder fails). A `timestamp` that is not a number or an offset-aware ISO-8601 string is a `400`. A `session_id` over 200 characters or with control characters is left out of the stored turn, so session expansion cannot find it. A retried `source_id` on the same shelf reports a duplicate and writes nothing new. |
 | `POST` | `/ingest/batch` | `{"items": [{"text": str, "id"?: str, "metadata"?: obj}], "agent": str, "project"?: str}` | `{"ingested": int, "skipped": int, ...}` |
 | `POST` | `/search` | `{"query": str, "agent": str, "limit"?: int, "project"?: str, "also_include"?: [str], "mode"?: "bm25", "collection"?: str, "collections"?: [str], "collections_only"?: bool}` | `{"hits": [...]}` |
 | `GET` | `/search` | `?q=<query>&agent=<agent>&limit=<int>&project=<id>&also_include=a,b&mode=bm25&collections=a,b&collections_only=true` | `{"hits": [...]}` |
@@ -802,7 +803,7 @@ The environment variable and config key reach every stage that resolves its URL 
 | `GET` | `/shelves` | `?project=<id>` | `{"shelves": [{"agent", "facts", "last_ingest"}]}` |
 | `GET` | `/pending` | `?agent=<agent>&limit=<int>` | `{"pending": [...]}` |
 | `POST` | `/pending/resolve` | `{"id": str, "decision": "accept"\|"reject"\|"modify", "note"?: str}` | `{"ok": bool, "applied_kg": bool, "resolution": str}` |
-| `GET` / `POST` | `/controls` | GET: (none); POST `{"preset": id}` or `{"values": {control: value}}` | GET `{"settings", "schema"}`; POST `{"settings", "errors"}` |
+| `GET` / `POST` | `/controls` | GET: (none); POST `{"preset": id}` or `{"values": {control: value}}` | GET `{"settings", "schema"}`; POST `{"settings", "errors"}`. Any rejected value makes the POST a `400` with the same body, and the valid values in it are still saved; an unknown preset or empty body is a `400` with `{"error"}` |
 | `GET` / `POST` | `/generator-profile` | `GET ?agent=`; `POST {"profile_id": str, "agent"?: str}` | `{"profiles", "active", "scope"}` |
 | `GET` | `/stats` | `?scope=` | dashboard overview counts |
 | `GET` | `/memories` | `?scope=&limit=` | `{"memories": [...]}` (recent memories) |
