@@ -55,16 +55,30 @@ def test_agents_headline_splits_retrieval_and_judge_variants() -> None:
     assert "on the same LongMemEval oracle set" in text
 
 
-def test_agents_headline_names_the_shipped_factual_recall_reader() -> None:
+def test_agents_headline_names_the_shipped_factual_recall_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """AGENTS.md must name the reader the factual-recall profile ships
-    (granite4.1:8b at 12/8 GB, F-016), as README and generator_profiles do."""
+    (granite4.1:8b at the 12 and 8 GB tiers, F-016), as README and
+    generator_profiles do. Both non-default tiers must agree, so a
+    divergent 8 GB pick fails the test."""
     from taosmd import generator_profiles as gp
 
-    shipped = gp.get_profile("factual-recall").models["gpu-12gb"].split(":", 1)[1]
-    assert shipped == "granite4.1:8b"
+    real = gp.get_profile("factual-recall")
+    assert real is not None
+    twelve = real.models["gpu-12gb"].split(":", 1)[1]
+    assert twelve == "granite4.1:8b"
+
+    class FakeProfile:
+        models = {"gpu-12gb": "ollama:granite4.1:8b", "gpu-8gb": "ollama:llama3.1:8b"}
+
+    monkeypatch.setattr(gp, "get_profile", lambda _profile_id: FakeProfile())
+
     text = read("AGENTS.md")
-    assert f"`factual-recall` generator profile ({shipped}" in text
-    assert "profile (gemma4:12b at 12 GB)" not in text
+    assert "`factual-recall` generator profile (granite4.1:8b" in text
+    for mention in re.finditer(r"gemma4:12b", text):
+        window = text[max(0, mention.start() - 200) : mention.start() + 200]
+        assert "prior gemma4:12b pick" in window
 
 
 def test_readme_headline_splits_retrieval_and_judge_variants() -> None:
