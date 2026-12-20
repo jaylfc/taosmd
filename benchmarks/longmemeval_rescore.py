@@ -265,16 +265,29 @@ async def rescore(src, *, model: str, url: str | None = None, protocol: str = "s
         # match only when no exact key exists, because sanitised names like
         # a:b and a_b collide on the default output path while provenance
         # stores the original model name.
-        rejudge_entries = doc.get("rejudge") or {}
+        rejudge_raw = doc.get("rejudge")
+        if not isinstance(rejudge_raw, dict):
+            _die(f"{out} holds a malformed rejudge block; pass another --out.")
+        rejudge_entries = rejudge_raw
         prev = {}
         exact = rejudge_entries.get(model)
         if exact is not None:
-            prev = exact.get("provenance") or {}
+            if not isinstance(exact, dict):
+                _die(f"{out} holds a malformed rejudge block; pass another --out.")
+            prov = exact.get("provenance")
+            if not isinstance(prov, dict):
+                _die(f"{out} holds a malformed rejudge block; pass another --out.")
+            prev = prov
         else:
             for saved_model, entry in rejudge_entries.items():
+                if not isinstance(entry, dict):
+                    _die(f"{out} holds a malformed rejudge block; pass another --out.")
                 saved_safe = re.sub(r"[^A-Za-z0-9._-]+", "_", saved_model)
                 if saved_safe == safe_model:
-                    prev = entry.get("provenance") or {}
+                    prov = entry.get("provenance")
+                    if not isinstance(prov, dict):
+                        _die(f"{out} holds a malformed rejudge block; pass another --out.")
+                    prev = prov
                     break
         if doc.get("rescore_source", {}).get("sha256") != source_sha:
             _die(f"{out} was made from a different input; pass another --out.")
