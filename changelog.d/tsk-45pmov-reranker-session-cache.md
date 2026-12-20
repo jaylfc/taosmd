@@ -4,7 +4,7 @@
 
   WHY: each search that used the `bge-v2-m3` reranker opened the model from disk again, so every search paid the load time and simultaneous searches each held their own copy in memory.
 
-  WHAT changed: searches that use the same model file and the same ONNX provider share one loaded model. Simultaneous first searches wait for a single load. If the model, its `model.onnx_data` file or a tokenizer file changes on disk, the next search loads the new version and drops the old one. A failed load is not remembered, so the next search tries again.
+  WHAT changed: searches that use the same model file and the same ONNX provider share one loaded model. Simultaneous first searches wait for a single load. If the model, its `model.onnx_data` file or a tokenizer file changes on disk, the next search loads the new version and drops the old one. A failed load is not remembered, so the next search tries again, and it is written to the log as a warning.
 
 - Query and document pairs are scored up to 16 at a time instead of one by one.
 

@@ -461,5 +461,6 @@ def get_cached_reranker(
     except Exception:
         # Return the already constructed instance (degrade). Do not cache the
         # failure; keep its batch_size and other settings.
+        logger.warning("could not load the reranker model %s", ce._model_file, exc_info=True)
         return ce
     return ce

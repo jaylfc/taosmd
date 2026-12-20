@@ -698,7 +698,7 @@ def test_two_instances_share_cache_entry(tmp_path, monkeypatch):
 
     def load_a():
         r = CrossEncoderReranker(onnx_path=str(model_dir))
-        barrier.wait()  # Both threads at the cache lookup
+        barrier.wait(timeout=10)  # Both threads at the cache lookup
         r._load()
         results_a["session"] = r._session
         results_a["tokenizer"] = r._tokenizer
@@ -706,7 +706,7 @@ def test_two_instances_share_cache_entry(tmp_path, monkeypatch):
 
     def load_b():
         r = CrossEncoderReranker(onnx_path=str(model_dir))
-        barrier.wait()  # Both threads at the cache lookup
+        barrier.wait(timeout=10)  # Both threads at the cache lookup
         r._load()
         results_b["session"] = r._session
         results_b["tokenizer"] = r._tokenizer
@@ -1086,3 +1086,51 @@ def test_api_search_concurrent_searches_load_session_once(tmp_path, monkeypatch)
     asyncio.run(run_all())
 
     assert len(loaded) == 1
+
+
+@pytest.mark.parametrize("batch_size", [1, 16])
+def test_real_tokenizer_pairs_the_query_with_each_text(tmp_path, monkeypatch, batch_size):
+    """Every row the model sees is [CLS] query [SEP] its own text [SEP]."""
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+    from transformers import PreTrainedTokenizerFast
+
+    words = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]", "dog", "beagle", "red", "car"]
+    tok = Tokenizer(models.WordLevel({w: i for i, w in enumerate(words)}, unk_token="[UNK]"))
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    tok.post_processor = processors.BertProcessing(("[SEP]", 3), ("[CLS]", 2))
+    model_dir = _ce_model_dir(tmp_path)
+    PreTrainedTokenizerFast(
+        tokenizer_object=tok, unk_token="[UNK]", pad_token="[PAD]", cls_token="[CLS]", sep_token="[SEP]",
+    ).save_pretrained(str(model_dir))
+
+    rows = []
+    codes = {}
+    _install_fake_onnxruntime(monkeypatch, codes)
+    run = _CEFakeSession.run
+
+    def capture(self, output_names, feed):
+        for ids, mask in zip(feed["input_ids"], feed["attention_mask"]):
+            rows.append(" ".join(words[i] for i, m in zip(ids, mask) if m))
+        return run(self, output_names, feed)
+
+    monkeypatch.setattr(_CEFakeSession, "run", capture)
+    reranker = CrossEncoderReranker(onnx_path=str(model_dir))
+    reranker.batch_size = batch_size
+    reranker._score("dog", [{"text": "beagle"}, {"text": "red car"}])
+    assert rows == ["[CLS] dog [SEP] beagle [SEP]", "[CLS] dog [SEP] red car [SEP]"]
+
+
+def test_a_failed_load_is_logged(tmp_path, monkeypatch, caplog):
+    import transformers
+
+    _install_fake_onnxruntime(monkeypatch, {})
+
+    def broken(*a, **k):
+        raise RuntimeError("tokenizer is damaged")
+
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", broken)
+    model_dir = _ce_model_dir(tmp_path)
+    with caplog.at_level("WARNING", logger="taosmd.cross_encoder"):
+        get_cached_reranker(onnx_path=str(model_dir))
+    assert "could not load the reranker model" in caplog.text
+    assert "tokenizer is damaged" in caplog.text
