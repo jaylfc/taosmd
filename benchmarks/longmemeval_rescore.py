@@ -269,25 +269,22 @@ async def rescore(src, *, model: str, url: str | None = None, protocol: str = "s
         if not isinstance(rejudge_raw, dict):
             _die(f"{out} holds a malformed rejudge block; pass another --out.")
         rejudge_entries = rejudge_raw
+        # Validate every entry has a non-empty provenance dict.
+        for entry in rejudge_entries.values():
+            if not isinstance(entry, dict):
+                _die(f"{out} holds a malformed rejudge block; pass another --out.")
+            prov = entry.get("provenance")
+            if not isinstance(prov, dict) or not prov:
+                _die(f"{out} holds a malformed rejudge block; pass another --out.")
         prev = {}
         exact = rejudge_entries.get(model)
         if exact is not None:
-            if not isinstance(exact, dict):
-                _die(f"{out} holds a malformed rejudge block; pass another --out.")
-            prov = exact.get("provenance")
-            if not isinstance(prov, dict):
-                _die(f"{out} holds a malformed rejudge block; pass another --out.")
-            prev = prov
+            prev = exact.get("provenance")
         else:
             for saved_model, entry in rejudge_entries.items():
-                if not isinstance(entry, dict):
-                    _die(f"{out} holds a malformed rejudge block; pass another --out.")
                 saved_safe = re.sub(r"[^A-Za-z0-9._-]+", "_", saved_model)
                 if saved_safe == safe_model:
-                    prov = entry.get("provenance")
-                    if not isinstance(prov, dict):
-                        _die(f"{out} holds a malformed rejudge block; pass another --out.")
-                    prev = prov
+                    prev = entry.get("provenance")
                     break
         if doc.get("rescore_source", {}).get("sha256") != source_sha:
             _die(f"{out} was made from a different input; pass another --out.")

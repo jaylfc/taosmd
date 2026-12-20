@@ -500,7 +500,7 @@ async def test_missing_input_exits_2_with_error_line(tmp_path, capsys):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rejudge", [[], {"m": "x"}, {"m": {"provenance": "x"}}])
+@pytest.mark.parametrize("rejudge", [[], {"m": "x"}, {"m": {"provenance": "x"}}, {"m": {"other": "data"}}])
 async def test_malformed_rejudge_in_existing_output_exits_2(tmp_path, capsys, rejudge):
     """A non-dict rejudge block, or a non-dict entry/provenance, exits 2 via
     _die (an ERROR line naming the file), not an AttributeError traceback."""
@@ -517,3 +517,63 @@ async def test_malformed_rejudge_in_existing_output_exits_2(tmp_path, capsys, re
     assert err.strip().startswith("ERROR:")
     assert out.name in err
     assert "--out" in err
+
+
+@pytest.mark.asyncio
+async def test_provenance_empty_dict_for_exact_key_dies(tmp_path, capsys):
+    """An empty provenance {} for the exact model key must die, not skip checks."""
+    src = _write_input(tmp_path)
+    out = rescore.default_out_path(src, "m", "strict")
+    sha = hashlib.sha256(src.read_bytes()).hexdigest()
+    doc = {"results": [], "rescore_source": {"file": src.name, "sha256": sha},
+           "rejudge": {"m": {"provenance": {}}}}
+    out.write_text(json.dumps(doc))
+    with pytest.raises(SystemExit) as exc:
+        await rescore.rescore(src, model="m", client=_FakeClient([]), out=out)
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert err.strip().startswith("ERROR:")
+    assert out.name in err
+    assert "malformed rejudge block" in err
+    assert "--out" in err
+
+
+@pytest.mark.asyncio
+async def test_good_entry_followed_by_malformed_dies(tmp_path, capsys):
+    """A good matching entry followed by a malformed one must die."""
+    src = _write_input(tmp_path)
+    out = rescore.default_out_path(src, "m", "strict")
+    sha = hashlib.sha256(src.read_bytes()).hexdigest()
+    prompt_sha = {
+        "judge": hashlib.sha256(runner.JUDGE_PROMPT.encode()).hexdigest(),
+        "abstention": hashlib.sha256(runner.ABSTENTION_JUDGE_PROMPT.encode()).hexdigest(),
+    }
+    doc = {"results": [], "rescore_source": {"file": src.name, "sha256": sha},
+           "rejudge": {"m": {"provenance": {"model": "m", "protocol": "strict", "prompt_sha256": prompt_sha, "source_sha256": sha, "digest": None, "digest_current": None, "timeout": 120.0}},
+                       "m2": {"provenance": {}}}}
+    out.write_text(json.dumps(doc))
+    with pytest.raises(SystemExit) as exc:
+        await rescore.rescore(src, model="m", client=_FakeClient([]), out=out)
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert err.strip().startswith("ERROR:")
+    assert out.name in err
+    assert "malformed rejudge block" in err
+    assert "--out" in err
+
+
+@pytest.mark.asyncio
+async def test_normal_resume_still_works(tmp_path):
+    """A normal resume still works after the provenance validation change."""
+    src = _write_input(tmp_path)
+    # First run: create output file by judging all rows
+    code1 = await _rescore(src, _FakeClient(["CORRECT", "CORRECT", "INCORRECT", "CORRECT", "CORRECT"]))
+    assert code1 == 0
+    out = rescore.default_out_path(src, "judge-a:latest", "strict")
+    # Second run: resume from existing output file
+    code2 = await _rescore(src, _FakeClient(["CORRECT", "CORRECT", "INCORRECT", "CORRECT", "CORRECT"]), out=out)
+    assert code2 == 0
+    doc = json.loads(out.read_text())
+    got = [r["rejudge"]["judge-a:latest"]["correct"] for r in doc["results"]]
+    # Match the verdict pattern from the original test
+    assert got == [True, False, True, False, False]
