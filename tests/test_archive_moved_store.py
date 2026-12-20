@@ -237,3 +237,49 @@ async def test_an_old_entry_without_any_hash_gets_a_digest_once(tmp_path):
     assert sum('"digest"' in line for line in once.splitlines()) == 1
     await _rebuild(root, times=2)
     assert sidecar.read_text() == once
+
+
+def _add_entry(root: Path, line: int, row_id: int, record: dict) -> None:
+    """A map entry for this line under the current path, as an older version wrote it."""
+    with open(root / "archive" / ArchiveStore.LEGACY_ID_MAP, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"file_path": str(root / "archive" / REL), "line_number": line,
+                             "sha256": record.get("sha256") or "", "id": row_id}) + "\n")
+
+
+@pytest.mark.asyncio
+async def test_the_index_row_wins_over_an_older_map_entry(tmp_path):
+    root = tmp_path / "old"
+    records = [_record("one", 1), _record("two", 2)]
+    await _seed(root, records, [1, 2])
+    _add_entry(root, 2, 12, records[1])
+    assert await _rebuild(root, times=2) == {"one": 1, "two": 2}
+    _, new = _move(tmp_path)
+    assert await _rebuild(new) == {"one": 1, "two": 2}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gone", [("loser",), ("winner",), ("loser", "winner"), ("plain", "winner")])
+async def test_a_partly_lost_index_keeps_ids(tmp_path, gone):
+    """Lines with a row follow the row; lines without one follow the map."""
+    root = tmp_path / "old"
+    records = [_record("plain"), _record("loser", 7), _record("winner", 7), _record("last", 9)]
+    expected = {"plain": 5, "loser": 8, "winner": 7, "last": 9}
+    await _seed(root, records, expected.values())
+    assert await _rebuild(root) == expected
+    arc = await _open(root)
+    arc._conn.executemany("DELETE FROM archive_index WHERE id = ?", [(expected[name],) for name in gone])
+    arc._conn.commit()
+    await arc.close()
+    assert await _rebuild(root, times=2) == expected
+
+
+@pytest.mark.asyncio
+async def test_an_id_only_an_outdated_map_entry_holds_is_not_given_out_again(tmp_path):
+    root = tmp_path / "old"
+    records = [_record("one", 1), _record("two", 2), _record("new")]
+    await _seed(root, records[:2], [1, 2])
+    _, new = _move(tmp_path)
+    _add_entry(new, 2, 12, records[1])  # under the new path: the row still names the old one
+    _write(new, records)
+    got = await _rebuild(new)
+    assert got["two"] == 2 and got["new"] > 12

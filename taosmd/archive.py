@@ -1233,16 +1233,18 @@ class ArchiveStore:
             legacy_map = {key: row_id for key, (row_id, _) in entries.items()}
             files = self._iter_archive_files()
             outside, rebased = self._rows_outside(files)
-            for row_id, identity in rebased.items():
-                legacy_map.setdefault(identity, row_id)
-            # What the index does not know (it was lost), an entry written under
-            # the old path may. An id that already has a place here is not moved.
+            # Who says which id a line has, in this order: the index row for that
+            # line, the current map, then entries written under an old path.
             names = {self._index_name(p) for p in files}
-            placed = set(rebased) | {row_id for key, (row_id, _) in entries.items() if key[0] in names}
-            placed.update(
-                r["id"] for r in self._conn.execute("SELECT id, file_path FROM archive_index")
-                if self._index_name(r["file_path"]) in names
-            )
+            index_ids = {identity[:2]: row_id for row_id, identity in rebased.items()}
+            for r in self._conn.execute("SELECT id, file_path, line_number FROM archive_index"):
+                name = self._index_name(r["file_path"])
+                if name in names:
+                    index_ids[(name, r["line_number"])] = r["id"]
+            for row_id, identity in rebased.items():
+                legacy_map[identity] = row_id
+            # An id that already has a place here is not moved by an old entry.
+            placed = set(index_ids.values()) | {row_id for key, (row_id, _) in entries.items() if key[0] in names}
             for identity, row_id in self._moved_entries(files, entries).items():
                 if row_id not in placed:
                     legacy_map.setdefault(identity, row_id)
@@ -1259,6 +1261,12 @@ class ArchiveStore:
                     if isinstance(record, dict):
                         yield line_number, record
 
+            def known_id(file_path: str, line_number: int, record: dict) -> int | None:
+                row_id = index_ids.get((file_path, line_number))
+                if row_id is not None:
+                    return row_id
+                return legacy_map.get((file_path, line_number, record.get("sha256") or ""))
+
             def stored_seq(record: dict) -> int | None:
                 seq = record.get("seq")
                 if isinstance(seq, int) and not isinstance(seq, bool) and seq > 0:
@@ -1273,6 +1281,7 @@ class ArchiveStore:
                     self._read_int_setting("archive_seq_counter"),
                     int(self._conn.execute("SELECT COALESCE(MAX(id), 0) FROM archive_index").fetchone()[0] or 0),
                     max(legacy_map.values(), default=0),
+                    max((row_id for row_id, _ in entries.values()), default=0),
                 )
                 seen_seqs: set[int] = set()
                 contested: set[int] = set(legacy_map.values())  # seqs a mapped legacy line also holds
@@ -1358,12 +1367,14 @@ class ArchiveStore:
                             deferred.append((file_path, line_number, record))
                             continue
                         owner = index_pos.get(seq)
-                        mapped = legacy_map.get((file_path, line_number, record.get("sha256") or ""), seq)
                         if seq in assigned or (
-                            owner != (file_path, line_number) if owner is not None else mapped != seq
+                            owner != (file_path, line_number)
+                            if owner is not None
+                            else known_id(file_path, line_number, record) not in (None, seq)
                         ):
-                            # Repeated seq and not the line the index kept, or
-                            # (index lost) a line the map gives another id.
+                            # Repeated seq and not the line the index kept, or a
+                            # line the index (or, without a row, the map) gives
+                            # another id.
                             deferred.append((file_path, line_number, record))
                             continue
                         assigned.add(seq)
@@ -1371,8 +1382,7 @@ class ArchiveStore:
                         indexed += 1
 
                 for file_path, line_number, record in deferred:
-                    identity = (file_path, line_number, record.get("sha256") or "")
-                    row_id = legacy_map.get(identity)
+                    row_id = known_id(file_path, line_number, record)
                     if row_id is None or row_id in assigned:
                         fresh += 1
                         row_id = fresh
