@@ -221,8 +221,10 @@ def select_catalog_model(
             tier-3 set; pass a custom tuple to honour a caller's own tier-3
             membership instead of the module-level list.
     """
-    tier3_needles = tuple(n.lower() for n in preference if n in tier3)
-    tier2 = tuple(n.lower() for n in preference if n not in tier3)
+    tier3_names = {n.lower() for n in tier3}
+    needles = tuple(n.lower() for n in preference)
+    tier3_needles = tuple(n for n in needles if n in tier3_names)
+    tier2 = tuple(n for n in needles if n not in tier3_names)
     for name in available_models:
         lower = name.lower()
         if any(needle in lower for needle in tier3_needles):

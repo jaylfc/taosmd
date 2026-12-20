@@ -113,6 +113,11 @@ def test_catalog_model_selection_honors_custom_tier3():
     # declaring qwen3 tier-3 promotes it to tier 3
     assert gp.select_catalog_model(["qwen3:4b"], tier3=("qwen3",)) == (3, "qwen3:4b")
 
+    # membership ignores case, like the match against served names
+    assert gp.select_catalog_model(
+        ["qwen3:4b"], preference=("qwen3",), tier3=("Qwen3",)
+    ) == (3, "qwen3:4b")
+
     # removing qwen3.5:9b from the tier-3 set demotes it to tier 2
     assert gp.select_catalog_model(["qwen3.5:9b"], tier3=("qwen3.5:27b",)) == (2, "qwen3.5:9b")
 
