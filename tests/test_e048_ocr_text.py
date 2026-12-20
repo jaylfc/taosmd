@@ -9,7 +9,7 @@ import pytest
 import types
 from benchmarks.e048 import retrieval
 
-@ pytest.fixture(autouse=True)
+@pytest.fixture(autouse=True)
 def fake_pytesseract(monkeypatch):
     fake_pkg = types.ModuleType('pytesseract')
     fake_sub = types.ModuleType('pytesseract.pytesseract')
@@ -227,17 +227,16 @@ def test_provenance_with_custom_tesseract_cmd(monkeypatch, tmp_path):
     monkeypatch.setattr(
         pytesseract.pytesseract,
         "tesseract_cmd",
-        "/usr/bin/fake_tesseract",
+        "/opt/custom/tesseract",
     )
 
-    monkeypatch.setattr(
-        ocr_text.subprocess,
-        "run",
-        lambda *args, **kwargs: _FakeCompletedProcess(
-            "/usr/bin/fake_tesseract 5.5.0\n",
-            args=args,
-        ),
-    )
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return _FakeCompletedProcess("tesseract 5.5.0\n")
+
+    monkeypatch.setattr(ocr_text.subprocess, "run", fake_run)
 
     StubVM.instances = []
     from benchmarks.e048 import caption_text
@@ -247,8 +246,9 @@ def test_provenance_with_custom_tesseract_cmd(monkeypatch, tmp_path):
 
     prov = embedder.provenance()
     # custom tesseract_cmd is used for version probe
-    assert prov["ocr_version"] == "/usr/bin/fake_tesseract 5.5.0"
-    assert prov["revision"] == "/usr/bin/fake_tesseract 5.5.0"
+    assert calls and all(c == ["/opt/custom/tesseract", "--version"] for c in calls)
+    assert prov["ocr_version"] == "tesseract 5.5.0"
+    assert prov["revision"] == "tesseract 5.5.0"
 
 def test_os_error_raises_runtime_error_naming_executable(monkeypatch, tmp_path):
     from benchmarks.e048 import ocr_text
@@ -267,17 +267,16 @@ def test_os_error_raises_runtime_error_naming_executable(monkeypatch, tmp_path):
         ocr_text.subprocess,
         "run",
         lambda *args, **kwargs: (_ for _ in ()).throw(
-            OSError(13, "Permission denied")
+            PermissionError(13, "Permission denied")
         ),
     )
 
-    with pytest.raises(RuntimeError, match="permission_denied_tesseract"):
+    with pytest.raises(RuntimeError, match="could not be run: /usr/bin/permission_denied_tesseract.*Permission denied"):
         ocr_text.OcrTextImageEmbedder(onnx_dir=str(onnx_dir))
 
 class _FakeCompletedProcess:
-    def __init__(self, stdout: str, args: list = None):
+    def __init__(self, stdout: str):
         self.stdout = stdout
-        self.args = args or []
 
 def test_provenance_records_first_line_of_raw_tesseract_version(
     monkeypatch, tmp_path

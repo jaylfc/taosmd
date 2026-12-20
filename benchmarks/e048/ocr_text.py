@@ -42,9 +42,13 @@ def _default_tesseract_version() -> str:
             text=True,
             check=True,
         )
-    except OSError as exc:
+    except FileNotFoundError as exc:
         raise RuntimeError(
             f"tesseract binary not found: {tesseract_cmd}"
+        ) from exc
+    except OSError as exc:
+        raise RuntimeError(
+            f"tesseract binary could not be run: {tesseract_cmd}: {exc}"
         ) from exc
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(
@@ -53,9 +57,9 @@ def _default_tesseract_version() -> str:
         ) from exc
 
     lines = result.stdout.splitlines()
-    if not lines:
+    if not lines or not lines[0].strip():
         raise RuntimeError("tesseract --version produced no output")
-    return lines[0].rstrip("\n")
+    return lines[0]
 
 
 class OcrTextImageEmbedder(MediaEmbedder):
