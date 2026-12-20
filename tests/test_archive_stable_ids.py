@@ -74,12 +74,25 @@ def _write_legacy_day(archive_dir: Path, rel: str, indexes: list[int]) -> Path:
 
 
 def _insert_old_row(conn, row_id: int, path: Path, line_number: int) -> None:
-    """What older code did: an index row with the next autoincrement id."""
+    """What older code did: an index row for that line with the next autoincrement id."""
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    record = json.loads(lines[line_number - 1]) if line_number <= len(lines) else {}
     conn.execute(
         """INSERT INTO archive_index
            (id, timestamp, event_type, agent_name, app_id, project, summary, file_path, line_number, data_json)
-           VALUES (?, ?, 'conversation', 'a', NULL, NULL, ?, ?, ?, '{}')""",
-        (row_id, float(row_id), f"old {row_id}", str(path), line_number),
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            row_id,
+            record.get("timestamp", float(row_id)),
+            record.get("event_type", "conversation"),
+            record.get("agent_name", "a"),
+            record.get("app_id"),
+            record.get("project"),
+            record.get("summary", f"old {row_id}"),
+            str(path),
+            line_number,
+            json.dumps(record.get("data", {})),
+        ),
     )
     conn.commit()
 
