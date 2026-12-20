@@ -207,7 +207,7 @@ Disk: the shared stores grow with every agent's writes. Run `taosmd agent list` 
 
 Backups: back up the entire data directory as one unit. The shared stores (`vector-memory.db`, `knowledge-graph.db`, `archive-index.db`), `agents.json` and the `archive/` directory must stay consistent with each other; partial backups risk dangling references.
 
-Restore a backup to the same path it came from. The index and the record id map hold absolute paths: if the folder now has another path and the original is gone, rebuilding the archive index can give older records new ids, and anything that stored the old ids no longer finds them. No text is lost.
+You can restore a backup to another path or another machine: when the archive index is rebuilt there, records keep their ids. Restore `archive-index.db` with the archive. Without it, ids are still found through the `legacy-id-map` file in the archive folder, except for records from old versions whose map entry holds no hash of the record.
 
 ## Per-agent settings
 

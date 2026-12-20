@@ -875,7 +875,14 @@ class ArchiveStore:
         Later entries override earlier ones; the file is append-only and never
         truncated.
         """
-        mapping: dict[tuple[str, int, str], int] = {}
+        return {key: row_id for key, (row_id, _) in self._load_legacy_entries().items()}
+
+    def _load_legacy_entries(self) -> dict[tuple[str, int, str], tuple[int, str]]:
+        """The sidecar as identity -> (id, record digest).
+
+        The digest is "" in entries written before it was stored.
+        """
+        mapping: dict[tuple[str, int, str], tuple[int, str]] = {}
         path = self._legacy_map_path()
         if not path.exists():
             return mapping
@@ -892,7 +899,7 @@ class ArchiveStore:
                             int(entry["line_number"]),
                             entry.get("sha256") or "",
                         )
-                    ] = int(entry["id"])
+                    ] = (int(entry["id"]), str(entry.get("digest") or ""))
                 except (json.JSONDecodeError, TypeError, KeyError, ValueError):
                     continue
         return mapping
@@ -924,7 +931,7 @@ class ArchiveStore:
             ).fetchall()
         # Rows above a held-back watermark may already be mapped (only an
         # unreadable one blocked it); skip those so reopens never re-append.
-        known = self._load_legacy_map() if rows else {}
+        known = self._load_legacy_entries() if rows else {}
         # Rows whose raw file could not be read or stat'ed (an OSError). They
         # get no map entry and hold the watermark back until a later pass can
         # read them. A file that is simply gone, or a line number past the end
@@ -948,6 +955,7 @@ class ArchiveStore:
                 pending.append(row["id"])
                 continue
             sha256 = ""
+            record = None
             has_seq = False
             ln = row["line_number"]
             if not 1 <= ln <= len(cached_lines):
@@ -965,11 +973,15 @@ class ArchiveStore:
                 # nothing to remember for it.
                 continue
             name = self._index_name(row["file_path"])
-            if known.get((name, ln, sha256)) == row["id"]:
+            digest = self._record_digest(record) if isinstance(record, dict) else ""
+            known_id, known_digest = known.get((name, ln, sha256), (None, ""))
+            if known_id == row["id"] and (known_digest or sha256 or not digest):
+                # An old entry with neither hash is written once more, with the
+                # digest: nothing else could prove it after a move.
                 continue
             entries.append(
                 json.dumps(
-                    {"file_path": name, "line_number": ln, "sha256": sha256, "id": row["id"]},
+                    {"file_path": name, "line_number": ln, "sha256": sha256, "digest": digest, "id": row["id"]},
                     default=str,
                 )
             )
@@ -1055,6 +1067,73 @@ class ArchiveStore:
     def _record_digest(record: dict) -> str:
         return hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest()
 
+    @staticmethod
+    def _parse_record(line: str) -> dict | None:
+        try:
+            record = json.loads(line.strip())
+        except (json.JSONDecodeError, TypeError):
+            return None
+        return record if isinstance(record, dict) else None
+
+    def _same_relative(self, file_path: str, by_relative: dict[tuple[str, ...], Path]) -> Path | None:
+        """The scanned file at the same path below the archive directory, if any."""
+        parts = Path(self._index_name(file_path)).parts
+        return next((by_relative[parts[i:]] for i in range(len(parts)) if parts[i:] in by_relative), None)
+
+    @staticmethod
+    def _row_is_record(row: sqlite3.Row, record: dict) -> bool:
+        """True when an index row was made from this raw record.
+
+        Every header field must agree, and every field of the record's data must
+        be in the row with the same value. The row may hold more: migrations add
+        fields to the index and never touch the raw line.
+        """
+        if (row["timestamp"], row["event_type"], row["summary"] or "") != (
+            record.get("timestamp") or 0.0, record.get("event_type") or "", record.get("summary") or "",
+        ):
+            return False
+        if any(row[key] != record.get(key) for key in ("agent_name", "app_id", "project")):
+            return False
+        try:
+            stored = _redact_leaves(json.loads(row["data_json"] or "{}"))
+        except (json.JSONDecodeError, TypeError):
+            return False
+        data = _redact_leaves(json.loads(json.dumps(record.get("data") or {}, default=str)))
+        if not isinstance(stored, dict) or not isinstance(data, dict):
+            return False
+        return all(key in stored and stored[key] == value for key, value in data.items())
+
+    def _moved_entries(
+        self, files: list[Path], entries: dict[tuple[str, int, str], tuple[int, str]]
+    ) -> dict[tuple[str, int, str], int]:
+        """Map entries written under another path, as identities of scanned lines.
+
+        An entry counts only when the line at the same relative path and line
+        number has the same content: the same record digest, or for an entry
+        without one the same stored sha256. An old entry with neither proves
+        nothing and is left out.
+        """
+        names = {self._index_name(p) for p in files}
+        by_relative = {Path(self._index_name(p.relative_to(self._archive_dir))).parts: p for p in files}
+        wanted: dict[Path, list[tuple[int, str, int, str]]] = {}
+        for (name, ln, sha256), (row_id, digest) in entries.items():
+            if name in names or not (digest or sha256):
+                continue
+            twin = self._same_relative(name, by_relative)
+            if twin is not None:
+                wanted.setdefault(twin, []).append((ln, sha256, row_id, digest))
+        moved: dict[tuple[str, int, str], int] = {}
+        for twin, items in wanted.items():
+            lines = self._read_archive_lines(twin)
+            for ln, sha256, row_id, digest in items:
+                record = self._parse_record(lines[ln - 1]) if 1 <= ln <= len(lines) else None
+                if record is None or (record.get("sha256") or "") != sha256:
+                    continue
+                if digest and digest != self._record_digest(record):
+                    continue
+                moved[(self._index_name(twin), ln, sha256)] = row_id
+        return moved
+
     def _rows_outside(
         self, files: list[Path]
     ) -> tuple[dict[int, str], dict[int, tuple[str, int, str]]]:
@@ -1065,8 +1144,9 @@ class ArchiveStore:
         whose same line is also in a scanned file to that line's identity
         ``(name, line number, sha256)``: the same file reached through a
         symlink, or the file at the same relative path of a copied store.
-        A row whose raw file or line is gone has nothing to compare and is left
-        out, so it is dropped as before.
+        A row whose raw file or line is gone has no digest, so it is dropped as
+        before. If the folder was moved or restored to another path, the file at
+        the same relative path is compared with the index row itself.
         """
         names = {self._index_name(p) for p in files}
         by_real = {self._index_name(os.path.realpath(p)): p for p in files}
@@ -1078,25 +1158,30 @@ class ArchiveStore:
             if self._index_name(file_path) in names:
                 continue
             source = self._archive_file_for(file_path)
-            if source is None:
-                continue
-            twin = by_real.get(self._index_name(os.path.realpath(source)))
+            twin = by_real.get(self._index_name(os.path.realpath(source))) if source is not None else None
             if twin is None:
-                parts = Path(self._index_name(file_path)).parts
-                twin = next((by_relative[parts[i:]] for i in range(len(parts)) if parts[i:] in by_relative), None)
-            lines = self._read_archive_lines(source)
+                twin = self._same_relative(file_path, by_relative)
             twin_lines = self._read_archive_lines(twin) if twin is not None else []
+            if source is None:
+                for row in self._conn.execute(
+                    "SELECT * FROM archive_index WHERE file_path = ?", (file_path,)
+                ).fetchall():
+                    ln = row["line_number"]
+                    if not 1 <= ln <= len(twin_lines):
+                        continue
+                    record = self._parse_record(twin_lines[ln - 1])
+                    if record is not None and self._row_is_record(row, record):
+                        rebased[row["id"]] = (self._index_name(twin), ln, record.get("sha256") or "")
+                continue
+            lines = self._read_archive_lines(source)
             for row in self._conn.execute(
                 "SELECT id, line_number FROM archive_index WHERE file_path = ?", (file_path,)
             ).fetchall():
                 ln = row["line_number"]
                 if not 1 <= ln <= len(lines):
                     continue
-                try:
-                    record = json.loads(lines[ln - 1].strip())
-                except (json.JSONDecodeError, TypeError):
-                    continue
-                if not isinstance(record, dict):
+                record = self._parse_record(lines[ln - 1])
+                if record is None:
                     continue
                 digests[row["id"]] = self._record_digest(record)
                 if ln <= len(twin_lines) and twin_lines[ln - 1].strip() == lines[ln - 1].strip():
@@ -1110,7 +1195,9 @@ class ArchiveStore:
         never renumbers records. Legacy lines without ``seq`` take the id
         recorded for them in the append-only ``legacy-id-map`` sidecar
         (identity: file path + line number + the line's SHA-256), which the
-        store builds by itself (see init). Legacy lines the map does not know,
+        store builds by itself (see init). If the archive directory was moved or
+        restored to another path, the path below it is compared instead, and the
+        id is kept only when the record is the same. Legacy lines the map does not know,
         and a line whose seq or mapped id is already taken by another line,
         get fresh ids ABOVE every id in use. Raw .jsonl and .jsonl.gz files are
         only ever read, never rewritten.
@@ -1142,11 +1229,23 @@ class ArchiveStore:
                     "files that cannot be read right now, so their ids cannot be kept. "
                     "Nothing was changed; make the files readable and run it again."
                 )
-            legacy_map = self._load_legacy_map()
+            entries = self._load_legacy_entries()
+            legacy_map = {key: row_id for key, (row_id, _) in entries.items()}
             files = self._iter_archive_files()
             outside, rebased = self._rows_outside(files)
-            for row_id, (name, line_number, sha256) in rebased.items():
-                legacy_map.setdefault((name, line_number, sha256), row_id)
+            for row_id, identity in rebased.items():
+                legacy_map.setdefault(identity, row_id)
+            # What the index does not know (it was lost), an entry written under
+            # the old path may. An id that already has a place here is not moved.
+            names = {self._index_name(p) for p in files}
+            placed = set(rebased) | {row_id for key, (row_id, _) in entries.items() if key[0] in names}
+            placed.update(
+                r["id"] for r in self._conn.execute("SELECT id, file_path FROM archive_index")
+                if self._index_name(r["file_path"]) in names
+            )
+            for identity, row_id in self._moved_entries(files, entries).items():
+                if row_id not in placed:
+                    legacy_map.setdefault(identity, row_id)
 
             def parsed_lines(path: Path):
                 for line_number, line in enumerate(self._read_archive_lines(path), start=1):
@@ -1259,10 +1358,12 @@ class ArchiveStore:
                             deferred.append((file_path, line_number, record))
                             continue
                         owner = index_pos.get(seq)
+                        mapped = legacy_map.get((file_path, line_number, record.get("sha256") or ""), seq)
                         if seq in assigned or (
-                            owner is not None and owner != (file_path, line_number)
+                            owner != (file_path, line_number) if owner is not None else mapped != seq
                         ):
-                            # Repeated seq and not the line the index kept.
+                            # Repeated seq and not the line the index kept, or
+                            # (index lost) a line the map gives another id.
                             deferred.append((file_path, line_number, record))
                             continue
                         assigned.add(seq)
