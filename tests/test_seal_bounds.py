@@ -761,7 +761,7 @@ def test_the_reveal_index_parses_each_line_once_not_per_lookup(kw, monkeypatch, 
     monkeypatch.setattr(kw, "json", J)
     for i in range(20):
         assert r.get_dek(f"d{i}") == _dek(i)
-    assert calls["n"] <= 60, calls["n"]  # about 2 per entry; a rescan per lookup would be ~400
+    assert 20 <= calls["n"] <= 60, calls["n"]  # about 2 per entry; a rescan per lookup would be ~400
 
 
 @pytest.mark.asyncio

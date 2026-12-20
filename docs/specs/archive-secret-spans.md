@@ -309,7 +309,9 @@ fails, or the process dies in between, the record is safe and the count is one s
 
 The parent of every key directory taosmd creates is synced. When a directory sync fails, the
 wrap still counts: failing it would blank the secret for good to avoid a possible loss. The
-failure is logged and tried again at the next directory sync. No spool file or key is deleted
+failure is logged and tried again at the next directory sync. Accepted risk: if the power fails
+after a sync error and before a retry succeeds, the key folder entry can be lost and that secret
+no longer opens; its redacted record stays. The folders of the archive follow the same rule. No spool file or key is deleted
 until `wraps/`, `keys/` and the folder above it are synced without an error.
 
 ### Re-wrap
