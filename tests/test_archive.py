@@ -811,7 +811,150 @@ async def test_record_fsync_enotsup_swallowed(tmp_path, monkeypatch):
     def raising_fsync(fd):
         raise OSError(enotsup, "Operation not supported")
 
-    monkeypatch.setattr(archive_mod.os, "fsync", raising_fsync)
+    monkeypatch.setattr("taosmd.archive.os.fsync", raising_fsync)
 
     rid = await arc.record(event_type="conversation", data={"text": "one"}, agent_name="a")
     assert rid == 1
+
+
+@pytest.mark.asyncio
+async def test_rebuild_refuses_rows_outside_archive_dir_and_drops_nothing(tmp_path):
+    """Index rows whose raw file exists outside the archive directory make
+    rebuild refuse, naming the count, and leave the index completely intact."""
+    archive_dir = tmp_path / "archive"
+    index_path = tmp_path / "archive-index.db"
+
+    arc = ArchiveStore(archive_dir=str(archive_dir), index_path=str(index_path))
+    await arc.init()
+    await arc.record("conversation", {"text": "inside one"}, agent_name="a")
+    await arc.record("conversation", {"text": "inside two"}, agent_name="a")
+    await arc.close()
+
+    outside = tmp_path / "outside" / "stray.jsonl"
+    outside.parent.mkdir(parents=True)
+    outside.write_text('{"text": "stray"}\n', encoding="utf-8")
+    outside_bytes = outside.read_bytes()
+
+    arc2 = ArchiveStore(archive_dir=str(archive_dir), index_path=str(index_path))
+    await arc2.init()
+    arc2._conn.execute(
+        """INSERT INTO archive_index
+           (id, timestamp, event_type, agent_name, app_id, project, summary, file_path, line_number, data_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            99,
+            1.0,
+            "conversation",
+            "stray",
+            None,
+            None,
+            "stray",
+            str(outside),
+            1,
+            json.dumps({"text": "stray"}, default=str),
+        ),
+    )
+    arc2._conn.execute(
+        "INSERT INTO archive_fts (rowid, summary, content) VALUES (?, ?, ?)",
+        (99, "stray", "stray"),
+    )
+    arc2._conn.commit()
+
+    with pytest.raises(RuntimeError, match="1 index rows point at files outside"):
+        await arc2.rebuild()
+
+    # Nothing was changed: every row is still present, raw file untouched.
+    still = arc2._conn.execute("SELECT COUNT(*) FROM archive_index").fetchone()[0]
+    assert still == 3
+    assert {
+        r["id"] for r in arc2._conn.execute("SELECT id FROM archive_index")
+    } == {1, 2, 99}
+    assert outside.read_bytes() == outside_bytes
+    await arc2.close()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_after_compress_old_files_still_rebuilds(tmp_path):
+    """Compressed days leave .jsonl index names behind: the index name rule
+    (.jsonl and .jsonl.gz are the same file) means rebuild still succeeds and
+    keeps every row unchanged."""
+    import os
+    import time
+
+    archive_dir = tmp_path / "archive"
+    index_path = tmp_path / "archive-index.db"
+
+    arc = ArchiveStore(archive_dir=str(archive_dir), index_path=str(index_path))
+    await arc.init()
+    await arc.record("conversation", {"text": "day one"}, agent_name="a")
+    await arc.record("conversation", {"text": "day two"}, agent_name="a")
+    before = {
+        r["id"]: (r["file_path"], r["line_number"], r["summary"])
+        for r in arc._conn.execute(
+            "SELECT id, file_path, line_number, summary FROM archive_index"
+        )
+    }
+    jsonl = next(archive_dir.rglob("*.jsonl"))
+    os.utime(jsonl, (time.time() - 3 * 86400, time.time() - 3 * 86400))
+    assert await arc.compress_old_files(days_old=1) == 1
+    gz_path = jsonl.with_suffix(".jsonl.gz")
+    assert not jsonl.exists() and gz_path.exists()
+
+    report = await arc.rebuild()
+    assert report == {"indexed": 2, "legacy": 0}
+    after = {
+        r["id"]: (r["file_path"], r["line_number"], r["summary"])
+        for r in arc._conn.execute(
+            "SELECT id, file_path, line_number, summary FROM archive_index"
+        )
+    }
+    assert after == before
+    await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_rebuild_after_archive_move_still_rebuilds(tmp_path):
+    """The archive directory moved; index rows re-based to the new location
+    resolve inside it: rebuild succeeds and keeps every row unchanged."""
+    import shutil
+
+    old_archive = tmp_path / "archive"
+    old_index = tmp_path / "archive-index.db"
+    new_archive = tmp_path / "moved" / "archive"
+    new_index = tmp_path / "moved" / "archive-index.db"
+
+    arc = ArchiveStore(archive_dir=str(old_archive), index_path=str(old_index))
+    await arc.init()
+    await arc.record("conversation", {"text": "moved one"}, agent_name="a")
+    await arc.record("conversation", {"text": "moved two"}, agent_name="a")
+    before = {
+        r["id"]: (r["file_path"], r["line_number"], r["summary"])
+        for r in arc._conn.execute(
+            "SELECT id, file_path, line_number, summary FROM archive_index"
+        )
+    }
+    await arc.close()
+
+    shutil.move(str(old_archive), str(new_archive))
+    shutil.move(str(old_index), str(new_index))
+
+    arc2 = ArchiveStore(archive_dir=str(new_archive), index_path=str(new_index))
+    await arc2.init()
+    arc2._conn.execute(
+        "UPDATE archive_index SET file_path = replace(file_path, ?, ?)",
+        (str(old_archive), str(new_archive)),
+    )
+    arc2._conn.commit()
+    report = await arc2.rebuild()
+    assert report == {"indexed": 2, "legacy": 0}
+    after = {
+        r["id"]: (r["file_path"], r["line_number"], r["summary"])
+        for r in arc2._conn.execute(
+            "SELECT id, file_path, line_number, summary FROM archive_index"
+        )
+    }
+    assert set(after) == {1, 2}
+    for row_id, (path, line_number, summary) in before.items():
+        assert after[row_id][1:] == (line_number, summary)
+        assert after[row_id][0].startswith(str(new_archive))
+    await arc2.close()

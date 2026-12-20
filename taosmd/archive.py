@@ -1061,6 +1061,13 @@ class ArchiveStore:
         run in one transaction, so a failure part way leaves the old index
         exactly as it was.
 
+        Before anything is deleted, rebuild refuses if any existing index row
+        points at a file that exists outside the archive directory (compared by
+        index name, so .jsonl and .jsonl.gz are the same file). Such a row
+        would be deleted and never reinserted because the scan never widens
+        past _archive_dir. The count is named in the error and nothing is
+        changed; raw files are only ever read, never rewritten.
+
         Returns ``{"indexed": N, "legacy": M}``; ``legacy`` counts lines that
         carry no seq.
         """
@@ -1069,6 +1076,32 @@ class ArchiveStore:
         async with self._write_lock:
             if self._conn.in_transaction:
                 self._conn.commit()
+            # Refuse, before anything is deleted, to drop index rows whose raw
+            # file exists outside the archive directory. The scan never widens:
+            # only files under _archive_dir are indexed, so such a row would be
+            # deleted and never reinserted. Comparison uses the index name rule
+            # (.jsonl and .jsonl.gz are the same file), so a store whose days
+            # were compressed to .gz still rebuilds. Raw files are only read,
+            # never rewritten.
+            files = self._iter_archive_files()
+            scanned = {self._index_name(path) for path in files}
+            outside: list[int] = []
+            for row in self._conn.execute(
+                "SELECT id, file_path FROM archive_index"
+            ).fetchall():
+                try:
+                    resolved = self._archive_file_for(row["file_path"])
+                except OSError:
+                    # A file that cannot be stat'ed is handled by the
+                    # unreadable check below; skip it here.
+                    continue
+                if resolved is not None and self._index_name(resolved) not in scanned:
+                    outside.append(row["id"])
+            if outside:
+                raise RuntimeError(
+                    f"rebuild refused: {len(outside)} index rows point at files "
+                    "outside the archive directory; nothing was changed"
+                )
             # Make sure every row the old index knows about is in the map
             # before the index is thrown away (no-op when already mapped).
             self._extend_legacy_map(only_above_watermark=False)
@@ -1079,7 +1112,6 @@ class ArchiveStore:
                     "Nothing was changed; make the files readable and run it again."
                 )
             legacy_map = self._load_legacy_map()
-            files = self._iter_archive_files()
 
             def parsed_lines(path: Path):
                 for line_number, line in enumerate(self._read_archive_lines(path), start=1):
