@@ -276,7 +276,7 @@ def test_per_request_usage_finish_reason_and_token_split(mod, tmp_path):
     assert row["reader"].pop("wall_ms") >= 0
     assert row["reader"] == {
         "finish_reason": "stop",
-        "prompt_tokens": 900,
+        "prompt_tokens": 900, "cached_tokens": None,
         "completion_tokens": 40,
         "reasoning_tokens": 30,
         "reasoning_tokens_source": "usage",
