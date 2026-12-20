@@ -225,8 +225,11 @@ def _probe_vector_rows(conn: sqlite3.Connection, user_version: int) -> tuple[Pro
             ), detail
         if f32_rows:
             return ProbeState.UNKNOWN, "legacy marker but non-JSON embeddings present", detail
-        return ProbeState.OLD, _JSON_NOTE.format(
-            what="legacy marker without dense_format (JSON vectors)"
+        return ProbeState.OLD, (
+            "legacy marker without dense_format (JSON vectors); supported as is, "
+            "not an error. To shrink the store about 4x, run: taosmd migrate "
+            "--convert-vectors (makes a verified backup first; older releases "
+            "cannot read the store afterwards)."
         ), detail
     if fmt not in _KNOWN_DENSE_FORMATS:
         return ProbeState.NEWER, f"dense_format={fmt!r} is not known to this build", detail
