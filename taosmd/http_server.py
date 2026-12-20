@@ -84,7 +84,9 @@ Endpoints
                            ``status`` and ``version`` are the long-standing contract
                            (taOS and the dashboard consume both); ``commit`` and
                            ``commit_source`` mirror ``GET /version``; ``capabilities`` is
-                           additive, the same list ``GET /version`` returns.
+                           additive, the same list ``GET /version`` returns. ``sealing`` is
+                           the secret-sealing state enum (``ready``, ``spooled``,
+                           ``unavailable``, ``unknown``) and nothing else.
 ``GET  /version``          -> ``{"version", "commit", "commit_source", "built_at",
                            "built_at_source", "capabilities"}``
                            Public (like ``/health``), cheap, cacheable. ``capabilities``
@@ -262,7 +264,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import __version__, api as _api, capabilities, config as _config, service
+from . import __version__, api as _api, capabilities, config as _config, keywrap, service
 
 # ---------------------------------------------------------------------------
 # Static webui helpers
@@ -1547,6 +1549,13 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                             "commit": build["commit"],
                             "commit_source": build["commit_source"],
                             "capabilities": capabilities.capabilities(),
+                            # Secret sealing state, the enum only (ready, spooled,
+                            # unavailable, or unknown before any store is open).
+                            # Reason, counts and fix text stay off this
+                            # unauthenticated route; status is not degraded by it.
+                            "sealing": keywrap.process_sealing_state(),
+                            # Yes or no: a secret was blanked for good since start.
+                            "sealing_redacted": keywrap.process_redacted(),
                         },
                     )
                 elif method == "GET" and path == "/version":

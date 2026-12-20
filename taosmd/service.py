@@ -38,6 +38,7 @@ import weakref
 from . import api as _api
 from . import config as _config
 from .archive import EVENT_A2A
+from .secret_filter import safe_summary
 from .mentions import MentionStore, _normalise_handle
 
 logger = logging.getLogger(__name__)
@@ -566,7 +567,7 @@ async def a2a_send(
         data=data,
         agent_name=sender,
         app_id=thread,
-        summary=body[:200],
+        summary=safe_summary(body, 200),
     )
     receipt = {"id": row_id, "from": sender, "thread": thread, "reply_to": reply_to, "kind": kind}
     if recipient is not None:
@@ -666,7 +667,7 @@ async def a2a_import(
             data=data,
             agent_name=from_,
             app_id=thread,
-            summary=body[:200],
+            summary=safe_summary(body, 200),
         )
         await archive.record_import_dedup(key, row_id)
         imported += 1

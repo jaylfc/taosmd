@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -461,6 +462,18 @@ class CatalogPipeline:
         """
         archive_files = sorted(self._archive_dir.glob("**/*.jsonl"))
         archive_files += sorted(self._archive_dir.glob("**/*.jsonl.gz"))
+        # Sealing wrap logs are never archive data. Only files directly under a
+        # keys directory's wraps/ are skipped (a keys directory is one that holds
+        # an install key file), never a subtree by name.
+        def _in_keys(f) -> bool:
+            wraps = f.parent
+            return (
+                wraps.name == "wraps"
+                and re.fullmatch(r"(?:[0-9a-f]{64}|spool-[0-9a-f]{16})\.jsonl", f.name) is not None
+                and any((wraps.parent / n).exists() for n in ("install_key.json", "install_public.json"))
+            )
+
+        archive_files = [f for f in archive_files if not _in_keys(f)]
 
         dates_seen: set[str] = set()
         results = []

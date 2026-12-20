@@ -31,6 +31,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from weakref import WeakValueDictionary
 
+from .secret_filter import safe_summary
+
 logger = logging.getLogger(__name__)
 
 _DEFAULT_DATA_DIR = os.path.expanduser("~/.taosmd")
@@ -531,7 +533,7 @@ async def ingest(
                 "conversation",
                 item,
                 agent_name=agent,
-                summary=raw_text[:80],
+                summary=safe_summary(raw_text, 80),
                 project=project,
             )
             archived += 1
@@ -697,7 +699,7 @@ async def ingest_batch(
                 "conversation",
                 {"content": raw_text, "metadata": user_md},
                 agent_name=agent,
-                summary=raw_text[:80],
+                summary=safe_summary(raw_text, 80),
                 project=project,
             )
         else:
@@ -1333,6 +1335,8 @@ async def dashboard_stats(*, scope: str | None = None, data_dir=None) -> dict:
             "hallucination_rate": float(rate.get("hallucination_rate", 0.0)),
         },
         "categories": categories,
+        # Whole store, whatever the scope: counts and times only.
+        "sealing": arc.sealing_summary(),
         "top_agents": top_agents,
         "top_projects": top_projects,
         "recent_activity": recent,
