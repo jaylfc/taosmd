@@ -314,11 +314,21 @@ def build_pools(
     except FileNotFoundError:
         questions = []
     pools: list[dict] = []
+    fetch_failures = 0
     for q in questions:
         qid = str(q.get("question_id") or q.get("id") or "")
         try:
             candidates = _fetch_candidates(q.get("question", ""), rerank_pool, data_dir)
-        except Exception:
+        except Exception as exc:
+            # Degrade to an empty candidate list for this question, but surface
+            # the failure: log the question id and exception type, and count it
+            # in the dump summary so a silent degrade is visible.
+            print(
+                f"E-062 build_pools: fetch failed for question {qid}: "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+            fetch_failures += 1
             candidates = []
         pools.append(
             {
@@ -334,7 +344,10 @@ def build_pools(
     with open(out_path, "w", encoding="utf-8") as f:
         for pool in pools:
             f.write(json.dumps(pool, ensure_ascii=False) + "\n")
-    print(f"E-062: wrote {len(pools)} pools -> {out_path}")
+    failure_word = "failure" if fetch_failures == 1 else "failures"
+    print(
+        f"E-062: wrote {len(pools)} pools ({fetch_failures} fetch {failure_word}) -> {out_path}"
+    )
     return 0
 
 
@@ -425,25 +438,50 @@ def main(argv: list[str] | None = None) -> int:
         if not os.path.exists(args.pools):
             print(f"--check-caps: pools file not found: {args.pools}", file=sys.stderr)
             return 2
-        # Validate the pools file is readable JSONL.
-        load_pools(args.pools)
+        if not args.metrics:
+            print(
+                "E-062 --check-caps ERROR: --metrics is required with --check-caps",
+                file=sys.stderr,
+            )
+            return 2
+        if not os.path.exists(args.metrics):
+            print(
+                f"E-062 --check-caps ERROR: metrics file not found: {args.metrics}",
+                file=sys.stderr,
+            )
+            return 2
         failed = 0
-        if args.metrics and os.path.exists(args.metrics):
-            with open(args.metrics, encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
+        arms = 0
+        with open(args.metrics, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                arms += 1
+                try:
                     rec = json.loads(line)
-                    device = rec.get("device", args.device)
-                    verdict, reasons = check_caps(rec, device)
-                    status = "PASS" if verdict == "PASS" else "FAIL"
+                except ValueError as exc:
                     print(
-                        f"E-062 caps {status} {rec.get('arm')}: "
-                        + ("within caps" if verdict == "PASS" else "; ".join(reasons))
+                        f"E-062 --check-caps ERROR: malformed line in metrics file "
+                        f"{args.metrics}: {exc}",
+                        file=sys.stderr,
                     )
-                    if verdict == "FAIL":
-                        failed += 1
+                    return 2
+                device = rec.get("device", args.device)
+                verdict, reasons = check_caps(rec, device)
+                status = "PASS" if verdict == "PASS" else "FAIL"
+                print(
+                    f"E-062 caps {status} {rec.get('arm')}: "
+                    + ("within caps" if verdict == "PASS" else "; ".join(reasons))
+                )
+                if verdict == "FAIL":
+                    failed += 1
+        if arms == 0:
+            print(
+                f"E-062 --check-caps ERROR: no arms in metrics file: {args.metrics}",
+                file=sys.stderr,
+            )
+            return 2
         if failed:
             return 1
         return 0
