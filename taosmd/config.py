@@ -1076,13 +1076,15 @@ def get_embed_route(data_dir=None) -> str:
     return _DEFAULT_QMD_URL
 
 
-def set_embed_route(url: str, *, clear: bool = False, data_dir=None) -> None:
+def set_embed_route(url: str | None = None, *, clear: bool = False, data_dir=None) -> None:
     """Persist the QMD remote embed route URL (or clear it).
 
     Args:
         url: Base URL of the QMD embed server, e.g. ``"http://localhost:7832"``.
             Ignored when ``clear`` is True.
         clear: when True, remove the setting (reverts to the default URL).
+            Note ``TAOSMD_EMBED_ROUTE_URL`` still wins: with the env var set,
+            resolution keeps the env value even after the config key is cleared.
         data_dir: Optional taosmd data dir.
 
     Raises:

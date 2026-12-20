@@ -43,9 +43,6 @@ def _load_runner():
     return _load_module("longmemeval_runner_answer_rows", RUNNER_PATH)
 
 
-openai_reader = _load_module("openai_reader_answer_rows", READER_PATH)
-
-
 class _FakeVectorMemory:
     async def init(self, http_client=None):
         return None
@@ -295,8 +292,9 @@ def test_reader_meta_keys_match_runner_reads():
     """The meta keys the runner reads (prompt_tokens, reasoning_tokens and
     friends) are produced by the real llm_answer_product_openai, called
     through the real function with a fake HTTP client."""
+    reader_mod = _load_module("openai_reader_answer_rows", READER_PATH)
     mod = _load_runner()
-    reader = openai_reader.ReaderConfig(
+    reader = reader_mod.ReaderConfig(
         base_url="http://redacted/v1", model="gpt-4o-mini",
         temperature=0.0, max_tokens=None, reasoning_effort=None,
         api_key_env=None, system_prefix_file=None, endpoint_label=None,
@@ -388,12 +386,14 @@ async def test_result_row_keys_with_product_keep_answer_rows_last(
     assert list(doc["results"][0]) == ROW_KEY_ORDER_WITH_PRODUCT
 
 
-def test_schema_version_is_two_and_unversioned_rows_are_schema_one():
+def test_rescore_gate_refuses_unversioned_row():
+    """The rescore gate refuses a row with no schema_version (exit 2); it does
+    not treat such a row as schema 1. A schema-2 row passes the same gate."""
     mod = _load_runner()
     assert mod.SCHEMA_VERSION == 2
-    # Rows written by older runners lack schema_version and are treated as 1:
-    # benchmarks/longmemeval_rescore.py refuses to rejudge any row whose
-    # schema_version is not 2 (a missing key reads as None and fails the gate).
+    # A row written by an older runner lacks schema_version and is refused by
+    # benchmarks/longmemeval_rescore.py: any row whose schema_version is not 2
+    # (a missing key reads as None) fails the gate.
     rescore = _load_module("longmemeval_rescore_answer_rows", RESCORE_PATH)
     old_row = {
         "idx": 0,
