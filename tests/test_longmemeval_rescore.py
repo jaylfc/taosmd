@@ -534,6 +534,7 @@ async def test_provenance_empty_dict_for_exact_key_dies(tmp_path, capsys):
     err = capsys.readouterr().err
     assert err.strip().startswith("ERROR:")
     assert out.name in err
+    assert "malformed rejudge block" in err
     assert "--out" in err
 
 
@@ -543,8 +544,12 @@ async def test_good_entry_followed_by_malformed_dies(tmp_path, capsys):
     src = _write_input(tmp_path)
     out = rescore.default_out_path(src, "m", "strict")
     sha = hashlib.sha256(src.read_bytes()).hexdigest()
+    prompt_sha = {
+        "judge": hashlib.sha256(runner.JUDGE_PROMPT.encode()).hexdigest(),
+        "abstention": hashlib.sha256(runner.ABSTENTION_JUDGE_PROMPT.encode()).hexdigest(),
+    }
     doc = {"results": [], "rescore_source": {"file": src.name, "sha256": sha},
-           "rejudge": {"m": {"provenance": {"model": "m", "protocol": "strict", "prompt_sha256": "", "source_sha256": sha, "digest": None, "digest_current": None, "timeout": 120.0}},
+           "rejudge": {"m": {"provenance": {"model": "m", "protocol": "strict", "prompt_sha256": prompt_sha, "source_sha256": sha, "digest": None, "digest_current": None, "timeout": 120.0}},
                        "m2": {"provenance": {}}}}
     out.write_text(json.dumps(doc))
     with pytest.raises(SystemExit) as exc:
@@ -553,9 +558,11 @@ async def test_good_entry_followed_by_malformed_dies(tmp_path, capsys):
     err = capsys.readouterr().err
     assert err.strip().startswith("ERROR:")
     assert out.name in err
+    assert "malformed rejudge block" in err
     assert "--out" in err
-@pytest.mark.asyncio
 
+
+@pytest.mark.asyncio
 async def test_normal_resume_still_works(tmp_path):
     """A normal resume still works after the provenance validation change."""
     src = _write_input(tmp_path)

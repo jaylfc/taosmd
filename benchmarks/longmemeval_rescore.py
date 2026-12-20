@@ -270,7 +270,7 @@ async def rescore(src, *, model: str, url: str | None = None, protocol: str = "s
             _die(f"{out} holds a malformed rejudge block; pass another --out.")
         rejudge_entries = rejudge_raw
         # Validate every entry has a non-empty provenance dict.
-        for saved_model, entry in rejudge_entries.items():
+        for entry in rejudge_entries.values():
             if not isinstance(entry, dict):
                 _die(f"{out} holds a malformed rejudge block; pass another --out.")
             prov = entry.get("provenance")
