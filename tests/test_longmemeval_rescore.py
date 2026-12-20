@@ -517,3 +517,57 @@ async def test_malformed_rejudge_in_existing_output_exits_2(tmp_path, capsys, re
     assert err.strip().startswith("ERROR:")
     assert out.name in err
     assert "--out" in err
+
+
+@pytest.mark.asyncio
+async def test_provenance_empty_dict_for_exact_key_dies(tmp_path, capsys):
+    """An empty provenance {} for the exact model key must die, not skip checks."""
+    src = _write_input(tmp_path)
+    out = rescore.default_out_path(src, "m", "strict")
+    sha = hashlib.sha256(src.read_bytes()).hexdigest()
+    doc = {"results": [], "rescore_source": {"file": src.name, "sha256": sha},
+           "rejudge": {"m": {"provenance": {}}}}
+    out.write_text(json.dumps(doc))
+    with pytest.raises(SystemExit) as exc:
+        await rescore.rescore(src, model="m", client=_FakeClient([]), out=out)
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert err.strip().startswith("ERROR:")
+    assert out.name in err
+    assert "--out" in err
+
+
+@pytest.mark.asyncio
+async def test_good_entry_followed_by_malformed_dies(tmp_path, capsys):
+    """A good matching entry followed by a malformed one must die."""
+    src = _write_input(tmp_path)
+    out = rescore.default_out_path(src, "m", "strict")
+    sha = hashlib.sha256(src.read_bytes()).hexdigest()
+    doc = {"results": [], "rescore_source": {"file": src.name, "sha256": sha},
+           "rejudge": {"m": {"provenance": {"model": "m", "protocol": "strict", "prompt_sha256": "", "source_sha256": sha, "digest": None, "digest_current": None, "timeout": 120.0}},
+                       "m2": {"provenance": {}}}}
+    out.write_text(json.dumps(doc))
+    with pytest.raises(SystemExit) as exc:
+        await rescore.rescore(src, model="m", client=_FakeClient([]), out=out)
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert err.strip().startswith("ERROR:")
+    assert out.name in err
+    assert "--out" in err
+
+@pytest.mark.asyncio
+
+async def test_normal_resume_still_works(tmp_path):
+    """A normal resume still works after the provenance validation change."""
+    src = _write_input(tmp_path)
+    async def _rescore(path, client, **kw):
+        kw.setdefault("model", "judge-a:latest")
+        kw.setdefault("url", "http://judge.invalid")
+        kw.setdefault("protocol", "strict")
+        return await rescore.rescore(path, client=client, **kw)
+    code = await _rescore(src, _FakeClient(["CORRECT", "CORRECT", "INCORRECT"]))
+    assert code == 0
+    out = rescore.default_out_path(src, "judge-a:latest", "strict")
+    doc = json.loads(out.read_text())
+    got = [r["rejudge"]["judge-a:latest"]["correct"] for r in doc["results"]]
+    assert got == [True, False, True, False, False]
