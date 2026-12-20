@@ -913,6 +913,10 @@ class ArchiveStore:
         That is a line with no ``seq``, or one whose ``seq`` went to another line
         with the same value, so its row got a different id.
 
+        A row is only believed about a line it was made from (_place_rows). A
+        row that points at another record's line is damage a rebuild repairs,
+        and must not be written down as that record's id.
+
         With ``only_above_watermark`` (the init path) only rows above the
         stored watermark are looked at, so a reopen costs one indexed query
         when nothing is new. Otherwise every index row is checked (rebuild and
@@ -922,66 +926,53 @@ class ArchiveStore:
         """
         if only_above_watermark:
             rows = self._conn.execute(
-                "SELECT id, file_path, line_number FROM archive_index WHERE id > ? ORDER BY file_path, line_number",
+                "SELECT * FROM archive_index WHERE id > ? ORDER BY file_path, line_number",
                 (self._legacy_map_watermark,),
             ).fetchall()
         else:
             rows = self._conn.execute(
-                "SELECT id, file_path, line_number FROM archive_index ORDER BY file_path, line_number"
+                "SELECT * FROM archive_index ORDER BY file_path, line_number"
             ).fetchall()
         # Rows above a held-back watermark may already be mapped (only an
         # unreadable one blocked it); skip those so reopens never re-append.
         known = self._load_legacy_entries() if rows else {}
         # Rows whose raw file could not be read or stat'ed (an OSError). They
         # get no map entry and hold the watermark back until a later pass can
-        # read them. A file that is simply gone, or a line number past the end
-        # of a file, is a stable state and is skipped without blocking.
+        # read them. A file that is simply gone, or a row whose record is not in
+        # its file, is a stable state and is skipped without blocking.
         pending: list[int] = []
         entries: list[str] = []
-        cached_path: str | None = None
-        cached_lines: list[str] = []
-        cached_ok = True
+        by_file: dict[str, list[sqlite3.Row]] = {}
         for row in rows:
-            if row["file_path"] != cached_path:
-                cached_path = row["file_path"]
-                cached_ok = True
-                try:
-                    archive_path = self._archive_file_for(cached_path)
-                    cached_lines = self._read_archive_lines(archive_path) if archive_path else []
-                except (OSError, UnicodeDecodeError):
-                    cached_ok = False
-                    cached_lines = []
-            if not cached_ok:
-                pending.append(row["id"])
-                continue
-            sha256 = ""
-            record = None
-            has_seq = False
-            ln = row["line_number"]
-            if not 1 <= ln <= len(cached_lines):
-                continue
+            by_file.setdefault(row["file_path"], []).append(row)
+        to_map: list[tuple[str, int, int, dict]] = []
+        for file_path, file_rows in by_file.items():
             try:
-                record = json.loads(cached_lines[ln - 1].strip())
-                sha256 = record.get("sha256") or ""
-                seq = record.get("seq")
-                has_seq = isinstance(seq, int) and not isinstance(seq, bool)
-            except (json.JSONDecodeError, TypeError, AttributeError):
-                pass
-            if has_seq and seq == row["id"]:
+                archive_path = self._archive_file_for(file_path)
+                lines = self._read_archive_lines(archive_path) if archive_path else []
+            except (OSError, UnicodeDecodeError):
+                pending.extend(row["id"] for row in file_rows)
+                continue
+            name = self._index_name(file_path)
+            for row_id, (ln, record) in self._place_rows(file_rows, lines).items():
+                to_map.append((name, ln, row_id, record))
+        for name, ln, row_id, record in to_map:
+            seq = record.get("seq")
+            if isinstance(seq, int) and not isinstance(seq, bool) and seq == row_id:
                 # A line whose seq is its row id is already uniquely identified
                 # by that seq; a rebuild would give it the same id, so there is
                 # nothing to remember for it.
                 continue
-            name = self._index_name(row["file_path"])
-            digest = self._record_digest(record) if isinstance(record, dict) else ""
+            sha256 = record.get("sha256") or ""
+            digest = self._record_digest(record)
             known_id, known_digest = known.get((name, ln, sha256), (None, ""))
-            if known_id == row["id"] and (known_digest or sha256 or not digest):
+            if known_id == row_id and (known_digest or sha256):
                 # An old entry with neither hash is written once more, with the
                 # digest: nothing else could prove it after a move.
                 continue
             entries.append(
                 json.dumps(
-                    {"file_path": name, "line_number": ln, "sha256": sha256, "digest": digest, "id": row["id"]},
+                    {"file_path": name, "line_number": ln, "sha256": sha256, "digest": digest, "id": row_id},
                     default=str,
                 )
             )
@@ -1080,8 +1071,30 @@ class ArchiveStore:
         parts = Path(self._index_name(file_path)).parts
         return next((by_relative[parts[i:]] for i in range(len(parts)) if parts[i:] in by_relative), None)
 
-    @staticmethod
-    def _row_is_record(row: sqlite3.Row, record: dict) -> bool:
+    @classmethod
+    def _same_value(cls, stored: Any, value: Any) -> bool:
+        """Equal, allowing for text an older version redacted and this one does not."""
+        if stored == value or (stored != stored and value != value):  # NaN
+            return True
+        if isinstance(stored, dict) and isinstance(value, dict):
+            return stored.keys() == value.keys() and all(cls._same_value(stored[k], value[k]) for k in value)
+        if isinstance(stored, list) and isinstance(value, list):
+            return len(stored) == len(value) and all(map(cls._same_value, stored, value))
+        if not isinstance(stored, str) or not isinstance(value, str) or "[REDACTED:" not in stored:
+            return False
+        first, *rest = re.split(r"\[REDACTED:\w+\]", stored)
+        if not rest or not value.startswith(first):
+            return False
+        at = len(first)
+        for part in rest[:-1]:
+            at = value.find(part, at)
+            if at < 0:
+                return False
+            at += len(part)
+        return value.endswith(rest[-1]) and len(value) - len(rest[-1]) >= at
+
+    @classmethod
+    def _row_is_record(cls, row: sqlite3.Row, record: dict) -> bool:
         """True when an index row was made from this raw record.
 
         Every header field must agree, and every field of the record's data must
@@ -1095,13 +1108,59 @@ class ArchiveStore:
         if any(row[key] != record.get(key) for key in ("agent_name", "app_id", "project")):
             return False
         try:
-            stored = _redact_leaves(json.loads(row["data_json"] or "{}"))
+            stored = json.loads(row["data_json"] or "{}") or {}
         except (json.JSONDecodeError, TypeError):
             return False
-        data = _redact_leaves(json.loads(json.dumps(record.get("data") or {}, default=str)))
-        if not isinstance(stored, dict) or not isinstance(data, dict):
+        data = record.get("data") or {}
+        if not isinstance(data, dict):
+            return stored in (data, {})  # a rebuild stores {} for such data
+        if not isinstance(stored, dict) or not stored.keys() >= data.keys():
             return False
-        return all(key in stored and stored[key] == value for key, value in data.items())
+        # Rows are redacted when written, or (older rows) not at all.
+        return all(
+            stored[key] == value or cls._same_value(_redact_leaves(stored[key]), _redact_leaves(value))
+            for key, value in data.items()
+        )
+
+    def _place_rows(self, rows: list[sqlite3.Row], lines: list[str]) -> dict[int, tuple[int, dict]]:
+        """Row id -> (line number, record) for the rows of one file.
+
+        Normally the line the row points at. If that line holds another record
+        (two processes writing to one day file can count its lines differently),
+        the one line in the file with the row's content, when there is exactly
+        one. A row whose record cannot be found is left out.
+        """
+        placed: dict[int, tuple[int, dict]] = {}
+        taken: set[int] = set()
+        astray: list[sqlite3.Row] = []
+        for row in rows:
+            ln = row["line_number"]
+            record = self._parse_record(lines[ln - 1]) if 1 <= ln <= len(lines) else None
+            if record is not None and ln not in taken and self._row_is_record(row, record):
+                placed[row["id"]] = (ln, record)
+                taken.add(ln)
+            else:
+                astray.append(row)
+        if not astray or not lines:
+            return placed
+        by_time: dict[str, list[tuple[int, dict]]] = {}
+        wanted = {str(row["timestamp"]) for row in astray}
+        for ln, line in enumerate(lines, start=1):
+            record = self._parse_record(line) if ln not in taken else None
+            if record is not None:
+                timestamp = record.get("timestamp") or 0.0
+                key = str(float(timestamp) if isinstance(timestamp, int) else timestamp)
+                if key in wanted:
+                    by_time.setdefault(key, []).append((ln, record))
+        claims: dict[int, list[tuple[int, dict]]] = {}
+        for row in astray:
+            found = [(ln, r) for ln, r in by_time.get(str(row["timestamp"]), []) if self._row_is_record(row, r)]
+            if len(found) == 1:
+                claims.setdefault(found[0][0], []).append((row["id"], found[0][1]))
+        for ln, claimants in claims.items():
+            if len(claimants) == 1:
+                placed[claimants[0][0]] = (ln, claimants[0][1])
+        return placed
 
     def _moved_entries(
         self, files: list[Path], entries: dict[tuple[str, int, str], tuple[int, str]]
@@ -1134,59 +1193,57 @@ class ArchiveStore:
                 moved[(self._index_name(twin), ln, sha256)] = row_id
         return moved
 
-    def _rows_outside(
+    def _read_index(
         self, files: list[Path]
-    ) -> tuple[dict[int, str], dict[int, tuple[str, int, str]]]:
-        """Index rows whose raw line exists, but in a file that is not scanned.
+    ) -> tuple[dict[tuple[str, int], int], dict[int, str], set[str]]:
+        """What the index says about the raw lines: ``(ids, outside, loose)``.
 
-        Returns ``(digests, rebased)``. ``digests`` maps row id to the digest of
-        the record it points at, for every such row. ``rebased`` maps the rows
-        whose same line is also in a scanned file to that line's identity
-        ``(name, line number, sha256)``: the same file reached through a
-        symlink, or the file at the same relative path of a copied store.
-        A row whose raw file or line is gone has no digest, so it is dropped as
-        before. If the folder was moved or restored to another path, the file at
-        the same relative path is compared with the index row itself.
+        ``ids`` maps a scanned line (name, line number) to the id its row gives
+        it, only for rows that were made from that line (_place_rows). A row can
+        name a file that is not scanned: the same file reached through a symlink,
+        or the file at the same relative path when the store was copied, moved or
+        restored to another path. Its id then goes to the same record in the
+        scanned file.
+
+        ``outside`` and ``loose`` are the records in files that exist but are not
+        scanned; a rebuild that loses one must refuse. ``outside`` maps row id to
+        record digest; ``loose`` holds the digests of records whose row could not
+        be tied to them. A row whose raw file or line is gone has nothing to
+        compare and is dropped.
         """
-        names = {self._index_name(p) for p in files}
+        by_name = {self._index_name(p): p for p in files}
         by_real = {self._index_name(os.path.realpath(p)): p for p in files}
         by_relative = {Path(self._index_name(p.relative_to(self._archive_dir))).parts: p for p in files}
-        digests: dict[int, str] = {}
-        rebased: dict[int, tuple[str, int, str]] = {}
+        ids: dict[tuple[str, int], int] = {}
+        outside: dict[int, str] = {}
+        loose: set[str] = set()
         paths = [r["file_path"] for r in self._conn.execute("SELECT DISTINCT file_path FROM archive_index")]
         for file_path in paths:
-            if self._index_name(file_path) in names:
-                continue
-            source = self._archive_file_for(file_path)
-            twin = by_real.get(self._index_name(os.path.realpath(source))) if source is not None else None
+            rows = self._conn.execute("SELECT * FROM archive_index WHERE file_path = ?", (file_path,)).fetchall()
+            twin = by_name.get(self._index_name(file_path))
+            source = None
             if twin is None:
-                twin = self._same_relative(file_path, by_relative)
+                source = self._archive_file_for(file_path)
+                if source is not None:
+                    twin = by_real.get(self._index_name(os.path.realpath(source)))
+                twin = twin or self._same_relative(file_path, by_relative)
             twin_lines = self._read_archive_lines(twin) if twin is not None else []
-            if source is None:
-                for row in self._conn.execute(
-                    "SELECT * FROM archive_index WHERE file_path = ?", (file_path,)
-                ).fetchall():
-                    ln = row["line_number"]
-                    if not 1 <= ln <= len(twin_lines):
+            lines = self._read_archive_lines(source) if source is not None else twin_lines
+            placed = self._place_rows(rows, lines)
+            for row_id, (ln, record) in placed.items():
+                if source is not None:
+                    outside[row_id] = self._record_digest(record)
+                    if ln > len(twin_lines) or twin_lines[ln - 1].strip() != lines[ln - 1].strip():
                         continue
-                    record = self._parse_record(twin_lines[ln - 1])
-                    if record is not None and self._row_is_record(row, record):
-                        rebased[row["id"]] = (self._index_name(twin), ln, record.get("sha256") or "")
-                continue
-            lines = self._read_archive_lines(source)
-            for row in self._conn.execute(
-                "SELECT id, line_number FROM archive_index WHERE file_path = ?", (file_path,)
-            ).fetchall():
-                ln = row["line_number"]
-                if not 1 <= ln <= len(lines):
-                    continue
-                record = self._parse_record(lines[ln - 1])
-                if record is None:
-                    continue
-                digests[row["id"]] = self._record_digest(record)
-                if ln <= len(twin_lines) and twin_lines[ln - 1].strip() == lines[ln - 1].strip():
-                    rebased[row["id"]] = (self._index_name(twin), ln, record.get("sha256") or "")
-        return digests, rebased
+                ids.setdefault((self._index_name(twin), ln), row_id)
+            if source is not None:
+                for row in rows:
+                    ln = row["line_number"]
+                    if row["id"] not in placed and 1 <= ln <= len(lines):
+                        record = self._parse_record(lines[ln - 1])
+                        if record is not None:
+                            loose.add(self._record_digest(record))
+        return ids, outside, loose
 
     async def rebuild(self) -> dict[str, int]:
         """Rebuild ``archive_index`` and ``archive_fts`` from the raw files.
@@ -1230,24 +1287,15 @@ class ArchiveStore:
                     "Nothing was changed; make the files readable and run it again."
                 )
             entries = self._load_legacy_entries()
-            legacy_map = {key: row_id for key, (row_id, _) in entries.items()}
             files = self._iter_archive_files()
-            outside, rebased = self._rows_outside(files)
-            # Who says which id a line has, in this order: the index row for that
-            # line, the current map, then entries written under an old path.
+            # Who says which id a line has, in this order: the index row made
+            # from that line, the current map, entries written under an old path.
+            index_ids, outside, loose = self._read_index(files)
+            owners = {row_id: position for position, row_id in index_ids.items()}
             names = {self._index_name(p) for p in files}
-            index_ids = {identity[:2]: row_id for row_id, identity in rebased.items()}
-            for r in self._conn.execute("SELECT id, file_path, line_number FROM archive_index"):
-                name = self._index_name(r["file_path"])
-                if name in names:
-                    index_ids[(name, r["line_number"])] = r["id"]
-            for row_id, identity in rebased.items():
-                legacy_map[identity] = row_id
             # An id that already has a place here is not moved by an old entry.
-            placed = set(index_ids.values()) | {row_id for key, (row_id, _) in entries.items() if key[0] in names}
-            for identity, row_id in self._moved_entries(files, entries).items():
-                if row_id not in placed:
-                    legacy_map.setdefault(identity, row_id)
+            placed = set(owners) | {row_id for key, (row_id, _) in entries.items() if key[0] in names}
+            moved = {key: i for key, i in self._moved_entries(files, entries).items() if i not in placed}
 
             def parsed_lines(path: Path):
                 for line_number, line in enumerate(self._read_archive_lines(path), start=1):
@@ -1265,7 +1313,11 @@ class ArchiveStore:
                 row_id = index_ids.get((file_path, line_number))
                 if row_id is not None:
                     return row_id
-                return legacy_map.get((file_path, line_number, record.get("sha256") or ""))
+                identity = (file_path, line_number, record.get("sha256") or "")
+                row_id, digest = entries.get(identity, (None, ""))
+                if row_id is not None and (not digest or digest == self._record_digest(record)):
+                    return row_id
+                return moved.get(identity)
 
             def stored_seq(record: dict) -> int | None:
                 seq = record.get("seq")
@@ -1275,38 +1327,16 @@ class ArchiveStore:
 
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                # Pass 1: the highest id in use anywhere, and which seqs repeat.
+                # Pass 1: the highest id in use anywhere.
                 top = max(
                     self._seq_counter,
                     self._read_int_setting("archive_seq_counter"),
                     int(self._conn.execute("SELECT COALESCE(MAX(id), 0) FROM archive_index").fetchone()[0] or 0),
-                    max(legacy_map.values(), default=0),
+                    max((row_id for row_id, _ in entries.values()), default=0),
                 )
-                seen_seqs: set[int] = set()
-                contested: set[int] = set(legacy_map.values())  # seqs a mapped legacy line also holds
-                repeated: set[int] = set()
                 for path in files:
                     for _, record in parsed_lines(path):
-                        seq = stored_seq(record)
-                        if seq is None:
-                            continue
-                        top = max(top, seq)
-                        if seq in seen_seqs:
-                            repeated.add(seq)
-                        seen_seqs.add(seq)
-                # A seq that two lines claim (an orphan line from a failed write
-                # whose seq was reused, or a legacy line mapped to the same id):
-                # the line the current index points at keeps it.
-                contested = (contested & seen_seqs) | repeated
-                index_pos: dict[int, tuple[str, int]] = {}
-                for seq in contested:
-                    old = self._conn.execute(
-                        "SELECT file_path, line_number FROM archive_index WHERE id = ?", (seq,)
-                    ).fetchone()
-                    if seq in rebased:
-                        index_pos[seq] = rebased[seq][:2]
-                    elif old is not None:
-                        index_pos[seq] = (self._index_name(old["file_path"]), old["line_number"])
+                        top = max(top, stored_seq(record) or 0)
 
                 self._conn.execute("DELETE FROM archive_index")
                 self._conn.execute("DELETE FROM archive_fts")
@@ -1322,6 +1352,8 @@ class ArchiveStore:
                 def insert(row_id: int, record: dict, file_path: str, line_number: int) -> None:
                     if row_id in outside and outside[row_id] == self._record_digest(record):
                         del outside[row_id]
+                    if loose:
+                        loose.discard(self._record_digest(record))
                     summary = record.get("summary") or ""
                     derived = _redact_leaves(
                         json.loads(json.dumps(record.get("data") or {}, default=str))
@@ -1365,7 +1397,10 @@ class ArchiveStore:
                             legacy += 1
                             deferred.append((file_path, line_number, record))
                             continue
-                        owner = index_pos.get(seq)
+                        # A seq that two lines claim (an orphan line from a
+                        # failed write whose seq was reused): the line the index
+                        # gives it to keeps it.
+                        owner = owners.get(seq)
                         if seq in assigned or (
                             owner != (file_path, line_number)
                             if owner is not None
@@ -1389,9 +1424,9 @@ class ArchiveStore:
                     insert(row_id, record, file_path, line_number)
                     indexed += 1
 
-                if outside:
+                if outside or loose:
                     raise RuntimeError(
-                        f"rebuild refused: {len(outside)} index rows point at files outside the "
+                        f"rebuild refused: {len(outside) + len(loose)} index rows point at files outside the "
                         "archive directory and their records are not in it. Nothing was changed; "
                         "copy those files into the archive directory and run it again."
                     )

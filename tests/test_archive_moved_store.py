@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -283,3 +284,137 @@ async def test_an_id_only_an_outdated_map_entry_holds_is_not_given_out_again(tmp
     _write(new, records)
     got = await _rebuild(new)
     assert got["two"] == 2 and got["new"] > 12
+
+
+# ---------------------------------------------------------------------------
+# An index row counts only for the record it was made from
+# ---------------------------------------------------------------------------
+
+DRIFT = {
+    "swapped": "UPDATE archive_index SET line_number = 4 - line_number",
+    "shifted": "UPDATE archive_index SET line_number = line_number + 1",
+    "collided": "UPDATE archive_index SET line_number = 1",
+}
+
+
+def _drift(root: Path, sql: str) -> None:
+    """Damage the index without opening the store, which would map the good rows first."""
+    conn = sqlite3.connect(root / "index.db")
+    conn.execute(sql)
+    conn.commit()
+    conn.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sql", DRIFT.values(), ids=DRIFT.keys())
+@pytest.mark.parametrize("kind", ["seq", "no seq", "repeated seq"])
+@pytest.mark.parametrize("moved", [False, True])
+async def test_rebuild_repairs_rows_that_point_at_the_wrong_line(tmp_path, sql, kind, moved):
+    root = tmp_path / "old"
+    if kind == "repeated seq":
+        records, ids = [_record("one", 1), _record("loser", 2), _record("winner", 2)], [1, 5, 2]
+    else:
+        records = [_record(t, i if kind == "seq" else None) for i, t in enumerate(("one", "two", "three"), start=1)]
+        ids = [1, 2, 3] if kind == "seq" else [11, 12, 13]
+    await _seed(root, records, ids)
+    (root / "archive" / ArchiveStore.LEGACY_ID_MAP).unlink(missing_ok=True)
+    _drift(root, sql)
+    if moved:
+        _, root = _move(tmp_path)
+    assert await _rebuild(root, times=2) == {r["summary"]: i for r, i in zip(records, ids)}
+
+
+@pytest.mark.asyncio
+async def test_two_writers_on_one_day_file_then_rebuild(tmp_path):
+    """Each store counts lines in memory, so the index really drifts."""
+    root = tmp_path / "old"
+    first, second = await _open(root), await _open(root)
+    expected = {}
+    for n in range(3):
+        for name, arc in (("first", first), ("second", second)):
+            expected[f"{name} {n}"] = await arc.record("conversation", {"text": f"{name} {n}"})
+    await first.close()
+    await second.close()
+    arc = await _open(root)
+    lines = [r[0] for r in arc._conn.execute("SELECT line_number FROM archive_index")]
+    await arc.close()
+    assert len(set(lines)) < len(lines), "the test needs a drifted index"
+    assert await _rebuild(root, times=2) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_drifted_row_in_a_copied_store_does_not_stop_the_rebuild(tmp_path):
+    root, copy = tmp_path / "old", tmp_path / "copy"
+    await _seed(root, [_record(t, i) for i, t in enumerate(("one", "two", "three"), start=1)], [1, 2, 3])
+    _drift(root, DRIFT["swapped"])
+    shutil.copytree(root, copy)
+    assert await _rebuild(copy) == {"one": 1, "two": 2, "three": 3}
+
+
+@pytest.mark.asyncio
+async def test_rebuild_refuses_to_lose_an_outside_record_no_row_matches(tmp_path):
+    root, other = tmp_path / "old", tmp_path / "other"
+    await _seed(root, [_record("one", 1)], [1])
+    _write(other, [_record("only here", 7)])
+    arc = await _open(root)
+    arc._conn.execute(
+        """INSERT INTO archive_index (id, timestamp, event_type, summary, file_path, line_number, data_json)
+           VALUES (7, 5.0, 'conversation', 'another record', ?, 1, '{}')""", (str(other / "archive" / REL),))
+    (root / "archive" / REL).rename(root / "archive" / "2020" / "01" / "02.jsonl")
+    with pytest.raises(RuntimeError, match="1 index rows point at files outside"):
+        await arc.rebuild()
+    await arc.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_digest", [False, True])
+async def test_another_archive_at_the_same_path_gets_its_own_ids(tmp_path, has_digest):
+    root = tmp_path / "old"
+    await _seed(root, [_record("one"), _record("two")], [11, 12])
+    if has_digest:
+        await _rebuild(root)
+    else:
+        (root / "archive" / ArchiveStore.LEGACY_ID_MAP).unlink(missing_ok=True)
+    _write(root, [_record("three"), _record("four", 24)])
+    got = await _rebuild(root)
+    assert got["four"] == 24
+    assert got["three"] not in (11, 12)
+
+
+@pytest.mark.asyncio
+async def test_two_records_a_row_could_belong_to_decide_nothing(tmp_path):
+    root = tmp_path / "old"
+    same = _record("same")
+    await _seed(root, [_record("other"), same, dict(same)], [11, 12, 13])
+    (root / "archive" / ArchiveStore.LEGACY_ID_MAP).unlink(missing_ok=True)
+    _drift(root, "UPDATE archive_index SET line_number = 1 WHERE id = 12")
+    _drift(root, "DELETE FROM archive_index WHERE id = 13")
+    arc = await _open(root)
+    await arc.rebuild()
+    ids = [r["id"] for r in arc._conn.execute("SELECT id FROM archive_index ORDER BY line_number")]
+    await arc.close()
+    assert ids[0] == 11 and 12 not in ids[1:]
+
+
+def _row(record: dict, data: dict) -> dict:
+    return {**{k: record[k] for k in ("timestamp", "event_type", "agent_name", "app_id", "project", "summary")},
+            "data_json": json.dumps(data)}
+
+
+@pytest.mark.parametrize("stored, raw, same", [
+    ("plain", "plain", True),
+    ("plain", "other", False),
+    # An older version redacted ordinary words after "Bearer"; this one does not.
+    ("the [REDACTED:bearer] of news", "the Bearer tidings of news", True),
+    ("the [REDACTED:bearer] of news", "the Bearer tidings of war", False),
+    ("a [REDACTED:bearer] b [REDACTED:bearer] c", "a Bearer x b Bearer y c", True),
+    ("a [REDACTED:bearer] b [REDACTED:bearer] c", "a Bearer x Bearer y c", False),
+    ("ab[REDACTED:bearer]ba", "aba", False),
+    # Before redaction existed the row held the text as it was.
+    ("key ghp_" + "a" * 36, "key ghp_" + "a" * 36, True),
+    ("key [REDACTED:github_pat]", "key ghp_" + "a" * 36, True),
+])
+def test_a_row_is_compared_with_text_an_older_version_wrote(stored, raw, same):
+    record = {**_record("x"), "data": {"text": raw, "nested": [{"text": raw}]}}
+    row = _row(record, {"text": stored, "nested": [{"text": stored}], "acked_by": ["b"]})
+    assert ArchiveStore._row_is_record(row, record) is same
