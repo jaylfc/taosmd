@@ -189,3 +189,22 @@ async def test_rebuild_of_archive_holding_only_bad_lines(tmp_path, caplog):
     warnings = [r.getMessage() for r in caplog.records[n_before:] if "skipped" in r.getMessage()]
     assert len(warnings) == 1 and "1" in warnings[0], warnings
     await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_escaped_rows_still_match_their_raw_lines(tmp_path):
+    """The index holds escaped text, the raw line the original: still one record."""
+    store = _store(tmp_path)
+    await store.init()
+    ids = [
+        await store.record("conversation", {"content": text}, summary=text, agent_name=agent)
+        for agent, text in (("a", "x \ud800 y"), ("ag\ud800", "fine"), ("a", "ok"))
+    ]
+    expected = dict(zip(ids, (1, 2, 3)))
+    store._conn.execute("UPDATE archive_index SET line_number = 4 - line_number")  # drifted rows
+    rows = store._conn.execute("SELECT * FROM archive_index").fetchall()
+    lines = _raw_files(tmp_path / "archive")[0].read_text(encoding="utf-8").splitlines()
+    assert {i: ln for i, (ln, _) in store._place_rows(rows, lines).items()} == expected
+    await store.rebuild()
+    assert {r["id"]: r["line_number"] for r in store._conn.execute("SELECT * FROM archive_index")} == expected
+    await store.close()
