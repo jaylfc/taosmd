@@ -270,13 +270,13 @@ def test_stats_endpoint_default_data_dir_returns_stores_block(monkeypatch, tmp_p
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=5)
-        httpd.service_loop.close()
         for store in (stores.get("archive"), stores.get("vector"), stores.get("kg")):
             if store and hasattr(store, "close"):
                 try:
                     httpd.service_loop.run(store.close())
                 except Exception:
                     pass
+        httpd.service_loop.close()
 
     assert status == 200, body
     assert set(body["stores"]) == {"kg", "vector", "archive", "catalog", "crystals"}
