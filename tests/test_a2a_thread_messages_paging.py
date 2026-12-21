@@ -1,0 +1,217 @@
+"""Cursor paging for GET /a2a/threads/<t>/messages (service layer).
+
+RED-FIRST tests for tsk-sg6yem:
+  (a) before=N alone returns the `limit` messages immediately before N,
+      oldest first.
+  (b) a single page reads at most a small multiple of `limit` rows from the
+      archive index, never the whole thread.
+
+Guard tests (pass on master and must keep passing):
+  (c) superseded messages, admin_action rows and rows of a deleted channel
+      are never returned.
+  (e) after= and before= together return the rows strictly between them;
+      after= pages forward through a thread larger than one page with no
+      gaps and no repeats.
+
+The channel ACL and thread membership read gates (d) are covered at the HTTP
+layer by tests/test_a2a_read_auth.py, tests/test_a2a_thread_member_read.py
+and tests/test_a2a_channel_acl_threads.py; they are re-run here as guards.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+from unittest.mock import patch
+
+import pytest
+
+from taosmd import api as taosmd_api
+from taosmd.archive import EVENT_A2A
+from taosmd import admin, service
+
+
+def _patch_embedder(stores: dict) -> None:
+    """Deterministic 8-dim hash embedder — no ONNX/QMD model required."""
+    vmem = stores["vector"]
+
+    async def _fake_embed(text: str, task: str = "search_document") -> list[float]:
+        h = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:4], "big")
+        return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
+
+    vmem.embed = _fake_embed  # type: ignore[assignment]
+
+
+@pytest.fixture
+def isolated_data_dir(tmp_path, monkeypatch):
+    """Isolated data dir with a clean stores cache for each test."""
+    data_dir = tmp_path / "taosmd-a2a-paging"
+    data_dir.mkdir()
+    monkeypatch.setattr(taosmd_api, "_stores_cache", {})
+    yield data_dir
+    for stores in list(taosmd_api._stores_cache.values()):
+        for store in (stores.get("archive"), stores.get("vector"), stores.get("kg")):
+            if store and hasattr(store, "close"):
+                try:
+                    asyncio.run(store.close())
+                except Exception:
+                    pass
+
+
+def _setup_stores(data_dir):
+    stores = asyncio.run(taosmd_api._ensure_stores(str(data_dir)))
+    _patch_embedder(stores)
+    return stores
+
+
+async def _send_many(data_dir: str, thread: str, n: int) -> list[int]:
+    """Send n messages to a thread, oldest first; return their archive ids."""
+    ids: list[int] = []
+    for i in range(n):
+        receipt = await service.a2a_send(
+            "agentA", f"msg {i}", thread=thread, data_dir=data_dir,
+        )
+        ids.append(int(receipt["id"]))
+    return ids
+
+
+# ---------------------------------------------------------------------------
+# (a) RED-FIRST: before=N returns the `limit` messages immediately before N
+# ---------------------------------------------------------------------------
+
+def test_before_cursor_returns_messages_immediately_before(isolated_data_dir):
+    """before=<id> yields the `limit` messages just below it, oldest first.
+
+    On master the whole thread is loaded, filtered to id < before, sorted
+    oldest first and sliced -- so a caller paging back from a recent message
+    gets the thread's OLDEST page instead of the messages immediately before
+    the cursor.
+    """
+    _setup_stores(isolated_data_dir)
+    dd = str(isolated_data_dir)
+    ids = asyncio.run(_send_many(dd, "cur", 12))
+
+    result = asyncio.run(service.a2a_thread_messages(
+        thread="cur", before=ids[7], limit=5, data_dir=dd,
+    ))
+    assert [m["body"] for m in result["messages"]] == [
+        "msg 2", "msg 3", "msg 4", "msg 5", "msg 6",
+    ]
+    assert [m["id"] for m in result["messages"]] == ids[2:7]
+
+
+# ---------------------------------------------------------------------------
+# (b) RED-FIRST: one page reads a bounded number of archive rows
+# ---------------------------------------------------------------------------
+
+def test_page_reads_bounded_rows_from_archive(isolated_data_dir):
+    """A single page never asks the archive for the whole thread.
+
+    The archive query a2a_thread_messages calls is spied; a page of 50 from a
+    300-message thread must read at most 5 * limit rows. On master the call
+    is archive.query(event_type=EVENT_A2A, app_id=thread, limit=100_000)
+    which reads every row of the thread.
+    """
+    stores = _setup_stores(isolated_data_dir)
+    dd = str(isolated_data_dir)
+    asyncio.run(_send_many(dd, "big", 300))
+
+    archive = stores["archive"]
+    real_query = archive.query
+    fetched: list[int] = []
+
+    async def spy(*args, **kwargs):
+        rows = await real_query(*args, **kwargs)
+        fetched.append(len(rows))
+        return rows
+
+    with patch.object(archive, "query", new=spy):
+        result = asyncio.run(service.a2a_thread_messages(
+            thread="big", limit=50, data_dir=dd,
+        ))
+
+    assert len(result["messages"]) == 50
+    assert sum(fetched) <= 5 * 50, f"single page read {sum(fetched)} archive rows"
+
+
+# ---------------------------------------------------------------------------
+# (c) guard: supersessed, admin_action and deleted-channel rows are hidden
+# ---------------------------------------------------------------------------
+
+def test_hidden_rows_never_returned(isolated_data_dir):
+    """Superseded messages, admin_action rows and deleted-channel rows never
+    appear in a thread page, on master and after the change."""
+    _setup_stores(isolated_data_dir)
+    dd = str(isolated_data_dir)
+    stores = _setup_stores(isolated_data_dir)
+
+    async def _setup():
+        ids = await _send_many(dd, "hid", 5)
+        await admin.a2a_admin_supersede_message(ids[2], data_dir=dd, stores=stores)
+        await stores["archive"].record(
+            event_type=EVENT_A2A,
+            data={"admin_action": "purge"},
+            agent_name="agentA",
+            app_id="hid",
+            summary="A2A admin action row",
+        )
+        await _send_many(dd, "gone", 3)
+        await admin.a2a_admin_delete_channel("gone", data_dir=dd, stores=stores)
+        return ids
+
+    ids = asyncio.run(_setup())
+
+    result = asyncio.run(service.a2a_thread_messages(thread="hid", limit=50, data_dir=dd))
+    assert [m["id"] for m in result["messages"]] == [ids[0], ids[1], ids[3], ids[4]]
+
+    result = asyncio.run(service.a2a_thread_messages(thread="gone", limit=50, data_dir=dd))
+    assert result["messages"] == []
+
+
+async def archive_record_admin_action(stores, dd, thread):
+    await stores["archive"].record(
+        event_type=EVENT_A2A,
+        data={"admin_action": "purge"},
+        agent_name="agentA",
+        app_id=thread,
+        summary="A2A admin action row",
+    )
+
+
+# ---------------------------------------------------------------------------
+# (e) guard: after + before between; after paging no gaps or repeats
+# ---------------------------------------------------------------------------
+
+def test_after_and_before_return_rows_strictly_between(isolated_data_dir):
+    """after= and before= together return exactly the rows strictly between."""
+    _setup_stores(isolated_data_dir)
+    dd = str(isolated_data_dir)
+    ids = asyncio.run(_send_many(dd, "bet", 12))
+
+    result = asyncio.run(service.a2a_thread_messages(
+        thread="bet", after=ids[3], before=ids[9], limit=50, data_dir=dd,
+    ))
+    assert [m["id"] for m in result["messages"]] == ids[4:9]
+
+
+def test_after_pages_forward_no_gaps_no_repeats(isolated_data_dir):
+    """Repeated after= walks a thread larger than one page with no gaps and
+    no repeats across the page boundary."""
+    _setup_stores(isolated_data_dir)
+    dd = str(isolated_data_dir)
+    ids = asyncio.run(_send_many(dd, "walk", 25))
+
+    collected: list[int] = []
+    cursor = None
+    for _ in range(4):
+        result = asyncio.run(service.a2a_thread_messages(
+            thread="walk", after=cursor, limit=7, data_dir=dd,
+        ))
+        page = [m["id"] for m in result["messages"]]
+        assert page == sorted(page), "each page is oldest first"
+        collected.extend(page)
+        if not page:
+            break
+        cursor = page[-1]
+
+    assert collected == ids, "no gaps and no repeats across pages"

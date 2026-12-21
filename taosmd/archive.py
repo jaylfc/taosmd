@@ -2065,8 +2065,22 @@ class ArchiveStore:
         search: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        *,
+        after_id: int | None = None,
+        before_id: int | None = None,
+        after_ts: float | None = None,
+        before_ts: float | None = None,
+        ascending: bool = False,
     ) -> list[dict]:
-        """Query the archive index with filters."""
+        """Query the archive index with filters.
+
+        ``after_id``/``before_id`` bound rows by id (strictly greater /
+        less); ``after_ts``/``before_ts`` bound rows by timestamp (strictly
+        greater / less). ``ascending=True`` returns oldest first
+        (default newest first). Bounds are combined with the other filters;
+        they are the primitive cursor-paginated reads use so a single page
+        asks SQLite only for the rows it needs.
+        """
         conditions = []
         params: list = []
 
@@ -2085,15 +2099,29 @@ class ArchiveStore:
         if until:
             conditions.append("timestamp <= ?")
             params.append(until)
+        if after_id is not None:
+            conditions.append("id > ?")
+            params.append(after_id)
+        if before_id is not None:
+            conditions.append("id < ?")
+            params.append(before_id)
+        if after_ts is not None:
+            conditions.append("timestamp > ?")
+            params.append(after_ts)
+        if before_ts is not None:
+            conditions.append("timestamp < ?")
+            params.append(before_ts)
         if search:
             conditions.append("(summary LIKE ? OR data_json LIKE ?)")
             params.extend([f"%{search}%", f"%{search}%"])
 
         where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        direction = "ASC" if ascending else "DESC"
         params.extend([limit, offset])
 
         rows = self._conn.execute(
-            f"SELECT * FROM archive_index {where} ORDER BY timestamp DESC LIMIT ? OFFSET ?",
+            f"SELECT * FROM archive_index {where} "
+            f"ORDER BY timestamp {direction}, id {direction} LIMIT ? OFFSET ?",
             params,
         ).fetchall()
         return [dict(r) for r in rows]

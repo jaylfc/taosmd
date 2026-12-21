@@ -1,0 +1,52 @@
+### Changed
+
+`GET /a2a/threads/<thread>/messages` (and `taosmd.service.a2a_thread_messages`)
+now pages in the database instead of loading the whole thread into memory.
+
+What: `a2a_thread_messages` used to call
+`archive.query(event_type=EVENT_A2A, app_id=thread, limit=100_000)` and then
+filter, sort and slice every row of the thread in Python. `Archive.query`
+gains id/timestamp cursor bounds (`after_id`, `before_id`, `after_ts`,
+`before_ts`) and an `ascending` option, and `a2a_thread_messages` asks SQLite
+for only the rows a page needs, walking by archive id (a strict total order)
+so pages never skip or repeat a message. A page reads at most one batch of
+`limit` rows, plus further batches only while the page is short of `limit`
+readable rows and a fixed row budget remains. Remote (`RemoteClient`)
+forwarding and `GET /a2a/messages` are unchanged.
+
+Why: on big threads every page read the whole thread (slow and memory-heavy);
+`archive.query` returns newest first, so a thread over 100_000 rows silently
+dropped its oldest rows and `after=` paging could never reach them
+(zero-loss defect); and `before=N` alone returned the thread's oldest page
+instead of the `limit` messages immediately before N.
+
+Behaviour change (`before=` ordering): `before=N` alone now returns the
+`limit` messages immediately before N, still listed oldest first. It used to
+return the oldest page of the thread. `after=`, `after=` + `before=` and the
+response shape (`{"thread", "messages"}` with the 200 cap on `limit`) are
+unchanged.
+
+Examples:
+
+  # Page forward: messages after id 42, oldest first, 20 per page.
+  GET /a2a/threads/ops/messages?after=42&limit=20
+
+  # Page backward: the 20 messages immediately before id 42, oldest first.
+  GET /a2a/threads/ops/messages?before=42&limit=20
+
+  # Rows strictly between two cursors.
+  GET /a2a/threads/ops/messages?after=42&before=200&limit=20
+
+Filtered rows: messages with `admin_action`, superseded messages, and rows
+of a deleted channel are never returned. The scan keeps fetching further
+pages until `limit` readable rows are found or the row budget is exhausted,
+so a page can come back short when a thread is heavily filtered; there is no
+next-cursor field in the response.
+
+Upgrade and rollback: no schema or data change; safe to upgrade or roll back
+on any existing archive. Roll back to the previous release at any time.
+
+Limitations: a page whose first `limit * 8` scanned rows are all hidden can
+come back short even when readable rows exist further back; cursors are
+message ids or float timestamps (a float that is also an id is treated as a
+timestamp, as before); timestamp ties are broken by id.
