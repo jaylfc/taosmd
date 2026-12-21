@@ -327,6 +327,7 @@ def _turn_from_hit(hit: dict) -> _Turn:
     return _turn_from_row(md.get("role"), text, md, hit.get("timestamp"))
 
 
+@_api._holds_stores
 async def answer_context(
     query: str,
     *,

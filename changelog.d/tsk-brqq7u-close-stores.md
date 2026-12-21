@@ -23,15 +23,16 @@
   await taosmd.search("green tea", agent="assistant", data_dir=data_dir)  # reopens
   ```
 
-  `search` (and so `answer_context`), `ingest` and `ingest_batch` calls that
-  are already running are waited for. If one store fails to close, the others
+  `search`, `answer_context`, `ingest` and `ingest_batch` calls that are
+  already running are waited for. If one store fails to close, the others
   are still closed, the entry is dropped and the first error is raised.
 
   Upgrade/rollback: additive. Nothing on disk changes; rolling back only
   removes the function.
 
-  Limitations: there is no timeout, and cancelling while it waits closes
-  nothing. The caller must make sure nothing else is using the stores: other
+  Limitations: there is no timeout, and one stuck call also holds up every
+  first open of any data dir. Bound it with `asyncio.wait_for` if that
+  matters; cancelling while it waits closes nothing. The caller must make sure nothing else is using the stores: other
   taosmd or service calls, background collection indexing, or a store object
   taken from them. Call it on the thread and event loop that use the stores
   (another thread gets `RuntimeError`; under `taosmd.serve` that is the service

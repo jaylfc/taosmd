@@ -188,9 +188,11 @@ def _holds_stores(fn):
         try:
             return await fn(*args, **kwargs)
         finally:
-            _held_stores.reset(token)
+            # Count down first: reset() raises if an abandoned coroutine is
+            # finalised from another context, and the count must still drop.
             for _, stores in held:
                 stores["in_flight"] -= 1
+            _held_stores.reset(token)
 
     return wrapper
 
@@ -308,12 +310,14 @@ async def close_stores(data_dir=None) -> int:
         that was never opened, returns 0. A later call reopens the stores.
 
     Concurrency:
-        ``search`` (and so ``answer_context``), ``ingest`` and ``ingest_batch``
+        ``search``, ``answer_context``, ``ingest`` and ``ingest_batch``
         calls already running are waited for, and calls that start meanwhile
         reopen the stores after the close. The caller must make sure nothing
         else is using the stores: other ``taosmd`` calls, service calls,
         background collection indexing, or a store object taken from them.
-        There is no timeout; cancelling while it waits closes nothing.
+        There is no timeout, and one stuck call also holds up every first open
+        of any data dir. Bound it with ``asyncio.wait_for`` if that matters:
+        cancelling while it waits closes nothing.
 
         Call it on the thread and event loop that use the stores (SQLite
         connections are thread-bound). Under :func:`taosmd.serve` that is the
@@ -2074,6 +2078,7 @@ async def restore_vectors(
 __all__ = [
     "ingest",
     "search",
+    "close_stores",
     "list_projects",
     "list_shelves",
     "list_pending_decisions",

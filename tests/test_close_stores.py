@@ -162,8 +162,11 @@ def test_close_and_search_together(tmp_path):
         lambda d: taosmd.ingest_batch(
             [{"text": TEXT, "source_id": "s1"}], agent="a", data_dir=d
         ),
+        lambda d: taosmd.answer_context(
+            "green tea", agent="a", data_dir=d, budget_tokens=500
+        ),
     ],
-    ids=["search", "ingest", "ingest_batch"],
+    ids=["search", "ingest", "ingest_batch", "answer_context"],
 )
 def test_close_waits_for_a_running_call(tmp_path, monkeypatch, operation):
     async def run():
@@ -175,8 +178,13 @@ def test_close_waits_for_a_running_call(tmp_path, monkeypatch, operation):
             await release.wait()
             return await fake(self, text, task)
 
-        # Something to search, so the running search reaches the embedder.
-        await _ingest(tmp_path)
+        # Something to search, so the running search reaches the embedder. The
+        # session fields make answer_context go back to the stores afterwards.
+        await taosmd.ingest(
+            {"content": TEXT, "session_id": "s", "turn_index": 0},
+            agent="a",
+            data_dir=tmp_path,
+        )
         monkeypatch.setattr(VectorMemory, "embed", _gated)
         running = asyncio.create_task(operation(tmp_path))
         await started.wait()
