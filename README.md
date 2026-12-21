@@ -819,7 +819,7 @@ The environment variable and config key reach every stage that resolves its URL 
 | `POST` | `/pending/resolve` | `{"id": str, "decision": "accept"\|"reject"\|"modify", "note"?: str}` | `{"ok": bool, "applied_kg": bool, "resolution": str}` |
 | `GET` / `POST` | `/controls` | GET: (none); POST `{"preset": id}` or `{"values": {control: value}}` | GET `{"settings", "schema"}`; POST `{"settings", "errors"}`. Any rejected value makes the POST a `400` with the same body, and the valid values in it are still saved; an unknown preset or empty body is a `400` with `{"error"}` |
 | `GET` / `POST` | `/generator-profile` | `GET ?agent=`; `POST {"profile_id": str, "agent"?: str}` | `{"profiles", "active", "scope"}` |
-| `GET` | `/stats` | `?scope=` | dashboard overview counts, and `sealing`: secrets blanked for good, when last, keys waiting for a re-wrap |
+| `GET` | `/stats` | `?scope=` | dashboard overview counts plus a `stores` block with per-store counts (`kg`, `vector`, `archive`, `catalog`, `crystals`), and `sealing`: secrets blanked for good, when last, keys waiting for a re-wrap |
 | `GET` | `/memories` | `?scope=&limit=` | `{"memories": [...]}` (recent memories) |
 | `GET` | `/graph` | `?limit=&as_of=` | knowledge-graph nodes and edges, optionally as of a past time |
 | `GET` | `/graph/activations` | `?since=&window=&limit=` | recently touched graph entities |
