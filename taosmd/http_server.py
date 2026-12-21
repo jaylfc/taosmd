@@ -258,6 +258,7 @@ import json
 import logging
 import math
 import mimetypes
+import re
 import sys
 import threading
 import time
@@ -413,18 +414,22 @@ def _parse_since(since_raw: str | None) -> float | None:
 def _parse_cursor(raw: str | None) -> int | float | None:
     """Parse a cursor value into an int (message id) or float (timestamp).
 
-    A value written as a whole number (digits, with an optional leading
-    sign) is a message id, so it is returned as an int. Any other number,
-    including a whole number written with a decimal point or exponent, is a
-    timestamp and is returned as a float unchanged.
+    The cursor text must be ASCII. A value written as a whole number (ASCII
+    digits, with an optional leading sign) is a message id and is returned
+    as an int. Any other number, including a whole number written with a
+    decimal point or exponent, is a timestamp and is returned as a float
+    unchanged.
 
-    Returns ``None`` when ``raw`` is absent. Raises :class:`_BadRequest` when
-    the value cannot be parsed or is a non-finite number.
+    Returns ``None`` when ``raw`` is absent. Raises :class:`_BadRequest`
+    (HTTP 400) when the value contains non-ASCII characters, cannot be
+    parsed, or is a non-finite number.
     """
     if raw is None:
         return None
     text = raw.strip()
-    if text and (text[0] in "+-" and text[1:].isdigit() or text.isdigit()):
+    if not text.isascii():
+        raise _BadRequest("cursor must be a number")
+    if re.fullmatch(r"[+-]?[0-9]+", text):
         return int(text)
     try:
         val = float(text)

@@ -41,3 +41,15 @@ def test_parse_cursor_none() -> None:
 def test_parse_cursor_rejects_bad(raw: str) -> None:
     with pytest.raises(_BadRequest):
         _parse_cursor(raw)
+
+
+@pytest.mark.parametrize("raw", ["²", "①", "١٢"])
+def test_parse_cursor_rejects_non_ascii(raw: str) -> None:
+    with pytest.raises(_BadRequest):
+        _parse_cursor(raw)
+
+
+def test_parse_cursor_plus_sign_is_int() -> None:
+    got = _parse_cursor("+42")
+    assert got == 42
+    assert type(got) is int

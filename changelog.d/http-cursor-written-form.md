@@ -8,4 +8,6 @@
 
   Breaking change: a whole-number cursor written with a decimal point, such as `1700000000.0`, is now a timestamp over HTTP, as it already was in the Python API. It is no longer converted to an int message id.
 
+  Non-ASCII cursors (e.g. superscripts, Arabic-Indic digits) are rejected with HTTP 400 (`cursor must be a number`); cursors must be written in ASCII.
+
   Upgrade/rollback: rebuild and restart the HTTP server; no schema or config change. Rollback is reverting this commit, which restores the old conversion.
