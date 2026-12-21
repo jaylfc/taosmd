@@ -12,9 +12,10 @@ for only the rows a page needs, walking by archive id (a strict total order)
 so pages never skip or repeat a message. `Archive.query` also accepts
 `order_by_id` so a thread walk can order by id alone (record order), which is
 what paging uses. A page reads at most `limit` rows per batch, plus further
-batches only while the page is short of `limit` readable rows and a fixed row
-budget remains (about `limit * 8` rows total plus one batch). Remote
-(`RemoteClient`) forwarding and `GET /a2a/messages` are unchanged.
+batches only while the page is short of `limit` readable rows; hidden rows
+are skipped without a cap, so a page never comes back short while readable
+rows remain. Remote (`RemoteClient`) forwarding and `GET /a2a/messages` are
+unchanged.
 
 Why: on big threads every page read the whole thread (slow and memory-heavy);
 `archive.query` returns newest first, so a thread over 100_000 rows silently
@@ -43,16 +44,17 @@ Examples:
   GET /a2a/threads/ops/messages?after=42&before=200&limit=20
 
 Filtered rows: messages with `admin_action`, superseded messages, and rows
-of a deleted channel are never returned. The scan keeps fetching further
-pages until `limit` readable rows are found or the row budget is exhausted,
-so a page can come back short when a thread is heavily filtered; there is no
-next-cursor field in the response.
+of a deleted channel are never returned. Hidden rows are skipped without a
+cap; the scan keeps fetching batches until `limit` readable rows are found
+or the thread is exhausted. There is no next-cursor field in the response.
 
 Upgrade and rollback: no schema or data change; safe to upgrade or roll back
 on any existing archive. Roll back to the previous release at any time.
 
-Limitations: a page whose scanned rows within the row budget (about
-`limit * 8` plus one batch) are all hidden can come back short even when
-readable rows exist further back; cursors are message ids or float
-timestamps (a float that is also an id is treated as a timestamp, as before);
-timestamp ties are no longer ambiguous for paging because paging follows id.
+Limitations: cursors are message ids or float timestamps (a float that is
+also an id is treated as a timestamp, as before); timestamp ties are no
+longer ambiguous for paging because paging follows id. Int cursors outside
+SQLite's 64-bit range are normalised before being bound: an `after` above
+the range returns an empty page, an `after` below the range is no bound, a
+`before` below the range returns an empty page, and a `before` above the
+range is no bound (the paging direction is unchanged).

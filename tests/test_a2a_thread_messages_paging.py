@@ -280,3 +280,83 @@ def test_after_pages_forward_no_gaps_no_repeats(isolated_data_dir):
         cursor = page[-1]
 
     assert collected == ids, "no gaps and no repeats across pages"
+
+
+# ---------------------------------------------------------------------------
+# RED-FIRST (task tsk-lcnsur): hidden rows must never stall a page
+# ---------------------------------------------------------------------------
+
+def _make_hidden_run(stores, data_dir: str, thread: str, count: int) -> None:
+    """Record `count` hidden admin_action rows in `thread`."""
+    for _ in range(count):
+        asyncio.run(_archive_record_admin_action(stores, thread))
+
+
+def test_hidden_run_does_not_stall_forward_page(isolated_data_dir):
+    """A run of hidden rows longer than the old scan budget must not stall.
+
+    Readable id 1, hidden ids 2..401 (admin_action rows), readable id 402.
+    after=1, limit=50 returns exactly id 402; on the old scan-budget code the
+    page came back empty and repeating the request returned the same empty
+    page forever.
+    """
+    stores = _setup_stores(isolated_data_dir)
+    dd = str(isolated_data_dir)
+    ids = asyncio.run(_send_many(dd, "stall", 1))
+    _make_hidden_run(stores, dd, "stall", 401)
+    last_id = asyncio.run(_send_many(dd, "stall", 1))[0]
+
+    result = asyncio.run(service.a2a_thread_messages(
+        thread="stall", after=ids[0], limit=50, data_dir=dd,
+    ))
+    assert [m["id"] for m in result["messages"]] == [last_id]
+
+
+def test_hidden_run_does_not_stall_backward_page(isolated_data_dir):
+    """Backward paging over a long hidden run returns both readable rows.
+
+    Readable id 1, hidden ids 2..401, readable id 402.
+    before=403, limit=2 returns ids 1 and 402, oldest first.
+    """
+    stores = _setup_stores(isolated_data_dir)
+    dd = str(isolated_data_dir)
+    ids = asyncio.run(_send_many(dd, "stallb", 1))
+    _make_hidden_run(stores, dd, "stallb", 401)
+    last_id = asyncio.run(_send_many(dd, "stallb", 1))[0]
+
+    result = asyncio.run(service.a2a_thread_messages(
+        thread="stallb", before=last_id + 1, limit=2, data_dir=dd,
+    ))
+    assert [m["id"] for m in result["messages"]] == [ids[0], last_id]
+
+
+# ---------------------------------------------------------------------------
+# RED-FIRST (task tsk-lcnsur): out-of-range int cursors must not raise
+# ---------------------------------------------------------------------------
+
+def test_out_of_range_int_cursors_do_not_raise(isolated_data_dir):
+    """Int cursors outside SQLite's 64-bit range never bind into the query.
+
+    after above the range -> empty page; before above the range -> no before
+    bound, newest `limit` messages with the highest id retained; after below
+    the range -> behaves like no after bound.
+    """
+    _setup_stores(isolated_data_dir)
+    dd = str(isolated_data_dir)
+    ids = asyncio.run(_send_many(dd, "oor", 10))
+
+    result = asyncio.run(service.a2a_thread_messages(
+        thread="oor", after=2 ** 63, limit=50, data_dir=dd,
+    ))
+    assert result["messages"] == []
+
+    result = asyncio.run(service.a2a_thread_messages(
+        thread="oor", before=2 ** 63, limit=3, data_dir=dd,
+    ))
+    assert [m["id"] for m in result["messages"]] == ids[-3:]
+    assert ids[-1] in [m["id"] for m in result["messages"]]
+
+    result = asyncio.run(service.a2a_thread_messages(
+        thread="oor", after=-(2 ** 63) - 1, limit=50, data_dir=dd,
+    ))
+    assert [m["id"] for m in result["messages"]] == ids

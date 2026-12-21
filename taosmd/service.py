@@ -1129,11 +1129,17 @@ async def a2a_thread_messages(
     Pages are served by the archive index in record order (id), so a single
     page asks SQLite only for the rows it needs instead of loading the whole
     thread. Rows hidden by an admin action, by supersession, or because their
-    channel was deleted are skipped; the scan keeps fetching further pages
-    until ``limit`` readable rows are found or the thread is exhausted (then
-    a short page is returned). Page boundaries walk by archive id, a strict
-    total order, so paging forward with ``after=`` never skips or repeats a
-    message across pages even when timestamps are out of record order.
+    channel was deleted are skipped without a cap; the scan keeps fetching
+    batches until ``limit`` readable rows are found or the thread is exhausted
+    (then a short page is returned). Page boundaries walk by archive id, a
+    strict total order, so paging forward with ``after=`` never skips or
+    repeats a message across pages even when timestamps are out of record order.
+
+    Int cursors outside SQLite's 64-bit range are normalised before being
+    bound: an ``after`` above the range returns an empty page, an ``after``
+    below the range is no bound, a ``before`` below the range returns an empty
+    page, and a ``before`` above the range is no bound (the paging direction
+    is unchanged). No out-of-range int is ever bound to the archive query.
 
     ``before=N`` alone returns the ``limit`` messages immediately before N,
     still listed oldest first by record order.
@@ -1159,17 +1165,44 @@ async def a2a_thread_messages(
 
     limit_i = max(1, min(limit, 200))
 
-    def _cursor_val(cursor):
+    INT64_MIN = -(2 ** 63)
+    INT64_MAX = 2 ** 63 - 1
+    _EMPTY = object()
+
+    def _cursor_val(cursor, kind):
+        """Normalise a cursor to an archive-query bound.
+
+        Int cursors outside SQLite's 64-bit range are normalised before any
+        parameter is bound: an ``after`` above the range forces an empty page,
+        an ``after`` below the range is no bound; a ``before`` below the range
+        forces an empty page, a ``before`` above the range is no bound.
+        Returns None for no bound, or ``_EMPTY`` when the page must be empty.
+        """
         if cursor is None:
             return None
         if isinstance(cursor, int):
+            if cursor < INT64_MIN:
+                return _EMPTY if kind == "before" else None
+            if cursor > INT64_MAX:
+                return _EMPTY if kind == "after" else None
             return ("id", cursor)
         if isinstance(cursor, float):
             return ("ts", cursor)
         return None
 
-    before_type, before_val = _cursor_val(before) or (None, None)
-    after_type, after_val = _cursor_val(after) or (None, None)
+    before_res = _cursor_val(before, "before")
+    after_res = _cursor_val(after, "after")
+    if before_res is _EMPTY or after_res is _EMPTY:
+        return {"thread": thread, "messages": []}
+    before_type, before_val = before_res or (None, None)
+    after_type, after_val = after_res or (None, None)
+
+    # Backward only when ``before`` is given without ``after``: the ``limit``
+    # messages immediately before the cursor, oldest first. Otherwise page
+    # forwards (oldest first), optionally bounded above by ``before``. The
+    # direction is set from the raw cursors so an out-of-range ``before``
+    # that normalises to no bound still keeps its direction.
+    backward = before is not None and after is None
 
     def _make_msg(row) -> dict | None:
         try:
@@ -1200,20 +1233,16 @@ async def a2a_thread_messages(
             msg["acked_by"] = data["acked_by"]
         return msg
 
-    # Backward only when ``before`` is given without ``after``: the ``limit``
-    # messages immediately before the cursor, oldest first. Otherwise page
-    # forwards (oldest first), optionally bounded above by ``before``.
-    backward = before_type is not None and after_type is None
-
     params: dict = {
         "event_type": EVENT_A2A,
         "app_id": thread,
-        "limit": limit_i,
+        "limit": max(limit_i, 50),
         "ascending": not backward,
         "order_by_id": True,
     }
     if backward:
-        params[f"before_{before_type}"] = before_val
+        if before_type is not None:
+            params[f"before_{before_type}"] = before_val
     else:
         if after_type:
             params[f"after_{after_type}"] = after_val
@@ -1223,17 +1252,15 @@ async def a2a_thread_messages(
     # ``id`` is a strict total order (the record sequence), so advancing the
     # cursor by id never skips or repeats rows across pages. Timestamps can
     # be out of record order, so a ts cursor bounds only the first batch;
-    # afterwards the scan walks by id. Each batch asks SQLite for at most
-    # ``limit_i`` rows and the scan stops at a fixed row budget, so a
-    # heavily-filtered thread cannot force a read of the whole thread.
+    # afterwards the scan walks by id. Each batch asks SQLite for a bounded
+    # number of rows and the scan keeps fetching batches until ``limit``
+    # readable rows are found or the archive returns no rows, so a run of
+    # hidden rows costs extra batches instead of stalling the page.
     messages: list[dict] = []
-    fetched = 0
-    scan_budget = max(200, limit_i * 8)
-    while len(messages) < limit_i and fetched < scan_budget:
+    while len(messages) < limit_i:
         rows = await archive.query(**params)
         if not rows:
             break
-        fetched += len(rows)
         for row in rows:
             msg = _make_msg(row)
             if msg is None:
