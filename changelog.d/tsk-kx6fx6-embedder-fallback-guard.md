@@ -23,6 +23,7 @@ Install `taosmd[onnx]` (for a sentence-transformers store, install `sentence-tra
 
 ### Known limitations
 
+- A store that records the ONNX embedder is refused while that embedder cannot load, even if it holds no vectors yet.
 - Rows that a fallback already wrote into a store are not found or repaired.
 - A store with no recorded embedder is protected by vector length only: two embedders with the same length are not told apart.
 - The length check does not cover late-interaction stores, or rows copied in by sync merge.
