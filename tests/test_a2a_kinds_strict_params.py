@@ -740,3 +740,68 @@ def test_http_a2a_receipts_blank_unknown_param_returns_400(live_server):
     assert status == 400, body
     assert "bogus" in body["error"]
 
+
+
+# ---------------------------------------------------------------------------
+# Gate (c): intent validation over HTTP
+# ---------------------------------------------------------------------------
+
+def test_http_a2a_send_intent_default_request(live_server):
+    """POST /a2a/send without intent -> receipt intent='request'."""
+    status, body = _post(
+        f"{live_server}/a2a/send",
+        {"from": "agentA", "body": "intent default", "thread": "intent-default"},
+    )
+    assert status == 200, body
+    assert body.get("intent") == "request"
+
+    status, body = _get(f"{live_server}/a2a/messages?thread=intent-default")
+    assert status == 200, body
+    assert body["messages"][0]["intent"] == "request"
+
+
+def test_http_a2a_send_intent_inform_roundtrips(live_server):
+    """POST with intent=inform -> receipt and read path carry intent='inform'."""
+    status, body = _post(
+        f"{live_server}/a2a/send",
+        {"from": "agentA", "body": "inform msg", "thread": "intent-inform",
+         "intent": "inform"},
+    )
+    assert status == 200, body
+    assert body["intent"] == "inform"
+
+    status, body = _get(f"{live_server}/a2a/messages?thread=intent-inform")
+    assert status == 200, body
+    assert body["messages"][0]["intent"] == "inform"
+
+
+def test_http_a2a_send_intent_bogus_returns_400(live_server):
+    """POST /a2a/send with an unknown intent must 400 naming the allowed set."""
+    status, body = _post(
+        f"{live_server}/a2a/send",
+        {"from": "agentA", "body": "msg", "thread": "intent-bad",
+         "intent": "bogus"},
+    )
+    assert status == 400, body
+    err = body["error"].lower()
+    assert "inform" in err and "request" in err
+
+
+def test_http_a2a_inbox_unhandled_excludes_intents(live_server):
+    """GET /a2a/inbox/unhandled never lists inform/done; a request is listed."""
+    _post(f"{live_server}/a2a/send",
+          {"from": "agentA", "body": "inform @alice", "thread": "intent-unhandled",
+           "intent": "inform"})
+    _post(f"{live_server}/a2a/send",
+          {"from": "agentA", "body": "done @alice", "thread": "intent-unhandled",
+           "intent": "done"})
+    status, req = _post(f"{live_server}/a2a/send",
+          {"from": "agentA", "body": "request @alice", "thread": "intent-unhandled",
+           "intent": "request"})
+    assert status == 200, req
+    assert req["intent"] == "request"
+
+    status, body = _get(
+        f"{live_server}/a2a/inbox/unhandled?consumer=alice&limit=1")
+    assert status == 200, body
+    assert [m["id"] for m in body["messages"]] == [req["id"]]

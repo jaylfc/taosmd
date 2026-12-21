@@ -1319,7 +1319,7 @@ def _crystals_stats(data_dir: str) -> dict:
         return {"total_crystals": 0, "with_lessons": 0}
 
 
-async def _store_stats(*, stores: dict, data_dir: str) -> dict:
+async def _store_stats(*, stores: dict, data_dir: str, arc_stats: dict | None = None) -> dict:
     """Per-store counts for the ``stores`` block of :func:`dashboard_stats`.
 
     kg, vector and archive come from the already-initialised stores. catalog
@@ -1348,15 +1348,21 @@ async def _store_stats(*, stores: dict, data_dir: str) -> dict:
         vector_block = {"count": 0}
 
     archive = stores.get("archive")
-    try:
-        arc_s = await archive.stats()
+    if arc_stats is not None:
         archive_block = {
-            "total_events": int(arc_s.get("total_events", 0)),
-            "disk_usage_mb": float(arc_s.get("disk_usage_mb", 0.0)),
+            "total_events": int(arc_stats.get("total_events", 0)),
+            "disk_usage_mb": float(arc_stats.get("disk_usage_mb", 0.0)),
         }
-    except Exception:
-        logger.warning("taosmd: archive stats failed", exc_info=True)
-        archive_block = {"total_events": 0, "disk_usage_mb": 0.0}
+    else:
+        try:
+            arc_s = await archive.stats()
+            archive_block = {
+                "total_events": int(arc_s.get("total_events", 0)),
+                "disk_usage_mb": float(arc_s.get("disk_usage_mb", 0.0)),
+            }
+        except Exception:
+            logger.warning("taosmd: archive stats failed", exc_info=True)
+            archive_block = {"total_events": 0, "disk_usage_mb": 0.0}
 
     return {
         "kg": kg_block,
@@ -1446,7 +1452,9 @@ async def dashboard_stats(*, scope: str | None = None, data_dir=None) -> dict:
         "top_agents": top_agents,
         "top_projects": top_projects,
         "recent_activity": recent,
-        "stores": await _store_stats(stores=stores, data_dir=stores["data_dir"]),
+        "stores": await _store_stats(
+            stores=stores, data_dir=stores["data_dir"], arc_stats=arc_stats
+        ),
     }
 
 
