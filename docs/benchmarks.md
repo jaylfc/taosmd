@@ -302,7 +302,7 @@ HyDE is an interesting opposite signal: small generators write *worse* hypotheti
 
 ### Cross-tier context (mixed metrics, clearly labelled)
 
-Other memory systems publish LoCoMo Judge numbers using `gpt-4o-mini` as the answer model — a much larger hosted model than our 9B quant. Not apples-to-apples with our same-tier numbers above.
+Other memory systems publish LoCoMo Judge numbers using `gpt-4o-mini` as the answer model, a much larger hosted model than our 9B quant. Not apples-to-apples with our same-tier numbers above.
 
 | System | Score | Generator | Notes |
 |---|---|---|---|
