@@ -330,6 +330,36 @@ def test_hidden_run_does_not_stall_backward_page(isolated_data_dir):
     assert [m["id"] for m in result["messages"]] == [ids[0], last_id]
 
 
+def test_backward_page_past_all_hidden_trailing_batch(isolated_data_dir):
+    """Backward paging must advance past an all-hidden trailing batch.
+
+    Readable message at the highest of 100 sent ids; the 99 below it are
+    superseded (hidden) and 200 admin_action rows sit above it (hidden).
+    before=large, limit=50 walks downward: skips the admin_action rows,
+    finds the readable message, then continues through the superseded
+    rows and exhausts. The last non-empty batch fetched is entirely
+    hidden; the cursor must still advance so the loop terminates with a
+    short page instead of looping forever.
+    """
+    stores = _setup_stores(isolated_data_dir)
+    dd = str(isolated_data_dir)
+
+    async def _setup():
+        ids = await _send_many(dd, "trail", 100)
+        readable_id = ids[-1]
+        for i in range(99):
+            await admin.a2a_admin_supersede_message(ids[i], data_dir=dd, stores=stores)
+        return readable_id
+
+    readable_id = asyncio.run(_setup())
+    _make_hidden_run(stores, dd, "trail", 200)
+
+    result = asyncio.run(service.a2a_thread_messages(
+        thread="trail", before=10 ** 12, limit=50, data_dir=dd,
+    ))
+    assert [m["id"] for m in result["messages"]] == [readable_id]
+
+
 # ---------------------------------------------------------------------------
 # RED-FIRST (task tsk-lcnsur): out-of-range int cursors must not raise
 # ---------------------------------------------------------------------------

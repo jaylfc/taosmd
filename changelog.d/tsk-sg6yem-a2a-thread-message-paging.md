@@ -11,7 +11,7 @@ gains id/timestamp cursor bounds (`after_id`, `before_id`, `after_ts`,
 for only the rows a page needs, walking by archive id (a strict total order)
 so pages never skip or repeat a message. `Archive.query` also accepts
 `order_by_id` so a thread walk can order by id alone (record order), which is
-what paging uses. A page reads at most `limit` rows per batch, plus further
+what paging uses. A page reads at most `max(limit, 50)` rows per batch, plus further
 batches only while the page is short of `limit` readable rows; hidden rows
 are skipped without a cap, so a page never comes back short while readable
 rows remain. Remote (`RemoteClient`) forwarding and `GET /a2a/messages` are
