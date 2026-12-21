@@ -1126,6 +1126,24 @@ async def a2a_thread_messages(
     ``before`` and ``after`` are message ids (int) or timestamps (float
     >= 1e9). ``limit`` defaults to 50, max 200.
 
+    Pages are served by the archive index in record order (id), so a single
+    page asks SQLite only for the rows it needs instead of loading the whole
+    thread. Rows hidden by an admin action, by supersession, or because their
+    channel was deleted are skipped without a cap; the scan keeps fetching
+    batches until ``limit`` readable rows are found or the thread is exhausted
+    (then a short page is returned). Page boundaries walk by archive id, a
+    strict total order, so paging forward with ``after=`` never skips or
+    repeats a message across pages even when timestamps are out of record order.
+
+    Int cursors outside SQLite's 64-bit range are normalised before being
+    bound: an ``after`` above the range returns an empty page, an ``after``
+    below the range is no bound, a ``before`` below the range returns an empty
+    page, and a ``before`` above the range is no bound (the paging direction
+    is unchanged). No out-of-range int is ever bound to the archive query.
+
+    ``before=N`` alone returns the ``limit`` messages immediately before N,
+    still listed oldest first by record order.
+
     When a remote server URL is configured the call is forwarded to
     :class:`~taosmd.remote.RemoteClient` transparently.
     """
@@ -1136,7 +1154,6 @@ async def a2a_thread_messages(
         )
     stores = await _api._ensure_stores(data_dir)
     archive = stores["archive"]
-    rows = await archive.query(event_type=EVENT_A2A, app_id=thread, limit=100_000)
 
     deleted: set[str] = set()
     superseded: set[int] = set()
@@ -1146,19 +1163,59 @@ async def a2a_thread_messages(
         deleted = _admin.deleted_channels()
         superseded = _admin.superseded_messages()
 
-    messages = []
-    for row in rows:
+    limit_i = max(1, min(limit, 200))
+
+    INT64_MIN = -(2 ** 63)
+    INT64_MAX = 2 ** 63 - 1
+    _EMPTY = object()
+
+    def _cursor_val(cursor, kind):
+        """Normalise a cursor to an archive-query bound.
+
+        Int cursors outside SQLite's 64-bit range are normalised before any
+        parameter is bound: an ``after`` above the range forces an empty page,
+        an ``after`` below the range is no bound; a ``before`` below the range
+        forces an empty page, a ``before`` above the range is no bound.
+        Returns None for no bound, or ``_EMPTY`` when the page must be empty.
+        """
+        if cursor is None:
+            return None
+        if isinstance(cursor, int):
+            if cursor < INT64_MIN:
+                return _EMPTY if kind == "before" else None
+            if cursor > INT64_MAX:
+                return _EMPTY if kind == "after" else None
+            return ("id", cursor)
+        if isinstance(cursor, float):
+            return ("ts", cursor)
+        return None
+
+    before_res = _cursor_val(before, "before")
+    after_res = _cursor_val(after, "after")
+    if before_res is _EMPTY or after_res is _EMPTY:
+        return {"thread": thread, "messages": []}
+    before_type, before_val = before_res or (None, None)
+    after_type, after_val = after_res or (None, None)
+
+    # Backward only when ``before`` is given without ``after``: the ``limit``
+    # messages immediately before the cursor, oldest first. Otherwise page
+    # forwards (oldest first), optionally bounded above by ``before``. The
+    # direction is set from the raw cursors so an out-of-range ``before``
+    # that normalises to no bound still keeps its direction.
+    backward = before is not None and after is None
+
+    def _make_msg(row) -> dict | None:
         try:
             data = json.loads(row.get("data_json", "{}"))
         except (json.JSONDecodeError, TypeError):
             data = {}
         if data.get("admin_action"):
-            continue
+            return None
         if row["id"] in superseded:
-            continue
+            return None
         msg_thread = data.get("thread") or row.get("app_id") or "general"
         if msg_thread in deleted:
-            continue
+            return None
         msg = {
             "id": row["id"],
             "ts": row["timestamp"],
@@ -1174,33 +1231,58 @@ async def a2a_thread_messages(
             msg["blocks"] = data["blocks"]
         if "acked_by" in data:
             msg["acked_by"] = data["acked_by"]
-        messages.append(msg)
+        return msg
 
-    def _cursor_val(cursor):
-        if cursor is None:
-            return None
-        if isinstance(cursor, int):
-            return ("id", cursor)
-        if isinstance(cursor, float):
-            return ("ts", cursor)
-        return None
+    params: dict = {
+        "event_type": EVENT_A2A,
+        "app_id": thread,
+        "limit": max(limit_i, 50),
+        "ascending": not backward,
+        "order_by_id": True,
+    }
+    if backward:
+        if before_type is not None:
+            params[f"before_{before_type}"] = before_val
+    else:
+        if after_type:
+            params[f"after_{after_type}"] = after_val
+        if before_type:
+            params[f"before_{before_type}"] = before_val
 
-    before_type, before_val = _cursor_val(before) or (None, None)
-    after_type, after_val = _cursor_val(after) or (None, None)
+    # ``id`` is a strict total order (the record sequence), so advancing the
+    # cursor by id never skips or repeats rows across pages. Timestamps can be
+    # out of record order, so a ts cursor filters every row on every batch
+    # while the scan walks by id; only after_id/before_id advance between
+    # batches (the ts bounds stay in ``params`` for every batch and are never
+    # popped). Each batch asks SQLite for a bounded number of rows and the
+    # scan keeps fetching batches until ``limit`` readable rows are found or
+    # the archive returns no rows, so a run of hidden rows costs extra
+    # batches instead of stalling the page. The cursor is advanced by the
+    # last id of every batch (the smallest id for backward paging, the
+    # largest for forward), so a fully hidden batch is skipped past and the
+    # scan can never stall or re-read a row.
+    messages: list[dict] = []
+    while len(messages) < limit_i:
+        rows = await archive.query(**params)
+        if not rows:
+            break
+        for row in rows:
+            msg = _make_msg(row)
+            if msg is None:
+                continue
+            if backward:
+                messages.insert(0, msg)
+            else:
+                messages.append(msg)
+            if len(messages) == limit_i:
+                break
+        last = rows[-1]
+        if backward:
+            params["before_id"] = last["id"]
+        else:
+            params["after_id"] = last["id"]
 
-    if before_type == "id":
-        messages = [m for m in messages if m["id"] < before_val]
-    elif before_type == "ts":
-        messages = [m for m in messages if m["ts"] < before_val]
-
-    if after_type == "id":
-        messages = [m for m in messages if m["id"] > after_val]
-    elif after_type == "ts":
-        messages = [m for m in messages if m["ts"] > after_val]
-
-    messages.sort(key=lambda m: (m["ts"], m["id"]))
-    limit_i = max(1, min(limit, 200))
-    messages = messages[:limit_i]
+    messages.sort(key=lambda m: m["id"])
     return {"thread": thread, "messages": messages}
 
 
