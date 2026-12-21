@@ -13,6 +13,7 @@ import pytest
 
 from taosmd import api as taosmd_api
 from taosmd.crystallize import CrystalStore
+from taosmd.session_catalog import SessionCatalog
 
 
 def _patch_embedder(stores: dict) -> None:
@@ -124,3 +125,76 @@ def test_stores_zeros_when_catalog_and_crystals_absent(data_dir):
     assert out["stores"]["crystals"] == {"total_crystals": 0, "with_lessons": 0}
     assert not (data_dir / "session-catalog.db").exists()
     assert not (data_dir / "crystals.db").exists()
+
+
+def test_stores_crystals_empty_lessons_reports_zero(data_dir):
+    """A crystal whose lessons are the empty '[]' sentinel reports with_lessons 0.
+
+    CrystalStore persists an empty lesson list as the literal '[]' (schema
+    default `lessons TEXT NOT NULL DEFAULT '[]'`, inserted via json.dumps), so
+    the with_lessons predicate `lessons != '[]'` must exclude it.
+    """
+    _setup_stores(data_dir)
+    db_path = data_dir / "crystals.db"
+    store = CrystalStore(db_path=str(db_path))
+    asyncio.run(store.init())
+    store._conn.execute(
+        """INSERT OR REPLACE INTO crystals
+           (id, session_id, agent_name, narrative, outcomes, lessons,
+            files_affected, turn_count, duration_seconds, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            "c-empty",
+            "s1",
+            "agent",
+            "narrative",
+            "[]",
+            "[]",
+            "[]",
+            1,
+            0.0,
+            time.time(),
+        ),
+    )
+    store._conn.commit()
+    asyncio.run(store.close())
+
+    out = asyncio.run(taosmd_api.dashboard_stats(data_dir=str(data_dir)))
+    assert out["stores"]["crystals"] == {"total_crystals": 1, "with_lessons": 0}
+
+
+def test_stores_catalog_counts_populated_db(data_dir):
+    """An existing session-catalog.db reports its real total_sessions, not 0."""
+    _setup_stores(data_dir)
+    cat_db = data_dir / "session-catalog.db"
+    catalog = SessionCatalog(db_path=str(cat_db))
+    asyncio.run(catalog.init())
+    catalog._conn.execute(
+        """INSERT INTO sessions
+           (date, start_time, end_time, topic, description, category,
+            archive_file, line_start, line_end, split_file, turn_count,
+            tier, partial, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            "2026-01-01",
+            1.0,
+            2.0,
+            "topic",
+            "description",
+            "other",
+            "archive.jsonl",
+            1,
+            5,
+            "",
+            3,
+            1,
+            0,
+            time.time(),
+        ),
+    )
+    catalog._conn.commit()
+    asyncio.run(catalog.close())
+
+    out = asyncio.run(taosmd_api.dashboard_stats(data_dir=str(data_dir)))
+    assert out["stores"]["catalog"] == {"total_sessions": 1}
+    assert isinstance(out["stores"]["catalog"]["total_sessions"], int)
