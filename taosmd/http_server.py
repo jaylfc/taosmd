@@ -2790,19 +2790,19 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     for i, block in enumerate(blocks):
                         if not isinstance(block, dict):
                             raise _BadRequest(f"'blocks[{i}]' must be an object")
-                serialized = json.dumps(
-                    {
-                        "from": from_,
-                        "body": body_text,
-                        "thread": thread,
-                        "reply_to": reply_to,
-                        "refs": refs,
-                        "blocks": blocks,
-                        "kind": kind,
-                        "intent": intent,
-                        "recipient": recipient,
-                    }
-                )
+                serialized_dict = {
+                    "from": from_,
+                    "body": body_text,
+                    "thread": thread,
+                    "reply_to": reply_to,
+                    "refs": refs,
+                    "blocks": blocks,
+                    "kind": kind,
+                    "recipient": recipient,
+                }
+                if intent in ("inform", "done"):
+                    serialized_dict["intent"] = intent
+                serialized = json.dumps(serialized_dict)
                 if len(serialized.encode("utf-8")) > _A2A_MAX_MESSAGE_BYTES:
                     raise _BadRequest("envelope exceeds 64KB limit")
             # Import writes history, so it needs a verified principal in every
@@ -3125,10 +3125,17 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 ]
             exclude_acked_by = exclude_acked_by_raw if exclude_acked_by_raw else None
             exclude_intents_raw = (qs.get("exclude_intents") or [None])[0]
-            exclude_intents = (
-                frozenset(s.strip() for s in exclude_intents_raw.split(",") if s.strip())
-                if exclude_intents_raw else None
-            )
+            exclude_intents = None
+            if exclude_intents_raw:
+                exclude_intents = [
+                    v.strip() for v in exclude_intents_raw.split(",") if v.strip()
+                ]
+                for value in exclude_intents:
+                    if value not in _A2A_INTENTS:
+                        raise _BadRequest(
+                            f"'exclude_intents' must be one of {sorted(_A2A_INTENTS)}; got {value!r}"
+                        )
+                exclude_intents = frozenset(exclude_intents)
             messages = runner.run(
                 service.a2a_inbox(
                     consumer,

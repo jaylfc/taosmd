@@ -522,7 +522,7 @@ async def a2a_send(
         raise ValueError(
             f"'kind' must be one of {sorted(_A2A_KINDS)}; got {kind!r}"
         )
-    if intent not in _A2A_INTENTS:
+    if not isinstance(intent, str) or intent not in _A2A_INTENTS:
         raise ValueError(
             f"'intent' must be one of {sorted(_A2A_INTENTS)}; got {intent!r}"
         )
@@ -654,7 +654,7 @@ async def a2a_import(
             raise ValueError(
                 f"'kind' must be one of {sorted(_A2A_KINDS)}; got {kind!r}"
             )
-        if intent not in _A2A_INTENTS:
+        if not isinstance(intent, str) or intent not in _A2A_INTENTS:
             raise ValueError(
                 f"'intent' must be one of {sorted(_A2A_INTENTS)}; got {intent!r}"
             )
