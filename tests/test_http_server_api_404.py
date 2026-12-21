@@ -185,22 +185,22 @@ def _extract_dispatcher_roots(text: str) -> set[str]:
 
     roots: set[str] = set()
 
-    # path == "/xxx"
-    for m in re.finditer(r'path\s+==\s+"(/[^"]+)"', text):
-        seg = m.group(1).lstrip("/").split("/")[0]
+    # path == "/xxx"  (single or double quotes, matching close)
+    for m in re.finditer(r"""path\s+==\s+(['"])(/[^'"]+)\1""", text):
+        seg = m.group(2).lstrip("/").split("/")[0]
         if seg and seg not in {"", "ui"}:
             roots.add(seg)
 
     # path.startswith("/xxx")  -- a dot (with optional spaces) before startswith
-    for m in re.finditer(r'path\s*\.\s*startswith\s*\(\s*"(/[^"]+)"\s*\)', text):
-        seg = m.group(1).lstrip("/").split("/")[0]
+    for m in re.finditer(r"""path\s*\.\s*startswith\s*\(\s*(['"])(/[^'"]+)\1\s*\)""", text):
+        seg = m.group(2).lstrip("/").split("/")[0]
         if seg and seg not in {"", "ui"}:
             roots.add(seg)
 
     # path in ("/xxx", "/yyy", ...)  -- collect every quoted literal in the group
     for m in re.finditer(r'path\s+in\s*\(([^)]*)\)', text):
-        for lit in re.finditer(r'"(/[^"]+)"', m.group(1)):
-            seg = lit.group(1).lstrip("/").split("/")[0]
+        for lit in re.finditer(r"""(['"])(/[^'"]+)\1""", m.group(1)):
+            seg = lit.group(2).lstrip("/").split("/")[0]
             if seg and seg not in {"", "ui"}:
                 roots.add(seg)
 
@@ -217,7 +217,7 @@ def _dispatcher_roots_from_file() -> set[str]:
 
     from taosmd import http_server
 
-    return _extract_dispatcher_roots(Path(http_server.__file__).read_text())
+    return _extract_dispatcher_roots(Path(http_server.__file__).read_text(encoding="utf-8"))
 
 
 def test_extract_dispatcher_roots_sees_every_form():
@@ -233,6 +233,19 @@ def test_extract_dispatcher_roots_sees_every_form():
         return "spa"
 '''
     assert _extract_dispatcher_roots(sample) == {"one", "two", "three", "four"}
+
+
+def test_extract_dispatcher_roots_sees_single_quoted_routes():
+    """The extractor must also see route literals written with single quotes."""
+    sample = '''def _fake(method, path):
+    if method == "GET" and path == '/five':
+        return "five"
+    if method == "GET" and path.startswith('/six/'):
+        return "six"
+    if method == "GET" and path in ('/seven', "/eight"):
+        return "seven-or-eight"
+'''
+    assert _extract_dispatcher_roots(sample) == {"five", "six", "seven", "eight"}
 
 
 def test_drift_guard_api_roots_subset():
