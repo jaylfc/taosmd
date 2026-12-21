@@ -146,15 +146,16 @@ Endpoints
 ``GET  /shelves?project=``                                 -> ``{"shelves": [...]}``
 ``GET  /pending?agent=``                                   -> ``{"pending": [...]}``
 ``POST /pending/resolve``  ``{"id", "decision", "note"?}`` -> resolve result
-``POST /a2a/send``         ``{"from", "body", "thread"?, "reply_to"?, "refs"?, "blocks"?}`` -> send receipt
+``POST /a2a/send``         ``{"from", "body", "thread"?, "reply_to"?, "kind"?, "intent"?, "refs"?, "blocks"?}`` -> send receipt
                             ``refs``: optional list (<=8) of ``{"kind": doc|report|spec|log, "title", "uri", "sha256"?, "doc_id"?, "version"?, "for"?, "summary"?}``
                             ``blocks``: optional list of arbitrary objects (no schema validation); when present, ``body`` must be non-empty
+                            ``kind``: optional chat|alarm|ack|digest|receipt|review|system (default chat); ``intent``: optional request|inform|done (default request), stating whether the message asks for an answer, only informs, or reports finished work
 ``GET  /a2a/messages``     ``?thread=&since=&limit=&fields=&format=``  -> ``{"messages": [...]}`` (``fields=id,sender,body`` projects keys; ``format=ndjson`` emits one message per line; ``since`` is an epoch timestamp in seconds, not a message id; values below 1e9 return 400)
 ``GET  /a2a/mentions``    ``?since=&limit=&reader=``                  -> ``{"messages": [...]}`` (requires registry auth; ``reader`` is derived from the verified token ``sub``, or supplied as a query parameter when no verifier is configured)
 ``GET  /a2a/inbox``       ``?consumer=&limit=&include_kinds=&exclude_acked_by=``         -> ``{"messages": [...]}`` (``consumer`` is derived from the verified token ``sub`` when registry auth is configured; otherwise required as a query parameter; ``exclude_acked_by`` omits messages whose ``acked_by`` list contains the named principal)
 ``POST /a2a/inbox/advance`` ``{"to_id": int}``                           -> ``{"ok": true}`` (principal derived from the verified token ``sub``)
 ``POST /a2a/ack``          ``{"message_id": int}``                      -> ``{"id", "acked_by", "ok"}`` (``by`` derived from the verified token ``sub``)
-``GET  /a2a/inbox/unhandled`` ``?consumer=&limit=``                     -> ``{"messages": [...]}`` (composed query: mentions past cursor minus acks)
+``GET  /a2a/inbox/unhandled`` ``?consumer=&limit=``                     -> ``{"messages": [...]}`` (composed query: mentions past cursor minus acks; never lists inform or done mail, which needs no answer)
 ``GET  /a2a/stream``       ``?thread=&since=``             -> SSE stream (text/event-stream); ``since`` is an epoch timestamp in seconds, not a message id; values below 1e9 return 400
 ``GET  /a2a/threads``      ``?principal=``                  -> ``{"threads": [...]}`` thread list for the principal, ordered by latest activity desc; each entry has ``thread``, ``kind``, ``participants``, ``last_message: {id, ts, from, body_preview}`` (see notes below)
 ``GET  /a2a/threads/{thread}/messages`` ``?before=&after=&limit=`` -> ``{"thread", "messages": [...]}`` cursor-paginated message envelope, oldest-first
@@ -313,6 +314,7 @@ DEFAULT_PORT = 7900
 
 # A2A envelope field limits (taOSmd #211)
 _A2A_REF_KINDS = frozenset({"doc", "report", "spec", "log"})
+_A2A_INTENTS = frozenset({"request", "inform", "done"})
 _A2A_MAX_REFS = 8
 _A2A_MAX_MESSAGE_BYTES = 64 * 1024  # 64 KB total (body+refs+blocks)
 _A2A_MAX_IMPORT_BATCH = 100
@@ -2509,6 +2511,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             kind = body.get("kind", "chat")
             if kind is None:
                 kind = "chat"
+            intent = body.get("intent", "request")
+            if intent is None:
+                intent = "request"
             alarm_key = body.get("alarm_key")
             alarm_fingerprint = body.get("alarm_fingerprint")
             if not isinstance(from_, str) or not from_:
@@ -2516,6 +2521,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             if not isinstance(kind, str) or kind not in _A2A_KINDS:
                 raise _BadRequest(
                     f"'kind' must be one of {sorted(_A2A_KINDS)}; got {kind!r}"
+                )
+            if not isinstance(intent, str) or intent not in _A2A_INTENTS:
+                raise _BadRequest(
+                    f"'intent' must be one of {sorted(_A2A_INTENTS)}; got {intent!r}"
                 )
             # --- Envelope field validation (taOSmd #211) ---
             # refs: optional list of dicts, <=8 items, kind in the enum.
@@ -2679,6 +2688,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                         refs=refs,
                         blocks=blocks,
                         kind=kind,
+                        intent=intent,
                         alarm_key=alarm_key,
                         alarm_fingerprint=alarm_fingerprint,
                         data_dir=data_dir,
@@ -2712,6 +2722,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 kind = envelope.get("kind", "chat")
                 if kind is None:
                     kind = "chat"
+                intent = envelope.get("intent", "request")
+                if intent is None:
+                    intent = "request"
                 recipient = envelope.get("recipient")
                 if not isinstance(from_, str) or not from_:
                     raise _BadRequest(
@@ -2728,6 +2741,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 if not isinstance(kind, str) or kind not in _A2A_KINDS:
                     raise _BadRequest(
                         f"'kind' must be one of {sorted(_A2A_KINDS)}; got {kind!r}"
+                    )
+                if not isinstance(intent, str) or intent not in _A2A_INTENTS:
+                    raise _BadRequest(
+                        f"'intent' must be one of {sorted(_A2A_INTENTS)}; got {intent!r}"
                     )
                 if refs is not None:
                     if not isinstance(refs, list):
@@ -2759,6 +2776,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                         "refs": refs,
                         "blocks": blocks,
                         "kind": kind,
+                        "intent": intent,
                         "recipient": recipient,
                     }
                 )

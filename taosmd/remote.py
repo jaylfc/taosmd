@@ -233,17 +233,18 @@ class RemoteClient:
         reply_to: str | None = None,
         refs: list | None = None,
         blocks: list | None = None,
+        intent: str = "request",
         alarm_key: str | None = None,
         alarm_fingerprint: str | None = None,
         **_opts,
     ) -> dict:
         """POST /a2a/send: post a message to the remote A2A bus.
 
-        Returns the send receipt ``{"id", "from", "thread", "reply_to"}``
+        Returns the send receipt ``{"id", "from", "thread", "reply_to", "kind", "intent"}``
         plus ``refs``/``blocks``/``alarm_key``/``alarm_fingerprint``
         when supplied.
         """
-        payload: dict = {"from": sender, "body": body, "thread": thread}
+        payload: dict = {"from": sender, "body": body, "thread": thread, "intent": intent}
         if reply_to is not None:
             payload["reply_to"] = reply_to
         if refs is not None:
