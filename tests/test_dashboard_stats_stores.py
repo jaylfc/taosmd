@@ -7,11 +7,16 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import threading
 import time
+import urllib.error
+import urllib.request
 
 import pytest
 
 from taosmd import api as taosmd_api
+from taosmd import http_server
 from taosmd.crystallize import CrystalStore
 from taosmd.session_catalog import SessionCatalog
 
@@ -198,3 +203,85 @@ def test_stores_catalog_counts_populated_db(data_dir):
     out = asyncio.run(taosmd_api.dashboard_stats(data_dir=str(data_dir)))
     assert out["stores"]["catalog"] == {"total_sessions": 1}
     assert isinstance(out["stores"]["catalog"]["total_sessions"], int)
+
+
+def _get(url: str) -> tuple[int, dict]:
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode())
+
+
+def test_dashboard_stats_default_data_dir_reports_zero_stores(monkeypatch, tmp_path):
+    """dashboard_stats() with no data_dir works on the default install (HOME/.taosmd).
+
+    data_dir=None everywhere: HOME monkeypatched to tmp_path, TAOSMD_DATA_DIR
+    removed. On 66871fe4 this raises TypeError in _catalog_stats/_crystals_stats
+    because Path(None) runs outside their try.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("TAOSMD_DATA_DIR", raising=False)
+    monkeypatch.setattr(taosmd_api, "_stores_cache", {})
+    stores = asyncio.run(taosmd_api._ensure_stores(None))
+    _patch_embedder(stores)
+    try:
+        out = asyncio.run(taosmd_api.dashboard_stats())
+    finally:
+        for store in (stores.get("archive"), stores.get("vector"), stores.get("kg")):
+            if store and hasattr(store, "close"):
+                try:
+                    asyncio.run(store.close())
+                except Exception:
+                    pass
+    s = out["stores"]
+    assert set(s) == {"kg", "vector", "archive", "catalog", "crystals"}
+    assert s["catalog"] == {"total_sessions": 0}
+    assert isinstance(s["catalog"]["total_sessions"], int)
+    assert s["crystals"] == {"total_crystals": 0, "with_lessons": 0}
+    assert isinstance(s["crystals"]["total_crystals"], int)
+    assert isinstance(s["crystals"]["with_lessons"], int)
+
+
+def test_stats_endpoint_default_data_dir_returns_stores_block(monkeypatch, tmp_path):
+    """GET /stats on a server started with data_dir=None (default install).
+
+    HOME at tmp_path, TAOSMD_DATA_DIR removed, server built with
+    make_server(host, port, None). On 66871fe4 the handler raises TypeError
+    inside _store_stats and the request returns 500.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("TAOSMD_DATA_DIR", raising=False)
+    monkeypatch.setattr(taosmd_api, "_stores_cache", {})
+
+    httpd = http_server.make_server("127.0.0.1", 0, data_dir=None)
+    stores = httpd.service_loop.run(taosmd_api._ensure_stores(None))
+    _patch_embedder(stores)
+    host, port = httpd.server_address[:2]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, body = _get(f"http://{host}:{port}/stats")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+        httpd.service_loop.close()
+        for store in (stores.get("archive"), stores.get("vector"), stores.get("kg")):
+            if store and hasattr(store, "close"):
+                try:
+                    httpd.service_loop.run(store.close())
+                except Exception:
+                    pass
+
+    assert status == 200, body
+    assert set(body["stores"]) == {"kg", "vector", "archive", "catalog", "crystals"}
+    assert body["stores"]["catalog"] == {"total_sessions": 0}
+    assert isinstance(body["stores"]["catalog"]["total_sessions"], int)
+    assert body["stores"]["crystals"] == {"total_crystals": 0, "with_lessons": 0}
+    assert isinstance(body["stores"]["crystals"]["total_crystals"], int)
+    assert isinstance(body["stores"]["crystals"]["with_lessons"], int)

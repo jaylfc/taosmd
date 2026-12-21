@@ -1443,7 +1443,7 @@ async def dashboard_stats(*, scope: str | None = None, data_dir=None) -> dict:
         "top_agents": top_agents,
         "top_projects": top_projects,
         "recent_activity": recent,
-        "stores": await _store_stats(stores=stores, data_dir=data_dir),
+        "stores": await _store_stats(stores=stores, data_dir=stores["data_dir"]),
     }
 
 
