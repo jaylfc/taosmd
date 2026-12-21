@@ -471,7 +471,7 @@ Comparison to published systems on the same dataset:
 
 | System | Reported Single-hop | Reported judge | Our equivalent (gemma4:e2b judge) |
 |---|---|---|---|
-| EMem | 0.83 (gpt-4o-mini) | gpt-4o-mini | unknown — would need to bench |
+| EMem | 0.83 (gpt-4o-mini) | gpt-4o-mini | unknown, would need to bench |
 
 Sources: EMem 0.830 and Nemori 0.821 are Table 2 (gpt-4o-mini block) of the [EMem paper, arXiv 2511.17208](https://arxiv.org/abs/2511.17208) v2, 2025-12-11; Nemori's own paper ([arXiv 2508.03341](https://arxiv.org/abs/2508.03341) v4, 2026-04-16) reports 81.9. An earlier version of this table gave Nemori as about 0.78 (corrected 2026-12-21).
 | Nemori | 0.82 (gpt-4o-mini) | gpt-4o-mini | unknown |
