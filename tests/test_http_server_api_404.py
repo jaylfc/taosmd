@@ -242,6 +242,8 @@ def test_drift_guard_api_roots_subset():
     but forgotten from _API_ROOTS, unknown GET paths under it will incorrectly
     serve the SPA instead of returning JSON 404.
     """
+    from taosmd import http_server
+
     dispatcher_roots = _dispatcher_roots_from_file()
     api_roots = http_server._API_ROOTS
     assert dispatcher_roots <= api_roots, (
