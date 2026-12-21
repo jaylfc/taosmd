@@ -14,6 +14,7 @@ RED-FIRST for tsk-hjxnmv: these tests fail on master.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import threading
 import urllib.error
@@ -282,3 +283,49 @@ def test_mentions_feed_returns_intent(intent_data_dir):
     _send(intent_data_dir, "agentA", "hi @bob", intent="inform")
     rows = asyncio.run(service.a2a_mentions_feed("bob", data_dir=str(intent_data_dir)))
     assert rows[0]["intent"] == "inform"
+
+
+# ---------------------------------------------------------------------------
+# (g) import dedup key: an envelope imported with no intent hashes to the same
+# key as master, so a replay of a pre-upgrade import is deduped. CodeRabbit
+# finding: adding an "intent" key to the dedup dict changed the key for the
+# default intent.
+# ---------------------------------------------------------------------------
+
+def _master_key(f: str, b: str, t: str) -> str:
+    return hashlib.sha256(
+        json.dumps({
+            "from": f, "body": b, "thread": t,
+            "reply_to": None, "refs": None, "blocks": None,
+            "kind": "chat", "recipient": None,
+        }).encode(),
+    ).hexdigest()
+
+
+def _archive_for(data_dir):
+    return asyncio.run(taosmd_api._ensure_stores(str(data_dir)))["archive"]
+
+
+def test_import_request_envelope_dedup_key_matches_master(intent_data_dir):
+    _setup_stores(intent_data_dir)
+    archive = _archive_for(intent_data_dir)
+    envelope = {"from": "agentA", "body": "legacy replay", "thread": "general"}
+    key = _master_key("agentA", "legacy replay", "general")
+    asyncio.run(archive.record_import_dedup(key, 1))
+
+    result = asyncio.run(service.a2a_import([envelope], data_dir=str(intent_data_dir)))
+    assert result["imported"] == 0, result
+    assert result["deduped"] == 1, result
+
+
+def test_import_inform_envelope_does_not_match_legacy_key(intent_data_dir):
+    _setup_stores(intent_data_dir)
+    archive = _archive_for(intent_data_dir)
+    envelope = {"from": "agentA", "body": "inform replay", "thread": "general"}
+    key = _master_key("agentA", "inform replay", "general")
+    asyncio.run(archive.record_import_dedup(key, 1))
+
+    result = asyncio.run(service.a2a_import(
+        [{**envelope, "intent": "inform"}], data_dir=str(intent_data_dir)))
+    assert result["imported"] == 1, result
+    assert result["deduped"] == 0, result

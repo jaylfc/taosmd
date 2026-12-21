@@ -5,7 +5,8 @@
 
 ### Upgrade
 
-- Old messages whose stored data has no ``intent`` key read back as ``request``; no migration is needed. Messages sent before this change keep their old behaviour on plain ``/a2a/inbox`` (it does not filter intents) but never appear on ``/a2a/inbox/unhandled`` as an actionable item.
+- Old messages whose stored data has no ``intent`` key read back as ``request``; no migration is needed. Messages sent before this change keep their old behaviour on plain ``/a2a/inbox`` (it does not filter intents) and they still appear on ``/a2a/inbox/unhandled`` unless the existing cursor or acknowledgement filters exclude them.
+- The import dedup key is unchanged for ``request`` envelopes (including those sent before this change), so a replay of an envelope that was imported before the upgrade is still deduped rather than imported a second time.
 
 ### Rollback
 

@@ -665,9 +665,14 @@ async def a2a_import(
                 raise ValueError(f"'refs' must have at most {_A2A_MAX_REFS} items")
         if blocks is not None and not isinstance(blocks, list):
             raise ValueError("'blocks' must be a list")
-        serialized = json.dumps(
-            {"from": from_, "body": body, "thread": thread, "reply_to": reply_to, "refs": refs, "blocks": blocks, "kind": kind, "intent": intent, "recipient": recipient}
-        )
+        dedup = {
+            "from": from_, "body": body, "thread": thread,
+            "reply_to": reply_to, "refs": refs, "blocks": blocks,
+            "kind": kind, "recipient": recipient,
+        }
+        if intent in ("inform", "done"):
+            dedup["intent"] = intent
+        serialized = json.dumps(dedup)
         if len(serialized.encode("utf-8")) > _A2A_MAX_MESSAGE_BYTES:
             raise ValueError("envelope exceeds 64KB limit")
         key = hashlib.sha256(serialized.encode()).hexdigest()
