@@ -1,0 +1,264 @@
+"""Tests for taosmd.close_stores(), the public release of the cached stores."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import sqlite3
+import threading
+
+import pytest
+
+import taosmd
+from taosmd import api as taosmd_api
+from taosmd.vector_memory import VectorMemory
+
+DB_FILES = (
+    "archive-index.db",
+    "vector-memory.db",
+    "knowledge-graph.db",
+    "claims.db",
+    "a2a-mentions.db",
+    "a2a-receipts.db",
+)
+TEXT = "Jay keeps the green tea in the second drawer."
+
+
+@pytest.fixture(autouse=True)
+def clean_cache(monkeypatch):
+    """A fresh cache and lock per test, and an embedder that needs no model.
+
+    The embedder really suspends, so a running search or ingest yields to the
+    event loop the way it does with a remote embed server. The lock is replaced
+    because an asyncio.Lock stays bound to the loop that first contended it.
+    """
+
+    async def _embed(self, text: str, task: str = "search_document") -> list[float]:
+        await asyncio.sleep(0.001)
+        return [b / 255.0 for b in hashlib.sha256(text.encode("utf-8")).digest()[:8]]
+
+    monkeypatch.setattr(VectorMemory, "embed", _embed)
+    monkeypatch.setattr(taosmd_api, "_stores_cache", {})
+    monkeypatch.setattr(taosmd_api, "_stores_lock", asyncio.Lock())
+
+
+def _locked_files(data_dir) -> list[str]:
+    """The store databases some other connection still holds open."""
+    held = []
+    for name in DB_FILES:
+        conn = sqlite3.connect(data_dir / name, timeout=0)
+        try:
+            conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+            conn.execute("BEGIN EXCLUSIVE")
+            conn.rollback()
+        except sqlite3.OperationalError as exc:
+            assert "locked" in str(exc) or "busy" in str(exc), exc
+            held.append(name)
+        finally:
+            conn.close()
+    return held
+
+
+async def _ingest(data_dir):
+    await taosmd.ingest(TEXT, agent="a", data_dir=data_dir)
+
+
+async def _search(data_dir):
+    return await taosmd.search("green tea", agent="a", data_dir=data_dir)
+
+
+def _texts(hits) -> list[str]:
+    return [hit["text"] for hit in hits]
+
+
+def test_close_releases_every_sqlite_file(tmp_path):
+    async def run():
+        await _ingest(tmp_path)
+        assert await _search(tmp_path)
+        assert _locked_files(tmp_path) == list(DB_FILES)
+        await taosmd.close_stores(tmp_path)
+        assert _locked_files(tmp_path) == []
+
+    asyncio.run(run())
+
+
+def test_close_counts_once_then_zero(tmp_path):
+    async def run():
+        await _search(tmp_path / "d")
+        assert await taosmd.close_stores(tmp_path / "d") == 1
+        assert await taosmd.close_stores(tmp_path / "d") == 0
+        assert await taosmd.close_stores(tmp_path / "never") == 0
+        assert await taosmd.close_stores() == 0
+        assert not (tmp_path / "never").exists()
+
+    asyncio.run(run())
+
+
+def test_data_dir_is_resolved_like_the_other_calls(tmp_path, monkeypatch):
+    monkeypatch.setenv("TAOSMD_DATA_DIR", str(tmp_path / "env"))
+
+    async def run():
+        await taosmd.search("tea", agent="a")
+        assert await taosmd.close_stores(f"{tmp_path / 'env'}/") == 1
+        await taosmd.search("tea", agent="a")
+        assert await taosmd.close_stores() == 1
+
+    asyncio.run(run())
+
+
+def test_search_reopens_with_the_same_results(tmp_path):
+    async def run():
+        await _ingest(tmp_path)
+        before = _texts(await _search(tmp_path))
+        assert before
+        assert await taosmd.close_stores(tmp_path) == 1
+        assert _texts(await _search(tmp_path)) == before
+        answer = await taosmd.answer_context(
+            "green tea", agent="a", data_dir=tmp_path, budget_tokens=500
+        )
+        assert "second drawer" in answer["context"]
+        assert await taosmd.close_stores(tmp_path) == 1
+
+    asyncio.run(run())
+
+
+def test_close_all_data_dirs(tmp_path):
+    one, two = tmp_path / "one", tmp_path / "two"
+
+    async def run():
+        await _search(one)
+        await _search(two)
+        assert await taosmd.close_stores(None) == 2
+        assert _locked_files(one) == []
+        assert _locked_files(two) == []
+
+    asyncio.run(run())
+
+
+def test_close_and_search_together(tmp_path):
+    async def run():
+        await _ingest(tmp_path)
+        expected = _texts(await _search(tmp_path))
+        for i in range(50):
+            calls = [taosmd.close_stores(tmp_path), _search(tmp_path)]
+            # Both orders: close first, and close while a search is running.
+            if i % 2:
+                calls.reverse()
+            results = await asyncio.gather(*calls)
+            hits = results[0] if i % 2 else results[1]
+            assert _texts(hits) == expected
+        await taosmd.close_stores(tmp_path)
+        assert _locked_files(tmp_path) == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        _search,
+        _ingest,
+        lambda d: taosmd.ingest_batch(
+            [{"text": TEXT, "source_id": "s1"}], agent="a", data_dir=d
+        ),
+    ],
+    ids=["search", "ingest", "ingest_batch"],
+)
+def test_close_waits_for_a_running_call(tmp_path, monkeypatch, operation):
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+        fake = VectorMemory.embed
+
+        async def _gated(self, text, task="search_document"):
+            started.set()
+            await release.wait()
+            return await fake(self, text, task)
+
+        # Something to search, so the running search reaches the embedder.
+        await _ingest(tmp_path)
+        monkeypatch.setattr(VectorMemory, "embed", _gated)
+        running = asyncio.create_task(operation(tmp_path))
+        await started.wait()
+        closing = asyncio.create_task(taosmd.close_stores(tmp_path))
+        await asyncio.sleep(0.05)
+        assert not closing.done()
+        release.set()
+        await running
+        assert await closing == 1
+        assert _locked_files(tmp_path) == []
+
+    asyncio.run(run())
+
+
+def test_cancelled_wait_closes_nothing(tmp_path, monkeypatch):
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+        fake = VectorMemory.embed
+
+        async def _gated(self, text, task="search_document"):
+            started.set()
+            await release.wait()
+            return await fake(self, text, task)
+
+        await _ingest(tmp_path)
+        monkeypatch.setattr(VectorMemory, "embed", _gated)
+        running = asyncio.create_task(_search(tmp_path))
+        await started.wait()
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(taosmd.close_stores(tmp_path), 0.05)
+        release.set()
+        assert await running
+        assert await taosmd.close_stores(tmp_path) == 1
+        assert _locked_files(tmp_path) == []
+
+    asyncio.run(run())
+
+
+def test_one_failing_close_does_not_stop_the_others(tmp_path):
+    async def run():
+        await _search(tmp_path)
+        stores = await taosmd_api._ensure_stores(tmp_path)
+        vector_close = stores["vector"].close
+
+        async def _boom():
+            await vector_close()
+            raise RuntimeError("boom")
+
+        stores["vector"].close = _boom
+        with pytest.raises(RuntimeError, match="boom"):
+            await taosmd.close_stores(tmp_path)
+        assert _locked_files(tmp_path) == []
+        assert await taosmd.close_stores(tmp_path) == 0
+
+    asyncio.run(run())
+
+
+def test_wrong_thread_is_refused_and_nothing_is_closed(tmp_path):
+    async def run():
+        await _search(tmp_path)
+
+    asyncio.run(run())
+    errors: list[BaseException] = []
+
+    def _close_elsewhere():
+        try:
+            asyncio.run(taosmd.close_stores(tmp_path))
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=_close_elsewhere)
+    thread.start()
+    thread.join()
+    assert [type(e) for e in errors] == [RuntimeError]
+    assert _locked_files(tmp_path) == list(DB_FILES)
+    assert asyncio.run(taosmd.close_stores(tmp_path)) == 1
+
+
+def test_remote_server_configured_returns_zero(tmp_path):
+    (tmp_path / "config.json").write_text(
+        json.dumps({"server_url": "http://memory.invalid:7900"})
+    )
+    assert asyncio.run(taosmd.close_stores(tmp_path)) == 0
+    assert asyncio.run(taosmd.close_stores()) == 0
+    assert [p.name for p in tmp_path.iterdir()] == ["config.json"]

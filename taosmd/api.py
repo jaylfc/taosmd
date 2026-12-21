@@ -21,11 +21,14 @@ reach it. Search returns hits in the agent-rules-contract shape:
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 import json
 import logging
 import math
 import os
 import sqlite3
+import threading
 import time
 from collections.abc import Iterable
 from datetime import datetime, timezone
@@ -39,6 +42,11 @@ logger = logging.getLogger(__name__)
 _DEFAULT_DATA_DIR = os.path.expanduser("~/.taosmd")
 _stores_lock = asyncio.Lock()
 _stores_cache: dict[str, dict] = {}
+# The (data dir, stores) pairs the running search / ingest holds; close_stores
+# waits for them before closing anything.
+_held_stores: contextvars.ContextVar[list | None] = contextvars.ContextVar(
+    "taosmd_held_stores", default=None
+)
 # One lock per (data_dir, agent) serialises the ingest check-then-write so two
 # concurrent ingests of the same (agent, source_id) store exactly one row.
 # The key is (data_dir, agent), which is coarser than the dedup key
@@ -168,6 +176,33 @@ def _resolve_onnx_path(data_dir: str, model_name: str = "minilm-onnx") -> str | 
     return None
 
 
+def _holds_stores(fn):
+    """Make :func:`close_stores` wait until ``fn`` is done with its stores."""
+
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        if _held_stores.get() is not None:
+            return await fn(*args, **kwargs)
+        held: list = []
+        token = _held_stores.set(held)
+        try:
+            return await fn(*args, **kwargs)
+        finally:
+            _held_stores.reset(token)
+            for _, stores in held:
+                stores["in_flight"] -= 1
+
+    return wrapper
+
+
+def _hold(resolved: str, stores: dict) -> dict:
+    held = _held_stores.get()
+    if held is not None:
+        stores["in_flight"] = stores.get("in_flight", 0) + 1
+        held.append((resolved, stores))
+    return stores
+
+
 async def _ensure_stores(data_dir=None) -> dict:
     """Lazy-init and cache the {archive, vector, kg} stores for a data dir.
 
@@ -175,14 +210,19 @@ async def _ensure_stores(data_dir=None) -> dict:
     isolated tmpdir without polluting the production cache.
     """
     resolved = _resolve_data_dir(data_dir)
+    # An operation that already holds these stores keeps using them: going to
+    # the lock here would deadlock against a close that is waiting for it.
+    for key, stores in _held_stores.get() or ():
+        if key == resolved:
+            return stores
     cached = _stores_cache.get(resolved)
     if cached is not None:
-        return cached
+        return _hold(resolved, cached)
 
     async with _stores_lock:
         cached = _stores_cache.get(resolved)
         if cached is not None:
-            return cached
+            return _hold(resolved, cached)
 
         from taosmd.archive import ArchiveStore
         from taosmd.knowledge_graph import TemporalKnowledgeGraph
@@ -250,9 +290,75 @@ async def _ensure_stores(data_dir=None) -> dict:
             "mentions": mentions,
             "receipts": receipts,
             "data_dir": str(path),
+            "thread": threading.get_ident(),
         }
         _stores_cache[resolved] = stores
-        return stores
+        return _hold(resolved, stores)
+
+
+async def close_stores(data_dir=None) -> int:
+    """Close the cached stores, releasing their SQLite handles.
+
+    Args:
+        data_dir: The data dir to close, resolved as for :func:`ingest`.
+            ``None`` closes every data dir open in this process.
+
+    Returns:
+        How many data dirs were closed. Closing again, or closing a data dir
+        that was never opened, returns 0. A later call reopens the stores.
+
+    Concurrency:
+        ``search`` (and so ``answer_context``), ``ingest`` and ``ingest_batch``
+        calls already running are waited for, and calls that start meanwhile
+        reopen the stores after the close. The caller must make sure nothing
+        else is using the stores: other ``taosmd`` calls, service calls,
+        background collection indexing, or a store object taken from them.
+        There is no timeout; cancelling while it waits closes nothing.
+
+        Call it on the thread and event loop that use the stores (SQLite
+        connections are thread-bound). Under :func:`taosmd.serve` that is the
+        server's service loop.
+
+    Raises:
+        RuntimeError: Called from a thread other than the one that opened the
+            stores; nothing is closed.
+        Exception: The first error from a store's ``close``, raised after the
+            other stores were closed and the entry dropped from the cache.
+    """
+    async with _stores_lock:
+        keys = list(_stores_cache)
+        if data_dir is not None:
+            target = os.path.realpath(_resolve_data_dir(data_dir))
+            keys = [key for key in keys if os.path.realpath(key) == target]
+        me = threading.get_ident()
+        if any(_stores_cache[key].get("thread", me) != me for key in keys):
+            raise RuntimeError(
+                "close_stores() must run on the thread that opened the stores"
+            )
+        # Out of the cache before the first await: _ensure_stores reads the
+        # cache without the lock and must never see a half-closed entry.
+        entries = {key: _stores_cache.pop(key) for key in keys}
+        try:
+            while any(stores.get("in_flight") for stores in entries.values()):
+                await asyncio.sleep(0.005)
+        except BaseException:
+            _stores_cache.update(entries)
+            raise
+        error: BaseException | None = None
+        for stores in entries.values():
+            # The archive goes last: its close is the only one that can wait.
+            for name in sorted(stores, key=lambda n: n == "archive"):
+                close = getattr(stores[name], "close", None)
+                if close is None:
+                    continue
+                try:
+                    await close()
+                except BaseException as exc:  # close the rest, then re-raise
+                    logger.warning("taosmd: closing the %s store failed: %r", name, exc)
+                    error = error or exc
+        if error is not None:
+            raise error
+        return len({os.path.realpath(key) for key in entries})
 
 
 def _session_meta(item: dict) -> dict:
@@ -385,6 +491,7 @@ def _coerce_event_ts(value) -> float:
     raise ValueError(f"invalid event timestamp: {value!r}")
 
 
+@_holds_stores
 async def ingest(
     transcript,
     *,
@@ -622,6 +729,7 @@ async def ingest(
     return result
 
 
+@_holds_stores
 async def ingest_batch(
     items,
     *,
@@ -1039,6 +1147,7 @@ def _resolve_search_agents(
     return search_agents
 
 
+@_holds_stores
 async def search(
     query: str,
     *,

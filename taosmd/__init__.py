@@ -139,6 +139,7 @@ from .api import (
     resolve_pending_decision,
 )
 
+from .api import close_stores
 from .answer_context import answer_context, default_budget_tokens, is_abstention
 
 # Project identity: git-remote-derived fingerprint for cross-agent memory
@@ -287,6 +288,7 @@ __all__ = [
     "ingest",
     "ingest_batch",
     "search",
+    "close_stores",
     "answer_context",
     "default_budget_tokens",
     "is_abstention",
