@@ -12,7 +12,8 @@ import types
 import numpy as np
 import pytest
 
-from taosmd import api
+from taosmd import api, config
+from taosmd.collections import CollectionStore, ingest_folder
 from taosmd.vector_memory import StoreModeMismatch, VectorMemory
 
 _BASE = "late_interaction=0;binary_quant=0"
@@ -398,3 +399,47 @@ def test_reindex_on_a_fallback_store_clears_nothing(api_stores, monkeypatch):
     with pytest.raises(StoreModeMismatch, match=r"install taosmd\[onnx\]"):
         asyncio.run(api.reindex(agent="a", data_dir=str(api_stores)))
     assert _state(api_stores) == before
+
+
+# -- Collection indexing with vectors off changes nothing -----------------------
+
+
+@pytest.mark.parametrize(
+    "rewrite, delete",
+    [(("one.md", "two.md"), ()), (("one.md",), ("two.md",))],
+    ids=["full-reindex", "incremental-change-and-delete"],
+)
+def test_collection_index_with_vectors_off_hides_nothing(api_stores, rewrite, delete):
+    source = api_stores / "src"
+    source.mkdir()
+    (source / "one.md").write_text("The widget frobnicates the sprocket.")
+    (source / "two.md").write_text("Configure the flux capacitor.")
+    data = str(api_stores)
+    config.set_collections_allowed_roots([str(source)], data_dir=data)
+    registry = CollectionStore(data)
+    col = registry.create(name="docs", kind="docs", source_path=str(source))["id"]
+    vmem, _ = _populated(api_stores, agents=())
+    asyncio.run(ingest_folder(col, data_dir=data))
+
+    def _recorded():
+        row = registry.get(col)
+        return registry.file_states(col), row["stats"], row["last_indexed"]
+
+    rows_before = [tuple(r) for r in vmem._conn.execute("SELECT * FROM vector_memory")]
+    recorded_before = _recorded()
+    for name in rewrite:
+        (source / name).write_text(f"Rewritten {name}.")
+    for name in delete:
+        (source / name).unlink()
+
+    vmem.vectors_disabled = True
+    with pytest.raises(StoreModeMismatch, match=r"install taosmd\[onnx\]"):
+        asyncio.run(ingest_folder(col, data_dir=data))
+    assert [tuple(r) for r in vmem._conn.execute("SELECT * FROM vector_memory")] == rows_before
+    assert _recorded() == recorded_before
+
+    vmem.vectors_disabled = False
+    stats = asyncio.run(ingest_folder(col, data_dir=data))
+    assert stats["files_indexed"] == len(rewrite)
+    assert stats["files_deleted"] == len(delete)
+    registry.close()

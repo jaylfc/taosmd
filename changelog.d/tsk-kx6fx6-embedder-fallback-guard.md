@@ -16,6 +16,8 @@
 
 - `reindex` now checks the embedder before it clears anything. If the embedder is unavailable, or its vector length clashes with rows that would stay, it raises and removes nothing.
 
+- Indexing a collection while vectors are off is refused with an error naming `taosmd[onnx]`. Old chunks stay visible, the collection shows `error`, and its file state is kept so a later run retries.
+
 - An empty store is never refused over its embedder under a fallback. Its marker then records the embedder really in use, and the intended one can take it over while it is still empty.
 
 ### How to recover
@@ -32,7 +34,6 @@ Install `taosmd[onnx]` (for a sentence-transformers store, install `sentence-tra
 ### Known limitations
 
 - While vectors are off, turns ingested meanwhile are found through the archive and knowledge graph, not by keyword search over vector rows.
-- Re-indexing a collection while vectors are off hides the old chunks and cannot add vectors for the new ones.
 - Rows that a fallback already wrote into a store are not found or repaired.
 - A store with no recorded embedder is protected by vector length only: two embedders with the same length are not told apart.
 - The length check does not cover late-interaction stores, or rows copied in by sync merge.

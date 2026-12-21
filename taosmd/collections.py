@@ -883,6 +883,17 @@ async def ingest_folder(
 
             stores = await _api._ensure_stores(data_dir)
             vmem = stores["vector"]
+            if vmem.vectors_disabled:
+                # Retiring old chunks now would hide them with nothing to
+                # replace them. Change nothing, so a later run retries.
+                from .vector_memory import StoreModeMismatch  # noqa: PLC0415
+
+                raise StoreModeMismatch(
+                    "vector writes are off because the store's embedder could not "
+                    "be loaded, so the collection was not indexed and its chunks "
+                    "are unchanged. To fix, install taosmd[onnx] and check the "
+                    "model files (scripts/setup.sh), then index again."
+                )
 
             items: list[dict] = []
             indexed: list[tuple[str, str]] = []
