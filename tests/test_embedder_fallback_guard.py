@@ -12,6 +12,7 @@ import types
 import numpy as np
 import pytest
 
+from taosmd import api
 from taosmd.vector_memory import StoreModeMismatch, VectorMemory
 
 _BASE = "late_interaction=0;binary_quant=0"
@@ -78,7 +79,7 @@ def _working_onnx(monkeypatch, dim=384):
 
 def _open(tmp_path, embed_mode="onnx", http=None, **kwargs):
     vm = VectorMemory(
-        db_path=str(tmp_path / "vm.db"),
+        db_path=str(tmp_path / "vector-memory.db"),
         embed_mode=embed_mode,
         onnx_path=_model_dir(tmp_path) if embed_mode == "onnx" else "",
         data_dir=str(tmp_path),
@@ -120,7 +121,7 @@ def _rows(vm):
 
 
 def _state(tmp_path):
-    conn = sqlite3.connect(tmp_path / "vm.db")
+    conn = sqlite3.connect(tmp_path / "vector-memory.db")
     try:
         return (
             conn.execute("SELECT key, value FROM store_meta").fetchall(),
@@ -247,3 +248,153 @@ def test_cleared_store_takes_the_new_length(tmp_path):
     http.dim = 768
     assert asyncio.run(vm.add("after clear")) > 0
     asyncio.run(vm.close())
+
+
+# -- An empty store is never refused under a fallback --------------------------
+
+
+def test_empty_store_under_fallback_opens_and_is_remarked(tmp_path, monkeypatch):
+    _seed(tmp_path, _MINILM, [])
+    _no_onnxruntime(monkeypatch)
+    vm = _open(tmp_path)
+    assert _marker(vm) == f"{_BASE};dense_format=f32;embedder=qmd:qmd"
+    asyncio.run(vm.close())
+
+
+# -- Through the API, a fallback never stops archiving -------------------------
+
+
+@pytest.fixture
+def api_stores(tmp_path, monkeypatch):
+    """A data dir whose configured embedder is MiniLM ONNX, with a clean cache."""
+    monkeypatch.setattr(api, "_stores_cache", {})
+    monkeypatch.delenv("TAOSMD_ONNX_PATH", raising=False)
+    monkeypatch.setenv("TAOSMD_DIR", str(tmp_path / "nowhere"))
+    yield tmp_path
+    for stores in list(api._stores_cache.values()):
+        asyncio.run(stores["vector"].close())
+
+
+def _install_model(data_dir):
+    path = data_dir / "models" / "minilm-onnx"
+    path.mkdir(parents=True)
+    (path / "model.onnx").write_bytes(b"stand-in model")
+
+
+def _archived(data_dir):
+    stores = asyncio.run(api._ensure_stores(str(data_dir)))
+    rows = asyncio.run(stores["archive"].query(event_type="conversation", limit=100))
+    return [json.loads(r["data_json"])["content"] for r in rows]
+
+
+@pytest.mark.parametrize("model_files", [True, False], ids=["no-onnxruntime", "no-model"])
+def test_api_fallback_keeps_archiving_and_keyword_search(
+    api_stores, monkeypatch, caplog, model_files
+):
+    old = base64.b64encode(np.full(384, 0.25, dtype="<f4").tobytes()).decode("ascii")
+    _seed(api_stores, _MINILM, [old])
+    before = _state(api_stores)
+    if model_files:
+        _install_model(api_stores)
+    _no_onnxruntime(monkeypatch)
+    data = str(api_stores)
+
+    asyncio.run(api.ingest("the walrus ate a pineapple", agent="a", data_dir=data))
+    asyncio.run(
+        api.ingest_batch(
+            [{"id": "x1", "text": "a heron stole the teapot"}], agent="a", data_dir=data
+        )
+    )
+    hits = asyncio.run(api.search("pineapple walrus", agent="a", data_dir=data))
+
+    assert sorted(_archived(api_stores)) == [
+        "a heron stole the teapot",
+        "the walrus ate a pineapple",
+    ]
+    assert any("pineapple" in h["text"] for h in hits), hits
+    assert _state(api_stores) == before
+    told = [r for r in caplog.records if "install taosmd[onnx]" in r.getMessage()]
+    assert len(told) == 1, [r.getMessage() for r in told]
+
+
+def test_api_still_refuses_a_real_configuration_mismatch(api_stores, monkeypatch):
+    _seed(api_stores, f"{_BASE};dense_format=f32;embedder=arctic-embed-s", [_f32(384)])
+    _install_model(api_stores)
+    _working_onnx(monkeypatch)
+    with pytest.raises(StoreModeMismatch):
+        asyncio.run(api._ensure_stores(str(api_stores)))
+
+
+# -- A refused vector never loses the archive row, or existing vectors ---------
+
+
+def test_ingest_keeps_archive_rows_when_vectors_are_refused(api_stores):
+    data = str(api_stores)
+    stores = asyncio.run(api._ensure_stores(data))
+
+    async def _refuse(text, metadata=None):
+        raise StoreModeMismatch("wrong length")
+
+    stores["vector"].add = _refuse
+    one = asyncio.run(api.ingest("first turn", agent="a", data_dir=data))
+    batch = asyncio.run(
+        api.ingest_batch(
+            [{"id": "1", "text": "second turn"}, {"id": "2", "text": "third turn"}],
+            agent="a",
+            data_dir=data,
+        )
+    )
+    assert one["vector_failures"] == 1
+    assert batch["vector_failures"] == 2
+    assert len(_archived(api_stores)) == 3
+
+
+def _populated(data_dir, agents=("a",)):
+    """Stores whose embedder is a settable stand-in, one turn per agent."""
+    data = str(data_dir)
+    stores = asyncio.run(api._ensure_stores(data))
+    width = {"dim": 8}
+
+    async def _embed(text, task="search_document"):
+        return [0.5] * width["dim"]
+
+    stores["vector"].embed = _embed
+    for agent in agents:
+        asyncio.run(api.ingest(f"turn from {agent}", agent=agent, data_dir=data))
+    return stores["vector"], width
+
+
+@pytest.mark.parametrize(
+    "agents, dim",
+    [(("a",), 0), (("a", "b"), 16)],
+    ids=["embedder-returns-nothing", "length-clashes-with-rows-that-stay"],
+)
+def test_reindex_checks_the_embedder_before_clearing(api_stores, agents, dim):
+    vmem, width = _populated(api_stores, agents)
+    before = _rows(vmem)
+    width["dim"] = dim
+    with pytest.raises(StoreModeMismatch):
+        asyncio.run(api.reindex(agent="a", data_dir=str(api_stores)))
+    assert _rows(vmem) == before
+
+
+def test_reindex_may_change_length_when_every_row_is_replaced(api_stores):
+    vmem, width = _populated(api_stores)
+    width["dim"] = 16
+    out = asyncio.run(api.reindex(agent="a", data_dir=str(api_stores)))
+    assert out["readded"] == 1
+
+
+def test_reindex_on_a_fallback_store_clears_nothing(api_stores, monkeypatch):
+    vmem, _ = _populated(api_stores)
+    asyncio.run(vmem.close())
+    api._stores_cache.clear()
+    conn = sqlite3.connect(api_stores / "vector-memory.db")
+    conn.execute("UPDATE store_meta SET value = ?", (_MINILM,))
+    conn.commit()
+    conn.close()
+    before = _state(api_stores)
+    _no_onnxruntime(monkeypatch)
+    with pytest.raises(StoreModeMismatch, match=r"install taosmd\[onnx\]"):
+        asyncio.run(api.reindex(agent="a", data_dir=str(api_stores)))
+    assert _state(api_stores) == before

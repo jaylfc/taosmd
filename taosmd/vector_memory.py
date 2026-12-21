@@ -441,6 +441,8 @@ class VectorMemory:
         data_dir: str | Path | None = None,
         gpu_require_lease: bool | None = None,  # None=read from config
         lease_client=None,  # injected GpuLeaseClient; None => real client from config URL
+        requested_embed_mode: str | None = None,  # set if the caller already fell back
+        degrade_on_fallback: bool = False,
     ):
         self._db_path = str(db_path)
         self._onnx_path = onnx_path
@@ -455,7 +457,12 @@ class VectorMemory:
         self._embed_mode = embed_mode
         # What the caller asked for. init() may fall back to another embedder;
         # comparing the two is how that is noticed.
-        self._requested_embed_mode = embed_mode
+        self._requested_embed_mode = requested_embed_mode or embed_mode
+        # With degrade_on_fallback, a store that a fallback embedder may not
+        # write to opens anyway, with vector writes and vector search off,
+        # instead of raising.
+        self._degrade_on_fallback = degrade_on_fallback
+        self.vectors_disabled = False
         # Length of the vectors already in the store, read lazily by add().
         self._store_dim: int | None = None
         # Resolve the QMD remote embed route from config once, in __init__, and
@@ -550,6 +557,7 @@ class VectorMemory:
         migrations.migrate(self._conn, "vector_memory")
         self._conn.commit()
         self._store_dim = None
+        self.vectors_disabled = False
         # QMD embed mode talks to a remote QMD server over HTTP. When the
         # caller does not hand in a client, create and own one so _embed_qmd
         # has something to POST to; otherwise add() fails for every chunk and
@@ -1096,6 +1104,7 @@ class VectorMemory:
         embedder is refused if a fallback would now use another one. A store
         with rows and no recorded embedder still opens after a fallback, but
         the fallback's name is not written into it: the rows are not its work.
+        An empty store is never refused over its embedder under a fallback.
         """
         current = self._store_mode_signature()
         cur = self._parse_mode(current)
@@ -1116,10 +1125,23 @@ class VectorMemory:
         if recorded is not None:
             rec = self._parse_mode(recorded)
             conflict = {k: v for k, v in rec.items() if cur.get(k) != v}
-            # An empty store holds no vectors, so a "qmd:qmd" recorded by a
-            # fallback must not block the real embedder once it is installed.
-            if not has_rows and rec.get("embedder") == "qmd:qmd":
+            # An empty store holds no vectors to protect: a fallback may take
+            # it over, and a "qmd:qmd" an earlier fallback recorded must not
+            # block the real embedder. Either way it is re-marked below.
+            if not has_rows and (fell_back or rec.get("embedder") == "qmd:qmd"):
                 conflict.pop("embedder", None)
+            if fell_back and set(conflict) == {"embedder"} and self._degrade_on_fallback:
+                self.vectors_disabled = True
+                logger.warning(
+                    "vector store %s was built with embedder %s, which could not "
+                    "be loaded. Vector writes and vector search are off and the "
+                    "store is left as it is; turns are still archived. To fix, "
+                    "install taosmd[onnx] and check the model files "
+                    "(scripts/setup.sh), then restart.",
+                    Path(self._db_path).name,
+                    rec["embedder"],
+                )
+                return
             if conflict:
                 logger.error("store mode mismatch: %s", self._db_path)
                 if fell_back and "embedder" in conflict:
@@ -1421,7 +1443,7 @@ class VectorMemory:
             logger.debug("QMD embedding failed: %s", e)
         return []
 
-    def _read_store_dim(self) -> int | None:
+    def _read_store_dim(self, skip_agent: str | None = None) -> int | None:
         """Length of the vectors already stored, or None if none can be read.
 
         Components for a dense store, packed bytes for a binary-quant one. The
@@ -1430,7 +1452,11 @@ class VectorMemory:
         """
         counts: dict[int, int] = {}
         seen = 0
-        cursor = self._conn.execute("SELECT embedding FROM vector_memory ORDER BY id")
+        sql, params = "SELECT embedding FROM vector_memory", ()
+        if skip_agent is not None:
+            sql += " WHERE json_extract(metadata_json, '$.agent') IS NOT ?"
+            params = (skip_agent,)
+        cursor = self._conn.execute(sql + " ORDER BY id", params)
         for row in cursor:
             raw = row["embedding"]
             if self.binary_quant:
@@ -1467,13 +1493,46 @@ class VectorMemory:
             f"the one in use (for ONNX stores, install taosmd[onnx])."
         )
 
+    async def check_can_replace(self, agent: str) -> None:
+        """Raise StoreModeMismatch unless ``agent``'s rows can be re-embedded.
+
+        Call before clearing them: the embedder must produce a vector, and its
+        length must match the rows of other agents, which stay.
+        """
+        vector: list = []
+        if not self.vectors_disabled:
+            embed = self.embed_tokens if self.late_interaction else self.embed
+            vector = await embed("taosmd embedder check", task="search_document")
+        if not vector:
+            raise StoreModeMismatch(
+                f"the embedder for vector store {Path(self._db_path).name} is not "
+                f"available, so nothing was cleared. For ONNX stores, install "
+                f"taosmd[onnx] and check the model files (scripts/setup.sh)."
+            )
+        if self.late_interaction:
+            return
+        if self.binary_quant:
+            length = len(base64.b64decode(pack_sign_bits(vector)))
+        else:
+            length = len(vector)
+        kept = self._read_store_dim(skip_agent=agent)
+        if kept is not None and length != kept:
+            scale = 8 if self.binary_quant else 1
+            raise StoreModeMismatch(
+                f"the embedder returns {length * scale}-dim vectors but other agents' "
+                f"rows in vector store {Path(self._db_path).name} are "
+                f"{kept * scale}-dim, so nothing was cleared."
+            )
+
     async def add(self, text: str, metadata: dict | None = None) -> int:
         """Add a text passage with its embedding. Returns row ID.
 
         Raises StoreModeMismatch, writing nothing, if the vector's length
         differs from the vectors already stored (not checked for
-        late-interaction stores).
+        late-interaction stores). Returns -1 while vectors are disabled.
         """
+        if self.vectors_disabled:
+            return -1
         # Redact secrets before storage
         from .secret_filter import redact_secrets
 
@@ -1858,6 +1917,10 @@ class VectorMemory:
             search_agents: When set (with project), only return memories from
                 these agent names within the project. Enables cross-agent reads.
         """
+        if self.vectors_disabled:
+            return await self.search_bm25(
+                query, limit=limit, project=project, search_agents=search_agents
+            )
         query_emb = await self.embed(query, task="search_query")
         if not query_emb:
             return []

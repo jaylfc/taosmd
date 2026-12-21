@@ -198,6 +198,7 @@ async def _ensure_stores(data_dir=None) -> dict:
         onnx_path = (
             _resolve_onnx_path(resolved, embed_model) if embed_mode == "onnx" else ""
         )
+        configured_mode = embed_mode
         if embed_mode == "onnx" and onnx_path is None:
             logger.warning(
                 "taosmd: ONNX model not found under %s/models or $TAOSMD_DIR; "
@@ -225,6 +226,10 @@ async def _ensure_stores(data_dir=None) -> dict:
             late_interaction=bool(vm_cfg.get("late_interaction", False)),
             colbert_model=vm_cfg.get("colbert_model", "") or "",
             data_dir=str(path),
+            # A fallback must never stop archiving: the store then opens with
+            # vectors off rather than raising.
+            requested_embed_mode=configured_mode,
+            degrade_on_fallback=True,
         )
         await vmem.init()
         kg = TemporalKnowledgeGraph(db_path=str(path / "knowledge-graph.db"))
@@ -253,6 +258,20 @@ async def _ensure_stores(data_dir=None) -> dict:
         }
         _stores_cache[resolved] = stores
         return stores
+
+
+async def _add_vector(vmem, text: str, meta: dict) -> int:
+    """``vmem.add``, with a refused vector reported as -1.
+
+    The archive row is already written by now, so the caller carries on.
+    """
+    from taosmd.vector_memory import StoreModeMismatch  # noqa: PLC0415
+
+    try:
+        return await vmem.add(text, metadata=meta)
+    except StoreModeMismatch as exc:
+        logger.warning("taosmd: vector not written: %s", exc)
+        return -1
 
 
 def _session_meta(item: dict) -> dict:
@@ -580,7 +599,7 @@ async def ingest(
             # gate can look up the verification status of the claims it backs.
             if isinstance(span_id, int) and span_id >= 0:
                 meta["archive_span_id"] = span_id
-            if await stores["vector"].add(text, metadata=meta) == -1:
+            if await _add_vector(stores["vector"], text, meta) == -1:
                 vector_failures += 1
             # Claims layer (additive): extract facts as claims tagged with the same
             # archive span. Stored unverified; the verify-pass checks them async.
@@ -730,7 +749,7 @@ async def ingest_batch(
         # them back to their archive row.
         if isinstance(span_id, int) and span_id >= 0:
             meta["archive_span_id"] = span_id
-        if await stores["vector"].add(text, metadata=meta) == -1:
+        if await _add_vector(stores["vector"], text, meta) == -1:
             vector_failures += 1
         # Claims layer, same as single ingest: extract facts tagged with the
         # backing archive span; stored unverified for the async verify-pass.
@@ -1765,7 +1784,7 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
                 span_id = row.get("id")
                 if isinstance(span_id, int) and span_id >= 0:
                     meta["archive_span_id"] = span_id
-                added_id = await vmem.add(text, metadata=meta)
+                added_id = await _add_vector(vmem, text, meta)
                 if added_id != -1:
                     readded += 1
 
@@ -1858,6 +1877,8 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         }
 
     # --- Clear the agent's vector rows, then rebuild from the archive ---
+    if vector_before:
+        await vmem.check_can_replace(agent)
     cleared = await vmem.clear(agent=agent)
 
     readded = 0
@@ -1891,7 +1912,7 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         span_id = row.get("id")
         if isinstance(span_id, int) and span_id >= 0:
             meta["archive_span_id"] = span_id
-        added_id = await vmem.add(text, metadata=meta)
+        added_id = await _add_vector(vmem, text, meta)
         if added_id != -1:
             readded += 1
 
