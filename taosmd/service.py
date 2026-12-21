@@ -1253,7 +1253,8 @@ async def a2a_thread_messages(
     # cursor by id never skips or repeats rows across pages. Timestamps can be
     # out of record order, so a ts cursor filters every row on every batch
     # while the scan walks by id; only after_id/before_id advance between
-    # batches. Each batch asks SQLite for a bounded number of rows and the
+    # batches (the ts bounds stay in ``params`` for every batch and are never
+    # popped). Each batch asks SQLite for a bounded number of rows and the
     # scan keeps fetching batches until ``limit`` readable rows are found or
     # the archive returns no rows, so a run of hidden rows costs extra
     # batches instead of stalling the page. The cursor is advanced by the

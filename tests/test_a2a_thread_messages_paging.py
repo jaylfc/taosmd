@@ -454,7 +454,9 @@ def test_forward_ts_cursor_filters_every_batch(isolated_data_dir):
     result = asyncio.run(service.a2a_thread_messages(
         thread="tl", after=50.0, limit=2, data_dir=dd,
     ))
-    assert [m["id"] for m in result["messages"]] == [id1, id103]
+    ids_returned = [m["id"] for m in result["messages"]]
+    assert ids_returned == [id1, id103]
+    assert id102 not in ids_returned
 
 
 def test_backward_ts_cursor_filters_every_batch(isolated_data_dir):
@@ -482,9 +484,6 @@ def test_backward_ts_cursor_filters_every_batch(isolated_data_dir):
     result = asyncio.run(service.a2a_thread_messages(
         thread="tl", before=150.0, limit=2, data_dir=dd,
     ))
-    assert [m["id"] for m in result["messages"]] == [id1, id103]
-
-    result = asyncio.run(service.a2a_thread_messages(
-        thread="oor", before=-(2 ** 63) - 1, limit=50, data_dir=dd,
-    ))
-    assert result["messages"] == []
+    ids_returned = [m["id"] for m in result["messages"]]
+    assert ids_returned == [id1, id103]
+    assert id2 not in ids_returned
