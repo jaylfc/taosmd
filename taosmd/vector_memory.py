@@ -453,6 +453,11 @@ class VectorMemory:
             local_model = colbert_model
             late_interaction = True
         self._embed_mode = embed_mode
+        # What the caller asked for. init() may fall back to another embedder;
+        # comparing the two is how that is noticed.
+        self._requested_embed_mode = embed_mode
+        # Length of the vectors already in the store, read lazily by add().
+        self._store_dim: int | None = None
         # Resolve the QMD remote embed route from config once, in __init__, and
         # only in qmd mode: a later set_embed_route does not change a live
         # instance, and local/onnx modes never touch the config. Unset keeps
@@ -539,19 +544,12 @@ class VectorMemory:
         self._conn.row_factory = sqlite3.Row
         _db.run_schema(self._conn, SCHEMA)
         self._conn.commit()
-        # Schema versioning and upgrades. Runs before _check_store_mode and
-        # before any query, so a legacy table has gained `valid_to` (and its
-        # index) by the time the first SELECT touches it.
+        # Schema versioning and upgrades. Runs before any query, so a legacy
+        # table has gained `valid_to` (and its index) by the time the first
+        # SELECT touches it.
         migrations.migrate(self._conn, "vector_memory")
-        self._check_store_mode()
         self._conn.commit()
-        # Legacy JSON stores are served as-is: nothing is converted on open.
-        if self._store_is_legacy():
-            logger.info(
-                "vector store %s holds legacy JSON vectors; serving it as-is "
-                "(no conversion on open) so older releases can still read it",
-                self._db_path,
-            )
+        self._store_dim = None
         # QMD embed mode talks to a remote QMD server over HTTP. When the
         # caller does not hand in a client, create and own one so _embed_qmd
         # has something to POST to; otherwise add() fails for every chunk and
@@ -903,6 +901,22 @@ class VectorMemory:
                     )
                     self._embed_mode = "qmd"
 
+        # Only now is the embedder in use known (any of the loads above may
+        # have fallen back to qmd), so this is where the store is checked.
+        try:
+            self._check_store_mode()
+        except StoreModeMismatch:
+            await self.close()
+            raise
+        self._conn.commit()
+        # Legacy JSON stores are served as-is: nothing is converted on open.
+        if self._store_is_legacy():
+            logger.info(
+                "vector store %s holds legacy JSON vectors; serving it as-is "
+                "(no conversion on open) so older releases can still read it",
+                self._db_path,
+            )
+
     def _store_mode_signature(self) -> str:
         """The storage-format and vector-space mode of this instance.
 
@@ -1077,6 +1091,11 @@ class VectorMemory:
         added) is honoured for what it knew and then upgraded to the full
         current signature, never spuriously rejected. A legacy store with rows
         and no marker is assumed dense MiniLM (the historical default).
+
+        Must run after the embedder is resolved. A store that records an
+        embedder is refused if a fallback would now use another one. A store
+        with rows and no recorded embedder still opens after a fallback, but
+        the fallback's name is not written into it: the rows are not its work.
         """
         current = self._store_mode_signature()
         cur = self._parse_mode(current)
@@ -1084,12 +1103,34 @@ class VectorMemory:
             "SELECT value FROM store_meta WHERE key = 'mode'"
         ).fetchone()
         recorded = row["value"] if row else None
+        has_rows = (
+            self._conn.execute("SELECT 1 FROM vector_memory LIMIT 1").fetchone()
+            is not None
+        )
+        fell_back = self._embed_mode != self._requested_embed_mode
+        if fell_back and has_rows and "embedder" not in self._parse_mode(recorded or ""):
+            current = ";".join(
+                part for part in current.split(";") if not part.startswith("embedder=")
+            )
 
         if recorded is not None:
             rec = self._parse_mode(recorded)
             conflict = {k: v for k, v in rec.items() if cur.get(k) != v}
+            # An empty store holds no vectors, so a "qmd:qmd" recorded by a
+            # fallback must not block the real embedder once it is installed.
+            if not has_rows and rec.get("embedder") == "qmd:qmd":
+                conflict.pop("embedder", None)
             if conflict:
                 logger.error("store mode mismatch: %s", self._db_path)
+                if fell_back and "embedder" in conflict:
+                    raise StoreModeMismatch(
+                        f"vector store at {Path(self._db_path).name} was built with "
+                        f"embedder {rec['embedder']}, but that embedder could not be "
+                        f"loaded and the fallback is {cur.get('embedder')}. Nothing "
+                        f"was written. To fix, install taosmd[onnx] (for a "
+                        f"sentence-transformers store, install sentence-transformers) "
+                        f"and check the model files (scripts/setup.sh), then reopen."
+                    )
                 raise StoreModeMismatch(
                     f"vector store at {Path(self._db_path).name} was built with {recorded} "
                     f"but is being opened with {current} (conflict on {conflict}). "
@@ -1111,10 +1152,6 @@ class VectorMemory:
         # late-interaction or binary-quant mode, so existing rows are dense);
         # the legacy store's embedder is unknowable, so it is not enforced, the
         # marker we write now protects future embedder switches.
-        has_rows = (
-            self._conn.execute("SELECT 1 FROM vector_memory LIMIT 1").fetchone()
-            is not None
-        )
         legacy_format = {"late_interaction": "0", "binary_quant": "0"}
         if has_rows and any(cur.get(k) != v for k, v in legacy_format.items()):
             logger.error("store mode mismatch: %s", self._db_path)
@@ -1384,8 +1421,59 @@ class VectorMemory:
             logger.debug("QMD embedding failed: %s", e)
         return []
 
+    def _read_store_dim(self) -> int | None:
+        """Length of the vectors already stored, or None if none can be read.
+
+        Components for a dense store, packed bytes for a binary-quant one. The
+        most common length among the oldest 32 readable rows, so one stray row
+        cannot decide it and the cost does not grow with the store.
+        """
+        counts: dict[int, int] = {}
+        seen = 0
+        cursor = self._conn.execute("SELECT embedding FROM vector_memory ORDER BY id")
+        for row in cursor:
+            raw = row["embedding"]
+            if self.binary_quant:
+                try:
+                    n = len(base64.b64decode(raw, validate=True))
+                except (TypeError, ValueError):
+                    continue
+            else:
+                vec, _ = self._read_dense_row(raw, use_numpy=False)
+                n = len(vec) if vec is not None else 0
+            if not n:
+                continue
+            counts[n] = counts.get(n, 0) + 1
+            seen += 1
+            if seen == 32:
+                break
+        cursor.close()
+        return max(counts, key=counts.get) if counts else None
+
+    def _require_store_dim(self, length: int) -> None:
+        """Raise StoreModeMismatch if ``length`` differs from the store's."""
+        if length == self._store_dim:
+            return
+        # Nothing cached, or a disagreement: re-read, since another process may
+        # have cleared and rebuilt the store.
+        self._store_dim = self._read_store_dim()
+        if self._store_dim is None or length == self._store_dim:
+            return
+        scale = 8 if self.binary_quant else 1
+        raise StoreModeMismatch(
+            f"the embedder returned a {length * scale}-dim vector but vector store "
+            f"{Path(self._db_path).name} holds {self._store_dim * scale}-dim vectors. "
+            f"Nothing was written. Check that the embedder that built this store is "
+            f"the one in use (for ONNX stores, install taosmd[onnx])."
+        )
+
     async def add(self, text: str, metadata: dict | None = None) -> int:
-        """Add a text passage with its embedding. Returns row ID."""
+        """Add a text passage with its embedding. Returns row ID.
+
+        Raises StoreModeMismatch, writing nothing, if the vector's length
+        differs from the vectors already stored (not checked for
+        late-interaction stores).
+        """
         # Redact secrets before storage
         from .secret_filter import redact_secrets
 
@@ -1412,12 +1500,15 @@ class VectorMemory:
             # Dense mode stores the float vector as base64 little-endian float32.
             if self.binary_quant:
                 embedding_text = pack_sign_bits(embedding)
-            elif self._store_is_legacy():
-                # Legacy JSON store: keep writing JSON so 0.4.x can still read it.
-                embedding_text = json.dumps(embedding)
+                self._require_store_dim(len(base64.b64decode(embedding_text)))
             else:
-                arr = np.asarray(embedding, dtype="<f4")
-                embedding_text = base64.b64encode(arr.tobytes()).decode("ascii")
+                self._require_store_dim(len(embedding))
+                if self._store_is_legacy():
+                    # Legacy JSON store: keep writing JSON so 0.4.x can still read it.
+                    embedding_text = json.dumps(embedding)
+                else:
+                    arr = np.asarray(embedding, dtype="<f4")
+                    embedding_text = base64.b64encode(arr.tobytes()).decode("ascii")
 
         now = time.time()
         cursor = self._conn.execute(
@@ -2482,4 +2573,5 @@ class VectorMemory:
         self._conn.commit()
         if cursor.rowcount > 0:
             self._bm25_dirty = True  # corpus changed; invalidate BM25 cache
+            self._store_dim = None
         return cursor.rowcount
