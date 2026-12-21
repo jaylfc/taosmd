@@ -1340,11 +1340,14 @@ async def _store_stats(*, stores: dict, data_dir: str, arc_stats: dict | None = 
         kg_block = {"entities": 0, "triples": 0, "active_triples": 0}
 
     vector = stores.get("vector")
-    try:
-        vector_s = await vector.stats()
-        vector_block = {"count": int(vector_s.get("count", 0))}
-    except Exception:
-        logger.warning("taosmd: vector stats failed", exc_info=True)
+    if vector is not None:
+        try:
+            vector_s = await vector.stats()
+            vector_block = {"count": int(vector_s.get("count", 0))}
+        except Exception:
+            logger.warning("taosmd: vector stats failed", exc_info=True)
+            vector_block = {"count": 0}
+    else:
         vector_block = {"count": 0}
 
     archive = stores.get("archive")
@@ -1353,7 +1356,7 @@ async def _store_stats(*, stores: dict, data_dir: str, arc_stats: dict | None = 
             "total_events": int(arc_stats.get("total_events", 0)),
             "disk_usage_mb": float(arc_stats.get("disk_usage_mb", 0.0)),
         }
-    else:
+    elif archive is not None:
         try:
             arc_s = await archive.stats()
             archive_block = {
@@ -1363,6 +1366,8 @@ async def _store_stats(*, stores: dict, data_dir: str, arc_stats: dict | None = 
         except Exception:
             logger.warning("taosmd: archive stats failed", exc_info=True)
             archive_block = {"total_events": 0, "disk_usage_mb": 0.0}
+    else:
+        archive_block = {"total_events": 0, "disk_usage_mb": 0.0}
 
     return {
         "kg": kg_block,
