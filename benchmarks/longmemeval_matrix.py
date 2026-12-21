@@ -225,7 +225,6 @@ async def run_matrix(limit: int = 500, top_k: int = 5):
     print(f"  {'─'*56}")
     print(f"  MemPalace (published, same model){'':>18s}  96.6%")
     print(f"  agentmemory (published, same model){'':>16s}  95.2%")
-    print(f"  SuperMemory{'':>40s}  81.6%")
 
     print("\n  Notes:")
     print("  - All taOSmd runs use all-MiniLM-L6-v2 ONNX (same model as MemPalace)")

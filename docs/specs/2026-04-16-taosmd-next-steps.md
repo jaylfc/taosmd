@@ -6,7 +6,7 @@ A /last30days sweep across Reddit, HN, and GitHub (Apr 2026) surfaced a shifted 
 
 - **Genesys** (r/AI_Agents, Apr 14): claims 89.9% on **LoCoMo**, +22 pts above Mem0, open-sourced. Uses "causal graph instead of flat vector storage."
 - **Mem0** is at 53K stars; **Letta** at 22K; **MemPalace** launched with 35.7K stars in 6 days.
-- **Benchmark controversies**: Zep published a formal rebuttal to Mem0's paper (Mem0 reported Zep at 65.99% LoCoMo, Zep's reproduction says 75.14%). Separately `dial481/locomo-audit` retested Zep's 84% self-claim and got 58.44%.
+- **Benchmark controversies**: Zep published a formal rebuttal to Mem0's paper (Mem0 reported Zep at 65.99% LoCoMo, Zep's reproduction says 75.14%). Separately Mem0 retested Zep's 84% self-claim and got 58.44% (getzep/zep-papers#5, 2025-05-08, disputed by Zep). (Corrected 2026-12-21: this line first credited 58.44% to `dial481/locomo-audit`, which reports different Zep numbers.)
 - **Emerging critique** (Signet, r/AI_Agents): *"most agent memory systems are still just query-time retrieval — it breaks when relevant context is implicit."*
 - **Red-team threat lists** now include "memory poisoning" alongside prompt injection.
 
