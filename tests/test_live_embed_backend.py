@@ -30,20 +30,10 @@ def _placeholder(d: Path) -> None:
     (d / "model.onnx").write_bytes(b"placeholder")
 
 
-def _neutralize_default_candidates(tmp_path, monkeypatch):
-    """Redirect '~' expansion so the install-location candidates resolve to a
-    fake home under tmp_path (where no model exists), making backend probes
-    depend solely on ``TAOSMD_ONNX_PATH``."""
-    fake_home = tmp_path / "fake-home"
-    fake_home.mkdir()
-
-    def fake_expanduser(p):
-        if p.startswith("~"):
-            rel = p.lstrip("~").lstrip("/")
-            return str(fake_home / rel)
-        return p
-
-    monkeypatch.setattr("os.path.expanduser", fake_expanduser)
+def _neutralize_default_candidates(monkeypatch):
+    """Drop the install-location candidates (they are pinned to the real home),
+    making backend probes depend solely on ``TAOSMD_ONNX_PATH``."""
+    monkeypatch.setattr(conftest, "_default_model_roots", lambda: [])
 
 
 # --- resolution ---------------------------------------------------------------
@@ -64,7 +54,7 @@ def test_resolve_finds_onnx_subdir_model(tmp_path, monkeypatch):
 
 
 def test_resolve_returns_none_when_absent(tmp_path, monkeypatch):
-    _neutralize_default_candidates(tmp_path, monkeypatch)
+    _neutralize_default_candidates(monkeypatch)
     d = tmp_path / "empty"
     d.mkdir()
     monkeypatch.setenv("TAOSMD_ONNX_PATH", str(d))
