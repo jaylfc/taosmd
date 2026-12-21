@@ -1304,10 +1304,13 @@ def _crystals_stats(data_dir: str) -> dict:
         conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         try:
-            total = conn.execute("SELECT COUNT(*) as n FROM crystals").fetchone()["n"]
-            with_lessons = conn.execute(
-                "SELECT COUNT(*) as n FROM crystals WHERE lessons != '[]'"
-            ).fetchone()["n"]
+            row = conn.execute(
+                "SELECT COUNT(*) AS total, "
+                "SUM(CASE WHEN lessons != '[]' THEN 1 ELSE 0 END) AS with_lessons "
+                "FROM crystals"
+            ).fetchone()
+            total = row["total"]
+            with_lessons = row["with_lessons"] or 0
         finally:
             conn.close()
         return {"total_crystals": int(total), "with_lessons": int(with_lessons)}

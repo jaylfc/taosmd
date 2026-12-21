@@ -28,9 +28,11 @@
   (`TemporalKnowledgeGraph.stats`, `VectorMemory.stats`, `Archive.stats`);
   catalog and crystals read `<data_dir>/session-catalog.db` and
   `<data_dir>/crystals.db` read-only (mode=ro). A missing catalog or crystals
-  database reports zeros and is never created by this call. A store whose
-  `stats()` raises reports zeros for that store and logs a warning instead of
-  failing the whole response.
+  database reports zeros and is never created by this call. Inside the
+  `stores` block, a store whose `stats()` raises reports zeros for that
+  store and logs a warning instead of failing the whole response. The
+  existing archive stats() call that builds the rest of the response is
+  unchanged.
 
   Example GET /stats excerpt:
   ```

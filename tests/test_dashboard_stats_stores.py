@@ -217,13 +217,17 @@ def test_dashboard_stats_default_data_dir_reports_zero_stores(monkeypatch, tmp_p
     """dashboard_stats() with no data_dir works on the default install (HOME/.taosmd).
 
     data_dir=None everywhere: HOME monkeypatched to tmp_path, TAOSMD_DATA_DIR
-    removed. On 66871fe4 this raises TypeError in _catalog_stats/_crystals_stats
-    because Path(None) runs outside their try.
+    removed. The module-level default dir is patched too, because it was computed
+    at import time and would otherwise point at the real HOME.
     """
+    from taosmd import config as taosmd_config
+
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("TAOSMD_DATA_DIR", raising=False)
+    monkeypatch.setattr(taosmd_api, "_DEFAULT_DATA_DIR", str(home / ".taosmd"))
+    monkeypatch.setattr(taosmd_config, "_DEFAULT_DATA_DIR", str(home / ".taosmd"))
     monkeypatch.setattr(taosmd_api, "_stores_cache", {})
     stores = asyncio.run(taosmd_api._ensure_stores(None))
     _patch_embedder(stores)
@@ -236,6 +240,7 @@ def test_dashboard_stats_default_data_dir_reports_zero_stores(monkeypatch, tmp_p
                     asyncio.run(store.close())
                 except Exception:
                     pass
+    assert (home / ".taosmd").exists()
     s = out["stores"]
     assert set(s) == {"kg", "vector", "archive", "catalog", "crystals"}
     assert s["catalog"] == {"total_sessions": 0}
@@ -249,13 +254,17 @@ def test_stats_endpoint_default_data_dir_returns_stores_block(monkeypatch, tmp_p
     """GET /stats on a server started with data_dir=None (default install).
 
     HOME at tmp_path, TAOSMD_DATA_DIR removed, server built with
-    make_server(host, port, None). On 66871fe4 the handler raises TypeError
-    inside _store_stats and the request returns 500.
+    make_server(host, port, None). The module-level default dir is patched too,
+    because it was computed at import time and would otherwise point at the real HOME.
     """
+    from taosmd import config as taosmd_config
+
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("TAOSMD_DATA_DIR", raising=False)
+    monkeypatch.setattr(taosmd_api, "_DEFAULT_DATA_DIR", str(home / ".taosmd"))
+    monkeypatch.setattr(taosmd_config, "_DEFAULT_DATA_DIR", str(home / ".taosmd"))
     monkeypatch.setattr(taosmd_api, "_stores_cache", {})
 
     httpd = http_server.make_server("127.0.0.1", 0, data_dir=None)
@@ -279,6 +288,7 @@ def test_stats_endpoint_default_data_dir_returns_stores_block(monkeypatch, tmp_p
         httpd.service_loop.close()
 
     assert status == 200, body
+    assert (home / ".taosmd").exists()
     assert set(body["stores"]) == {"kg", "vector", "archive", "catalog", "crystals"}
     assert body["stores"]["catalog"] == {"total_sessions": 0}
     assert isinstance(body["stores"]["catalog"]["total_sessions"], int)
