@@ -390,3 +390,101 @@ def test_out_of_range_int_cursors_do_not_raise(isolated_data_dir):
         thread="oor", after=-(2 ** 63) - 1, limit=50, data_dir=dd,
     ))
     assert [m["id"] for m in result["messages"]] == ids
+
+    result = asyncio.run(service.a2a_thread_messages(
+        thread="oor", before=-(2 ** 63) - 1, limit=50, data_dir=dd,
+    ))
+    assert result["messages"] == []
+
+
+# ---------------------------------------------------------------------------
+# RED-FIRST (task tsk-jlocv7): a ts cursor filters every batch, not just the
+# first; only after_id/before_id advance as the scan walks by id.
+# ---------------------------------------------------------------------------
+
+async def _record_message_at(stores, thread: str, body: str, ts: float) -> int:
+    """Record one readable A2A row with ``ts`` as its timestamp; return its id."""
+    archive = stores["archive"]
+    with patch("taosmd.archive.time.time", return_value=ts):
+        row_id = await archive.record(
+            event_type=EVENT_A2A,
+            data={"from": "agentA", "body": body, "thread": thread,
+                  "reply_to": None, "kind": "chat"},
+            agent_name="agentA",
+            app_id=thread,
+            summary=body,
+        )
+    return int(row_id)
+
+
+async def _record_admin_action_at(stores, thread: str, ts: float) -> None:
+    """Record one hidden admin_action row with ``ts`` as its timestamp."""
+    archive = stores["archive"]
+    with patch("taosmd.archive.time.time", return_value=ts):
+        await archive.record(
+            event_type=EVENT_A2A,
+            data={"admin_action": "purge"},
+            agent_name="agentA",
+            app_id=thread,
+            summary="A2A admin action row",
+        )
+
+
+def test_forward_ts_cursor_filters_every_batch(isolated_data_dir):
+    """after=<ts> keeps filtering on batch 3+: rows outside the cursor leak
+    once the ts bound is popped after the second batch.
+
+    id 1 ts=100 readable, ids 2..101 ts=100 admin_action (hidden), id 102
+    ts=10 readable, id 103 ts=100 readable. after=50.0, limit=2 must return
+    [id 1, id 103]; the buggy pop returns [id 1, id 102].
+    """
+    stores = _setup_stores(isolated_data_dir)
+    dd = str(isolated_data_dir)
+
+    async def _setup():
+        id1 = await _record_message_at(stores, "tl", "first", 100.0)
+        for _ in range(100):
+            await _record_admin_action_at(stores, "tl", 100.0)
+        id102 = await _record_message_at(stores, "tl", "old", 10.0)
+        id103 = await _record_message_at(stores, "tl", "last", 100.0)
+        return id1, id102, id103
+
+    id1, id102, id103 = asyncio.run(_setup())
+
+    result = asyncio.run(service.a2a_thread_messages(
+        thread="tl", after=50.0, limit=2, data_dir=dd,
+    ))
+    assert [m["id"] for m in result["messages"]] == [id1, id103]
+
+
+def test_backward_ts_cursor_filters_every_batch(isolated_data_dir):
+    """before=<ts> keeps filtering on batch 3+: rows outside the cursor leak
+    once the ts bound is popped after the second batch.
+
+    id 1 ts=100 readable, id 2 ts=200 readable (excluded), ids 3..102
+    ts=100 admin_action (hidden), id 103 ts=100 readable. before=150.0,
+    after omitted, limit=2 must return [id 1, id 103]; the buggy pop
+    returns [id 2, id 103].
+    """
+    stores = _setup_stores(isolated_data_dir)
+    dd = str(isolated_data_dir)
+
+    async def _setup():
+        id1 = await _record_message_at(stores, "tl", "first", 100.0)
+        id2 = await _record_message_at(stores, "tl", "newer", 200.0)
+        for _ in range(100):
+            await _record_admin_action_at(stores, "tl", 100.0)
+        id103 = await _record_message_at(stores, "tl", "last", 100.0)
+        return id1, id2, id103
+
+    id1, id2, id103 = asyncio.run(_setup())
+
+    result = asyncio.run(service.a2a_thread_messages(
+        thread="tl", before=150.0, limit=2, data_dir=dd,
+    ))
+    assert [m["id"] for m in result["messages"]] == [id1, id103]
+
+    result = asyncio.run(service.a2a_thread_messages(
+        thread="oor", before=-(2 ** 63) - 1, limit=50, data_dir=dd,
+    ))
+    assert result["messages"] == []

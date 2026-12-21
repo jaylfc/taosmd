@@ -1250,27 +1250,21 @@ async def a2a_thread_messages(
             params[f"before_{before_type}"] = before_val
 
     # ``id`` is a strict total order (the record sequence), so advancing the
-    # cursor by id never skips or repeats rows across pages. Timestamps can
-    # be out of record order, so a ts cursor bounds only the first batch;
-    # afterwards the scan walks by id. Each batch asks SQLite for a bounded
-    # number of rows and the scan keeps fetching batches until ``limit``
-    # readable rows are found or the archive returns no rows, so a run of
-    # hidden rows costs extra batches instead of stalling the page. The
-    # cursor is advanced by the last id of every batch (the smallest id for
-    # backward paging, the largest for forward), so a fully hidden batch is
-    # skipped past and the scan can never stall or re-read a row.
+    # cursor by id never skips or repeats rows across pages. Timestamps can be
+    # out of record order, so a ts cursor filters every row on every batch
+    # while the scan walks by id; only after_id/before_id advance between
+    # batches. Each batch asks SQLite for a bounded number of rows and the
+    # scan keeps fetching batches until ``limit`` readable rows are found or
+    # the archive returns no rows, so a run of hidden rows costs extra
+    # batches instead of stalling the page. The cursor is advanced by the
+    # last id of every batch (the smallest id for backward paging, the
+    # largest for forward), so a fully hidden batch is skipped past and the
+    # scan can never stall or re-read a row.
     messages: list[dict] = []
-    first_batch = True
     while len(messages) < limit_i:
         rows = await archive.query(**params)
         if not rows:
             break
-        # A ts cursor bounds only the first batch; afterwards the scan walks
-        # by id, so drop the ts bound before the next fetch.
-        if not first_batch:
-            params.pop("after_ts", None)
-            params.pop("before_ts", None)
-        first_batch = False
         for row in rows:
             msg = _make_msg(row)
             if msg is None:
