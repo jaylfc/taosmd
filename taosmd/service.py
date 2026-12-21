@@ -451,6 +451,7 @@ async def fetch_by_ref(ref: dict, *, agent: str, data_dir=None) -> dict:
 
 
 _A2A_KINDS = frozenset({"chat", "alarm", "ack", "digest", "receipt", "review", "system"})
+_A2A_INTENTS = frozenset({"request", "inform", "done"})
 _A2A_ALARM_MIN_INTERVAL = 5.0
 _A2A_MAX_REFS = 8
 _A2A_MAX_MESSAGE_BYTES = 64 * 1024
@@ -467,6 +468,7 @@ async def a2a_send(
     blocks: list | None = None,
     recipient: str | None = None,
     kind: str = "chat",
+    intent: str = "request",
     alarm_key: str | None = None,
     alarm_fingerprint: str | None = None,
     data_dir=None,
@@ -482,6 +484,12 @@ async def a2a_send(
     ``kind`` is one of ``chat``, ``alarm``, ``ack``, ``digest``,
     ``receipt``, ``review``, ``system`` (default ``chat``). It is stored
     on the envelope and returned in every read path.
+
+    ``intent`` is one of ``request``, ``inform``, ``done`` (default
+    ``request``). It states whether the message asks for an answer, only
+    informs, or reports finished work; ``a2a_inbox_unhandled`` filters
+    out ``inform`` and ``done``. It is stored on the envelope and returned
+    in every read path.
 
     ``alarm_key`` and ``alarm_fingerprint`` apply to ``kind="alarm"``
     messages. When ``alarm_fingerprint`` is omitted the server computes
@@ -499,7 +507,7 @@ async def a2a_send(
     is stored in the archive payload and indexed as a mention so the
     recipient can retrieve it via GET /a2a/mentions.
 
-    Returns ``{"id", "from", "thread", "reply_to", "kind"}`` plus ``refs``
+    Returns ``{"id", "from", "thread", "reply_to", "kind", "intent"}`` plus ``refs``
     and/or ``blocks`` when those were supplied. For deduped alarms returns
     ``{"deduped": true, "kind": "alarm"}``.
 
@@ -514,11 +522,16 @@ async def a2a_send(
         raise ValueError(
             f"'kind' must be one of {sorted(_A2A_KINDS)}; got {kind!r}"
         )
+    if intent not in _A2A_INTENTS:
+        raise ValueError(
+            f"'intent' must be one of {sorted(_A2A_INTENTS)}; got {intent!r}"
+        )
     remote = _get_remote(data_dir)
     if remote is not None:
         return await remote.a2a_send(
             sender, body, thread=thread, reply_to=reply_to,
             refs=refs, blocks=blocks, recipient=recipient, kind=kind,
+            intent=intent,
             alarm_key=alarm_key, alarm_fingerprint=alarm_fingerprint,
         )
     stores = await _api._ensure_stores(data_dir)
@@ -550,7 +563,7 @@ async def a2a_send(
     if deduped:
         return {"deduped": True, "kind": "alarm"}
 
-    data = {"from": sender, "body": body, "thread": thread, "reply_to": reply_to, "kind": kind}
+    data = {"from": sender, "body": body, "thread": thread, "reply_to": reply_to, "kind": kind, "intent": intent}
     if recipient is not None:
         data["recipient"] = recipient
     if refs is not None:
@@ -569,7 +582,7 @@ async def a2a_send(
         app_id=thread,
         summary=safe_summary(body, 200),
     )
-    receipt = {"id": row_id, "from": sender, "thread": thread, "reply_to": reply_to, "kind": kind}
+    receipt = {"id": row_id, "from": sender, "thread": thread, "reply_to": reply_to, "kind": kind, "intent": intent}
     if recipient is not None:
         receipt["recipient"] = recipient
     if refs is not None:
@@ -627,6 +640,9 @@ async def a2a_import(
         kind = envelope.get("kind", "chat")
         if kind is None:
             kind = "chat"
+        intent = envelope.get("intent", "request")
+        if intent is None:
+            intent = "request"
         recipient = envelope.get("recipient")
         if not isinstance(from_, str) or not from_:
             raise ValueError("'from' (non-empty string) is required in each envelope")
@@ -638,6 +654,10 @@ async def a2a_import(
             raise ValueError(
                 f"'kind' must be one of {sorted(_A2A_KINDS)}; got {kind!r}"
             )
+        if intent not in _A2A_INTENTS:
+            raise ValueError(
+                f"'intent' must be one of {sorted(_A2A_INTENTS)}; got {intent!r}"
+            )
         if refs is not None:
             if not isinstance(refs, list):
                 raise ValueError("'refs' must be a list")
@@ -645,9 +665,14 @@ async def a2a_import(
                 raise ValueError(f"'refs' must have at most {_A2A_MAX_REFS} items")
         if blocks is not None and not isinstance(blocks, list):
             raise ValueError("'blocks' must be a list")
-        serialized = json.dumps(
-            {"from": from_, "body": body, "thread": thread, "reply_to": reply_to, "refs": refs, "blocks": blocks, "kind": kind, "recipient": recipient}
-        )
+        dedup = {
+            "from": from_, "body": body, "thread": thread,
+            "reply_to": reply_to, "refs": refs, "blocks": blocks,
+            "kind": kind, "recipient": recipient,
+        }
+        if intent in ("inform", "done"):
+            dedup["intent"] = intent
+        serialized = json.dumps(dedup)
         if len(serialized.encode("utf-8")) > _A2A_MAX_MESSAGE_BYTES:
             raise ValueError("envelope exceeds 64KB limit")
         key = hashlib.sha256(serialized.encode()).hexdigest()
@@ -655,7 +680,7 @@ async def a2a_import(
         if existing is not None:
             deduped += 1
             continue
-        data = {"from": from_, "body": body, "thread": thread, "reply_to": reply_to, "kind": kind}
+        data = {"from": from_, "body": body, "thread": thread, "reply_to": reply_to, "kind": kind, "intent": intent}
         if recipient is not None:
             data["recipient"] = recipient
         if refs is not None:
@@ -776,6 +801,7 @@ async def a2a_feed(
             "thread": msg_thread,
             "reply_to": data.get("reply_to"),
             "kind": data.get("kind") or "chat",
+            "intent": data.get("intent") or "request",
         }
         # First-class envelope fields (taOSmd #211): stored verbatim,
         # omitted from output when absent (no null noise).
@@ -1224,6 +1250,7 @@ async def a2a_thread_messages(
             "thread": msg_thread,
             "reply_to": data.get("reply_to"),
             "kind": data.get("kind") or "chat",
+            "intent": data.get("intent") or "request",
         }
         if "refs" in data:
             msg["refs"] = data["refs"]
@@ -1381,6 +1408,7 @@ async def a2a_mentions_feed(
             "reply_to": data.get("reply_to"),
             "thread_root": thread_roots.get(row["id"]),
             "kind": data.get("kind") or "chat",
+            "intent": data.get("intent") or "request",
         }
         result.append(msg)
 
@@ -1434,6 +1462,7 @@ async def a2a_inbox(
     include_kinds: list | None = None,
     data_dir=None,
     exclude_acked_by: str | None = None,
+    exclude_intents: frozenset | None = None,
 ) -> list[dict]:
     """Return messages past ``consumer``'s cursor that are addressed to it.
 
@@ -1451,6 +1480,10 @@ async def a2a_inbox(
     list contains that principal is omitted, so the caller's ``limit``
     budget is spent only on messages that still need attention.
 
+    When ``exclude_intents`` is supplied, any message whose ``intent`` is
+    in that set is omitted, so a filtered inbox never spends the caller's
+    ``limit`` on mail that needs no answer.
+
     When a remote server URL is configured the call is forwarded to
     :class:`~taosmd.remote.RemoteClient` transparently.
     """
@@ -1458,7 +1491,7 @@ async def a2a_inbox(
     if remote is not None:
         return await remote.a2a_inbox(
             consumer, limit=limit, include_kinds=include_kinds,
-            exclude_acked_by=exclude_acked_by,
+            exclude_acked_by=exclude_acked_by, exclude_intents=exclude_intents,
         )
     if not isinstance(consumer, str) or not consumer:
         raise ValueError("consumer must be a non-empty string")
@@ -1488,6 +1521,7 @@ async def a2a_inbox(
         if sender == consumer:
             continue
         kind = data.get("kind") or "chat"
+        intent = data.get("intent") or "request"
         if kind not in allowed_kinds:
             continue
         body = data.get("body") or ""
@@ -1509,6 +1543,9 @@ async def a2a_inbox(
             acked_by = data.get("acked_by")
             if isinstance(acked_by, list) and exclude_acked_by in acked_by:
                 continue
+        if exclude_intents is not None:
+            if intent in exclude_intents:
+                continue
         msg = {
             "id": row["id"],
             "ts": row["timestamp"],
@@ -1517,6 +1554,7 @@ async def a2a_inbox(
             "thread": thread,
             "reply_to": data.get("reply_to"),
             "kind": kind,
+            "intent": intent,
         }
         if "refs" in data:
             msg["refs"] = data["refs"]
@@ -1583,6 +1621,7 @@ async def a2a_inbox_unhandled(
         raise ValueError("consumer must be a non-empty string")
     msgs = await a2a_inbox(
         consumer, limit=limit, data_dir=data_dir, exclude_acked_by=consumer,
+        exclude_intents=frozenset({"inform", "done"}),
     )
     return msgs
 

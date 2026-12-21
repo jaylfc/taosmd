@@ -419,16 +419,20 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
     async def a2a_send(
         channel: str, sender: str, body: str, reply_to: str | None = None,
         refs: list | None = None, blocks: list | None = None,
+        intent: str = "request",
     ) -> dict:
         """Post a message to ``channel`` from ``sender``.
 
         ``refs`` and ``blocks`` are optional first-class envelope fields
         (taOSmd #211); when omitted they are not stored or returned.
+        ``intent`` is one of ``request`` (default, the message asks for an
+        answer), ``inform`` (no answer needed) or ``done`` (work finished);
+        it is stored on the envelope and returned in the receipt.
         """
         return await _dispatch(
             service.a2a_send(
                 sender, body, thread=channel, reply_to=reply_to,
-                refs=refs, blocks=blocks, data_dir=data_dir,
+                refs=refs, blocks=blocks, intent=intent, data_dir=data_dir,
             )
         )
 
