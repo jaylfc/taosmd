@@ -25,6 +25,7 @@ import json
 import logging
 import math
 import os
+import sqlite3
 import time
 from collections.abc import Iterable
 from datetime import datetime, timezone
@@ -1268,6 +1269,101 @@ def _scope_agent(scope: str | None) -> str | None:
     return None if scope in (None, "", "all") else scope
 
 
+def _catalog_stats(data_dir: str) -> dict:
+    """Read-only total_sessions from ``<data_dir>/session-catalog.db``.
+
+    Reports zeros and never creates the file when it is absent. Opens the
+    existing SQLite file read-only (mode=ro) so GET /stats never writes it.
+    """
+    db_path = Path(data_dir) / "session-catalog.db"
+    if not db_path.is_file():
+        return {"total_sessions": 0}
+    try:
+        conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            total = conn.execute("SELECT COUNT(*) as n FROM sessions").fetchone()["n"]
+        finally:
+            conn.close()
+        return {"total_sessions": int(total)}
+    except Exception:
+        logger.warning("taosmd: catalog stats failed for %s", db_path, exc_info=True)
+        return {"total_sessions": 0}
+
+
+def _crystals_stats(data_dir: str) -> dict:
+    """Read-only crystal counts from ``<data_dir>/crystals.db``.
+
+    Reports zeros and never creates the file when it is absent. Opens the
+    existing SQLite file read-only (mode=ro) so GET /stats never writes it.
+    """
+    db_path = Path(data_dir) / "crystals.db"
+    if not db_path.is_file():
+        return {"total_crystals": 0, "with_lessons": 0}
+    try:
+        conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            total = conn.execute("SELECT COUNT(*) as n FROM crystals").fetchone()["n"]
+            with_lessons = conn.execute(
+                "SELECT COUNT(*) as n FROM crystals WHERE lessons != '[]'"
+            ).fetchone()["n"]
+        finally:
+            conn.close()
+        return {"total_crystals": int(total), "with_lessons": int(with_lessons)}
+    except Exception:
+        logger.warning("taosmd: crystals stats failed for %s", db_path, exc_info=True)
+        return {"total_crystals": 0, "with_lessons": 0}
+
+
+async def _store_stats(*, stores: dict, data_dir: str) -> dict:
+    """Per-store counts for the ``stores`` block of :func:`dashboard_stats`.
+
+    kg, vector and archive come from the already-initialised stores. catalog
+    and crystals are read read-only from their own db files: a missing file
+    reports zeros and is never created, and a store whose stats() raises
+    reports zeros and logs a warning instead of failing the whole response.
+    """
+    kg = stores.get("kg")
+    try:
+        kg_s = await kg.stats()
+        kg_block = {
+            "entities": int(kg_s.get("entities", 0)),
+            "triples": int(kg_s.get("triples", 0)),
+            "active_triples": int(kg_s.get("active_triples", 0)),
+        }
+    except Exception:
+        logger.warning("taosmd: kg stats failed", exc_info=True)
+        kg_block = {"entities": 0, "triples": 0, "active_triples": 0}
+
+    vector = stores.get("vector")
+    try:
+        vector_s = await vector.stats()
+        vector_block = {"count": int(vector_s.get("count", 0))}
+    except Exception:
+        logger.warning("taosmd: vector stats failed", exc_info=True)
+        vector_block = {"count": 0}
+
+    archive = stores.get("archive")
+    try:
+        arc_s = await archive.stats()
+        archive_block = {
+            "total_events": int(arc_s.get("total_events", 0)),
+            "disk_usage_mb": float(arc_s.get("disk_usage_mb", 0.0)),
+        }
+    except Exception:
+        logger.warning("taosmd: archive stats failed", exc_info=True)
+        archive_block = {"total_events": 0, "disk_usage_mb": 0.0}
+
+    return {
+        "kg": kg_block,
+        "vector": vector_block,
+        "archive": archive_block,
+        "catalog": _catalog_stats(data_dir),
+        "crystals": _crystals_stats(data_dir),
+    }
+
+
 async def dashboard_stats(*, scope: str | None = None, data_dir=None) -> dict:
     """Aggregate read-only dashboard stats over the existing stores.
 
@@ -1275,6 +1371,13 @@ async def dashboard_stats(*, scope: str | None = None, data_dir=None) -> dict:
     the claims store, so a fresh install returns zeros rather than an error.
     ``scope`` filters the per-agent fields to one agent (or the ``user``
     namespace); the default ``all`` aggregates every namespace.
+
+    Returns an additional top-level ``stores`` block with per-store counts
+    (``kg``, ``vector``, ``archive``, ``catalog``, ``crystals``) so the taOS
+    Memory app can render one tile per store. ``scope`` does not filter
+    ``stores``: it always reports whole-store counts, regardless of the
+    ``?scope=`` parameter. A missing catalog or crystals database reports
+    zeros and is never created by this call.
     """
     stores = await _ensure_stores(data_dir)
     arc = stores["archive"]
@@ -1340,6 +1443,7 @@ async def dashboard_stats(*, scope: str | None = None, data_dir=None) -> dict:
         "top_agents": top_agents,
         "top_projects": top_projects,
         "recent_activity": recent,
+        "stores": await _store_stats(stores=stores, data_dir=data_dir),
     }
 
 
