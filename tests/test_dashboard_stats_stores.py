@@ -295,3 +295,31 @@ def test_stats_endpoint_default_data_dir_returns_stores_block(monkeypatch, tmp_p
     assert body["stores"]["crystals"] == {"total_crystals": 0, "with_lessons": 0}
     assert isinstance(body["stores"]["crystals"]["total_crystals"], int)
     assert isinstance(body["stores"]["crystals"]["with_lessons"], int)
+
+
+def test_dashboard_stats_calls_archive_stats_once(data_dir):
+    """dashboard_stats must not call archive.stats() twice (RED on master)."""
+    stores = _setup_stores(data_dir)
+    asyncio.run(
+        taosmd_api.ingest(
+            "A stats memory for the overview.", agent="s", data_dir=str(data_dir)
+        )
+    )
+    arc = stores["archive"]
+    calls = {"n": 0}
+    real_stats = arc.stats
+
+    async def _counting():
+        calls["n"] += 1
+        return await real_stats()
+
+    arc.stats = _counting  # type: ignore[assignment]
+    out = asyncio.run(taosmd_api.dashboard_stats(data_dir=str(data_dir)))
+
+    assert calls["n"] == 1
+    # stores.archive must still match the totals from that one call.
+    arc_s = asyncio.run(real_stats())
+    assert out["stores"]["archive"] == {
+        "total_events": int(arc_s["total_events"]),
+        "disk_usage_mb": float(arc_s["disk_usage_mb"]),
+    }
