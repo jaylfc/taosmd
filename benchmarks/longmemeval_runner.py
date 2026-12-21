@@ -1732,7 +1732,6 @@ async def run_benchmark(
 
         print("\n  Comparison:")
         print("    MemPalace (raw verbatim):     96.6%")
-        print("    SuperMemory:                  81.6%")
         print("    GPT-4o (full context):        ~70%")
         print(f"    taOSmd (Pi NPU, no cloud):    {overall:.1f}%")
         print(f"{'='*70}")

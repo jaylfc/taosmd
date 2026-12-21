@@ -220,7 +220,6 @@ async def main():
         print("    Intent Classification: 20/20 tests passing")
         print("\n    Comparable benchmarks:")
         print("    MemPalace LongMemEval: 96.6% (raw verbatim)")
-        print("    SuperMemory LongMemEval: 81.6%")
         print("    Mem0: +26% accuracy over OpenAI Memory")
         print(f"    taOSmd Fact Recall:    {fact_recall:.0f}% (on Pi NPU, no cloud)")
         print(f"{'='*70}")

@@ -95,8 +95,9 @@ Endpoints
                            derived by probing the running build so it cannot claim a
                            feature the build lacks. A breaking change to a contract
                            becomes ``<name>.v2``, never a silent redefinition of ``.v1``.
-                           Use it instead of status-code probing: unknown non-API paths
-                           serve the dashboard SPA, so a 200 proves nothing.
+                           Use it instead of status-code probing: unknown paths under an API
+                           root return a JSON 404, unknown non-API paths still serve the
+                           dashboard SPA, so a 200 proves nothing.
                            ``commit``/``built_at`` are best-effort and may be ``null``.
                            See :mod:`taosmd.capabilities`.
 ``POST /ingest``           ``{"text", "agent", "project"?, "timestamp"?, "role"?, "source_id"?}`` -> ingest result
@@ -775,6 +776,17 @@ class _ServiceLoop:
         self._loop.call_soon_threadsafe(self._loop.stop)
         self._thread.join(timeout=5)
         self._loop.close()
+
+
+# API roots: first path segment of every route the dispatcher handles.
+# Unknown GET paths under these roots fall through to the JSON 404 below
+# instead of the SPA index.html. Add new roots here when a new top-level
+# route is added.
+_API_ROOTS = frozenset({
+    "a2a", "answer-context", "collections", "controls", "graph", "health",
+    "ingest", "memories", "pending", "projects", "refs", "search", "shelves",
+    "stats", "tasks", "version", "generator-profile",
+})
 
 
 def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier=None):
@@ -1809,8 +1821,14 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     and self._try_serve_static(parts.path)
                 ):
                     return  # static asset served
-                elif method == "GET" and _serve_dashboard:
-                    # SPA routing: unknown non-API paths return index.html
+                elif (
+                    method == "GET"
+                    and _serve_dashboard
+                    and path.lstrip("/").split("/", 1)[0] not in _API_ROOTS
+                ):
+                    # SPA routing: unknown non-API paths return index.html.
+                    # Unknown paths under an API root fall through to the JSON 404
+                    # below so clients (e.g. taOS chat) get a 404 they can act on.
                     self._serve_spa()
                 else:
                     self._send_json(404, {"error": f"unknown route: {method} {path}"})

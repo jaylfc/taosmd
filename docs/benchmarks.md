@@ -2,7 +2,7 @@
 
 ## LongMemEval-S — 97.0% Recall@5
 
-500 questions, standard test set, same embedding model (all-MiniLM-L6-v2, 384-dim). Recall@5 is a retrieval metric: for each question, did the correct evidence session appear in the top-5 retrieved? No generation, no answer grading. Recall@5 counts a question as found when at least one of its evidence sessions is in the top 5. This is the same metric MemPalace (96.6%) and agentmemory (95.2%) publish, so the comparison below is like-for-like.
+500 questions, standard test set, same embedding model (all-MiniLM-L6-v2, 384-dim). Recall@5 is a retrieval metric: for each question, did the correct evidence session appear in the top-5 retrieved? No generation, no answer grading. Recall@5 counts a question as found when at least one of its evidence sessions is in the top 5. This is the same metric MemPalace (96.6%, raw semantic search, as reported in March 2026) and agentmemory (95.2%, a figure its repo now marks historical) publish, so the comparison below is like-for-like. Sources and dates are in the table below; every third-party figure in this document was re-checked against its source on 2026-12-21.
 
 Harness: [`benchmarks/longmemeval_recall.py`](../benchmarks/longmemeval_recall.py). Provenance: `benchmarks/results/enhanced_20260413_133215.json` (the `query_expand` variant, `top_k=5`).
 
@@ -34,11 +34,12 @@ Honesty note (corrected 2026-06-14): an earlier edition of this section labelled
 | System | Score | Metric | Notes |
 |--------|-------|--------|-------|
 | **taOSmd** | **97.0%** | Recall@5 | this repo |
-| MemPalace | 96.6% | Recall@5 | retrieval-only |
-| agentmemory | 95.2% | Recall@5 | retrieval-only |
-| SuperMemory | 81.6% | Recall@5 | retrieval-only, cloud embeddings |
+| MemPalace | 96.6% | Recall@5 | retrieval-only, raw semantic search with all-MiniLM-L6-v2, full 500 ([MemPalace benchmarks](https://github.com/MemPalace/mempalace/blob/develop/benchmarks/BENCHMARKS.md), verified March 2026; their hybrid modes report higher) |
+| agentmemory | 95.2% | Recall@5 | retrieval-only, BM25 + vector ([agentmemory LONGMEMEVAL.md](https://github.com/rohitg00/agentmemory/blob/1432d20f65b7fda0bb07beec444be77e2fa44fdc/benchmark/LONGMEMEVAL.md), marked historical; its current README reports 96.2% any-hit@5 on 470 questions, 2026-10-28) |
 
-All four rows are Recall@5, so this is a direct comparison: taOSmd leads on the same retrieval metric. Recall@5 measures only whether retrieval surfaced the right session, not whether a generator then composed a correct answer from it. The end-to-end Judge metric (retrieve, generate, grade) is the stricter test; our Judge harness is [`benchmarks/longmemeval_runner.py`](../benchmarks/longmemeval_runner.py).
+An earlier version of this table also listed SuperMemory at 81.6% Recall@5. That row was removed on 2026-12-21: no Supermemory page or repository shows that figure, and the third-party pages that repeat it describe it as accuracy, not Recall@5.
+
+All three rows are Recall@5, so this is a direct comparison: taOSmd leads on the same retrieval metric. Recall@5 measures only whether retrieval surfaced the right session, not whether a generator then composed a correct answer from it. The end-to-end Judge metric (retrieve, generate, grade) is the stricter test; our Judge harness is [`benchmarks/longmemeval_runner.py`](../benchmarks/longmemeval_runner.py).
 
 <a id="end-to-end-judge-on-longmemeval-s-the-generation-side-number"></a>
 
@@ -160,7 +161,8 @@ pending. Provenance: bench host e007_*/e007full_* 20260613.
 prediction files rejudged with qwen3:14b, the official judge of the
 LoCoMo-Refined benchmark, to make our numbers comparable beyond our own judge
 panel (LoCoMo-Refined reports Mem0 at 48.91 and MemOS at 63.60 under this
-judge, on their revised question set):
+judge, on their revised question set; [mem-eval-suite/LoCoMo_refined](https://github.com/mem-eval-suite/LoCoMo_refined),
+scores as of the 2026-04-26 update):
 
 | Config (qwen3.5:9b, no reranker) | qwen3:14b |
 |---|---|
@@ -300,18 +302,21 @@ HyDE is an interesting opposite signal: small generators write *worse* hypotheti
 
 ### Cross-tier context (mixed metrics, clearly labelled)
 
-Other memory systems publish LoCoMo Judge numbers using `gpt-4o-mini` as the generator — a much larger hosted model than our 9B quant. Not apples-to-apples with our same-tier numbers above.
+Other memory systems publish LoCoMo Judge numbers using `gpt-4o-mini` as the answer model, a much larger hosted model than our 9B quant. Not apples-to-apples with our same-tier numbers above.
 
 | System | Score | Generator | Notes |
 |---|---|---|---|
 | **taOSmd** (this repo) | **0.509** | **qwen3.5:9b (local, 12 GB GPU)** | stack on 9B |
-| OpenAI memory / Letta / LangMem | 0.50–0.52 | gpt-4o-mini (hosted) | mem0 paper baseline |
-| Mem0 | 0.660 | gpt-4o-mini | arxiv 2504.19413 |
-| Mem0^g (graph variant) | 0.684 | gpt-4o-mini | mem0 paper |
-| Zep (self-reported) | 0.751 | gpt-4o-mini | audited 0.584 by `dial481/locomo-audit` |
-| Genesys (self-reported) | 0.899 | ? | unverified |
+| OpenAI memory | 0.529 | gpt-4o-mini (hosted) | baseline in the [Mem0 paper, arXiv 2504.19413](https://arxiv.org/abs/2504.19413), 2025-04-28, Table 2; the paper does not name its judge model |
+| LangMem | 0.581 | gpt-4o-mini | [Mem0 paper](https://arxiv.org/abs/2504.19413), 2025-04-28, Table 2 |
+| Mem0 | 0.669 | gpt-4o-mini | [Mem0 paper](https://arxiv.org/abs/2504.19413), 2025-04-28, Table 2 (66.88) |
+| Mem0^g (graph variant) | 0.684 | gpt-4o-mini | [Mem0 paper](https://arxiv.org/abs/2504.19413), 2025-04-28, Table 2 (68.44) |
+| Zep (self-reported) | 0.751 | not stated | [Zep blog, 2025-05-06](https://www.getzep.com/blog/lies-damn-lies-statistics-is-mem0-really-sota-in-agent-memory/) (75.14); re-measured at 0.584 by Mem0 in [getzep/zep-papers#5](https://github.com/getzep/zep-papers/issues/5), 2025-05-08, which Zep disputes |
+| Genesys (self-reported) | 0.856 | gpt-4o-mini (also the judge) | [Astrix-Labs/genesys README](https://github.com/Astrix-Labs/genesys), July 2026, 1,540 questions, 10 runs (85.55 ± 0.37) |
 
-At 0.509 on our local 12 GB GPU, we reach the Letta / LangMem / OpenAI-memory band *without* a cloud round-trip or a hosted frontier model. Mem0 paper (0.66) and Zep audited (0.584) remain ahead at cross-tier scale.
+Corrected 2026-12-21 against the sources: earlier versions of this table gave Mem0 as 0.660, put Letta and LangMem in a 0.50 to 0.52 band with OpenAI memory (the Mem0 paper has no Letta row and gives LangMem 0.581), credited the 0.584 Zep figure to `dial481/locomo-audit` (that audit reports different Zep numbers; 0.584 comes from Mem0's issue above), and listed an unsourced 0.899 for Genesys.
+
+At 0.509 on our local 12 GB GPU, without a cloud round-trip or a hosted model, we sit just below the OpenAI-memory baseline (0.529) in the Mem0 paper. LangMem (0.581), Mem0 (0.669) and the disputed Mem0 re-measurement of Zep (0.584) remain ahead at cross-tier scale. Judges differ across these rows, so read them as a rough band, not a ranking.
 
 ### Generator candidates at the 12 GB GPU tier — same retrieval stack, different generators
 
@@ -466,10 +471,12 @@ Comparison to published systems on the same dataset:
 
 | System | Reported Single-hop | Reported judge | Our equivalent (gemma4:e2b judge) |
 |---|---|---|---|
-| EMem | 0.83 (gpt-4o-mini) | gpt-4o-mini | unknown — would need to bench |
-| Nemori | ~0.78 (gpt-4o-mini) | gpt-4o-mini | unknown |
+| EMem | 0.83 (gpt-4o-mini) | gpt-4o-mini | unknown, would need to bench |
+| Nemori | 0.82 (gpt-4o-mini) | gpt-4o-mini | unknown |
 | **taOSmd qwen3.5:9b leader** | **0.28 (qwen3:4b)** | qwen3:4b | **0.53 (gemma4:e2b)** |
 | **taOSmd qwen3.6-MoE leader** | **0.21 (qwen3:4b)** | qwen3:4b | **0.51 (gemma4:e2b)** |
+
+Sources: EMem 0.830 and Nemori 0.821 are Table 2 (gpt-4o-mini block) of the [EMem paper, arXiv 2511.17208](https://arxiv.org/abs/2511.17208) v2, 2025-12-11; Nemori's own paper ([arXiv 2508.03341](https://arxiv.org/abs/2508.03341) v4, 2026-04-16) reports 81.9. An earlier version of this table gave Nemori as about 0.78 (corrected 2026-12-21).
 
 Our system at gemma4:e2b judge is **0.53 Single-hop** versus EMem's published 0.83 — a real gap of ~0.30, not the ~0.55 our qwen3:4b numbers suggested. The remaining gap is closer to "their generator (gpt-4o-mini) is much stronger than ours (qwen3.5:9b)" plus "they have EDU-level retrieval and LLM filtering" — both real, addressable architectural deltas, not unmovable ceilings.
 
@@ -707,14 +714,16 @@ Full timeline, per-category breakdowns, and provenance log: `docs/specs/2026-04-
 
 ## BEAM long-context memory benchmark (mem0 nugget judge)
 
-BEAM (mem0, ICLR 2026) probes ten memory abilities (fact tracking, knowledge updates, contradiction resolution, temporal ordering, abstention, and more) over conversations from 100K up to 10M tokens, graded by a nugget-rubric judge (an answer passes at a rubric score of 0.5 or above). We ported mem0's own judge into `benchmarks/beam_runner.py` so the grading matches their published methodology, and ran the full local stack (arctic-embed-s, tight retrieval, qwen3.5:9b generator, Qwen3-4B-Instruct-2507 judge) against the public, ungated dataset (`Mohammadta/BEAM` on HuggingFace).
+BEAM ([Tavakoli et al., arXiv 2510.27246](https://arxiv.org/abs/2510.27246), ICLR 2026; an academic benchmark, not mem0's, though mem0 publishes BEAM results and a judge harness) probes ten memory abilities (fact tracking, knowledge updates, contradiction resolution, temporal ordering, abstention, and more) over conversations from 100K up to 10M tokens, graded by a nugget-rubric judge (an answer passes at a rubric score of 0.5 or above). We ported mem0's own judge into `benchmarks/beam_runner.py` so the grading matches their published methodology, and ran the full local stack (arctic-embed-s, tight retrieval, qwen3.5:9b generator, Qwen3-4B-Instruct-2507 judge) against the public, ungated dataset (`Mohammadta/BEAM` on HuggingFace).
 
 | Tier | taOSmd (local 9B) | mem0 (frontier-class) |
 |---|---|---|
 | BEAM-100K | 47.0% (n=100); 49.0% on the hardened re-run | not published at this tier |
-| BEAM-1M | 40.0% (80/200), abstention 100% | 64 to 70% (top-200) |
+| BEAM-1M | 40.0% (80/200), abstention 100% | 70.1% pass rate (491/700), average score 0.641, top-200 |
 
-Read this honestly: BEAM rewards frontier-scale generation, and a local 9B lands clearly behind mem0's GPT-4-class numbers. The value here is an early, fully-provenanced, local-tier number on a brand-new benchmark, not a leaderboard win. Two things we checked and report as negatives or caveats:
+The mem0 column is from [mem0ai/memory-benchmarks](https://github.com/mem0ai/memory-benchmarks) (undated README, read 2026-12-21; it gives no BEAM-100K row and does not state the answer or judge model, its CLI defaults to gpt-4o for both). An earlier version gave it as "64 to 70%", which mixed the pass rate with the average score.
+
+Read this honestly: BEAM rewards frontier-scale generation, and a local 9B lands clearly behind mem0's published numbers. The value here is an early, fully-provenanced, local-tier number on a brand-new benchmark, not a leaderboard win. Two things we checked and report as negatives or caveats:
 
 - **No configuration lever beats the plateau.** A seven-arm sweep (chunk size 50/100/200/300, sentence-mode, self-verify on and off, decomposition; n=100 each) stayed inside a 44 to 49% band. The CoVe answer self-verification that is the dominant lever on LongMemEval-S gives no BEAM benefit, because BEAM failures are wrong answers rather than abstentions and a verify-or-abstain pass can only recover abstentions. Tight retrieval (about 6 dense plus 3 lexical candidates) beats wider retrieval, which adds distractors the 9B cannot filter; bigger local generators (12B, 14B) do not beat the tuned 9B either.
 - **A harness empty-answer confound, surfaced and closed.** The runner's original 60s generation timeout could store an empty answer that the nugget judge then passed on negative or abstention rubrics, inflating the score on slow CPU generation (a 30B-A3B CPU run read 55% with half its answers empty, then 20% honest once they were not). A hardened re-run on the GPU (empty-answer-equals-FAIL guard plus a raised timeout) reproduced 49.0% at 100K and 40.0% at 1M with the guard firing zero times and abstention at 100%, so the GPU 9B numbers are audited clean and the confound is confined to slow-CPU generation.
