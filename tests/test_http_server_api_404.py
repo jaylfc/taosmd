@@ -114,12 +114,13 @@ def _get_raw(url: str) -> tuple[int, str, str]:
 
 
 # API roots the dispatcher already routes. Unknown GET paths under each must
-# fall through to the JSON 404 instead of the SPA index.html.
+# fall through to the JSON 404, not the SPA index.html.
 API_ROOT_PATHS = (
     "/a2a/does-not-exist",
     "/search/does-not-exist",
     "/tasks/does-not-exist",
     "/health/does-not-exist",
+    "/generator-profile/does-not-exist",
 )
 
 
@@ -171,3 +172,80 @@ def test_post_unknown_api_root_still_json_404(live_server):
     status, body = _post(f"{live_server}/a2a/does-not-exist", {})
     assert status == 404
     assert "error" in body
+
+
+def _extract_dispatcher_roots(text: str) -> set[str]:
+    """Extract the first path segment from every route the dispatcher matches.
+
+    Parses source *text* and finds patterns like:
+      path == "/xxx",  path.startswith("/xxx"),  path in ("/xxx", "/yyy", ...)
+    Returns the string after the leading "/", skipping "/" and "/ui".
+    """
+    import re
+
+    roots: set[str] = set()
+
+    # path == "/xxx"
+    for m in re.finditer(r'path\s+==\s+"(/[^"]+)"', text):
+        seg = m.group(1).lstrip("/").split("/")[0]
+        if seg and seg not in {"", "ui"}:
+            roots.add(seg)
+
+    # path.startswith("/xxx")  -- a dot (with optional spaces) before startswith
+    for m in re.finditer(r'path\s*\.\s*startswith\s*\(\s*"(/[^"]+)"\s*\)', text):
+        seg = m.group(1).lstrip("/").split("/")[0]
+        if seg and seg not in {"", "ui"}:
+            roots.add(seg)
+
+    # path in ("/xxx", "/yyy", ...)  -- collect every quoted literal in the group
+    for m in re.finditer(r'path\s+in\s*\(([^)]*)\)', text):
+        for lit in re.finditer(r'"(/[^"]+)"', m.group(1)):
+            seg = lit.group(1).lstrip("/").split("/")[0]
+            if seg and seg not in {"", "ui"}:
+                roots.add(seg)
+
+    return roots
+
+
+def _dispatcher_roots_from_file() -> set[str]:
+    """Thin wrapper: read taosmd/http_server.py and extract its dispatcher roots.
+
+    Reads the real module file via ``taosmd.http_server.__file__`` so the guard
+    does not depend on the current working directory.
+    """
+    from pathlib import Path
+
+    from taosmd import http_server
+
+    return _extract_dispatcher_roots(Path(http_server.__file__).read_text())
+
+
+def test_extract_dispatcher_roots_sees_every_form():
+    """The extractor must see ==, startswith, and every literal in an in (...) tuple."""
+    sample = '''def _fake(method, path):
+    if method == "GET" and path == "/one":
+        return "one"
+    if method == "GET" and path.startswith("/two/"):
+        return "two"
+    if method == "GET" and path in ("/three", "/four"):
+        return "three-or-four"
+    if method == "GET" and path in ("/", "/ui"):
+        return "spa"
+'''
+    assert _extract_dispatcher_roots(sample) == {"one", "two", "three", "four"}
+
+
+def test_drift_guard_api_roots_subset():
+    """Assert that every first-path-segment from the dispatcher is in _API_ROOTS.
+
+    This guard catches drift: if a new top-level route is added to the dispatcher
+    but forgotten from _API_ROOTS, unknown GET paths under it will incorrectly
+    serve the SPA instead of returning JSON 404.
+    """
+    from taosmd import http_server
+
+    dispatcher_roots = _dispatcher_roots_from_file()
+    api_roots = http_server._API_ROOTS
+    assert dispatcher_roots <= api_roots, (
+        f"Drift: dispatcher roots {dispatcher_roots - api_roots} not in _API_ROOTS {api_roots}"
+    )
