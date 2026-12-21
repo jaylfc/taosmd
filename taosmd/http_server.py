@@ -414,29 +414,42 @@ def _parse_since(since_raw: str | None) -> float | None:
 def _parse_cursor(raw: str | None) -> int | float | None:
     """Parse a cursor value into an int (message id) or float (timestamp).
 
-    The cursor text must be ASCII. A value written as a whole number (ASCII
+    The cursor text must be ASCII: non-ASCII text, including non-ASCII
+    whitespace around a number, is rejected. The text is stripped of
+    ASCII whitespace only. A value written as a whole number (ASCII
     digits, with an optional leading sign) is a message id and is returned
-    as an int. Any other number, including a whole number written with a
-    decimal point or exponent, is a timestamp and is returned as a float
-    unchanged.
+    as an int; an int with more than 4300 digits is rejected because
+    Python refuses to convert it. Any other number, including a whole
+    number written with a decimal point or exponent, is a timestamp and
+    must be a finite float of epoch seconds (at least 1e9); a float
+    below that is rejected because it looks like a message id.
 
     Returns ``None`` when ``raw`` is absent. Raises :class:`_BadRequest`
     (HTTP 400) when the value contains non-ASCII characters, cannot be
-    parsed, or is a non-finite number.
+    parsed, is a non-finite number, or is a float timestamp below the
+    epoch floor.
     """
     if raw is None:
         return None
-    text = raw.strip()
-    if not text.isascii():
+    if not raw.isascii():
         raise _BadRequest("cursor must be a number")
+    text = raw.strip()
     if re.fullmatch(r"[+-]?[0-9]+", text):
-        return int(text)
+        try:
+            return int(text)
+        except ValueError as exc:
+            raise _BadRequest("cursor must be a number") from exc
     try:
         val = float(text)
     except (TypeError, ValueError) as exc:
         raise _BadRequest("cursor must be a number") from exc
     if not math.isfinite(val):
         raise _BadRequest("cursor must be a finite number")
+    if val < _SINCE_MIN_EPOCH:
+        raise _BadRequest(
+            "cursor timestamp must be epoch seconds >= 1e9; got "
+            f"{raw} which looks like a message id"
+        )
     return val
 
 

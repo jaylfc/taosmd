@@ -22,7 +22,8 @@ from taosmd.http_server import _BadRequest, _parse_cursor
         ("1700000000.5", 1700000000.5, float),
         ("9007199254740993", 9007199254740993, int),
         ("-5", -5, int),
-        ("1e3", 1000.0, float),
+        ("1.7e9", 1700000000.0, float),
+        (" 42 ", 42, int),
     ],
 )
 def test_parse_cursor_keeps_written_form(
@@ -39,6 +40,15 @@ def test_parse_cursor_none() -> None:
 
 @pytest.mark.parametrize("raw", ["nan", "inf", "abc"])
 def test_parse_cursor_rejects_bad(raw: str) -> None:
+    with pytest.raises(_BadRequest):
+        _parse_cursor(raw)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["\u00a042\u00a0", "9" * 4301, "1e3", "999999999.0"],
+)
+def test_parse_cursor_rejects_bad_cursor_forms(raw: str) -> None:
     with pytest.raises(_BadRequest):
         _parse_cursor(raw)
 

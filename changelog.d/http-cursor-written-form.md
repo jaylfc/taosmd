@@ -10,4 +10,6 @@
 
   Non-ASCII cursors (e.g. superscripts, Arabic-Indic digits) are rejected with HTTP 400 (`cursor must be a number`); cursors must be written in ASCII.
 
+  Cursor parsing also rejects with HTTP 400: non-ASCII text (including NBSP around a number), integers longer than 4300 digits, and float timestamps below 1e9 (a timestamp cursor is epoch seconds >= 1e9; a whole number is a message id).
+
   Upgrade/rollback: rebuild and restart the HTTP server; no schema or config change. Rollback is reverting this commit, which restores the old conversion.
