@@ -152,7 +152,7 @@ Endpoints
                             ``kind``: optional chat|alarm|ack|digest|receipt|review|system (default chat); ``intent``: optional request|inform|done (default request), stating whether the message asks for an answer, only informs, or reports finished work
 ``GET  /a2a/messages``     ``?thread=&since=&limit=&fields=&format=``  -> ``{"messages": [...]}`` (``fields=id,sender,body`` projects keys; ``format=ndjson`` emits one message per line; ``since`` is an epoch timestamp in seconds, not a message id; values below 1e9 return 400)
 ``GET  /a2a/mentions``    ``?since=&limit=&reader=``                  -> ``{"messages": [...]}`` (requires registry auth; ``reader`` is derived from the verified token ``sub``, or supplied as a query parameter when no verifier is configured)
-``GET  /a2a/inbox``       ``?consumer=&limit=&include_kinds=&exclude_acked_by=``         -> ``{"messages": [...]}`` (``consumer`` is derived from the verified token ``sub`` when registry auth is configured; otherwise required as a query parameter; ``exclude_acked_by`` omits messages whose ``acked_by`` list contains the named principal)
+``GET  /a2a/inbox``       ``?consumer=&limit=&include_kinds=&exclude_acked_by=&exclude_intents=``         -> ``{"messages": [...]}`` (``consumer`` is derived from the verified token ``sub`` when registry auth is configured; otherwise required as a query parameter; ``exclude_acked_by`` omits messages whose ``acked_by`` list contains the named principal; ``exclude_intents`` omits messages whose ``intent`` is one of the comma-separated values)
 ``POST /a2a/inbox/advance`` ``{"to_id": int}``                           -> ``{"ok": true}`` (principal derived from the verified token ``sub``)
 ``POST /a2a/ack``          ``{"message_id": int}``                      -> ``{"id", "acked_by", "ok"}`` (``by`` derived from the verified token ``sub``)
 ``GET  /a2a/inbox/unhandled`` ``?consumer=&limit=``                     -> ``{"messages": [...]}`` (composed query: mentions past cursor minus acks; never lists inform or done mail, which needs no answer)
@@ -3057,7 +3057,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             """
             _validate_a2a_params(
                 qs,
-                frozenset({"consumer", "limit", "include_kinds", "exclude_acked_by"}),
+                frozenset({"consumer", "limit", "include_kinds", "exclude_acked_by", "exclude_intents"}),
                 self._raw_qs,
             )
             consumer_qp = (qs.get("consumer") or [None])[0]
@@ -3101,12 +3101,18 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     s.strip() for s in include_kinds_raw.split(",") if s.strip()
                 ]
             exclude_acked_by = exclude_acked_by_raw if exclude_acked_by_raw else None
+            exclude_intents_raw = (qs.get("exclude_intents") or [None])[0]
+            exclude_intents = (
+                frozenset(s.strip() for s in exclude_intents_raw.split(",") if s.strip())
+                if exclude_intents_raw else None
+            )
             messages = runner.run(
                 service.a2a_inbox(
                     consumer,
                     limit=limit_i,
                     include_kinds=include_kinds,
                     exclude_acked_by=exclude_acked_by,
+                    exclude_intents=exclude_intents,
                     data_dir=data_dir,
                 )
             )

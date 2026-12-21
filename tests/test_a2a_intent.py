@@ -15,12 +15,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+import urllib.error
+import urllib.request
 
 import pytest
 
 from taosmd import api as taosmd_api
 from taosmd import archive as taosmd_archive
-from taosmd import service
+from taosmd import http_server, service
 
 
 def _patch_embedder(stores: dict) -> None:
@@ -61,6 +64,56 @@ def _unhandled(data_dir, consumer, **kwargs):
     return asyncio.run(
         service.a2a_inbox_unhandled(consumer, data_dir=str(data_dir), **kwargs)
     )
+
+
+@pytest.fixture
+def live_server(tmp_path, monkeypatch):
+    """HTTP server on an ephemeral port against an isolated data dir."""
+    data_dir = tmp_path / "taosmd-a2a-intent-http"
+    data_dir.mkdir()
+    monkeypatch.setattr(taosmd_api, "_stores_cache", {})
+
+    httpd = http_server.make_server("127.0.0.1", 0, data_dir=str(data_dir))
+    stores = httpd.service_loop.run(taosmd_api._ensure_stores(str(data_dir)))
+    _patch_embedder(stores)
+
+    host, port = httpd.server_address[:2]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        yield f"http://{host}:{port}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        t.join(timeout=5)
+        for s in list(taosmd_api._stores_cache.values()):
+            for store in (s.get("archive"), s.get("vector"), s.get("kg")):
+                if store and hasattr(store, "close"):
+                    try:
+                        httpd.service_loop.run(store.close())
+                    except Exception:
+                        pass
+        httpd.service_loop.close()
+
+
+def _post(url: str, payload) -> tuple[int, dict]:
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        url, data=data, headers={"Content-Type": "application/json"}, method="POST",
+    )
+    return _http_send(req)
+
+
+def _get(url: str) -> tuple[int, dict]:
+    return _http_send(urllib.request.Request(url, method="GET"))
+
+
+def _http_send(req) -> tuple[int, dict]:
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode())
 
 
 def _inbox(data_dir, consumer, **kwargs):
@@ -127,11 +180,21 @@ def test_a2a_import_intent_bogus_raises(intent_data_dir):
     assert "intent" in str(exc.value)
 
 
-def test_http_a2a_send_intent_bogus_returns_400():
-    # Exercise the HTTP handler's validation path directly.
-    from taosmd.http_server import _A2A_INTENTS
+def test_http_a2a_send_intent_bogus_returns_400(live_server):
+    """POST /a2a/send with an unknown intent must 400 naming the allowed set."""
+    status, body = _post(
+        f"{live_server}/a2a/send",
+        {"from": "agentA", "body": "msg", "thread": "intent-bad",
+         "intent": "bogus"},
+    )
+    assert status == 400, body
+    err = body["error"].lower()
+    assert "inform" in err and "request" in err
 
-    assert "bogus" not in _A2A_INTENTS
+    # The rejected send must not have been stored or readable.
+    status, body = _get(f"{live_server}/a2a/messages?thread=intent-bad")
+    assert status == 200, body
+    assert body["messages"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -164,7 +227,6 @@ def test_old_message_without_intent_reads_as_request(intent_data_dir):
 
 def test_unhandled_excludes_inform_and_done(intent_data_dir):
     _setup_stores(intent_data_dir)
-    dd = str(intent_data_dir)
     _send(intent_data_dir, "agentA", "hi @alice", intent="inform")
     _send(intent_data_dir, "agentA", "done @alice", intent="done")
     req = _send(intent_data_dir, "agentA", "need answer @alice", intent="request")
@@ -175,7 +237,6 @@ def test_unhandled_excludes_inform_and_done(intent_data_dir):
 
 def test_unhandled_filter_runs_before_limit(intent_data_dir):
     _setup_stores(intent_data_dir)
-    dd = str(intent_data_dir)
     for i in range(3):
         _send(intent_data_dir, "agentA", f"inform {i} @alice", intent="inform")
     req = _send(intent_data_dir, "agentA", "need answer @alice", intent="request")

@@ -274,6 +274,7 @@ class RemoteClient:
         limit: int = 50,
         include_kinds: list | None = None,
         exclude_acked_by: str | None = None,
+        exclude_intents: frozenset | None = None,
         **_opts,
     ) -> list[dict]:
         """GET /a2a/inbox: return messages past ``consumer``'s cursor.
@@ -285,6 +286,8 @@ class RemoteClient:
             params["include_kinds"] = ",".join(include_kinds)
         if exclude_acked_by is not None:
             params["exclude_acked_by"] = exclude_acked_by
+        if exclude_intents is not None:
+            params["exclude_intents"] = ",".join(sorted(exclude_intents))
         resp = await self._run("GET", "/a2a/inbox", params=params)
         return resp.get("messages", [])
 

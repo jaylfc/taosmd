@@ -798,6 +798,7 @@ async def a2a_feed(
             "kind": data.get("kind") or "chat",
             "intent": data.get("intent") or "request",
         }
+        # First-class envelope fields (taOSmd #211): stored verbatim,
         # omitted from output when absent (no null noise).
         if "refs" in data:
             msg["refs"] = data["refs"]
@@ -1538,7 +1539,6 @@ async def a2a_inbox(
             if isinstance(acked_by, list) and exclude_acked_by in acked_by:
                 continue
         if exclude_intents is not None:
-            intent = data.get("intent") or "request"
             if intent in exclude_intents:
                 continue
         msg = {
