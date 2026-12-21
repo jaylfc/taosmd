@@ -25,7 +25,7 @@ figure as Judge accuracy.
 
 The comparison point is MemPalace, which reports 96.6% Recall@5 (raw semantic
 search) on the same set with the same metric, so the head-to-head is like for
-like. Source: https://github.com/MemPalace/mempalace/blob/develop/benchmarks/BENCHMARKS.md
+like. Source: [MemPalace BENCHMARKS.md](https://github.com/MemPalace/mempalace/blob/develop/benchmarks/BENCHMARKS.md)
 (verified March 2026; re-checked 2026-12-21).
 
 ## Prerequisites

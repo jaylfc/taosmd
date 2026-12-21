@@ -35,7 +35,7 @@ Honesty note (corrected 2026-06-14): an earlier edition of this section labelled
 |--------|-------|--------|-------|
 | **taOSmd** | **97.0%** | Recall@5 | this repo |
 | MemPalace | 96.6% | Recall@5 | retrieval-only, raw semantic search with all-MiniLM-L6-v2, full 500 ([MemPalace benchmarks](https://github.com/MemPalace/mempalace/blob/develop/benchmarks/BENCHMARKS.md), verified March 2026; their hybrid modes report higher) |
-| agentmemory | 95.2% | Recall@5 | retrieval-only, BM25 + vector ([agentmemory LONGMEMEVAL.md](https://github.com/rohitg00/agentmemory/blob/HEAD/benchmark/LONGMEMEVAL.md), marked historical; its current README reports 96.2% any-hit@5 on 470 questions, 2026-10-28) |
+| agentmemory | 95.2% | Recall@5 | retrieval-only, BM25 + vector ([agentmemory LONGMEMEVAL.md](https://github.com/rohitg00/agentmemory/blob/1432d20f65b7fda0bb07beec444be77e2fa44fdc/benchmark/LONGMEMEVAL.md), marked historical; its current README reports 96.2% any-hit@5 on 470 questions, 2026-10-28) |
 
 An earlier version of this table also listed SuperMemory at 81.6% Recall@5. That row was removed on 2026-12-21: no Supermemory page or repository shows that figure, and the third-party pages that repeat it describe it as accuracy, not Recall@5.
 
@@ -308,9 +308,9 @@ Other memory systems publish LoCoMo Judge numbers using `gpt-4o-mini` as the ans
 |---|---|---|---|
 | **taOSmd** (this repo) | **0.509** | **qwen3.5:9b (local, 12 GB GPU)** | stack on 9B |
 | OpenAI memory | 0.529 | gpt-4o-mini (hosted) | baseline in the [Mem0 paper, arXiv 2504.19413](https://arxiv.org/abs/2504.19413), 2025-04-28, Table 2; the paper does not name its judge model |
-| LangMem | 0.581 | gpt-4o-mini | same table |
-| Mem0 | 0.669 | gpt-4o-mini | same table (66.88) |
-| Mem0^g (graph variant) | 0.684 | gpt-4o-mini | same table (68.44) |
+| LangMem | 0.581 | gpt-4o-mini | [Mem0 paper](https://arxiv.org/abs/2504.19413), 2025-04-28, Table 2 |
+| Mem0 | 0.669 | gpt-4o-mini | [Mem0 paper](https://arxiv.org/abs/2504.19413), 2025-04-28, Table 2 (66.88) |
+| Mem0^g (graph variant) | 0.684 | gpt-4o-mini | [Mem0 paper](https://arxiv.org/abs/2504.19413), 2025-04-28, Table 2 (68.44) |
 | Zep (self-reported) | 0.751 | not stated | [Zep blog, 2025-05-06](https://www.getzep.com/blog/lies-damn-lies-statistics-is-mem0-really-sota-in-agent-memory/) (75.14); re-measured at 0.584 by Mem0 in [getzep/zep-papers#5](https://github.com/getzep/zep-papers/issues/5), 2025-05-08, which Zep disputes |
 | Genesys (self-reported) | 0.856 | gpt-4o-mini (also the judge) | [Astrix-Labs/genesys README](https://github.com/Astrix-Labs/genesys), July 2026, 1,540 questions, 10 runs (85.55 ± 0.37) |
 
