@@ -32,7 +32,7 @@ from taosmd import admin, service
 
 
 def _patch_embedder(stores: dict) -> None:
-    """Deterministic 8-dim hash embedder — no ONNX/QMD model required."""
+    """Deterministic 8-dim hash embedder -- no ONNX/QMD model required."""
     vmem = stores["vector"]
 
     async def _fake_embed(text: str, task: str = "search_document") -> list[float]:
@@ -73,6 +73,16 @@ async def _send_many(data_dir: str, thread: str, n: int) -> list[int]:
         )
         ids.append(int(receipt["id"]))
     return ids
+
+
+async def _archive_record_admin_action(stores, thread: str) -> None:
+    await stores["archive"].record(
+        event_type=EVENT_A2A,
+        data={"admin_action": "purge"},
+        agent_name="agentA",
+        app_id=thread,
+        summary="A2A admin action row",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -141,20 +151,13 @@ def test_page_reads_bounded_rows_from_archive(isolated_data_dir):
 def test_hidden_rows_never_returned(isolated_data_dir):
     """Superseded messages, admin_action rows and deleted-channel rows never
     appear in a thread page, on master and after the change."""
-    _setup_stores(isolated_data_dir)
-    dd = str(isolated_data_dir)
     stores = _setup_stores(isolated_data_dir)
+    dd = str(isolated_data_dir)
 
     async def _setup():
         ids = await _send_many(dd, "hid", 5)
         await admin.a2a_admin_supersede_message(ids[2], data_dir=dd, stores=stores)
-        await stores["archive"].record(
-            event_type=EVENT_A2A,
-            data={"admin_action": "purge"},
-            agent_name="agentA",
-            app_id="hid",
-            summary="A2A admin action row",
-        )
+        await _archive_record_admin_action(stores, "hid")
         await _send_many(dd, "gone", 3)
         await admin.a2a_admin_delete_channel("gone", data_dir=dd, stores=stores)
         return ids
@@ -168,19 +171,81 @@ def test_hidden_rows_never_returned(isolated_data_dir):
     assert result["messages"] == []
 
 
-async def archive_record_admin_action(stores, dd, thread):
-    await stores["archive"].record(
-        event_type=EVENT_A2A,
-        data={"admin_action": "purge"},
-        agent_name="agentA",
-        app_id=thread,
-        summary="A2A admin action row",
-    )
+async def _record_out_of_order_fixed(stores, thread: str = "t1") -> list[int]:
+    """Record 4 A2A rows with timestamps 10,30,20,40 (ids follow record order)."""
+    archive = stores["archive"]
+    ts_values = [10.0, 30.0, 20.0, 40.0]
+    ids: list[int] = []
+    for i, ts in enumerate(ts_values):
+        with patch("taosmd.archive.time.time", return_value=ts):
+            row_id = await archive.record(
+                event_type=EVENT_A2A,
+                data={"from": "agentA", "body": f"m{i}", "thread": thread, "reply_to": None, "kind": "chat"},
+                agent_name="agentA",
+                app_id=thread,
+                summary=f"m{i}",
+            )
+        ids.append(int(row_id))
+    return ids
 
 
 # ---------------------------------------------------------------------------
-# (e) guard: after + before between; after paging no gaps or repeats
+# RED-FIRST (task tsk-ab3qpy): id-ordered paging when timestamps are out of order
 # ---------------------------------------------------------------------------
+
+def test_out_of_order_timestamps_page_returns_record_order(isolated_data_dir):
+    """Out-of-order timestamps must not skip rows when paging by id cursor.
+
+    ids 1..4 recorded with timestamps 10,30,20,40; id 3 superseded.
+    limit=2 must return ids 1 and 2 (record order), not skip id 2.
+    """
+    stores = _setup_stores(isolated_data_dir)
+    dd = str(isolated_data_dir)
+
+    async def _setup():
+        ids = await _record_out_of_order_fixed(stores, "t1")
+        await admin.a2a_admin_supersede_message(ids[2], data_dir=dd, stores=stores)
+        return ids
+
+    ids = asyncio.run(_setup())
+    result = asyncio.run(service.a2a_thread_messages(thread="t1", limit=2, data_dir=dd))
+    assert [m["id"] for m in result["messages"]] == [ids[0], ids[1]]
+    assert [m["body"] for m in result["messages"]] == ["m0", "m1"]
+
+
+def test_out_of_order_timestamps_forward_paging_no_gaps_no_repeats(isolated_data_dir):
+    """Forward paging over an out-of-order thread visits every id once."""
+    stores = _setup_stores(isolated_data_dir)
+    dd = str(isolated_data_dir)
+    ids = asyncio.run(_record_out_of_order_fixed(stores, "t2"))
+
+    collected: list[int] = []
+    cursor = None
+    for _ in range(10):
+        result = asyncio.run(service.a2a_thread_messages(
+            thread="t2", after=cursor, limit=1, data_dir=dd,
+        ))
+        page = [m["id"] for m in result["messages"]]
+        if not page:
+            break
+        collected.extend(page)
+        cursor = page[-1]
+
+    assert collected == ids
+    assert len(collected) == len(set(collected))
+
+
+def test_out_of_order_timestamps_backward_before_cursor(isolated_data_dir):
+    """before=5 with limit=2 returns ids 3 and 4, oldest first by id."""
+    stores = _setup_stores(isolated_data_dir)
+    dd = str(isolated_data_dir)
+    ids = asyncio.run(_record_out_of_order_fixed(stores, "t3"))
+
+    result = asyncio.run(service.a2a_thread_messages(
+        thread="t3", before=5, limit=2, data_dir=dd,
+    ))
+    assert [m["id"] for m in result["messages"]] == [ids[2], ids[3]]
+    assert [m["body"] for m in result["messages"]] == ["m2", "m3"]
 
 def test_after_and_before_return_rows_strictly_between(isolated_data_dir):
     """after= and before= together return exactly the rows strictly between."""

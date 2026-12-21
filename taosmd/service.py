@@ -1126,17 +1126,17 @@ async def a2a_thread_messages(
     ``before`` and ``after`` are message ids (int) or timestamps (float
     >= 1e9). ``limit`` defaults to 50, max 200.
 
-    Pages are served by the archive index with id/timestamp cursor bounds,
-    so a single page asks SQLite only for the rows it needs instead of
-    loading the whole thread. Rows hidden by an admin action, by
-    supersession, or because their channel was deleted are skipped; the scan
-    keeps fetching further pages until ``limit`` readable rows are found or
-    the thread is exhausted (then a short page is returned). Page boundaries
-    walk by archive id, a strict total order, so paging forward with
-    ``after=`` never skips or repeats a message across pages.
+    Pages are served by the archive index in record order (id), so a single
+    page asks SQLite only for the rows it needs instead of loading the whole
+    thread. Rows hidden by an admin action, by supersession, or because their
+    channel was deleted are skipped; the scan keeps fetching further pages
+    until ``limit`` readable rows are found or the thread is exhausted (then
+    a short page is returned). Page boundaries walk by archive id, a strict
+    total order, so paging forward with ``after=`` never skips or repeats a
+    message across pages even when timestamps are out of record order.
 
     ``before=N`` alone returns the ``limit`` messages immediately before N,
-    still listed oldest first.
+    still listed oldest first by record order.
 
     When a remote server URL is configured the call is forwarded to
     :class:`~taosmd.remote.RemoteClient` transparently.
@@ -1210,6 +1210,7 @@ async def a2a_thread_messages(
         "app_id": thread,
         "limit": limit_i,
         "ascending": not backward,
+        "order_by_id": True,
     }
     if backward:
         params[f"before_{before_type}"] = before_val
@@ -1221,10 +1222,10 @@ async def a2a_thread_messages(
 
     # ``id`` is a strict total order (the record sequence), so advancing the
     # cursor by id never skips or repeats rows across pages. Timestamps can
-    # tie, so a ts cursor bounds only the first batch; afterwards the scan
-    # walks by id. Each batch asks SQLite for at most ``limit_i`` rows and
-    # the scan stops at a fixed row budget, so a heavily-filtered thread
-    # cannot force a read of the whole thread.
+    # be out of record order, so a ts cursor bounds only the first batch;
+    # afterwards the scan walks by id. Each batch asks SQLite for at most
+    # ``limit_i`` rows and the scan stops at a fixed row budget, so a
+    # heavily-filtered thread cannot force a read of the whole thread.
     messages: list[dict] = []
     fetched = 0
     scan_budget = max(200, limit_i * 8)
@@ -1249,7 +1250,7 @@ async def a2a_thread_messages(
         else:
             params["after_id"] = last["id"]
 
-    messages.sort(key=lambda m: (m["ts"], m["id"]))
+    messages.sort(key=lambda m: m["id"])
     return {"thread": thread, "messages": messages}
 
 

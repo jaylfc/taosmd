@@ -2071,15 +2071,18 @@ class ArchiveStore:
         after_ts: float | None = None,
         before_ts: float | None = None,
         ascending: bool = False,
+        order_by_id: bool = False,
     ) -> list[dict]:
         """Query the archive index with filters.
 
         ``after_id``/``before_id`` bound rows by id (strictly greater /
         less); ``after_ts``/``before_ts`` bound rows by timestamp (strictly
         greater / less). ``ascending=True`` returns oldest first
-        (default newest first). Bounds are combined with the other filters;
-        they are the primitive cursor-paginated reads use so a single page
-        asks SQLite only for the rows it needs.
+        (default newest first). ``order_by_id=True`` orders by id alone (a
+        strict total order); the default orders by timestamp then id.
+        Bounds are combined with the other filters; they are the primitive
+        cursor-paginated reads use so a single page asks SQLite only for the
+        rows it needs.
         """
         conditions = []
         params: list = []
@@ -2117,11 +2120,12 @@ class ArchiveStore:
 
         where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         direction = "ASC" if ascending else "DESC"
+        order = f"id {direction}" if order_by_id else f"timestamp {direction}, id {direction}"
         params.extend([limit, offset])
 
         rows = self._conn.execute(
             f"SELECT * FROM archive_index {where} "
-            f"ORDER BY timestamp {direction}, id {direction} LIMIT ? OFFSET ?",
+            f"ORDER BY {order} LIMIT ? OFFSET ?",
             params,
         ).fetchall()
         return [dict(r) for r in rows]
