@@ -114,12 +114,13 @@ def _get_raw(url: str) -> tuple[int, str, str]:
 
 
 # API roots the dispatcher already routes. Unknown GET paths under each must
-# fall through to the JSON 404 instead of the SPA index.html.
+# fall through to the JSON 404, not the SPA index.html.
 API_ROOT_PATHS = (
     "/a2a/does-not-exist",
     "/search/does-not-exist",
     "/tasks/does-not-exist",
     "/health/does-not-exist",
+    "/generator-profile/does-not-exist",
 )
 
 
@@ -171,3 +172,54 @@ def test_post_unknown_api_root_still_json_404(live_server):
     status, body = _post(f"{live_server}/a2a/does-not-exist", {})
     assert status == 404
     assert "error" in body
+
+
+def _extract_dispatcher_roots() -> set[str]:
+    """Extract the first path segment from every route the dispatcher matches.
+
+    Reads taosmd/http_server.py and finds patterns like:
+      path == "/xxx",  path.startswith("/xxx"),  path in ("/xxx", ...)
+    Returns the string after the leading "/", skipping "/" and "/ui".
+    """
+    import re
+
+    with open("taosmd/http_server.py", "r") as f:
+        text = f.read()
+
+    roots: set[str] = set()
+
+    # path == "/xxx"
+    for m in re.finditer(r'path\s+==\s+"(/[^"]+)"', text):
+        seg = m.group(1).lstrip("/").split("/")[0]
+        if seg and seg not in {"", "ui"}:
+            roots.add(seg)
+
+    # path.startswith("/xxx")
+    for m in re.finditer(r'path\s+startswith\s*\(\s*"(/[^"]+)"\s*\)', text):
+        seg = m.group(1).lstrip("/").split("/")[0]
+        if seg and seg not in {"", "ui"}:
+            roots.add(seg)
+
+    # path in ("/xxx", ...)
+    for m in re.finditer(r'path\s+in\s*\(\s*"(/[^"]+)"', text):
+        seg = m.group(1).lstrip("/").split("/")[0]
+        if seg and seg not in {"", "ui"}:
+            roots.add(seg)
+
+    return roots
+
+
+def test_drift_guard_api_roots_subset():
+    """Assert that every first-path-segment from the dispatcher is in _API_ROOTS.
+
+    This guard catches drift: if a new top-level route is added to the dispatcher
+    but forgotten from _API_ROOTS, unknown GET paths under it will incorrectly
+    serve the SPA instead of returning JSON 404.
+    """
+    from taosmd import http_server
+
+    dispatcher_roots = _extract_dispatcher_roots()
+    api_roots = http_server._API_ROOTS
+    assert dispatcher_roots <= api_roots, (
+        f"Drift: dispatcher roots {dispatcher_roots - api_roots} not in _API_ROOTS {api_roots}"
+    )

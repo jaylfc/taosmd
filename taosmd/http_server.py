@@ -778,6 +778,13 @@ class _ServiceLoop:
         self._loop.close()
 
 
+_API_ROOTS = frozenset({
+    "a2a", "answer-context", "collections", "controls", "graph", "health",
+    "ingest", "memories", "pending", "projects", "refs", "search", "shelves",
+    "stats", "tasks", "version", "generator-profile",
+})
+
+
 def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier=None):
     """Build a handler class bound to a fixed ``data_dir``.
 
@@ -841,11 +848,6 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
     # Unknown GET paths under these roots fall through to the JSON 404 below
     # instead of the SPA index.html. Add new roots here when a new top-level
     # route is added.
-    _API_ROOTS = frozenset({
-        "a2a", "answer-context", "collections", "controls", "graph", "health",
-        "ingest", "memories", "pending", "projects", "refs", "search", "shelves",
-        "stats", "tasks", "version",
-    })
 
     class TaosmdHandler(BaseHTTPRequestHandler):
         server_version = f"taosmd/{__version__}"
