@@ -1139,6 +1139,22 @@ def test_stats_endpoint(live_server):
     assert any(a["name"] == "s" for a in body["top_agents"])
 
 
+def test_stats_endpoint_stores_block(live_server):
+    _post(f"{live_server}/ingest", {"text": "A stats memory for the overview.", "agent": "s"})
+    status, body = _get(f"{live_server}/stats")
+    assert status == 200, body
+    assert set(body["stores"]) == {"kg", "vector", "archive", "catalog", "crystals"}
+    assert set(body["stores"]["kg"]) == {"entities", "triples", "active_triples"}
+    assert set(body["stores"]["vector"]) == {"count"}
+    assert set(body["stores"]["archive"]) == {"total_events", "disk_usage_mb"}
+    assert body["stores"]["catalog"] == {"total_sessions": 0}
+    assert body["stores"]["crystals"] == {"total_crystals": 0, "with_lessons": 0}
+    assert isinstance(body["stores"]["kg"]["triples"], int)
+    assert isinstance(body["stores"]["vector"]["count"], int)
+    assert isinstance(body["stores"]["archive"]["total_events"], int)
+    assert isinstance(body["stores"]["archive"]["disk_usage_mb"], float)
+
+
 def test_memories_endpoint_and_scoped_stats(live_server):
     _post(f"{live_server}/ingest", {"text": "User memory via http.", "agent": "user"})
     _post(f"{live_server}/ingest", {"text": "Bot memory via http.", "agent": "bot"})

@@ -146,15 +146,16 @@ Endpoints
 ``GET  /shelves?project=``                                 -> ``{"shelves": [...]}``
 ``GET  /pending?agent=``                                   -> ``{"pending": [...]}``
 ``POST /pending/resolve``  ``{"id", "decision", "note"?}`` -> resolve result
-``POST /a2a/send``         ``{"from", "body", "thread"?, "reply_to"?, "refs"?, "blocks"?}`` -> send receipt
+``POST /a2a/send``         ``{"from", "body", "thread"?, "reply_to"?, "kind"?, "intent"?, "refs"?, "blocks"?}`` -> send receipt
                             ``refs``: optional list (<=8) of ``{"kind": doc|report|spec|log, "title", "uri", "sha256"?, "doc_id"?, "version"?, "for"?, "summary"?}``
                             ``blocks``: optional list of arbitrary objects (no schema validation); when present, ``body`` must be non-empty
+                            ``kind``: optional chat|alarm|ack|digest|receipt|review|system (default chat); ``intent``: optional request|inform|done (default request), stating whether the message asks for an answer, only informs, or reports finished work
 ``GET  /a2a/messages``     ``?thread=&since=&limit=&fields=&format=``  -> ``{"messages": [...]}`` (``fields=id,sender,body`` projects keys; ``format=ndjson`` emits one message per line; ``since`` is an epoch timestamp in seconds, not a message id; values below 1e9 return 400)
 ``GET  /a2a/mentions``    ``?since=&limit=&reader=``                  -> ``{"messages": [...]}`` (requires registry auth; ``reader`` is derived from the verified token ``sub``, or supplied as a query parameter when no verifier is configured)
-``GET  /a2a/inbox``       ``?consumer=&limit=&include_kinds=&exclude_acked_by=``         -> ``{"messages": [...]}`` (``consumer`` is derived from the verified token ``sub`` when registry auth is configured; otherwise required as a query parameter; ``exclude_acked_by`` omits messages whose ``acked_by`` list contains the named principal)
+``GET  /a2a/inbox``       ``?consumer=&limit=&include_kinds=&exclude_acked_by=&exclude_intents=``         -> ``{"messages": [...]}`` (``consumer`` is derived from the verified token ``sub`` when registry auth is configured; otherwise required as a query parameter; ``exclude_acked_by`` omits messages whose ``acked_by`` list contains the named principal; ``exclude_intents`` omits messages whose ``intent`` is one of the comma-separated values)
 ``POST /a2a/inbox/advance`` ``{"to_id": int}``                           -> ``{"ok": true}`` (principal derived from the verified token ``sub``)
 ``POST /a2a/ack``          ``{"message_id": int}``                      -> ``{"id", "acked_by", "ok"}`` (``by`` derived from the verified token ``sub``)
-``GET  /a2a/inbox/unhandled`` ``?consumer=&limit=``                     -> ``{"messages": [...]}`` (composed query: mentions past cursor minus acks)
+``GET  /a2a/inbox/unhandled`` ``?consumer=&limit=``                     -> ``{"messages": [...]}`` (composed query: mentions past cursor minus acks; never lists inform or done mail, which needs no answer)
 ``GET  /a2a/stream``       ``?thread=&since=``             -> SSE stream (text/event-stream); ``since`` is an epoch timestamp in seconds, not a message id; values below 1e9 return 400
 ``GET  /a2a/threads``      ``?principal=``                  -> ``{"threads": [...]}`` thread list for the principal, ordered by latest activity desc; each entry has ``thread``, ``kind``, ``participants``, ``last_message: {id, ts, from, body_preview}`` (see notes below)
 ``GET  /a2a/threads/{thread}/messages`` ``?before=&after=&limit=`` -> ``{"thread", "messages": [...]}`` cursor-paginated message envelope, oldest-first
@@ -258,6 +259,7 @@ import json
 import logging
 import math
 import mimetypes
+import re
 import sys
 import threading
 import time
@@ -312,6 +314,7 @@ DEFAULT_PORT = 7900
 
 # A2A envelope field limits (taOSmd #211)
 _A2A_REF_KINDS = frozenset({"doc", "report", "spec", "log"})
+_A2A_INTENTS = frozenset({"request", "inform", "done"})
 _A2A_MAX_REFS = 8
 _A2A_MAX_MESSAGE_BYTES = 64 * 1024  # 64 KB total (body+refs+blocks)
 _A2A_MAX_IMPORT_BATCH = 100
@@ -382,6 +385,12 @@ def _validate_a2a_params(
 # ignored -- a fails-open flood (taOS-dev #1447, also noted by website-dev).
 _SINCE_MIN_EPOCH = 1_000_000_000
 
+# Whole-number cursors (message ids) are capped at this many digits so int()
+# cannot blow up into a giant id on Python versions without the
+# int_max_str_digits limit (3.10) or when the limit has been disabled
+# (sys.set_int_max_str_digits(0)). CPython's default limit is 4300 digits.
+_CURSOR_MAX_DIGITS = 4300
+
 
 def _parse_since(since_raw: str | None) -> float | None:
     """Validate and parse a ``since`` query value into a float epoch timestamp.
@@ -413,19 +422,46 @@ def _parse_since(since_raw: str | None) -> float | None:
 def _parse_cursor(raw: str | None) -> int | float | None:
     """Parse a cursor value into an int (message id) or float (timestamp).
 
-    Returns ``None`` when ``raw`` is absent. Raises :class:`_BadRequest` when
-    the value cannot be parsed or is a non-finite number.
+    The cursor text must be ASCII: non-ASCII text, including non-ASCII
+    whitespace around a number, is rejected. The text is stripped of
+    ASCII whitespace only. A value written as a whole number (ASCII
+    digits, with an optional leading sign) is a message id and is returned
+    as an int; an int with more than _CURSOR_MAX_DIGITS digits is rejected
+    (HTTP 400) by taOSmd itself on every supported Python version, not just
+    under CPython's int_max_str_digits limit. Any other number, including a whole
+    number written with a decimal point or exponent, is a timestamp and
+    must be a finite float of epoch seconds (at least 1e9); a float
+    below that is rejected because it looks like a message id.
+
+    Returns ``None`` when ``raw`` is absent. Raises :class:`_BadRequest`
+    (HTTP 400) when the value contains non-ASCII characters, cannot be
+    parsed, is a non-finite number, or is a float timestamp below the
+    epoch floor.
     """
     if raw is None:
         return None
+    if not raw.isascii():
+        raise _BadRequest("cursor must be a number")
+    text = raw.strip()
+    if re.fullmatch(r"[+-]?[0-9]+", text):
+        digits = text.lstrip("+-")
+        if len(digits) > _CURSOR_MAX_DIGITS:
+            raise _BadRequest("cursor must be a number")
+        try:
+            return int(text)
+        except ValueError as exc:
+            raise _BadRequest("cursor must be a number") from exc
     try:
-        val = float(raw)
+        val = float(text)
     except (TypeError, ValueError) as exc:
         raise _BadRequest("cursor must be a number") from exc
     if not math.isfinite(val):
         raise _BadRequest("cursor must be a finite number")
-    if val == int(val) and abs(val) < 1e15:
-        return int(val)
+    if val < _SINCE_MIN_EPOCH:
+        raise _BadRequest(
+            "cursor timestamp must be epoch seconds >= 1e9; got "
+            f"{raw} which looks like a message id"
+        )
     return val
 
 
@@ -2498,6 +2534,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             kind = body.get("kind", "chat")
             if kind is None:
                 kind = "chat"
+            intent = body.get("intent", "request")
+            if intent is None:
+                intent = "request"
             alarm_key = body.get("alarm_key")
             alarm_fingerprint = body.get("alarm_fingerprint")
             if not isinstance(from_, str) or not from_:
@@ -2505,6 +2544,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             if not isinstance(kind, str) or kind not in _A2A_KINDS:
                 raise _BadRequest(
                     f"'kind' must be one of {sorted(_A2A_KINDS)}; got {kind!r}"
+                )
+            if not isinstance(intent, str) or intent not in _A2A_INTENTS:
+                raise _BadRequest(
+                    f"'intent' must be one of {sorted(_A2A_INTENTS)}; got {intent!r}"
                 )
             # --- Envelope field validation (taOSmd #211) ---
             # refs: optional list of dicts, <=8 items, kind in the enum.
@@ -2668,6 +2711,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                         refs=refs,
                         blocks=blocks,
                         kind=kind,
+                        intent=intent,
                         alarm_key=alarm_key,
                         alarm_fingerprint=alarm_fingerprint,
                         data_dir=data_dir,
@@ -2701,6 +2745,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 kind = envelope.get("kind", "chat")
                 if kind is None:
                     kind = "chat"
+                intent = envelope.get("intent", "request")
+                if intent is None:
+                    intent = "request"
                 recipient = envelope.get("recipient")
                 if not isinstance(from_, str) or not from_:
                     raise _BadRequest(
@@ -2717,6 +2764,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 if not isinstance(kind, str) or kind not in _A2A_KINDS:
                     raise _BadRequest(
                         f"'kind' must be one of {sorted(_A2A_KINDS)}; got {kind!r}"
+                    )
+                if not isinstance(intent, str) or intent not in _A2A_INTENTS:
+                    raise _BadRequest(
+                        f"'intent' must be one of {sorted(_A2A_INTENTS)}; got {intent!r}"
                     )
                 if refs is not None:
                     if not isinstance(refs, list):
@@ -2748,6 +2799,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                         "refs": refs,
                         "blocks": blocks,
                         "kind": kind,
+                        "intent": intent,
                         "recipient": recipient,
                     }
                 )
@@ -3028,7 +3080,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             """
             _validate_a2a_params(
                 qs,
-                frozenset({"consumer", "limit", "include_kinds", "exclude_acked_by"}),
+                frozenset({"consumer", "limit", "include_kinds", "exclude_acked_by", "exclude_intents"}),
                 self._raw_qs,
             )
             consumer_qp = (qs.get("consumer") or [None])[0]
@@ -3072,12 +3124,18 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     s.strip() for s in include_kinds_raw.split(",") if s.strip()
                 ]
             exclude_acked_by = exclude_acked_by_raw if exclude_acked_by_raw else None
+            exclude_intents_raw = (qs.get("exclude_intents") or [None])[0]
+            exclude_intents = (
+                frozenset(s.strip() for s in exclude_intents_raw.split(",") if s.strip())
+                if exclude_intents_raw else None
+            )
             messages = runner.run(
                 service.a2a_inbox(
                     consumer,
                     limit=limit_i,
                     include_kinds=include_kinds,
                     exclude_acked_by=exclude_acked_by,
+                    exclude_intents=exclude_intents,
                     data_dir=data_dir,
                 )
             )

@@ -451,6 +451,7 @@ async def fetch_by_ref(ref: dict, *, agent: str, data_dir=None) -> dict:
 
 
 _A2A_KINDS = frozenset({"chat", "alarm", "ack", "digest", "receipt", "review", "system"})
+_A2A_INTENTS = frozenset({"request", "inform", "done"})
 _A2A_ALARM_MIN_INTERVAL = 5.0
 _A2A_MAX_REFS = 8
 _A2A_MAX_MESSAGE_BYTES = 64 * 1024
@@ -467,6 +468,7 @@ async def a2a_send(
     blocks: list | None = None,
     recipient: str | None = None,
     kind: str = "chat",
+    intent: str = "request",
     alarm_key: str | None = None,
     alarm_fingerprint: str | None = None,
     data_dir=None,
@@ -482,6 +484,12 @@ async def a2a_send(
     ``kind`` is one of ``chat``, ``alarm``, ``ack``, ``digest``,
     ``receipt``, ``review``, ``system`` (default ``chat``). It is stored
     on the envelope and returned in every read path.
+
+    ``intent`` is one of ``request``, ``inform``, ``done`` (default
+    ``request``). It states whether the message asks for an answer, only
+    informs, or reports finished work; ``a2a_inbox_unhandled`` filters
+    out ``inform`` and ``done``. It is stored on the envelope and returned
+    in every read path.
 
     ``alarm_key`` and ``alarm_fingerprint`` apply to ``kind="alarm"``
     messages. When ``alarm_fingerprint`` is omitted the server computes
@@ -499,7 +507,7 @@ async def a2a_send(
     is stored in the archive payload and indexed as a mention so the
     recipient can retrieve it via GET /a2a/mentions.
 
-    Returns ``{"id", "from", "thread", "reply_to", "kind"}`` plus ``refs``
+    Returns ``{"id", "from", "thread", "reply_to", "kind", "intent"}`` plus ``refs``
     and/or ``blocks`` when those were supplied. For deduped alarms returns
     ``{"deduped": true, "kind": "alarm"}``.
 
@@ -514,11 +522,16 @@ async def a2a_send(
         raise ValueError(
             f"'kind' must be one of {sorted(_A2A_KINDS)}; got {kind!r}"
         )
+    if intent not in _A2A_INTENTS:
+        raise ValueError(
+            f"'intent' must be one of {sorted(_A2A_INTENTS)}; got {intent!r}"
+        )
     remote = _get_remote(data_dir)
     if remote is not None:
         return await remote.a2a_send(
             sender, body, thread=thread, reply_to=reply_to,
             refs=refs, blocks=blocks, recipient=recipient, kind=kind,
+            intent=intent,
             alarm_key=alarm_key, alarm_fingerprint=alarm_fingerprint,
         )
     stores = await _api._ensure_stores(data_dir)
@@ -550,7 +563,7 @@ async def a2a_send(
     if deduped:
         return {"deduped": True, "kind": "alarm"}
 
-    data = {"from": sender, "body": body, "thread": thread, "reply_to": reply_to, "kind": kind}
+    data = {"from": sender, "body": body, "thread": thread, "reply_to": reply_to, "kind": kind, "intent": intent}
     if recipient is not None:
         data["recipient"] = recipient
     if refs is not None:
@@ -569,7 +582,7 @@ async def a2a_send(
         app_id=thread,
         summary=safe_summary(body, 200),
     )
-    receipt = {"id": row_id, "from": sender, "thread": thread, "reply_to": reply_to, "kind": kind}
+    receipt = {"id": row_id, "from": sender, "thread": thread, "reply_to": reply_to, "kind": kind, "intent": intent}
     if recipient is not None:
         receipt["recipient"] = recipient
     if refs is not None:
@@ -627,6 +640,9 @@ async def a2a_import(
         kind = envelope.get("kind", "chat")
         if kind is None:
             kind = "chat"
+        intent = envelope.get("intent", "request")
+        if intent is None:
+            intent = "request"
         recipient = envelope.get("recipient")
         if not isinstance(from_, str) or not from_:
             raise ValueError("'from' (non-empty string) is required in each envelope")
@@ -638,6 +654,10 @@ async def a2a_import(
             raise ValueError(
                 f"'kind' must be one of {sorted(_A2A_KINDS)}; got {kind!r}"
             )
+        if intent not in _A2A_INTENTS:
+            raise ValueError(
+                f"'intent' must be one of {sorted(_A2A_INTENTS)}; got {intent!r}"
+            )
         if refs is not None:
             if not isinstance(refs, list):
                 raise ValueError("'refs' must be a list")
@@ -645,9 +665,14 @@ async def a2a_import(
                 raise ValueError(f"'refs' must have at most {_A2A_MAX_REFS} items")
         if blocks is not None and not isinstance(blocks, list):
             raise ValueError("'blocks' must be a list")
-        serialized = json.dumps(
-            {"from": from_, "body": body, "thread": thread, "reply_to": reply_to, "refs": refs, "blocks": blocks, "kind": kind, "recipient": recipient}
-        )
+        dedup = {
+            "from": from_, "body": body, "thread": thread,
+            "reply_to": reply_to, "refs": refs, "blocks": blocks,
+            "kind": kind, "recipient": recipient,
+        }
+        if intent in ("inform", "done"):
+            dedup["intent"] = intent
+        serialized = json.dumps(dedup)
         if len(serialized.encode("utf-8")) > _A2A_MAX_MESSAGE_BYTES:
             raise ValueError("envelope exceeds 64KB limit")
         key = hashlib.sha256(serialized.encode()).hexdigest()
@@ -655,7 +680,7 @@ async def a2a_import(
         if existing is not None:
             deduped += 1
             continue
-        data = {"from": from_, "body": body, "thread": thread, "reply_to": reply_to, "kind": kind}
+        data = {"from": from_, "body": body, "thread": thread, "reply_to": reply_to, "kind": kind, "intent": intent}
         if recipient is not None:
             data["recipient"] = recipient
         if refs is not None:
@@ -776,6 +801,7 @@ async def a2a_feed(
             "thread": msg_thread,
             "reply_to": data.get("reply_to"),
             "kind": data.get("kind") or "chat",
+            "intent": data.get("intent") or "request",
         }
         # First-class envelope fields (taOSmd #211): stored verbatim,
         # omitted from output when absent (no null noise).
@@ -1126,6 +1152,24 @@ async def a2a_thread_messages(
     ``before`` and ``after`` are message ids (int) or timestamps (float
     >= 1e9). ``limit`` defaults to 50, max 200.
 
+    Pages are served by the archive index in record order (id), so a single
+    page asks SQLite only for the rows it needs instead of loading the whole
+    thread. Rows hidden by an admin action, by supersession, or because their
+    channel was deleted are skipped without a cap; the scan keeps fetching
+    batches until ``limit`` readable rows are found or the thread is exhausted
+    (then a short page is returned). Page boundaries walk by archive id, a
+    strict total order, so paging forward with ``after=`` never skips or
+    repeats a message across pages even when timestamps are out of record order.
+
+    Int cursors outside SQLite's 64-bit range are normalised before being
+    bound: an ``after`` above the range returns an empty page, an ``after``
+    below the range is no bound, a ``before`` below the range returns an empty
+    page, and a ``before`` above the range is no bound (the paging direction
+    is unchanged). No out-of-range int is ever bound to the archive query.
+
+    ``before=N`` alone returns the ``limit`` messages immediately before N,
+    still listed oldest first by record order.
+
     When a remote server URL is configured the call is forwarded to
     :class:`~taosmd.remote.RemoteClient` transparently.
     """
@@ -1136,7 +1180,6 @@ async def a2a_thread_messages(
         )
     stores = await _api._ensure_stores(data_dir)
     archive = stores["archive"]
-    rows = await archive.query(event_type=EVENT_A2A, app_id=thread, limit=100_000)
 
     deleted: set[str] = set()
     superseded: set[int] = set()
@@ -1146,19 +1189,59 @@ async def a2a_thread_messages(
         deleted = _admin.deleted_channels()
         superseded = _admin.superseded_messages()
 
-    messages = []
-    for row in rows:
+    limit_i = max(1, min(limit, 200))
+
+    INT64_MIN = -(2 ** 63)
+    INT64_MAX = 2 ** 63 - 1
+    _EMPTY = object()
+
+    def _cursor_val(cursor, kind):
+        """Normalise a cursor to an archive-query bound.
+
+        Int cursors outside SQLite's 64-bit range are normalised before any
+        parameter is bound: an ``after`` above the range forces an empty page,
+        an ``after`` below the range is no bound; a ``before`` below the range
+        forces an empty page, a ``before`` above the range is no bound.
+        Returns None for no bound, or ``_EMPTY`` when the page must be empty.
+        """
+        if cursor is None:
+            return None
+        if isinstance(cursor, int):
+            if cursor < INT64_MIN:
+                return _EMPTY if kind == "before" else None
+            if cursor > INT64_MAX:
+                return _EMPTY if kind == "after" else None
+            return ("id", cursor)
+        if isinstance(cursor, float):
+            return ("ts", cursor)
+        return None
+
+    before_res = _cursor_val(before, "before")
+    after_res = _cursor_val(after, "after")
+    if before_res is _EMPTY or after_res is _EMPTY:
+        return {"thread": thread, "messages": []}
+    before_type, before_val = before_res or (None, None)
+    after_type, after_val = after_res or (None, None)
+
+    # Backward only when ``before`` is given without ``after``: the ``limit``
+    # messages immediately before the cursor, oldest first. Otherwise page
+    # forwards (oldest first), optionally bounded above by ``before``. The
+    # direction is set from the raw cursors so an out-of-range ``before``
+    # that normalises to no bound still keeps its direction.
+    backward = before is not None and after is None
+
+    def _make_msg(row) -> dict | None:
         try:
             data = json.loads(row.get("data_json", "{}"))
         except (json.JSONDecodeError, TypeError):
             data = {}
         if data.get("admin_action"):
-            continue
+            return None
         if row["id"] in superseded:
-            continue
+            return None
         msg_thread = data.get("thread") or row.get("app_id") or "general"
         if msg_thread in deleted:
-            continue
+            return None
         msg = {
             "id": row["id"],
             "ts": row["timestamp"],
@@ -1167,6 +1250,7 @@ async def a2a_thread_messages(
             "thread": msg_thread,
             "reply_to": data.get("reply_to"),
             "kind": data.get("kind") or "chat",
+            "intent": data.get("intent") or "request",
         }
         if "refs" in data:
             msg["refs"] = data["refs"]
@@ -1174,33 +1258,58 @@ async def a2a_thread_messages(
             msg["blocks"] = data["blocks"]
         if "acked_by" in data:
             msg["acked_by"] = data["acked_by"]
-        messages.append(msg)
+        return msg
 
-    def _cursor_val(cursor):
-        if cursor is None:
-            return None
-        if isinstance(cursor, int):
-            return ("id", cursor)
-        if isinstance(cursor, float):
-            return ("ts", cursor)
-        return None
+    params: dict = {
+        "event_type": EVENT_A2A,
+        "app_id": thread,
+        "limit": max(limit_i, 50),
+        "ascending": not backward,
+        "order_by_id": True,
+    }
+    if backward:
+        if before_type is not None:
+            params[f"before_{before_type}"] = before_val
+    else:
+        if after_type:
+            params[f"after_{after_type}"] = after_val
+        if before_type:
+            params[f"before_{before_type}"] = before_val
 
-    before_type, before_val = _cursor_val(before) or (None, None)
-    after_type, after_val = _cursor_val(after) or (None, None)
+    # ``id`` is a strict total order (the record sequence), so advancing the
+    # cursor by id never skips or repeats rows across pages. Timestamps can be
+    # out of record order, so a ts cursor filters every row on every batch
+    # while the scan walks by id; only after_id/before_id advance between
+    # batches (the ts bounds stay in ``params`` for every batch and are never
+    # popped). Each batch asks SQLite for a bounded number of rows and the
+    # scan keeps fetching batches until ``limit`` readable rows are found or
+    # the archive returns no rows, so a run of hidden rows costs extra
+    # batches instead of stalling the page. The cursor is advanced by the
+    # last id of every batch (the smallest id for backward paging, the
+    # largest for forward), so a fully hidden batch is skipped past and the
+    # scan can never stall or re-read a row.
+    messages: list[dict] = []
+    while len(messages) < limit_i:
+        rows = await archive.query(**params)
+        if not rows:
+            break
+        for row in rows:
+            msg = _make_msg(row)
+            if msg is None:
+                continue
+            if backward:
+                messages.insert(0, msg)
+            else:
+                messages.append(msg)
+            if len(messages) == limit_i:
+                break
+        last = rows[-1]
+        if backward:
+            params["before_id"] = last["id"]
+        else:
+            params["after_id"] = last["id"]
 
-    if before_type == "id":
-        messages = [m for m in messages if m["id"] < before_val]
-    elif before_type == "ts":
-        messages = [m for m in messages if m["ts"] < before_val]
-
-    if after_type == "id":
-        messages = [m for m in messages if m["id"] > after_val]
-    elif after_type == "ts":
-        messages = [m for m in messages if m["ts"] > after_val]
-
-    messages.sort(key=lambda m: (m["ts"], m["id"]))
-    limit_i = max(1, min(limit, 200))
-    messages = messages[:limit_i]
+    messages.sort(key=lambda m: m["id"])
     return {"thread": thread, "messages": messages}
 
 
@@ -1299,6 +1408,7 @@ async def a2a_mentions_feed(
             "reply_to": data.get("reply_to"),
             "thread_root": thread_roots.get(row["id"]),
             "kind": data.get("kind") or "chat",
+            "intent": data.get("intent") or "request",
         }
         result.append(msg)
 
@@ -1352,6 +1462,7 @@ async def a2a_inbox(
     include_kinds: list | None = None,
     data_dir=None,
     exclude_acked_by: str | None = None,
+    exclude_intents: frozenset | None = None,
 ) -> list[dict]:
     """Return messages past ``consumer``'s cursor that are addressed to it.
 
@@ -1369,6 +1480,10 @@ async def a2a_inbox(
     list contains that principal is omitted, so the caller's ``limit``
     budget is spent only on messages that still need attention.
 
+    When ``exclude_intents`` is supplied, any message whose ``intent`` is
+    in that set is omitted, so a filtered inbox never spends the caller's
+    ``limit`` on mail that needs no answer.
+
     When a remote server URL is configured the call is forwarded to
     :class:`~taosmd.remote.RemoteClient` transparently.
     """
@@ -1376,7 +1491,7 @@ async def a2a_inbox(
     if remote is not None:
         return await remote.a2a_inbox(
             consumer, limit=limit, include_kinds=include_kinds,
-            exclude_acked_by=exclude_acked_by,
+            exclude_acked_by=exclude_acked_by, exclude_intents=exclude_intents,
         )
     if not isinstance(consumer, str) or not consumer:
         raise ValueError("consumer must be a non-empty string")
@@ -1406,6 +1521,7 @@ async def a2a_inbox(
         if sender == consumer:
             continue
         kind = data.get("kind") or "chat"
+        intent = data.get("intent") or "request"
         if kind not in allowed_kinds:
             continue
         body = data.get("body") or ""
@@ -1427,6 +1543,9 @@ async def a2a_inbox(
             acked_by = data.get("acked_by")
             if isinstance(acked_by, list) and exclude_acked_by in acked_by:
                 continue
+        if exclude_intents is not None:
+            if intent in exclude_intents:
+                continue
         msg = {
             "id": row["id"],
             "ts": row["timestamp"],
@@ -1435,6 +1554,7 @@ async def a2a_inbox(
             "thread": thread,
             "reply_to": data.get("reply_to"),
             "kind": kind,
+            "intent": intent,
         }
         if "refs" in data:
             msg["refs"] = data["refs"]
@@ -1501,6 +1621,7 @@ async def a2a_inbox_unhandled(
         raise ValueError("consumer must be a non-empty string")
     msgs = await a2a_inbox(
         consumer, limit=limit, data_dir=data_dir, exclude_acked_by=consumer,
+        exclude_intents=frozenset({"inform", "done"}),
     )
     return msgs
 
