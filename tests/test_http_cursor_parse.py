@@ -9,6 +9,8 @@ number is a timestamp.
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 from taosmd.http_server import _BadRequest, _parse_cursor
@@ -62,4 +64,25 @@ def test_parse_cursor_rejects_non_ascii(raw: str) -> None:
 def test_parse_cursor_plus_sign_is_int() -> None:
     got = _parse_cursor("+42")
     assert got == 42
+    assert type(got) is int
+
+
+@pytest.mark.skipif(
+    not hasattr(sys, "set_int_max_str_digits"),
+    reason="only Python 3.11+ can raise the int_max_str_digits limit; "
+    "on 3.10 the explicit digit-count check in _parse_cursor covers this instead",
+)
+def test_parse_cursor_rejects_whole_number_over_digit_cap_without_cpython_limit() -> None:
+    old_limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(0)
+    try:
+        with pytest.raises(_BadRequest):
+            _parse_cursor("9" * 4301)
+    finally:
+        sys.set_int_max_str_digits(old_limit)
+
+
+def test_parse_cursor_accepts_whole_number_at_digit_cap() -> None:
+    got = _parse_cursor("9" * 4300)
+    assert got == int("9" * 4300)
     assert type(got) is int
