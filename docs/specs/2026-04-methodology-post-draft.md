@@ -18,7 +18,7 @@
 
 ### The lede
 
-The agent-memory benchmark space had a rough month. Mem0 published a LoCoMo comparison. Zep published a rebuttal claiming Mem0 misconfigured their system and the real score was ~10 points higher. An independent audit (`dial481/locomo-audit`) then retested Zep's own 84% self-claim and reported 58.44%.
+The agent-memory benchmark space had a rough month. Mem0 published a LoCoMo comparison. Zep published a rebuttal claiming Mem0 misconfigured their system and the real score was ~10 points higher. Mem0 then re-measured Zep's own 84% self-claim and reported 58.44% ([getzep/zep-papers#5](https://github.com/getzep/zep-papers/issues/5), 2025-05-08), which Zep disputes. (Corrected 2026-12-21: an earlier draft credited this figure to the independent `dial481/locomo-audit`, which reports different Zep numbers.)
 
 All three parties probably believe their numbers. That's the problem.
 
