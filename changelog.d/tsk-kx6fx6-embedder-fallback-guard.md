@@ -22,7 +22,9 @@
 
 - A changed document no longer disappears from search when its new text cannot get a vector. New chunks are stored first and the old ones are hidden only when all of the new ones are in. Otherwise the old text stays, the collection shows `error`, `files_failed` in its stats counts those files, and the next run tries them again.
 
-- A batch sent again with the same ids (`POST /ingest/batch`) after its vectors could not be stored is not archived a second time. Only the vector is tried again: the item counts as `ingested` when that works, else as `skipped` and in `vector_failures`.
+- A batch sent again with the same ids, texts and project (`POST /ingest/batch`) after its vectors could not be stored is not archived a second time. Only the vector is tried again: the item counts as `ingested` when that works, else as `skipped` and in `vector_failures`. Another text under an id that has no vector yet is archived as a turn of its own.
+
+- A batch that stopped halfway, for example on `database is locked`, no longer loses the claims of the item it stopped at: they are extracted when the batch is sent again.
 
 - `taosmd reconcile` restores the right turn when the same text was said more than once, and `readded` counts only vectors that were really added.
 

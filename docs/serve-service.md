@@ -208,8 +208,9 @@ curl http://127.0.0.1:7900/health
 ```
 
 `vectors` says whether vector search can see every memory. `unknown` is normal
-right after a start. `off` means that new turns are archived but get no vector:
-the log says why and what to do.
+right after a start. `off` means that vectors are disabled, or that
+the last one could not be made or stored. Turns are archived all the same: the
+log says why and what to do.
 
 To check which build is running and what it actually supports (useful for
 spotting a box left on a stale build):

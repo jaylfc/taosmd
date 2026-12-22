@@ -1196,6 +1196,23 @@ class VectorMemory:
             "INSERT OR REPLACE INTO store_meta (key, value) VALUES (?, ?)", (key, value)
         )
 
+    def _mark_checked(self, value: str, recorded: str | None, has_rows: bool) -> bool:
+        """Set the marker if the store is still as it was when it was checked.
+
+        Between the check and this, another process may have stored the first
+        row or set its own marker. False then, with nothing written.
+        """
+        self._begin()
+        try:
+            same = self._read_meta("mode") == recorded and self._has_rows() == has_rows
+            if same:
+                self._write_meta("mode", value)
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+        return same
+
     @property
     def vector_state(self) -> str:
         """Whether vector search can see every memory, one of ``_VECTOR_STATES``."""
@@ -1295,7 +1312,8 @@ class VectorMemory:
         if fell_back and recorded is None and not has_rows:
             # The format is certain already, and rows can arrive without add()
             # (sync merge). No version refuses a marker without an embedder.
-            self._write_meta("mode", self._without_embedder(current))
+            if not self._mark_checked(self._without_embedder(current), None, False):
+                return self._check_store_mode(announce)
 
         # A fallback to qmd found after the HTTP client was decided has no
         # client, so it can neither store nor search a vector.
@@ -1400,7 +1418,8 @@ class VectorMemory:
             else:
                 self._writer_length = native
         if recorded != current:  # new, or compatible but older
-            self._write_meta("mode", current)
+            if not self._mark_checked(current, recorded, has_rows):
+                return self._check_store_mode(announce)
         # An empty store may have been taken over from another embedder.
         self._seen_conflict = {}
         self._report_unfinished(announce)

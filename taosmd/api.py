@@ -374,15 +374,16 @@ def _find_archive_row_by_source_id(
     return None
 
 
-def _archived_without_vector(archive, vmem, agent: str) -> dict[str, dict]:
-    """``{source_id: archive row}`` of ``agent``'s batch items that never got a
-    vector, so a batch sent again does not archive them a second time.
+def _archived_without_vector(archive, vmem, agent: str) -> dict[tuple, dict]:
+    """``{(source_id, text, project): archive row}`` of ``agent``'s batch items
+    that never got a vector, so a batch sent again does not archive them a second
+    time. The text is as archived, with secrets redacted.
 
     An item whose vector row is hidden is left out: sending it again is how
     retired content comes back.
     """
     have = vmem.archived_rows(agent, fresh=True)
-    out: dict[str, dict] = {}
+    out: dict[tuple, dict] = {}
     for row in archive._conn.execute(
         "SELECT id, project, data_json FROM archive_index "
         "WHERE event_type = 'conversation' AND agent_name = ? ORDER BY id",
@@ -397,7 +398,7 @@ def _archived_without_vector(archive, vmem, agent: str) -> dict[str, dict]:
         user_md = data.get("metadata") if isinstance(data, dict) else None
         if isinstance(user_md, dict) and isinstance(user_md.get("source_id"), str):
             out.setdefault(
-                user_md["source_id"],
+                (user_md["source_id"], str(data.get("content", "")), row["project"] or None),
                 {"id": row["id"], "project": row["project"], "data": data},
             )
     return out
@@ -704,9 +705,9 @@ async def ingest_batch(
         writes fail (embedder down), ``"vector_failures": int`` and
         ``"degraded": True`` are added: the items are safe in the archive but
         not searchable until :func:`reconcile` repairs the gap. An item sent
-        again after that is not archived again: only its vector is tried, and
-        it counts as ``ingested`` if that works, else as ``skipped`` and in
-        ``vector_failures``.
+        again with the same id, text and project is not archived again: only its
+        vector is tried, and it counts as ``ingested`` if that works, else as
+        ``skipped`` and in ``vector_failures``.
 
     Raises:
         ValueError: On a structurally invalid request (bad agent, items not
@@ -731,11 +732,12 @@ async def ingest_batch(
     stores = await _ensure_stores(data_dir)
 
     from taosmd.agents import ensure_agent, update_stats
+    from taosmd.secret_filter import redact_secrets
 
     ensure_agent(agent, data_dir=data_dir)
 
     seen = stores["vector"].existing_source_ids(agent=agent)
-    archived: dict[str, dict] | None = None  # read once, at the first new id
+    archived: dict[tuple, dict] | None = None  # read once, at the first new id
     ingested = 0
     skipped = 0
     vector_failures = 0
@@ -749,7 +751,8 @@ async def ingest_batch(
                 archived = _archived_without_vector(
                     stores["archive"], stores["vector"], agent
                 )
-            earlier = archived.get(sid)
+            # Only the same turn: other text under this id is still archived.
+            earlier = archived.get((sid, redact_secrets(raw_text)[0], project or None))
 
         # Archive every item (zero-loss), but skip re-archiving duplicate ids
         if earlier is not None:
@@ -797,28 +800,28 @@ async def ingest_batch(
         # them back to their archive row.
         if isinstance(span_id, int) and span_id >= 0:
             meta["archive_span_id"] = span_id
-        stored = await _add_vector(stores["vector"], text, meta) != -1
-        if not stored:
-            vector_failures += 1
-        if earlier is not None:
-            # Its claims were extracted when it was archived.
-            seen.add(sid)
-            if stored:
-                ingested += 1
-            else:
-                skipped += 1
-            continue
         # Claims layer, same as single ingest: extract facts tagged with the
         # backing archive span; stored unverified for the async verify-pass.
+        # Before the vector: an item with a vector is never looked at again. An
+        # item sent again repeats this, which adds only what is missing.
         if "claims" in stores and isinstance(span_id, int) and span_id >= 0:
             from taosmd.claims.extract import claims_from_text  # noqa: PLC0415
-            from taosmd.secret_filter import redact_secrets  # noqa: PLC0415
 
             redacted_text = redact_secrets(text)[0]
             for c in claims_from_text(redacted_text, span_id):
                 await stores["claims"].add_claim(
                     c["text"], c["archive_span_ids"], c["source_extractor"]
                 )
+        stored = await _add_vector(stores["vector"], text, meta) != -1
+        if not stored:
+            vector_failures += 1
+        if earlier is not None:
+            seen.add(sid)
+            if stored:
+                ingested += 1
+            else:
+                skipped += 1
+            continue
         if sid:
             seen.add(sid)
         ingested += 1

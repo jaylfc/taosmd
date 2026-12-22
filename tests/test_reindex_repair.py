@@ -8,11 +8,12 @@ import json
 import sqlite3
 import threading
 import urllib.request
+import weakref
 
 import httpx
 import pytest
 
-from taosmd import admin, api, cli, config, http_server
+from taosmd import admin, api, cli, config, http_server, vector_memory
 from taosmd.agents import AgentRegistry
 from taosmd.collections import CollectionStore, ingest_folder
 from taosmd.vector_memory import StoreModeMismatch, VectorMemory, process_vector_state
@@ -93,6 +94,9 @@ class _Install:
 @pytest.fixture
 def install(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "_stores_cache", {})
+    # /health reports the worst store open in the process, and tests that ran
+    # earlier leave some open.
+    monkeypatch.setattr(vector_memory, "_OPEN_STORES", weakref.WeakSet())
     monkeypatch.setattr(httpx, "AsyncClient", _Client)
     monkeypatch.delenv("TAOSMD_ONNX_PATH", raising=False)
     monkeypatch.setenv("TAOSMD_DIR", str(tmp_path / "nowhere"))
