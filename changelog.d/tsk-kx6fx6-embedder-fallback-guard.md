@@ -54,6 +54,7 @@ If the change was not wanted, set the old embedder again instead. Nothing was ch
 - Rows are recognised by vector length. Two embedders of the same length cannot be told apart, so `reindex` refuses to move one agent between them while rows of other agents stay in the store. A store with a single agent can be moved.
 - A store in another storage format (binary-quant, late-interaction) can be rebuilt only when it holds no rows of other agents.
 - Late-interaction stores have no length check, and rows copied in by sync merge are not checked.
+- While vectors are off, `taosmd reconcile` shows `other_length` as 0 and does not print the `reindex` command. The warning logged when the store opens does.
 - While vectors are off, turns taken in meanwhile are found through the archive and the knowledge graph, not by keyword search over vector rows.
 - Until every agent is reindexed, the store holds two vector lengths, and vector search does not find the memories of the agents still to do. If those are the majority, vector search fails for the agents already done; `taosmd.api.search` then answers from its other sources and a direct `VectorMemory.search()` raises `ValueError`, as in earlier versions.
 - Rows added directly through `VectorMemory.add()` with no archived turn are removed by `reindex` and not rebuilt, unless they are hidden. Rows with no agent are not touched.
