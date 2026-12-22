@@ -6,7 +6,7 @@
 
   WHAT: the turns that could be the hidden one are counted. If there are rows for all of them, nothing is added. If there are more turns than rows, none of them is added and the surplus is reported as `unclear_hidden`. A turn that has a visible row under its archive id is known not to be the hidden one, and when only one turn is left, its archive id is written into the hidden row. Visible rows with the words of such a hidden row are embedded again where they are and are never cleared.
 
-  EXAMPLE: "the door code is in the blue folder" was said in project `p1`, which got no vector, and in project `p2`, where you hid it. Before, `reindex` could add a visible copy. Now both stay out of vector search and it prints: "1 turns have the same words as a memory hidden by an early version and were left out of vector search. They are still in the archive. See `taosmd supersede --list-hidden`; restore the hidden row, then run reindex again."
+  EXAMPLE: "the door code is in the blue folder" was said in project `p1`, which got no vector, and in project `p2`, where you hid it. Before, `reindex` could add a visible copy. Now both stay out of vector search and it prints: "1 turn(s) have the same words as a memory hidden by an early version and were left out of vector search. They are still in the archive. See `taosmd supersede --list-hidden`; restore the hidden row, then run reindex again."
 
 - `reconcile` and `reindex` reply with `unclear_hidden`; `checked_ok` / `reindexed_ok` is false when it is above 0. The `reindex` reply also has `failed`, the turns that could not be embedded. On the command line the status is `UNCLEAR`, and `taosmd reindex` exits 0 for it, because running it again changes nothing.
 

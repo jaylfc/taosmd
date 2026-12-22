@@ -1697,7 +1697,7 @@ def _vector_stats(vmem, agent: str | None) -> dict:
         "unclear_hidden": total,
         "agents": agents,
         "message": (
-            f"{total} turns have the same words as a memory hidden by an early version "
+            f"{total} turn(s) have the same words as a memory hidden by an early version "
             "and were left out of vector search; see `taosmd supersede --list-hidden`, "
             "restore the hidden row, then run `taosmd reindex` again."
         ) if total else "",
@@ -1976,15 +1976,20 @@ def _hidden_turns(
     added, the ones of them that are left out as unclear, and ``{hidden row id:
     archive id}`` where only one turn can be the hidden row's.
     """
+    from collections import Counter  # noqa: PLC0415
+
     from taosmd.secret_filter import redact_secrets  # noqa: PLC0415
 
     blocked: set[int] = set()
     unclear: set[int] = set()
     certain: dict[int, int] = {}
-    old = [r for r in rows if r["span"] is None]
-    hidden_texts = {r["text"] for r in old if r["hidden"]}
+    hidden_texts = {r["text"] for r in rows if r["span"] is None and r["hidden"]}
     if not hidden_texts:
         return blocked, unclear, certain
+    old: dict[str, list[dict]] = {text: [] for text in hidden_texts}
+    for r in rows:
+        if r["span"] is None and r["text"] in old:
+            old[r["text"]].append(r)
     known = set(known) | {r["span"] for r in rows}
     free: dict[str, list[tuple[int, str | None]]] = {}
     for data, row in sorted(turns, key=lambda turn: turn[1]["id"]):
@@ -1992,8 +1997,7 @@ def _hidden_turns(
             text = redact_secrets(str(data.get("content", "")).strip())[0]
             free.setdefault(text, []).append((row["id"], row.get("project") or None))
 
-    for text in hidden_texts:
-        mine = [r for r in old if r["text"] == text]
+    for text, mine in old.items():
         candidates = free.get(text, [])
         together = any(r["project"] is None for r in mine)
         hidden = [r for r in mine if r["hidden"]]
@@ -2004,6 +2008,7 @@ def _hidden_turns(
             unclear.update(ids[taken:])
 
         # A turn written into one row can leave another with a single one.
+        used: set[int] = set()
         while True:
             only = {}
             for r in hidden:
@@ -2011,17 +2016,18 @@ def _hidden_turns(
                     continue
                 fits = [
                     (s, p) for s, p in candidates
-                    if s not in certain.values() and r["project"] in (None, p)
+                    if s not in used and r["project"] in (None, p)
                 ]
                 if len(fits) == 1 and not any(
                     not v["hidden"] and v["project"] in (None, fits[0][1]) for v in mine
                 ):
                     only[r["id"]] = fits[0][0]
-            claims = list(only.values())
-            found = {row: s for row, s in only.items() if claims.count(s) == 1}
+            claims = Counter(only.values())
+            found = {row: s for row, s in only.items() if claims[s] == 1}
             if not found:
                 break
             certain.update(found)
+            used.update(found.values())
     return blocked, unclear, certain
 
 
@@ -2155,13 +2161,13 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
                 if row["id"] not in spans and row["id"] not in blocked:
                     key = (stored, row.get("project") or None)
                     extra.setdefault(key, []).append((text, data, row))
-        for (stored, project), turns in extra.items():
-            visible = sum(
-                r["span"] is None and not r["hidden"]
-                and (r["text"], r["project"]) == (stored, project)
-                for r in old_rows
-            )
-            del turns[:visible]
+        visible = Counter(
+            (r["text"], r["project"])
+            for r in old_rows
+            if r["span"] is None and not r["hidden"]
+        )
+        for key, turns in extra.items():
+            del turns[:visible[key]]
 
     total_missing = sum(missing.values()) + sum(map(len, extra.values()))
     readded = 0

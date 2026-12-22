@@ -1013,7 +1013,7 @@ def test_the_command_line_says_what_was_left_out(install, capsys, command):
         assert "MISSING" not in printed and "MISMATCH" not in printed
         assert "without --check to repair" not in printed
         assert (
-            "1 turns have the same words as a memory hidden by an early version and "
+            "1 turn(s) have the same words as a memory hidden by an early version and "
             "were left out of vector search. They are still in the archive. See "
             "`taosmd supersede --list-hidden`; restore the hidden row, then run "
             "reindex again." in printed

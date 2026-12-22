@@ -1251,7 +1251,7 @@ def _supersede_cmd(args) -> int:
 
 
 _UNCLEAR_HIDDEN = (
-    "{} turns have the same words as a memory hidden by an early version and were "
+    "{} turn(s) have the same words as a memory hidden by an early version and were "
     "left out of vector search. They are still in the archive. See `taosmd supersede "
     "--list-hidden`; restore the hidden row, then run reindex again."
 )
