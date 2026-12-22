@@ -552,6 +552,17 @@ def test_api_says_vectors_are_off_when_nothing_can_embed(
     assert len(told) == 1 and "are off" in told[0], told
 
 
+def test_a_new_store_records_its_format_even_when_nothing_can_embed(
+    api_stores, monkeypatch
+):
+    """Rows can still arrive without add(), so it must not stay unmarked."""
+    _install_model(api_stores)
+    _no_onnxruntime(monkeypatch)
+    vm = asyncio.run(api._ensure_stores(str(api_stores)))["vector"]
+    assert vm.vectors_disabled is True
+    assert _marker(vm) == f"{_BASE};dense_format=f32"
+
+
 @pytest.mark.parametrize(
     "marker, dims",
     [

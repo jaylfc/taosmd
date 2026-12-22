@@ -1265,6 +1265,11 @@ class VectorMemory:
         self._seen_conflict = conflict
         self._changed_elsewhere()
 
+        if fell_back and recorded is None and not has_rows:
+            # The format is certain already, and rows can arrive without add()
+            # (sync merge). No version refuses a marker without an embedder.
+            self._write_meta("mode", self._without_embedder(current))
+
         # A fallback to qmd found after the HTTP client was decided has no
         # client, so it can neither store nor search a vector.
         no_embedder = (
@@ -1286,10 +1291,6 @@ class VectorMemory:
             conflict = {k: v for k, v in conflict.items() if k != "embedder"}
             if fell_back and not conflict:
                 self._marker_on_write = True
-                if recorded is None:
-                    # The format is certain already, and rows can arrive
-                    # without add() (sync merge). No version refuses this.
-                    self._write_meta("mode", self._without_embedder(current))
                 return
         elif has_rows and recorded is None and (
             self.late_interaction or self.binary_quant
