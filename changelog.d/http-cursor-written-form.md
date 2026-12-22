@@ -12,4 +12,6 @@
 
   Cursor parsing also rejects with HTTP 400: non-ASCII text (including NBSP around a number), integers longer than 4300 digits, and float timestamps below 1e9 (a timestamp cursor is epoch seconds >= 1e9; a whole number is a message id).
 
+  The 4300-digit cap is enforced by taOSmd itself on every supported Python version, including Python 3.10 (which has no int_max_str_digits limit) and any process that disables the limit with sys.set_int_max_str_digits(0).
+
   Upgrade/rollback: rebuild and restart the HTTP server; no schema or config change. Rollback is reverting this commit, which restores the old conversion.

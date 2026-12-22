@@ -385,6 +385,12 @@ def _validate_a2a_params(
 # ignored -- a fails-open flood (taOS-dev #1447, also noted by website-dev).
 _SINCE_MIN_EPOCH = 1_000_000_000
 
+# Whole-number cursors (message ids) are capped at this many digits so int()
+# cannot blow up into a giant id on Python versions without the
+# int_max_str_digits limit (3.10) or when the limit has been disabled
+# (sys.set_int_max_str_digits(0)). CPython's default limit is 4300 digits.
+_CURSOR_MAX_DIGITS = 4300
+
 
 def _parse_since(since_raw: str | None) -> float | None:
     """Validate and parse a ``since`` query value into a float epoch timestamp.
@@ -420,8 +426,9 @@ def _parse_cursor(raw: str | None) -> int | float | None:
     whitespace around a number, is rejected. The text is stripped of
     ASCII whitespace only. A value written as a whole number (ASCII
     digits, with an optional leading sign) is a message id and is returned
-    as an int; an int with more than 4300 digits is rejected because
-    Python refuses to convert it. Any other number, including a whole
+    as an int; an int with more than _CURSOR_MAX_DIGITS digits is rejected
+    (HTTP 400) by taOSmd itself on every supported Python version, not just
+    under CPython's int_max_str_digits limit. Any other number, including a whole
     number written with a decimal point or exponent, is a timestamp and
     must be a finite float of epoch seconds (at least 1e9); a float
     below that is rejected because it looks like a message id.
@@ -437,6 +444,9 @@ def _parse_cursor(raw: str | None) -> int | float | None:
         raise _BadRequest("cursor must be a number")
     text = raw.strip()
     if re.fullmatch(r"[+-]?[0-9]+", text):
+        digits = text.lstrip("+-")
+        if len(digits) > _CURSOR_MAX_DIGITS:
+            raise _BadRequest("cursor must be a number")
         try:
             return int(text)
         except ValueError as exc:
