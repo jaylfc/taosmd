@@ -2085,9 +2085,9 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
 
         ``other_length`` rows are not found by vector search; :func:`reindex`
         repairs them, reconcile does not. ``unfinished`` stays True after a
-        repair when a row without an archive id has the text of a turn that has
-        no row with its id, also when it is that turn's own old row: run
-        :func:`reindex` again. ``missing`` may not count such a turn.
+        repair when a row without an archive id (hidden, or a visible one) has
+        the text of a turn that has no row with its id: run :func:`reindex`
+        again. ``missing`` may not count such a turn.
     """
     import json as _json
     from collections import Counter
