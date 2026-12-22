@@ -203,8 +203,14 @@ whether you run `taosmd serve` in the foreground or as a background service.
 
 ```bash
 curl http://127.0.0.1:7900/health
-# Expected: {"status": "ok", "version": "...", "capabilities": [...]}
+# Expected: {"status": "ok", "version": "...", "capabilities": [...],
+#            "vectors": "on", ...}
 ```
+
+`vectors` says whether vector search can see every memory. `unknown` is normal
+right after a start. `off` means that vectors are disabled, or that
+the last one could not be made or stored. Turns are archived all the same: the
+log says why and what to do.
 
 To check which build is running and what it actually supports (useful for
 spotting a box left on a stale build):

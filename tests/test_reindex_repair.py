@@ -1,0 +1,718 @@
+"""Repairing a store another embedder wrote: nothing hidden returns, nothing is lost."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import sqlite3
+import threading
+import urllib.request
+import weakref
+
+import httpx
+import pytest
+
+from taosmd import admin, api, cli, config, http_server, vector_memory
+from taosmd.agents import AgentRegistry
+from taosmd.collections import CollectionStore, ingest_folder
+from taosmd.vector_memory import StoreModeMismatch, VectorMemory, process_vector_state
+
+from .test_embedder_fallback_guard import (
+    _BASE,
+    _MINILM,
+    _Http,
+    _f32,
+    _install_model,
+    _marker,
+    _no_onnxruntime,
+    _state,
+    _working_onnx,
+)
+
+_QMD = f"{_BASE};dense_format=f32;embedder=qmd:qmd"
+
+
+class _Client(_Http):
+    async def aclose(self):
+        pass
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+class _Install:
+    """One data dir, opened again and again as separate process starts would."""
+
+    def __init__(self, path):
+        self.path = path
+        self.data = str(path)
+
+    def close(self):
+        for stores in api._stores_cache.values():
+            run(stores["vector"].close())
+            run(stores["archive"].close())
+        api._stores_cache.clear()
+
+    def open(self):
+        self.close()
+        return self.vmem()
+
+    def vmem(self):
+        return run(api._ensure_stores(self.data))["vector"]
+
+    def ingest(self, text, agent="a", **kwargs):
+        return run(api.ingest(text, agent=agent, data_dir=self.data, **kwargs))
+
+    def reindex(self, agent="a"):
+        return run(api.reindex(agent=agent, data_dir=self.data))
+
+    def reconcile(self, agent="a", repair=False):
+        return run(api.reconcile(agent=agent, data_dir=self.data, repair=repair))
+
+    def admin_args(self):
+        return {"data_dir": self.data, "stores": run(api._ensure_stores(self.data))}
+
+    def found(self):
+        """Every text vector search returns."""
+        return sorted(h["text"] for h in run(self.vmem().search("anything", limit=50)))
+
+    def rows(self):
+        """``{text: (vector length, hidden)}``; fails on a doubled text."""
+        rows = self.vmem()._conn.execute(
+            "SELECT text, embedding, valid_to FROM vector_memory"
+        ).fetchall()
+        out = {
+            r["text"]: (len(base64.b64decode(r["embedding"])) // 4, r["valid_to"] is not None)
+            for r in rows
+        }
+        assert len(out) == len(rows), [r["text"] for r in rows]
+        return out
+
+
+@pytest.fixture
+def install(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "_stores_cache", {})
+    # /health reports the worst store open in the process, and tests that ran
+    # earlier leave some open.
+    monkeypatch.setattr(vector_memory, "_OPEN_STORES", weakref.WeakSet())
+    monkeypatch.setattr(httpx, "AsyncClient", _Client)
+    monkeypatch.delenv("TAOSMD_ONNX_PATH", raising=False)
+    monkeypatch.setenv("TAOSMD_DIR", str(tmp_path / "nowhere"))
+    _no_onnxruntime(monkeypatch)
+    inst = _Install(tmp_path / "data")
+    inst.path.mkdir()
+    yield inst
+    inst.close()
+
+
+def _model_arrives(install, monkeypatch):
+    _install_model(install.path)
+    _working_onnx(monkeypatch)
+    return install.open()
+
+
+def _set_marker(install, marker):
+    conn = install.vmem()._conn
+    conn.execute("UPDATE store_meta SET value = ? WHERE key = 'mode'", (marker,))
+    conn.commit()
+
+
+def _advice(caplog):
+    out = [r.getMessage() for r in caplog.records if "taosmd reindex" in r.getMessage()]
+    caplog.clear()
+    return out
+
+
+# -- The whole life of an install that started without the model ----------------
+
+
+def test_an_install_without_the_model_works_then_moves_to_it(install, monkeypatch, caplog):
+    for n in (1, 2, 3):
+        install.open()
+        assert install.ingest(f"a turn without the model, number {n}").get("vector_failures", 0) == 0
+        assert len(install.found()) == n
+    install.ingest("a turn that belongs to agent b", agent="b")
+    run(api.supersede_vectors("without the model, number 1", agent="a", data_dir=install.data))
+    assert _marker(install.vmem()) == _QMD
+    assert _advice(caplog) == []
+
+    vmem = _model_arrives(install, monkeypatch)
+    assert vmem.vectors_disabled is True
+    assert install.ingest("archived while vectors are off")["vector_failures"] == 1
+    (told,) = _advice(caplog)
+    assert told.index("stop taOSmd") < told.index("taosmd reindex") < told.index("start taOSmd")
+
+    # What the message says: reindex each agent, then start again.
+    assert install.reindex("a")["reindexed_ok"] is True
+    assert install.reindex("b")["reindexed_ok"] is True
+    vmem = install.open()
+    assert _advice(caplog) == []
+    assert vmem.vectors_disabled is False
+    assert process_vector_state() == "on"
+    assert _marker(vmem) == _MINILM
+    assert install.rows() == {
+        "a turn without the model, number 1": (384, True),
+        "a turn without the model, number 2": (384, False),
+        "a turn without the model, number 3": (384, False),
+        "archived while vectors are off": (384, False),
+        "a turn that belongs to agent b": (384, False),
+    }
+    assert "a turn without the model, number 1" not in install.found()
+    assert install.ingest("a turn after the repair").get("vector_failures", 0) == 0
+
+
+def test_each_agent_still_to_do_is_named_until_it_is_done(install, monkeypatch, caplog):
+    install.ingest("one from a", agent="a")
+    install.ingest("one from b", agent="b")
+    install.ingest("one from c", agent="c")
+    _model_arrives(install, monkeypatch)
+    _advice(caplog)
+
+    install.reindex("a")
+    assert install.vmem().vectors_disabled is False
+    assert process_vector_state() == "reindex_needed"
+    install.open()
+    (told,) = _advice(caplog)
+    assert "2 agent(s)" in told and "b, c" in told
+    assert install.reconcile("a")["other_length"] == 0
+    assert install.reconcile("b")["other_length"] == 1
+
+    install.reindex("b")
+    install.reindex("c")
+    install.open()
+    assert _advice(caplog) == []
+    assert {n for n, _ in install.rows().values()} == {384}
+
+
+def test_a_model_of_unknown_length_can_repair_agent_by_agent(install, monkeypatch):
+    install.ingest("one from a", agent="a")
+    install.ingest("one from b", agent="b")
+    (install.path / "config.json").write_text(
+        json.dumps({"vector_memory": {"embed_model": "my-model"}})
+    )
+    model = install.path / "models" / "my-model"
+    model.mkdir(parents=True)
+    (model / "model.onnx").write_bytes(b"stand-in model")
+    _working_onnx(monkeypatch, dim=512)
+    install.open()
+    install.reindex("a")
+    install.open()
+    assert install.ingest("another from a").get("vector_failures", 0) == 0
+    assert install.reconcile("b")["other_length"] == 1
+    install.reindex("b")
+    assert {n for n, _ in install.rows().values()} == {512}
+
+
+# -- What was hidden stays hidden ----------------------------------------------
+
+
+def _hide_by_supersede(install):
+    install.ingest("my daughter lives at 12 Old Street in Leeds")
+    install.ingest("my daughter lives at 9 New Road in York")
+    run(api.supersede_vectors("12 Old Street", agent="a", data_dir=install.data))
+    return "a", {"my daughter lives at 12 Old Street in Leeds"}
+
+
+def _hide_without_archive_id(install):
+    agent, hidden = _hide_by_supersede(install)
+    conn = install.vmem()._conn
+    conn.execute(
+        "UPDATE vector_memory SET metadata_json = json_remove(metadata_json, '$.archive_span_id')"
+    )
+    conn.commit()
+    return agent, hidden
+
+
+def _hide_by_archiving_the_shelf(install):
+    AgentRegistry(install.data).register_agent("a")
+    install.ingest("a turn on the shelf")
+    install.ingest("another turn on the shelf")
+    out = run(admin.shelf_archive("a", **install.admin_args()))
+    assert out["rows_hidden"] == 2
+    return "a", {"a turn on the shelf", "another turn on the shelf"}
+
+
+def _hide_by_indexing_a_changed_file(install):
+    source = install.path / "src"
+    source.mkdir()
+    (source / "one.md").write_text("The old text of the document.")
+    config.set_collections_allowed_roots([str(source)], data_dir=install.data)
+    registry = CollectionStore(install.data)
+    col = registry.create(name="docs", kind="docs", source_path=str(source))["id"]
+    registry.close()
+    run(ingest_folder(col, data_dir=install.data))
+    (source / "one.md").write_text("The new text of the document, rewritten.")
+    run(ingest_folder(col, data_dir=install.data))
+    return col, {t for t, (_, hidden) in install.rows().items() if hidden}
+
+
+@pytest.mark.parametrize(
+    "hide",
+    [
+        _hide_by_supersede,
+        _hide_without_archive_id,
+        _hide_by_archiving_the_shelf,
+        _hide_by_indexing_a_changed_file,
+    ],
+)
+def test_reindex_keeps_hidden_rows_hidden(install, monkeypatch, hide):
+    agent, hidden = hide(install)
+    listed = run(api.list_hidden_vectors(data_dir=install.data))
+    visible = {t for t, (_, gone) in install.rows().items() if not gone}
+    assert hidden and {r["text"] for r in listed} == hidden
+    _model_arrives(install, monkeypatch)
+
+    for _ in range(2):  # safe to run again
+        out = install.reindex(agent)
+        assert out["reindexed_ok"] is True and out["kept_hidden"] == len(hidden)
+        assert install.rows() == {
+            **{t: (384, True) for t in hidden},
+            **{t: (384, False) for t in visible},
+        }
+        assert run(api.list_hidden_vectors(data_dir=install.data)) == listed
+        assert install.found() == sorted(visible)
+        assert install.reconcile(agent, repair=True)["missing"] == 0
+
+    if hide is _hide_by_archiving_the_shelf:
+        assert run(admin.shelf_unarchive("a", **install.admin_args()))["rows_restored"] == 2
+    else:
+        run(api.restore_vectors([r["id"] for r in listed], data_dir=install.data))
+    assert install.found() == sorted(hidden | visible)
+
+
+def test_reindex_with_the_same_embedder_does_not_bring_hidden_rows_back(
+    install, monkeypatch
+):
+    _model_arrives(install, monkeypatch)
+    _, hidden = _hide_by_supersede(install)
+    before = install.rows()
+    assert install.reindex("a")["reindexed_ok"] is True
+    assert install.rows() == before
+    assert install.found() == ["my daughter lives at 9 New Road in York"]
+
+
+def test_a_vector_deleted_after_a_reindex_is_really_restored(install, monkeypatch):
+    _model_arrives(install, monkeypatch)
+    install.ingest("turn one")
+    install.ingest("turn two")
+    install.reindex("a")
+    conn = install.vmem()._conn
+    conn.execute("DELETE FROM vector_memory WHERE text = 'turn one'")
+    conn.commit()
+    assert install.reconcile("a", repair=True)["readded"] == 1
+    assert set(install.rows()) == {"turn one", "turn two"}
+
+
+def _token_embed(self, dim):
+    async def _embed(text, task="search_document"):
+        return [[0.5] * dim, [0.25] * dim]
+
+    return _embed
+
+
+@pytest.mark.parametrize("fmt", ["legacy-json", "binary-quant", "late-interaction"])
+def test_hidden_rows_are_rewritten_in_the_format_of_the_store(tmp_path, fmt):
+    kwargs = {"binary-quant": {"binary_quant": True}, "late-interaction": {"late_interaction": True}}
+    vm = VectorMemory(
+        db_path=str(tmp_path / "vm.db"), embed_mode="qmd", data_dir=str(tmp_path), **kwargs.get(fmt, {})
+    )
+    http = _Http(16)
+    run(vm.init(http_client=http))
+    if fmt == "legacy-json":
+        vm._conn.execute("UPDATE store_meta SET value = ?", (f"{_BASE};embedder=qmd:qmd",))
+    if fmt == "late-interaction":
+        vm.embed_tokens = _token_embed(vm, 384)
+    keep = run(vm.add("a hidden row", {"agent": "a"}))
+    run(vm.supersede(keep))
+    before = vm._conn.execute("SELECT * FROM vector_memory").fetchone()
+    vm._conn.execute("UPDATE vector_memory SET embedding = 'stale'")
+    run(vm.begin_reindex("a"))
+    assert tuple(vm._conn.execute("SELECT * FROM vector_memory").fetchone()) == tuple(before)
+    run(vm.close())
+
+
+# -- Refusals change nothing ---------------------------------------------------
+
+
+def test_reindex_is_refused_while_the_model_is_still_missing(install, capsys):
+    _hide_by_supersede(install)
+    _set_marker(install, _MINILM)
+    install.open()
+    before = _state(install.path)
+    with pytest.raises(StoreModeMismatch, match=r"Install taosmd\[onnx\].*Nothing was cleared"):
+        install.reindex()
+    assert _state(install.path) == before
+    assert cli.main(["--data-dir", install.data, "reindex", "--agent", "a"]) == 1
+    assert "REFUSED" in capsys.readouterr().err
+
+
+def test_two_embedders_of_one_length_are_never_mixed(install, monkeypatch):
+    install.ingest("one from a", agent="a")
+    install.ingest("one from b", agent="b")
+    install.close()
+    conn = sqlite3.connect(install.path / "vector-memory.db")
+    conn.execute("UPDATE vector_memory SET embedding = ?", (_f32(384),))
+    conn.execute(
+        "UPDATE store_meta SET value = ?", (_QMD.replace("qmd:qmd", "arctic-embed-s"),)
+    )
+    conn.commit()
+    conn.close()
+    before = _state(install.path)
+    _model_arrives(install, monkeypatch)
+    with pytest.raises(StoreModeMismatch, match="arctic-embed-s"):
+        install.reindex("a")
+    assert _state(install.path) == before
+
+    # With no other agent's rows left there is nothing to mix.
+    conn = install.vmem()._conn
+    conn.execute("DELETE FROM vector_memory WHERE text = 'one from b'")
+    conn.commit()
+    assert install.reindex("a")["reindexed_ok"] is True
+    assert _marker(install.open()) == _MINILM
+    assert install.found() == ["one from a"]
+
+
+def test_another_format_is_rebuilt_only_when_no_other_rows_stay(install, monkeypatch):
+    install.ingest("one from a", agent="a")
+    install.ingest("one from b", agent="b")
+    _set_marker(install, "late_interaction=1;binary_quant=0;dense_format=none;embedder=minilm-onnx")
+    _model_arrives(install, monkeypatch)
+    before = _state(install.path)
+    with pytest.raises(StoreModeMismatch, match="another storage format"):
+        install.reindex("a")
+    assert _state(install.path) == before
+
+    conn = install.vmem()._conn
+    conn.execute("DELETE FROM vector_memory WHERE text = 'one from b'")
+    conn.commit()
+    assert install.reindex("a")["reindexed_ok"] is True
+    assert _marker(install.open()) == _MINILM
+    assert install.found() == ["one from a"]
+
+
+def test_a_failure_before_the_clear_changes_nothing(install, monkeypatch):
+    _hide_by_supersede(install)
+    vmem = _model_arrives(install, monkeypatch)
+    before = _state(install.path)
+    real = vmem.embed
+
+    async def _fails_on_the_hidden_row(text, task="search_document"):
+        return [] if "Old Street" in text else await real(text, task)
+
+    vmem.embed = _fails_on_the_hidden_row
+    with pytest.raises(StoreModeMismatch, match="nothing was cleared"):
+        install.reindex()
+    assert _state(install.path) == before
+
+
+# -- Cut short -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("finish", ["reindex", "reconcile"])
+def test_a_reindex_cut_short_is_reported_until_finished(install, monkeypatch, caplog, finish):
+    for n in range(4):
+        install.ingest(f"turn number {n}")
+    _hide_by_supersede(install)
+    _model_arrives(install, monkeypatch)
+    _advice(caplog)
+
+    real, calls = api._add_vector, []
+
+    async def _crash(vmem, text, meta):
+        calls.append(text)
+        if len(calls) == 3:
+            raise KeyboardInterrupt
+        return await real(vmem, text, meta)
+
+    with monkeypatch.context() as m:
+        m.setattr(api, "_add_vector", _crash)
+        with pytest.raises(KeyboardInterrupt):
+            install.reindex()
+
+    install.open()
+    (told,) = _advice(caplog)
+    assert "did not finish" in told
+    assert process_vector_state() == "rebuild_unfinished"
+    assert install.reconcile()["unfinished"] is True
+
+    if finish == "reindex":
+        assert install.reindex()["reindexed_ok"] is True
+    else:
+        assert install.reconcile(repair=True)["unfinished"] is False
+    assert process_vector_state() == "on"
+    install.open()
+    assert _advice(caplog) == []
+    rows = install.rows()
+    assert len(rows) == 6
+    assert [t for t, (_, hidden) in rows.items() if hidden] == [
+        "my daughter lives at 12 Old Street in Leeds"
+    ]
+
+
+def _shared_rows(install):
+    """``(project, hidden)`` of every row with the words both projects have."""
+    return sorted(
+        (r["project"], r["valid_to"] is not None)
+        for r in install.vmem()._conn.execute(
+            "SELECT json_extract(metadata_json, '$.project') AS project, valid_to "
+            "FROM vector_memory WHERE text = 'the same words'"
+        )
+    )
+
+
+def _same_words_in_two_projects(install, case):
+    """One hidden row, and which archived turn is its own is known only for
+    ``archive ids``."""
+    install.ingest("the same words", project="p1")
+    vmem = install.vmem()
+    if case == "added directly":
+        run(vmem.add("the same words", metadata={"agent": "a", "project": "p2"}))
+    else:
+        install.ingest("the same words", project="p2")
+    install.ingest("another turn", project="p1")
+    if case == "older than archive ids":
+        vmem._conn.execute(
+            "UPDATE vector_memory SET metadata_json = "
+            "json_remove(metadata_json, '$.archive_span_id')"
+        )
+    vmem._conn.execute(
+        "UPDATE vector_memory SET valid_to = 1 WHERE text = 'the same words' "
+        "AND json_extract(metadata_json, '$.project') = 'p2'"
+    )
+    vmem._conn.commit()
+    return vmem
+
+
+@pytest.mark.parametrize(
+    "case, sure",
+    [("added directly", False), ("older than archive ids", False), ("archive ids", True)],
+)
+def test_reconcile_after_a_reindex_cut_short_does_not_guess(install, monkeypatch, case, sure):
+    vmem = _same_words_in_two_projects(install, case)
+    before = _shared_rows(install)
+    assert before == [("p1", False), ("p2", True)]
+
+    async def _crash(vmem, text, meta):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(api, "_add_vector", _crash)
+        with pytest.raises(KeyboardInterrupt):
+            install.reindex()
+    assert _shared_rows(install) == [("p2", True)]
+
+    for _ in range(2):  # and again, it changes nothing
+        out = install.reconcile(repair=True)
+        assert _shared_rows(install) == (before if sure else [("p2", True)])
+        assert out["unfinished"] is not sure
+        assert vmem.reindex_needed("a")["unfinished"] is not sure
+        assert "another turn" in install.found()
+
+    assert install.reindex()["reindexed_ok"] is True
+    assert _shared_rows(install) == before
+    assert install.reconcile(repair=True)["unfinished"] is False
+    assert process_vector_state() == "on"
+
+
+def test_reconcile_leaves_the_turn_of_an_old_hidden_row_to_reindex(install, monkeypatch):
+    """Said once only: the row is that turn's own, but nothing in it says so."""
+    _hide_without_archive_id(install)
+    before = install.rows()
+
+    async def _crash(vmem, text, meta):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(api, "_add_vector", _crash)
+        with pytest.raises(KeyboardInterrupt):
+            install.reindex()
+
+    assert install.reconcile(repair=True)["unfinished"] is True
+    assert install.rows() == before  # every turn has its row, the hidden one too
+    assert install.reindex()["reindexed_ok"] is True
+    assert install.rows() == before
+    assert install.reconcile()["unfinished"] is False
+
+
+def test_reconcile_with_no_reindex_cut_short_still_adds_a_turn_with_the_same_words(install):
+    _same_words_in_two_projects(install, "older than archive ids")
+    run(
+        run(api._ensure_stores(install.data))["archive"].record(
+            "conversation", {"content": "the same words"}, agent_name="a", project="p3"
+        )
+    )
+    out = install.reconcile(repair=True)
+    assert (out["missing"], out["readded"], out["unfinished"]) == (1, 1, False)
+    assert _shared_rows(install) == [("p1", False), ("p2", True), ("p3", False)]
+
+
+# -- Another process at the same time ------------------------------------------
+
+
+def _second_process(install, **kwargs):
+    vmem = VectorMemory(
+        db_path=str(install.path / "vector-memory.db"),
+        embed_mode="onnx",
+        onnx_path=str(install.path / "models" / "minilm-onnx"),
+        data_dir=install.data,
+        degrade_on_mismatch=True,
+        **kwargs,
+    )
+    run(vmem.init())
+    return vmem
+
+
+def _archive_only(install, text):
+    """The first half of an ingest: the archive row and the vector's metadata."""
+    archive = run(api._ensure_stores(install.data))["archive"]
+    span = run(
+        archive.record("conversation", {"role": "user", "content": text}, agent_name="a")
+    )
+    return {"agent": "a", "archive_span_id": span}
+
+
+@pytest.mark.parametrize("vector_written", ["before-the-clear", "during-the-rebuild", "after"])
+def test_a_turn_stored_during_a_reindex_is_neither_lost_nor_doubled(
+    install, monkeypatch, vector_written
+):
+    _model_arrives(install, monkeypatch)
+    install.ingest("turn one")
+    install.ingest("turn two")
+    other = _second_process(install)
+    vmem = install.vmem()
+    late = {}
+
+    real_begin, real_add = vmem.begin_reindex, api._add_vector
+
+    async def _begin(agent):
+        # The other process archives a turn after reindex first read the archive.
+        archive = api._stores_cache[install.data]["archive"]
+        span = await archive.record(
+            "conversation", {"role": "user", "content": "a late turn"}, agent_name="a"
+        )
+        late.update({"agent": "a", "archive_span_id": span})
+        if vector_written == "before-the-clear":
+            await other.add("a late turn", late)
+        return await real_begin(agent)
+
+    async def _add(target, text, meta):
+        out = await real_add(target, text, meta)
+        if vector_written == "during-the-rebuild" and text == "turn one":
+            await other.add("a late turn", late)
+        return out
+
+    monkeypatch.setattr(vmem, "begin_reindex", _begin)
+    monkeypatch.setattr(api, "_add_vector", _add)
+    assert install.reindex()["reindexed_ok"] is True
+    if vector_written == "after":
+        assert run(other.add("a late turn", late)) > 0
+    assert set(install.rows()) == {"turn one", "turn two", "a late turn"}
+
+    # Ordinary turns after it are stored as ever.
+    assert install.ingest("turn three").get("vector_failures", 0) == 0
+    assert len(install.rows()) == 4
+    run(other.close())
+
+
+def test_a_process_on_the_fallback_cannot_write_into_a_repaired_store(install, monkeypatch):
+    install.ingest("one from a", agent="a")
+    install.ingest("one from b", agent="b")
+    _install_model(install.path)
+    for marker in (_QMD, _MINILM):
+        _set_marker(install, marker)
+        with monkeypatch.context() as m:
+            _no_onnxruntime(m)
+            stale = VectorMemory(
+                db_path=str(install.path / "vector-memory.db"),
+                embed_mode="qmd",
+                requested_embed_mode="onnx",
+                onnx_path=str(install.path / "models" / "minilm-onnx"),
+                data_dir=install.data,
+                degrade_on_mismatch=True,
+            )
+            run(stale.init(http_client=_Http(768)))
+            row = run(stale.add("written before the repair", {"agent": "b"}))
+            assert row > 0
+            stale._conn.execute("DELETE FROM vector_memory WHERE id = ?", (row,))
+            stale._conn.commit()
+        with monkeypatch.context() as m:
+            _working_onnx(m)
+            install.open()
+            assert install.reindex("a")["reindexed_ok"] is True
+        before = install.rows()
+        assert run(stale.add("written after the repair", {"agent": "b"})) == -1
+        assert stale.vector_state == "off"
+        assert install.rows() == before
+        run(stale.close())
+        # Back to the start for the second marker.
+        conn = install.vmem()._conn
+        conn.execute("UPDATE vector_memory SET embedding = ?", (_f32(768),))
+        conn.execute("DELETE FROM store_meta WHERE key != 'mode'")
+        conn.commit()
+
+
+def test_health_shows_the_vector_state(install, monkeypatch):
+    install.ingest("one from a", agent="a")
+    install.ingest("one from b", agent="b")
+    _model_arrives(install, monkeypatch)
+    install.reindex("a")
+    install.close()
+    httpd = http_server.make_server("127.0.0.1", 0, data_dir=install.data)
+    httpd.service_loop.run(api._ensure_stores(install.data))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{httpd.server_address[1]}/health", timeout=10
+        ) as resp:
+            body = json.loads(resp.read())
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        stores = api._stores_cache.pop(install.data)
+        httpd.service_loop.run(stores["vector"].close())
+        httpd.service_loop.run(stores["archive"].close())
+        httpd.service_loop.close()
+    assert body["status"] == "ok"
+    assert body["vectors"] == "reindex_needed"
+
+
+@pytest.mark.parametrize("hidden", ["p1", "p2"])
+@pytest.mark.parametrize("forgot", [(), ("hidden",), ("hidden", "visible")], ids=str)
+def test_an_old_hidden_row_is_matched_within_its_project(install, monkeypatch, forgot, hidden):
+    """The same words in two projects, one of them hidden, in rows older than
+    archive ids. ``forgot`` rows do not record their project either."""
+    for project in ("p1", "p2"):
+        install.ingest("the same words", project=project)
+    _model_arrives(install, monkeypatch)
+    conn = install.vmem()._conn
+    conn.execute(
+        "UPDATE vector_memory SET metadata_json = json_remove(metadata_json, '$.archive_span_id')"
+    )
+    is_hidden = "json_extract(metadata_json, '$.project') = ?"
+    conn.execute(f"UPDATE vector_memory SET valid_to = 1 WHERE {is_hidden}", (hidden,))
+    for state in forgot:
+        conn.execute(
+            "UPDATE vector_memory SET metadata_json = json_remove(metadata_json, '$.project') "
+            f"WHERE valid_to IS {'NOT ' if state == 'hidden' else ''}NULL"
+        )
+    conn.commit()
+
+    def _state():
+        return sorted(
+            (r["project"] or "", r["valid_to"] is not None)
+            for r in conn.execute(
+                "SELECT json_extract(metadata_json, '$.project') AS project, valid_to "
+                "FROM vector_memory"
+            )
+        )
+
+    before = _state()
+    for _ in range(2):  # and again, it changes nothing
+        out = install.reindex("a")
+        assert (out["reindexed_ok"], out["kept_hidden"]) == (True, 1)
+        assert _state() == before
+        assert len(install.found()) == 1  # both rows have the new length
+        assert install.vmem()._other_length_agents() == ({}, 0)
+    assert install.reconcile("a", repair=True)["readded"] == 0

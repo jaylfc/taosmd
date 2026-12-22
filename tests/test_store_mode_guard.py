@@ -6,7 +6,10 @@ with a re-embed instruction rather than silently serve wrong-mode results.
 """
 
 import asyncio
+import sys
+import types
 
+import numpy as np
 import pytest
 
 from taosmd.vector_memory import StoreModeMismatch, VectorMemory
@@ -18,6 +21,34 @@ def _build(path, **kwargs):
     return vm
 
 
+@pytest.fixture
+def stand_in_onnx(monkeypatch):
+    """Fake onnxruntime and tokenizer, so an onnx embedder really loads."""
+
+    def _named(name):
+        return types.SimpleNamespace(name=name)
+
+    session = types.SimpleNamespace(
+        get_inputs=lambda: [_named("input_ids"), _named("attention_mask")],
+        get_outputs=lambda: [_named("sentence_embedding")],
+        run=lambda outputs, feed: [np.ones((1, 384), dtype=np.float32)],
+    )
+    ort = types.ModuleType("onnxruntime")
+    ort.InferenceSession = lambda *a, **k: session
+    ort.get_available_providers = lambda: ["CPUExecutionProvider"]
+
+    def _tokenize(text, **kwargs):
+        ids = np.ones((1, 3), dtype=np.int64)
+        return {"input_ids": ids, "attention_mask": ids}
+
+    transformers = types.ModuleType("transformers")
+    transformers.AutoTokenizer = types.SimpleNamespace(
+        from_pretrained=lambda path: _tokenize
+    )
+    monkeypatch.setitem(sys.modules, "onnxruntime", ort)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+
+
 def test_fresh_store_records_mode(tmp_path):
     vm = _build(tmp_path / "vm.db")
     row = vm._conn.execute("SELECT value FROM store_meta WHERE key='mode'").fetchone()
@@ -25,7 +56,7 @@ def test_fresh_store_records_mode(tmp_path):
     asyncio.run(vm.close())
 
 
-def test_switching_embedder_on_existing_store_raises(tmp_path):
+def test_switching_embedder_on_existing_store_raises(tmp_path, stand_in_onnx):
     # A store built with one embedder must refuse to open under another
     # (different vector space, stored vectors are meaningless to the new model).
     vm = VectorMemory(db_path=str(tmp_path / "vm.db"), embed_mode="onnx",
@@ -94,7 +125,7 @@ def test_legacy_store_with_rows_no_marker_refuses_nondense(tmp_path):
     asyncio.run(vm2.close())
 
 
-def test_mismatch_message_names_file_not_parent_dir(tmp_path):
+def test_mismatch_message_names_file_not_parent_dir(tmp_path, stand_in_onnx):
     # Embedder conflict on reopen (first raise site): only the file name may
     # appear in the exception message, never the full store path.
     db = tmp_path / "some" / "deep" / "dir" / "store.db"
