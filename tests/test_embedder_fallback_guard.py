@@ -539,6 +539,23 @@ def test_recorded_embedder_writes_despite_older_rows(tmp_path, monkeypatch, bina
     asyncio.run(vm.close())
 
 
+@pytest.mark.parametrize(
+    "marker, encode",
+    [(f"{_BASE};dense_format=f32", None), (_BASE, json.dumps), (None, json.dumps)],
+    ids=["f32-marker-without-embedder", "legacy-marker", "no-marker"],
+)
+def test_unnamed_marker_over_other_lengths_stays_refused_after_reopen(
+    tmp_path, monkeypatch, marker, encode
+):
+    _seed(tmp_path, marker, [encode([0.25] * 768) if encode else _f32(768)] * 2)
+    _working_onnx(monkeypatch)
+    for _ in range(2):
+        vm = _open(tmp_path)
+        with pytest.raises(StoreModeMismatch, match="384.*768"):
+            asyncio.run(vm.add("the configured width"))
+        asyncio.run(vm.close())
+
+
 def test_recorded_embedder_with_an_unexpected_length_is_still_refused(
     tmp_path, monkeypatch
 ):
@@ -567,6 +584,8 @@ def test_per_agent_reindex_repairs_a_shared_store(api_stores, monkeypatch):
     for agent in ("a", "b"):
         out = asyncio.run(api.reindex(agent=agent, data_dir=data))
         assert out["readded"] == 1 and out["reindexed_ok"], out
+        # A part-repaired store still answers through the API.
+        asyncio.run(api.search("turn", agent="b", data_dir=data))
 
     vmem = asyncio.run(api._ensure_stores(data))["vector"]
     lengths = [len(base64.b64decode(r[2])) // 4 for r in _rows(vmem)]

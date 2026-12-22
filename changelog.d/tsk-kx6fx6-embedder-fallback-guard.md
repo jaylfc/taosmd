@@ -45,6 +45,7 @@ Before step 2, know what `reindex` does: it deletes the agent's vector rows and 
 
 - While vectors are off, turns ingested meanwhile are found through the archive and knowledge graph, not by keyword search over vector rows.
 - Rows that a fallback wrote are repaired only by `reindex`, and only the stores described above are recognised. A store holding any row of the recorded embedder's length (both embedders wrote to it, or a repair is part done) stays protected: under a fallback its vectors are off until the embedder loads.
+- A store whose marker names no embedder and whose rows are not 384-dimension is not given the name on open, and `add()` and `reindex` keep refusing 384-dimension vectors while other agents' rows stay.
 - While a store holds two vector lengths, vector search does not handle the length in the minority, and if the query's length is the minority it fails (as in earlier versions). `taosmd.api.search` logs the failure and answers from its other sources; a direct `VectorMemory.search()` raises `ValueError`. Binary-quant stores with two lengths fail the same way. Finish reindexing every agent to clear it.
 - Rows with no agent tag are not touched by `reindex`. Collection chunks of unchanged files are not re-embedded by indexing the collection again.
 - A store with no recorded embedder is protected by vector length only: two embedders with the same length are not told apart.

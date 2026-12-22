@@ -476,7 +476,8 @@ class VectorMemory:
         # Length of the vectors already in the store, read lazily by add().
         self._store_dim: int | None = None
         # Native length of the embedder in use, set when it loaded without a
-        # fallback. Vectors of that length are accepted whatever is stored.
+        # fallback and the marker already named it. Vectors of that length are
+        # accepted whatever is stored.
         self._writer_length: int | None = None
         # Resolve the QMD remote embed route from config once, in __init__, and
         # only in qmd mode: a later set_embed_route does not change a live
@@ -1116,7 +1117,8 @@ class VectorMemory:
         Must run after the embedder is resolved. A store that records an
         embedder is refused if a fallback would now use another one, unless
         none of its rows has that embedder's native length: the fallback wrote
-        them, so it carries on and the marker is left alone. A store with rows and no recorded embedder still opens after a fallback, but
+        them, so it carries on and the marker is left alone. A store
+        with rows and no recorded embedder still opens after a fallback, but
         the fallback's name is not written into it: the rows are not its work.
         An empty store is never refused over its embedder under a fallback.
         """
@@ -1131,10 +1133,25 @@ class VectorMemory:
             is not None
         )
         fell_back = self._embed_mode != self._requested_embed_mode
+        named = self._parse_mode(recorded or "").get("embedder")
+        native = self._native_length(cur["embedder"])
         self._writer_length = (
-            None if fell_back else self._native_length(cur["embedder"])
+            native if not fell_back and named == cur["embedder"] else None
         )
-        if fell_back and has_rows and "embedder" not in self._parse_mode(recorded or ""):
+        # Rows under an unnamed marker are not tagged with an embedder that
+        # did not write them: a fallback's, or one whose length they lack.
+        if (
+            has_rows
+            and named is None
+            and (
+                fell_back
+                or (
+                    native is not None
+                    and not self.late_interaction
+                    and self._read_store_dim() not in (None, native)
+                )
+            )
+        ):
             current = ";".join(
                 part for part in current.split(";") if not part.startswith("embedder=")
             )
@@ -1589,7 +1606,8 @@ class VectorMemory:
 
         Raises StoreModeMismatch, writing nothing, if the vector's length
         differs from the vectors already stored and is not the native length of
-        the recorded embedder (not checked for late-interaction stores). Returns -1 while vectors are disabled.
+        the recorded embedder (not checked for late-interaction stores). Returns
+        -1 while vectors are disabled.
         """
         if self.vectors_disabled:
             return -1
