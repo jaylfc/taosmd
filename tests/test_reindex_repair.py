@@ -716,3 +716,299 @@ def test_an_old_hidden_row_is_matched_within_its_project(install, monkeypatch, f
         assert len(install.found()) == 1  # both rows have the new length
         assert install.vmem()._other_length_agents() == ({}, 0)
     assert install.reconcile("a", repair=True)["readded"] == 0
+
+
+# -- Words that several turns share, hidden by an early version ----------------
+
+_X = "the same words"
+_T0 = 1000.0
+
+
+def _build(install, projects, *, gone=(), old=(), hide=(), noproject=()):
+    """One turn with the same words per project, then the rows edited as an early
+    version would have left them. The numbers are turn positions: ``gone`` have
+    no vector, ``old`` no archive id, ``hide`` are hidden, ``noproject`` rows
+    record no project."""
+    for n, project in enumerate(projects):
+        install.ingest(_X, project=project, timestamp=_T0 + n)
+    conn = install.vmem()._conn
+    ids = [r[0] for r in conn.execute("SELECT id FROM vector_memory ORDER BY id")]
+    for n in old:
+        conn.execute(
+            "UPDATE vector_memory SET metadata_json = "
+            "json_remove(metadata_json, '$.archive_span_id') WHERE id = ?",
+            (ids[n],),
+        )
+    for n in hide:
+        conn.execute("UPDATE vector_memory SET valid_to = 1 WHERE id = ?", (ids[n],))
+    for n in noproject:
+        conn.execute(
+            "UPDATE vector_memory SET metadata_json = "
+            "json_remove(metadata_json, '$.project') WHERE id = ?",
+            (ids[n],),
+        )
+    for n in gone:
+        conn.execute("DELETE FROM vector_memory WHERE id = ?", (ids[n],))
+    conn.commit()
+    install.open()
+
+
+def _same(install):
+    """``(turn position, project, hidden)`` of every row with the shared words."""
+    return sorted(
+        (int(r["ts"] - _T0), r["project"] or "", r["valid_to"] is not None)
+        for r in install.vmem()._conn.execute(
+            "SELECT json_extract(metadata_json, '$.timestamp') AS ts, valid_to, "
+            "json_extract(metadata_json, '$.project') AS project "
+            "FROM vector_memory WHERE text = ?",
+            (_X,),
+        )
+    )
+
+
+_P = ("p1", "p1")
+_P3 = ("p1", "p1", "p1")
+#: name: (projects, edits, the rows afterwards, turns left out as unclear)
+_CASES = {
+    "C": (
+        ("p1", "p2"),
+        {"gone": [0], "old": [1], "hide": [1], "noproject": [1]},
+        [(1, "", True)],
+        1,
+    ),
+    "B": (_P, {"gone": [0], "old": [1], "hide": [1]}, [(1, "p1", True)], 1),
+    "A": (_P, {"old": [1], "hide": [1]}, [(0, "p1", False), (1, "p1", True)], 0),
+    "D": (
+        ("p1", "p2"),
+        {"old": [1], "hide": [1], "noproject": [1]},
+        [(0, "p1", False), (1, "", True)],
+        0,
+    ),
+    "E": (_P, {"old": [0, 1], "hide": [1]}, [(0, "p1", False), (1, "p1", True)], 0),
+    "F": (
+        _P,
+        {"old": [0, 1], "hide": [1], "noproject": [1]},
+        [(0, "p1", False), (1, "", True)],
+        0,
+    ),
+    "E-first-hidden": (
+        _P,
+        {"old": [0, 1], "hide": [0]},
+        [(0, "p1", True), (1, "p1", False)],
+        0,
+    ),
+    "F-first-hidden": (
+        _P,
+        {"old": [0, 1], "hide": [0], "noproject": [0]},
+        [(0, "", True), (1, "p1", False)],
+        0,
+    ),
+    "H": (
+        _P3,
+        {"old": [0, 1], "hide": [1], "gone": [2]},
+        [(0, "p1", False), (1, "p1", True)],
+        1,
+    ),
+    "two-hidden": (
+        _P,
+        {"old": [0, 1], "hide": [0, 1]},
+        [(0, "p1", True), (1, "p1", True)],
+        0,
+    ),
+    # A visible row without a project may be either turn's own. It stays.
+    "visible-without-project": (
+        ("p1", "p2"),
+        {"old": [0, 1], "hide": [1], "noproject": [0]},
+        [(0, "", False), (1, "p2", True)],
+        0,
+    ),
+}
+
+
+def _command(install, name):
+    if name == "reindex":
+        return install.reindex(), "reindexed_ok"
+    return install.reconcile(repair=True), "checked_ok"
+
+
+@pytest.mark.parametrize(
+    "commands",
+    [
+        ("reindex", "reindex"),
+        ("reconcile", "reconcile"),
+        ("reindex", "reconcile"),
+        ("reconcile", "reindex"),
+    ],
+    ids="-".join,
+)
+@pytest.mark.parametrize("case", _CASES)
+def test_shared_words_of_an_old_hidden_row_never_come_back(install, case, commands):
+    projects, edits, rows, unclear = _CASES[case]
+    _build(install, projects, **edits)
+    for name in commands:
+        out, ok = _command(install, name)
+        assert _same(install) == rows
+        assert len(install.found()) == sum(not hidden for *_, hidden in rows)
+        assert out["unclear_hidden"] == unclear
+        assert out[ok] is (unclear == 0)
+        assert out.get("missing", 0) == 0
+        assert install.vmem().reindex_needed("a")["unfinished"] is False
+
+
+def test_the_only_possible_turn_is_written_into_the_hidden_row(install):
+    _build(install, _P, old=[1], hide=[1])
+    select = (
+        "SELECT id, text, valid_to, metadata_json FROM vector_memory "
+        "WHERE valid_to IS NOT NULL"
+    )
+    before = dict(install.vmem()._conn.execute(select).fetchone())
+    audit = run(api.list_hidden_vectors(data_dir=install.data))
+    install.reindex()
+    after = dict(install.vmem()._conn.execute(select).fetchone())
+    archive = run(api._ensure_stores(install.data))["archive"]
+    span = max(r["id"] for r in run(archive.query(event_type="conversation", agent_name="a")))
+    assert json.loads(after.pop("metadata_json")) == {
+        **json.loads(before.pop("metadata_json")),
+        "archive_span_id": span,
+    }
+    assert after == before
+    assert run(api.list_hidden_vectors(data_dir=install.data)) == audit
+
+
+@pytest.mark.parametrize(
+    "turns, rows, unclear",
+    [
+        (2, [(0, "p1", False), (1, "p1", True)], 0),  # A
+        (3, [(0, "p1", False), (1, "p1", True)], 1),  # H2
+    ],
+    ids=["A", "H2"],
+)
+def test_a_cut_short_reindex_gives_the_same_answer_again(
+    install, monkeypatch, turns, rows, unclear
+):
+    _build(
+        install,
+        ("p1",) * turns,
+        old=[1],
+        hide=[1],
+        gone=[2] if turns == 3 else [],
+    )
+    # Something left to add after the clear, so that the cut happens.
+    install.ingest("another turn", project="p1")
+
+    async def _crash(vmem, text, meta):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(api, "_add_vector", _crash)
+        with pytest.raises(KeyboardInterrupt):
+            install.reindex()
+    install.open()
+    assert install.vmem().reindex_needed("a")["unfinished"] is True
+    assert _same(install) == rows
+
+    for _ in range(3):
+        out = install.reindex()
+        assert _same(install) == rows
+        assert out["unclear_hidden"] == unclear
+        assert out["reindexed_ok"] is (unclear == 0)
+        assert install.vmem().reindex_needed("a")["unfinished"] is False
+
+
+def test_restoring_the_hidden_row_brings_both_turns_back(install):
+    _build(install, ("p1", "p2"), gone=[0], old=[1], hide=[1], noproject=[1])
+    install.reindex()
+    assert _same(install) == [(1, "", True)]
+    listed = run(api.list_hidden_vectors(data_dir=install.data))
+    run(api.restore_vectors([r["id"] for r in listed], data_dir=install.data))
+    out = install.reindex()
+    assert _same(install) == [(0, "p1", False), (1, "p2", False)]
+    assert (out["unclear_hidden"], out["reindexed_ok"]) == (0, True)
+
+
+def test_another_agent_with_the_same_words_is_not_touched(install):
+    install.ingest(_X, agent="b", project="p1", timestamp=_T0 + 7)
+    conn = install.vmem()._conn
+    select = "SELECT * FROM vector_memory WHERE json_extract(metadata_json, '$.agent') = 'b'"
+    before = [tuple(r) for r in conn.execute(select)]
+    install.ingest(_X, project="p2", timestamp=_T0 + 1)
+    conn.execute(
+        "UPDATE vector_memory SET valid_to = 1, metadata_json = "
+        "json_remove(metadata_json, '$.archive_span_id', '$.project') "
+        "WHERE json_extract(metadata_json, '$.agent') = 'a'"
+    )
+    conn.commit()
+    install.open()
+    install.reindex()
+    install.reconcile(repair=True)
+    assert [tuple(r) for r in install.vmem()._conn.execute(select)] == before
+
+
+def test_a_turn_of_a_project_with_nothing_hidden_is_still_added(install):
+    _build(install, ("p1", "p2"), gone=[0], old=[1], hide=[1])
+    assert install.reconcile(repair=True)["readded"] == 1
+    assert _same(install) == [(0, "p1", False), (1, "p2", True)]
+
+
+def test_a_store_without_hidden_rows_is_rebuilt_as_before(install):
+    _build(install, ("p1", "p1", "p2"), gone=[2], old=[0, 1])
+    install.reindex()
+    assert _same(install) == [(0, "p1", False), (1, "p1", False), (2, "p2", False)]
+
+
+def _stats(install, scope=None):
+    return run(api.dashboard_stats(scope=scope, data_dir=install.data))["vectors"]
+
+
+def test_the_number_is_kept_shown_and_cleared(install):
+    _build(install, ("p1", "p2"), gone=[0], old=[1], hide=[1], noproject=[1])
+    assert _stats(install)["unclear_hidden"] == 0
+    assert _stats(install)["message"] == ""
+
+    # Dry runs report it and write nothing.
+    before = _state(install.path)
+    check = run(api.reindex(agent="a", data_dir=install.data, check=True))
+    assert (check["unclear_hidden"], check["reindexed_ok"]) == (1, False)
+    out = install.reconcile()
+    assert (out["unclear_hidden"], out["missing"], out["checked_ok"]) == (1, 0, False)
+    assert _state(install.path) == before
+
+    install.reconcile(repair=True)
+    install.open()  # after a restart
+    assert process_vector_state() == "hidden_unclear"
+    block = _stats(install)
+    assert (block["state"], block["unclear_hidden"], block["agents"]) == (
+        "hidden_unclear",
+        1,
+        {"a": 1},
+    )
+    assert "taosmd supersede --list-hidden" in block["message"]
+    assert _stats(install, "a")["unclear_hidden"] == 1
+    other = _stats(install, "b")
+    assert (other["unclear_hidden"], other["agents"], other["message"]) == (0, {}, "")
+
+    listed = run(api.list_hidden_vectors(data_dir=install.data))
+    run(api.restore_vectors([r["id"] for r in listed], data_dir=install.data))
+    stored = _stats(install)["unclear_hidden"]
+    assert install.reconcile()["unclear_hidden"] == 0
+    assert _stats(install)["unclear_hidden"] == stored == 1  # a dry run keeps it
+    install.reindex()
+    assert _stats(install)["unclear_hidden"] == 0
+    assert process_vector_state() != "hidden_unclear"
+
+
+@pytest.mark.parametrize("command", ["reindex", "reconcile"])
+def test_the_command_line_says_what_was_left_out(install, capsys, command):
+    _build(install, ("p1", "p2"), gone=[0], old=[1], hide=[1], noproject=[1])
+    for extra in (["--check"], []):
+        assert cli.main(["--data-dir", install.data, command, "--agent", "a", *extra]) == 0
+        printed = capsys.readouterr().out
+        assert "UNCLEAR" in printed
+        assert "MISSING" not in printed and "MISMATCH" not in printed
+        assert "without --check to repair" not in printed
+        assert (
+            "1 turns have the same words as a memory hidden by an early version and "
+            "were left out of vector search. They are still in the archive. See "
+            "`taosmd supersede --list-hidden`; restore the hidden row, then run "
+            "reindex again." in printed
+        )
