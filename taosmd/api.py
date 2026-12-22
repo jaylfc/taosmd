@@ -1338,50 +1338,85 @@ def _crystals_stats(data_dir: str) -> dict:
         return {"total_crystals": 0, "with_lessons": 0}
 
 
-async def _store_stats(*, stores: dict, data_dir: str, arc_stats: dict | None = None) -> dict:
-    """Per-store counts for the ``stores`` block of :func:`dashboard_stats`.
+def _vector_file_stats(data_dir: str) -> dict:
+    """Read-only row count from ``<data_dir>/vector-memory.db``.
 
-    kg, vector and archive come from the already-initialised stores. catalog
-    and crystals are read read-only from their own db files: a missing file
-    reports zeros and is never created, and a store whose stats() raises
-    reports zeros and logs a warning instead of failing the whole response.
+    For a caller that holds no vector store. Reports zero and never creates
+    the file when it is absent.
     """
-    kg = stores.get("kg")
+    db_path = Path(data_dir) / "vector-memory.db"
+    if not db_path.is_file():
+        return {"count": 0}
     try:
-        kg_s = await kg.stats()
-        kg_block = {
-            "entities": int(kg_s.get("entities", 0)),
-            "triples": int(kg_s.get("triples", 0)),
-            "active_triples": int(kg_s.get("active_triples", 0)),
-        }
+        conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            count = conn.execute("SELECT COUNT(*) FROM vector_memory").fetchone()[0]
+        finally:
+            conn.close()
+        return {"count": int(count)}
     except Exception:
-        logger.warning("taosmd: kg stats failed", exc_info=True)
-        kg_block = {"entities": 0, "triples": 0, "active_triples": 0}
+        logger.warning("taosmd: vector stats failed for %s", db_path, exc_info=True)
+        return {"count": 0}
+
+
+async def store_stats(*, stores: dict, data_dir: str, arc_stats: dict | None = None) -> dict:
+    """Per-store counts from stores the caller already holds.
+
+    This is the ``stores`` block of :func:`dashboard_stats` (``GET /stats``)
+    for a caller that keeps its own stores, such as a controller with a single
+    archive writer. It opens no store of its own.
+
+    Args:
+        stores: May hold ``kg``, ``vector`` and ``archive`` (initialised
+            stores). All are optional and other keys are ignored.
+        data_dir: The directory holding ``session-catalog.db``, ``crystals.db``
+            and, when ``stores`` has no ``vector``, ``vector-memory.db``. They
+            are opened read-only and never created.
+        arc_stats: The result of the archive's ``stats()`` if the caller
+            already has it, so it is not read twice.
+
+    Returns:
+        ``{"kg", "vector", "archive", "catalog", "crystals"}``. A ``kg`` or
+        ``archive`` missing from ``stores``, and a missing file, report zeros
+        without a warning. A store or file that is there but cannot be read
+        reports zeros and logs a warning.
+    """
+    kg_block = {"entities": 0, "triples": 0, "active_triples": 0}
+    kg = stores.get("kg")
+    if kg is not None:
+        try:
+            kg_s = await kg.stats()
+            kg_block = {
+                "entities": int(kg_s.get("entities", 0)),
+                "triples": int(kg_s.get("triples", 0)),
+                "active_triples": int(kg_s.get("active_triples", 0)),
+            }
+        except Exception:
+            logger.warning("taosmd: kg stats failed", exc_info=True)
 
     vector = stores.get("vector")
-    try:
-        vector_s = await vector.stats()
-        vector_block = {"count": int(vector_s.get("count", 0))}
-    except Exception:
-        logger.warning("taosmd: vector stats failed", exc_info=True)
+    if vector is None:
+        vector_block = _vector_file_stats(data_dir)
+    else:
         vector_block = {"count": 0}
+        try:
+            vector_s = await vector.stats()
+            vector_block = {"count": int(vector_s.get("count", 0))}
+        except Exception:
+            logger.warning("taosmd: vector stats failed", exc_info=True)
 
+    archive_block = {"total_events": 0, "disk_usage_mb": 0.0}
     archive = stores.get("archive")
+    if arc_stats is None and archive is not None:
+        try:
+            arc_stats = await archive.stats()
+        except Exception:
+            logger.warning("taosmd: archive stats failed", exc_info=True)
     if arc_stats is not None:
         archive_block = {
             "total_events": int(arc_stats.get("total_events", 0)),
             "disk_usage_mb": float(arc_stats.get("disk_usage_mb", 0.0)),
         }
-    else:
-        try:
-            arc_s = await archive.stats()
-            archive_block = {
-                "total_events": int(arc_s.get("total_events", 0)),
-                "disk_usage_mb": float(arc_s.get("disk_usage_mb", 0.0)),
-            }
-        except Exception:
-            logger.warning("taosmd: archive stats failed", exc_info=True)
-            archive_block = {"total_events": 0, "disk_usage_mb": 0.0}
 
     return {
         "kg": kg_block,
@@ -1471,7 +1506,7 @@ async def dashboard_stats(*, scope: str | None = None, data_dir=None) -> dict:
         "top_agents": top_agents,
         "top_projects": top_projects,
         "recent_activity": recent,
-        "stores": await _store_stats(
+        "stores": await store_stats(
             stores=stores, data_dir=stores["data_dir"], arc_stats=arc_stats
         ),
     }
