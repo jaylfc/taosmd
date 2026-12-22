@@ -1968,18 +1968,14 @@ class VectorMemory:
             self._conn.commit()
         self._conn.execute("BEGIN IMMEDIATE")
 
-    async def begin_reindex(
-        self, agent: str, spans: dict[int, int] | None = None
-    ) -> tuple[list[dict], int]:
+    async def begin_reindex(self, agent: str) -> tuple[list[dict], int]:
         """Clear ``agent``'s visible rows and move its hidden ones to the embedder
         in use. Returns the rows that stay as ``{"id", "text", "span", "project",
         "hidden"}`` (see :meth:`_rows_that_stay`), and how many were cleared.
 
         Rows that stay are embedded first and only their vector is replaced: id,
         ``valid_to``, metadata and audit stay, so nothing hidden comes back and
-        a restore still works. ``spans`` is ``{hidden row id: archive id}`` for
-        hidden rows without one whose turn is certain; the id is written into
-        their metadata. All changes, including the store marker and the
+        a restore still works. All changes, including the store marker and the
         note that a rebuild is unfinished, are one transaction: if anything
         fails before it, nothing has changed. The caller then adds the archived
         turns again and calls :meth:`finish_reindex`.
@@ -2016,14 +2012,6 @@ class VectorMemory:
                 self._conn.executemany(
                     "UPDATE vector_memory SET embedding = ? WHERE id = ?",
                     [(self._encode(embedded[r["id"]])[0], r["id"]) for r in kept],
-                )
-                # Only a row that is still there, hidden and without an id.
-                self._conn.executemany(
-                    "UPDATE vector_memory SET metadata_json = "
-                    "json_set(metadata_json, '$.archive_span_id', ?) "
-                    f"WHERE id = ? AND {_AGENT_SQL} = ? AND valid_to IS NOT NULL "
-                    "AND json_extract(metadata_json, '$.archive_span_id') IS NULL",
-                    [(span, row_id, agent) for row_id, span in (spans or {}).items()],
                 )
                 cleared = self._conn.execute(
                     f"DELETE FROM vector_memory WHERE valid_to IS NULL AND {_AGENT_SQL} = ? "

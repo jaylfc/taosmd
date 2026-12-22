@@ -1956,8 +1956,8 @@ async def resolve_pending_decision(
 
 
 def _hidden_turns(
-    turns: list[tuple[dict, dict]], rows: list[dict], known=()
-) -> tuple[set[int], set[int], dict[int, int]]:
+    turns: list[tuple[dict, dict]], rows: list[dict]
+) -> tuple[set[int], int]:
     """Which archived turns must not be added, because of old hidden rows.
 
     A hidden row without an archive id belongs to one of its candidates: the
@@ -1966,69 +1966,46 @@ def _hidden_turns(
     candidate too. With more candidates than such rows it cannot be told which
     turn was hidden. When an old row of a text records no project, all turns of
     that text are solved together (as :meth:`VectorMemory._rows_that_stay`
-    keeps them).
+    keeps them), but a row that records one still covers only a turn of it.
 
-    ``turns`` are the agent's archived turns as ``(data, index row)``, ``rows``
-    its vector rows (``VectorMemory._rows_of``) and ``known`` further archive
-    ids that have a row.
+    ``turns`` are the agent's archived turns as ``(data, index row)`` and
+    ``rows`` its vector rows (``VectorMemory._rows_of``).
 
-    Returns ``(blocked, unclear, certain)``: the archive ids that must not be
-    added, the ones of them that are left out as unclear, and ``{hidden row id:
-    archive id}`` where only one turn can be the hidden row's.
+    Returns ``(blocked, unclear)``: the archive ids that must not be added, and
+    how many of them no old row can stand for.
     """
     from collections import Counter  # noqa: PLC0415
 
     from taosmd.secret_filter import redact_secrets  # noqa: PLC0415
 
     blocked: set[int] = set()
-    unclear: set[int] = set()
-    certain: dict[int, int] = {}
-    hidden_texts = {r["text"] for r in rows if r["span"] is None and r["hidden"]}
-    if not hidden_texts:
-        return blocked, unclear, certain
-    old: dict[str, list[dict]] = {text: [] for text in hidden_texts}
-    for r in rows:
-        if r["span"] is None and r["text"] in old:
-            old[r["text"]].append(r)
-    known = set(known) | {r["span"] for r in rows}
-    free: dict[str, list[tuple[int, str | None]]] = {}
-    for data, row in sorted(turns, key=lambda turn: turn[1]["id"]):
-        if row["id"] not in known:
-            text = redact_secrets(str(data.get("content", "")).strip())[0]
-            free.setdefault(text, []).append((row["id"], row.get("project") or None))
-
-    for text, mine in old.items():
-        candidates = free.get(text, [])
-        together = any(r["project"] is None for r in mine)
-        hidden = [r for r in mine if r["hidden"]]
-        for project in {None if together else r["project"] for r in hidden}:
-            ids = [s for s, p in candidates if together or p == project]
-            taken = sum(together or r["project"] == project for r in mine)
-            blocked.update(ids)
-            unclear.update(ids[taken:])
-
-        # A turn written into one row can leave another with a single one.
-        used: set[int] = set()
-        while True:
-            only = {}
-            for r in hidden:
-                if r["id"] in certain:
-                    continue
-                fits = [
-                    (s, p) for s, p in candidates
-                    if s not in used and r["project"] in (None, p)
-                ]
-                if len(fits) == 1 and not any(
-                    not v["hidden"] and v["project"] in (None, fits[0][1]) for v in mine
-                ):
-                    only[r["id"]] = fits[0][0]
-            claims = Counter(only.values())
-            found = {row: s for row, s in only.items() if claims[s] == 1}
-            if not found:
-                break
-            certain.update(found)
-            used.update(found.values())
-    return blocked, unclear, certain
+    unclear = 0
+    old = [r for r in rows if r["span"] is None]
+    hidden = {(r["text"], r["project"]) for r in old if r["hidden"]}
+    if not hidden:
+        return blocked, unclear
+    hidden_texts = {text for text, _ in hidden}
+    together = {r["text"] for r in old if r["project"] is None} & hidden_texts
+    known = {r["span"] for r in rows}
+    left: Counter = Counter()  # blocked turns per text and project
+    for data, row in turns:
+        if row["id"] in known:
+            continue
+        text = redact_secrets(str(data.get("content", "")).strip())[0]
+        key = (text, row.get("project") or None)
+        if text in together or key in hidden:
+            blocked.add(row["id"])
+            left[key] += 1
+    have = Counter((r["text"], r["project"]) for r in old)
+    spare: Counter = Counter()  # turns per text that only a row without project fits
+    for (text, project), n in left.items():
+        over = n if project is None else max(0, n - have[text, project])
+        if text in together:
+            spare[text] += over
+        else:
+            unclear += over
+    unclear += sum(max(0, n - have[text, None]) for text, n in spare.items())
+    return blocked, unclear
 
 
 async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
@@ -2146,7 +2123,7 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
     # Texts with an old hidden row are counted turn by turn, not by text.
     old_rows = vmem._rows_of(agent, "TRUE")
     hidden_texts = {r["text"] for r in old_rows if r["span"] is None and r["hidden"]}
-    blocked, unclear, _ = _hidden_turns(
+    blocked, unclear = _hidden_turns(
         [(data, row) for _, data, row in archive_texts], old_rows
     )
     extra: dict[tuple, list[tuple[str, dict, dict]]] = {}
@@ -2251,7 +2228,7 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
         vmem.finish_reindex(agent, _last_span(rows))
         needed["unfinished"] = False
     if repair:
-        vmem.set_unclear_hidden(agent, len(unclear))
+        vmem.set_unclear_hidden(agent, unclear)
     return {
         "agent": agent,
         "archive_turns": sum(archive_counter.values()),
@@ -2260,7 +2237,7 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
         "readded": readded,
         "checked_ok": total_missing == 0 and not unclear,
         **needed,
-        "unclear_hidden": len(unclear),
+        "unclear_hidden": unclear,
     }
 
 
@@ -2285,8 +2262,7 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
     A hidden row of an early version records no archive id. When more turns
     have its words than there are rows for them, none of those turns is added,
     and visible rows with the words stay where they are. The surplus is reported
-    as ``unclear_hidden`` and the reindex counts as finished. When only one turn
-    can be the hidden row's, its archive id is written into the row.
+    as ``unclear_hidden`` and the reindex counts as finished.
 
     If it is cut short, the store remembers that; run it again to finish. Stop
     other taosmd processes first: one that still runs the old embedder keeps
@@ -2360,7 +2336,7 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         vector_before += 1
 
     if check:
-        _, unclear, _ = _hidden_turns(archive_turns, vmem._rows_of(agent, "TRUE"))
+        _, unclear = _hidden_turns(archive_turns, vmem._rows_of(agent, "TRUE"))
         return {
             "agent": agent,
             "archive_turns": len(archive_turns),
@@ -2369,7 +2345,7 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
             "readded": 0,
             "kept_hidden": len(vmem._rows_of(agent, "valid_to IS NOT NULL")),
             "failed": 0,
-            "unclear_hidden": len(unclear),
+            "unclear_hidden": unclear,
             "reindexed_ok": vector_before == len(archive_turns) and not unclear,
         }
 
@@ -2388,23 +2364,15 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         }
 
     # --- Clear the agent's visible rows, then rebuild from the archive ---
-    # What is known before the clear: which turns have a visible row with their
-    # id, and which hidden rows have only one turn they can belong to.
-    rows_before = vmem._rows_of(agent, "TRUE")
-    _, _, certain = _hidden_turns(archive_turns, rows_before)
-    kept, cleared = await (
-        vmem.begin_reindex(agent, certain) if certain else vmem.begin_reindex(agent)
-    )
+    kept, cleared = await vmem.begin_reindex(agent)
     # Read again now that the old rows are gone: a turn another process stored
     # in between lost its vector to the clear and must be in this list. One it
     # stores from here on is matched by its archive id, so it is not doubled.
     archive_turns = await _archive_turns()
-    blocked, unclear, _ = _hidden_turns(
-        archive_turns,
-        vmem._rows_of(agent, "TRUE"),
-        known={r["span"] for r in rows_before},
-    )
-    vmem.set_unclear_hidden(agent, len(unclear))
+    # Visible rows with the words of an old hidden row were not cleared, so the
+    # turns they belong to are still known.
+    blocked, unclear = _hidden_turns(archive_turns, vmem._rows_of(agent, "TRUE"))
+    vmem.set_unclear_hidden(agent, unclear)
 
     readded = failed = 0
     for data, row in reversed(archive_turns):  # oldest first, as ingested
@@ -2455,7 +2423,7 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         "readded": readded,
         "kept_hidden": sum(r["hidden"] for r in kept),
         "failed": failed,
-        "unclear_hidden": len(unclear),
+        "unclear_hidden": unclear,
         "reindexed_ok": failed == 0 and not unclear,
     }
 

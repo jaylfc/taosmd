@@ -463,8 +463,8 @@ def _shared_rows(install):
 
 
 def _same_words_in_two_projects(install, case):
-    """One hidden row. Which archived turn is its own cannot be told for one
-    ``added directly``: it has no turn."""
+    """One hidden row, and which archived turn is its own is known only for
+    ``archive ids``."""
     install.ingest("the same words", project="p1")
     vmem = install.vmem()
     if case == "added directly":
@@ -487,7 +487,7 @@ def _same_words_in_two_projects(install, case):
 
 @pytest.mark.parametrize(
     "case, sure",
-    [("added directly", False), ("older than archive ids", True), ("archive ids", True)],
+    [("added directly", False), ("older than archive ids", False), ("archive ids", True)],
 )
 def test_reconcile_after_a_reindex_cut_short_does_not_guess(install, monkeypatch, case, sure):
     vmem = _same_words_in_two_projects(install, case)
@@ -516,9 +516,8 @@ def test_reconcile_after_a_reindex_cut_short_does_not_guess(install, monkeypatch
     assert process_vector_state() == "on"
 
 
-def test_reconcile_finishes_once_the_old_hidden_row_has_its_id(install, monkeypatch):
-    """Only one turn can be the hidden row's, so the reindex writes its id into
-    the row before it is cut short, and reconcile can finish."""
+def test_reconcile_leaves_the_turn_of_an_old_hidden_row_to_reindex(install, monkeypatch):
+    """Said once only: the row is that turn's own, but nothing in it says so."""
     _hide_without_archive_id(install)
     before = install.rows()
 
@@ -530,10 +529,11 @@ def test_reconcile_finishes_once_the_old_hidden_row_has_its_id(install, monkeypa
         with pytest.raises(KeyboardInterrupt):
             install.reindex()
 
-    assert install.reconcile(repair=True)["unfinished"] is False
-    assert install.rows() == before
+    assert install.reconcile(repair=True)["unfinished"] is True
+    assert install.rows() == before  # every turn has its row, the hidden one too
     assert install.reindex()["reindexed_ok"] is True
     assert install.rows() == before
+    assert install.reconcile()["unfinished"] is False
 
 
 def test_reconcile_with_no_reindex_cut_short_still_adds_a_turn_with_the_same_words(install):
@@ -724,14 +724,21 @@ _X = "the same words"
 _T0 = 1000.0
 
 
-def _build(install, projects, *, gone=(), old=(), hide=(), noproject=()):
+def _build(
+    install, projects, *, gone=(), old=(), hide=(), noproject=(), hidden_directly=None
+):
     """One turn with the same words per project, then the rows edited as an early
     version would have left them. The numbers are turn positions: ``gone`` have
     no vector, ``old`` no archive id, ``hide`` are hidden, ``noproject`` rows
-    record no project."""
+    record no project. ``hidden_directly`` is the project of a hidden row that
+    never had a turn."""
     for n, project in enumerate(projects):
         install.ingest(_X, project=project, timestamp=_T0 + n)
     conn = install.vmem()._conn
+    if hidden_directly:
+        meta = {"agent": "a", "project": hidden_directly, "timestamp": _T0 + 9}
+        row_id = run(install.vmem().add(_X, meta))
+        conn.execute("UPDATE vector_memory SET valid_to = 1 WHERE id = ?", (row_id,))
     ids = [r[0] for r in conn.execute("SELECT id FROM vector_memory ORDER BY id")]
     for n in old:
         conn.execute(
@@ -815,6 +822,13 @@ _CASES = {
         [(0, "p1", False), (1, "p1", True)],
         1,
     ),
+    # The hidden row has no turn and is of p2, so it stands for neither turn.
+    "hidden-without-a-turn": (
+        ("p1", "p3"),
+        {"old": [0], "noproject": [0], "gone": [1], "hidden_directly": "p2"},
+        [(0, "", False), (9, "p2", True)],
+        1,
+    ),
     "two-hidden": (
         _P,
         {"old": [0, 1], "hide": [0, 1]},
@@ -861,23 +875,17 @@ def test_shared_words_of_an_old_hidden_row_never_come_back(install, case, comman
         assert install.vmem().reindex_needed("a")["unfinished"] is False
 
 
-def test_the_only_possible_turn_is_written_into_the_hidden_row(install):
+def test_the_hidden_row_itself_does_not_change(install):
+    """Nothing in it says which turn it was, so nothing is written into it."""
     _build(install, _P, old=[1], hide=[1])
     select = (
         "SELECT id, text, valid_to, metadata_json FROM vector_memory "
         "WHERE valid_to IS NOT NULL"
     )
-    before = dict(install.vmem()._conn.execute(select).fetchone())
+    before = [tuple(r) for r in install.vmem()._conn.execute(select)]
     audit = run(api.list_hidden_vectors(data_dir=install.data))
     install.reindex()
-    after = dict(install.vmem()._conn.execute(select).fetchone())
-    archive = run(api._ensure_stores(install.data))["archive"]
-    span = max(r["id"] for r in run(archive.query(event_type="conversation", agent_name="a")))
-    assert json.loads(after.pop("metadata_json")) == {
-        **json.loads(before.pop("metadata_json")),
-        "archive_span_id": span,
-    }
-    assert after == before
+    assert [tuple(r) for r in install.vmem()._conn.execute(select)] == before
     assert run(api.list_hidden_vectors(data_dir=install.data)) == audit
 
 

@@ -4,7 +4,7 @@
 
   WHY: rows written by early versions do not record which archived turn they came from, some not even their project. When several turns had the same words, both commands guessed which one had been hidden. A wrong guess made the hidden words searchable again and still reported success. This happened when the words were also said in another project and that turn had no vector (the hidden row recording no project), and when they were said twice in the same project.
 
-  WHAT: the turns that could be the hidden one are counted. If there are rows for all of them, nothing is added. If there are more turns than rows, none of them is added and the surplus is reported as `unclear_hidden`. A turn that has a visible row under its archive id is known not to be the hidden one, and when only one turn is left, its archive id is written into the hidden row. Visible rows with the words of such a hidden row are embedded again where they are and are never cleared.
+  WHAT: the turns that could be the hidden one are counted. If there are rows for all of them, nothing is added. If there are more turns than rows, none of them is added and the surplus is reported as `unclear_hidden`. A turn that has a visible row under its archive id is known not to be the hidden one. The hidden row itself is not changed. Visible rows with the words of such a hidden row are embedded again where they are and are never cleared.
 
   EXAMPLE: "the door code is in the blue folder" was said in project `p1`, which got no vector, and in project `p2`, where you hid it. Before, `reindex` could add a visible copy. Now both stay out of vector search and it prints: "1 turn(s) have the same words as a memory hidden by an early version and were left out of vector search. They are still in the archive. See `taosmd supersede --list-hidden`; restore the hidden row, then run reindex again."
 
@@ -16,8 +16,8 @@
 
 ### Upgrade and rollback
 
-- Nothing to switch on and nothing to convert. `reindex` may add `archive_span_id` to a hidden row; its id, text, hidden state and history do not change.
-- Going back to the previous release works: it reads that key already, ignores the stored number, and guesses again as it did before. Do not run `reindex` or `reconcile` on the older release if the number is above 0.
+- Nothing to switch on and nothing to convert. Hidden rows keep their id, text, details, hidden state and history.
+- Going back to the previous release works, but it ignores the number and guesses again as it did before. If you have memories hidden by an early version, do not run `reindex` or `reconcile` there, whatever the number says: it is 0 until one of the new commands has run to the end.
 
 ### Known limitations
 
