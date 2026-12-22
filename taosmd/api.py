@@ -21,11 +21,14 @@ reach it. Search returns hits in the agent-rules-contract shape:
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 import json
 import logging
 import math
 import os
 import sqlite3
+import threading
 import time
 from collections.abc import Iterable
 from datetime import datetime, timezone
@@ -39,6 +42,14 @@ logger = logging.getLogger(__name__)
 _DEFAULT_DATA_DIR = os.path.expanduser("~/.taosmd")
 _stores_lock = asyncio.Lock()
 _stores_cache: dict[str, dict] = {}
+# (cache key, stores) out of the cache while close_stores waits and closes them.
+_closing: list[tuple[str, dict]] = []
+_CLOSE_POLL_S = 0.005
+# The stores the running search / ingest holds; close_stores waits for them
+# before closing anything.
+_held_stores: contextvars.ContextVar[_HoldScope | None] = contextvars.ContextVar(
+    "taosmd_held_stores", default=None
+)
 # One lock per (data_dir, agent) serialises the ingest check-then-write so two
 # concurrent ingests of the same (agent, source_id) store exactly one row.
 # The key is (data_dir, agent), which is coarser than the dedup key
@@ -168,6 +179,157 @@ def _resolve_onnx_path(data_dir: str, model_name: str = "minilm-onnx") -> str | 
     return None
 
 
+class _HoldScope:
+    """The stores one running operation holds, and the task that runs it."""
+
+    def __init__(self, inherited=()):
+        self.task = asyncio.current_task()
+        self.open = True
+        self.held: list = []
+        for resolved, stores in inherited:
+            self.hold(resolved, stores)
+
+    def hold(self, resolved: str, stores: dict) -> None:
+        stores["in_flight"] = stores.get("in_flight", 0) + 1
+        self.held.append((resolved, stores))
+
+    def release(self) -> None:
+        self.open = False
+        for _, stores in self.held:
+            stores["in_flight"] -= 1
+
+
+def _open_scope() -> _HoldScope | None:
+    """The current scope, unless the operation that owned it has ended.
+
+    A task started inside an operation inherits its context and can outlive it.
+    """
+    scope = _held_stores.get()
+    return scope if scope is not None and scope.open else None
+
+
+def _holds_stores(fn):
+    """Make :func:`close_stores` wait until ``fn`` is done with its stores."""
+
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        outer = _open_scope()
+        if outer is not None and outer.task is asyncio.current_task():
+            return await fn(*args, **kwargs)
+        # A child task counts for itself, since it may outlive its parent. It
+        # starts with the parent's stores, which may be out of the cache by now.
+        scope = _HoldScope(outer.held if outer is not None else ())
+        token = _held_stores.set(scope)
+        try:
+            return await fn(*args, **kwargs)
+        finally:
+            # Count down first: reset() raises if an abandoned coroutine is
+            # finalised from another context, and the count must still drop.
+            scope.release()
+            _held_stores.reset(token)
+
+    return wrapper
+
+
+def _hold(resolved: str, stores: dict) -> dict:
+    scope = _open_scope()
+    if scope is not None:
+        scope.hold(resolved, stores)
+    return stores
+
+
+def _closing_for(resolved: str) -> dict | None:
+    """The stores of this data dir that :func:`close_stores` is closing."""
+    if not _closing:
+        return None
+    real = os.path.realpath(resolved)
+    for key, stores in _closing:
+        if key == resolved or stores["real_dir"] == real:
+            return stores
+    return None
+
+
+async def _open_stores(resolved: str) -> dict:
+    """Open and cache the stores of a data dir. Call with ``_stores_lock`` held."""
+    from taosmd.archive import ArchiveStore
+    from taosmd.knowledge_graph import TemporalKnowledgeGraph
+    from taosmd.vector_memory import VectorMemory
+
+    path = Path(resolved)
+    path.mkdir(parents=True, exist_ok=True)
+    config = _load_config(resolved)
+    embed_mode = config.get("vector_memory", {}).get("embed_mode", "onnx")
+    # The dense embedder is configurable (seeded from the recommended recipe
+    # at setup): the low tiers default to arctic-embed-s, others to MiniLM.
+    embed_model = config.get("vector_memory", {}).get("embed_model", "minilm-onnx")
+    onnx_path = (
+        _resolve_onnx_path(resolved, embed_model) if embed_mode == "onnx" else ""
+    )
+    configured_mode = embed_mode
+    if embed_mode == "onnx" and onnx_path is None:
+        logger.warning(
+            "taosmd: ONNX model not found under %s/models or $TAOSMD_DIR; "
+            "falling back to qmd embed mode (set TAOSMD_ONNX_PATH or run setup.sh).",
+            resolved,
+        )
+        embed_mode = "qmd"
+
+    archive = ArchiveStore(
+        archive_dir=str(path / "archive"),
+        index_path=str(path / "archive-index.db"),
+    )
+    await archive.init()
+    # Storage-format mode is a per-store (per-data-dir) property, not a
+    # per-agent query knob: late-interaction stores per-token matrices and
+    # cannot coexist with pooled vectors in one store. It is read from
+    # config (seeded from the recommended recipe at setup) so the live
+    # store is actually built in the mode the recipe asks for, closing the
+    # gap where the lateint recipe was recommended but silently ignored.
+    vm_cfg = config.get("vector_memory", {})
+    vmem = VectorMemory(
+        db_path=str(path / "vector-memory.db"),
+        embed_mode=embed_mode,
+        onnx_path=onnx_path or "",
+        late_interaction=bool(vm_cfg.get("late_interaction", False)),
+        colbert_model=vm_cfg.get("colbert_model", "") or "",
+        data_dir=str(path),
+        # Nothing about the vectors may stop archiving: the store then
+        # opens with vectors off rather than raising.
+        requested_embed_mode=configured_mode,
+        degrade_on_mismatch=True,
+    )
+    await vmem.init()
+    kg = TemporalKnowledgeGraph(db_path=str(path / "knowledge-graph.db"))
+    await kg.init()
+    from taosmd.claims.store import ClaimStore  # noqa: PLC0415
+
+    claims = ClaimStore(db_path=str(path / "claims.db"))
+    await claims.init()
+    from taosmd.mentions import MentionStore  # noqa: PLC0415
+
+    mentions = MentionStore(db_path=str(path / "a2a-mentions.db"))
+    await mentions.init()
+    from taosmd.receipts import ReceiptStore  # noqa: PLC0415
+
+    receipts = ReceiptStore(db_path=str(path / "a2a-receipts.db"))
+    await receipts.init()
+
+    stores = {
+        "archive": archive,
+        "vector": vmem,
+        "kg": kg,
+        "claims": claims,
+        "mentions": mentions,
+        "receipts": receipts,
+        "data_dir": str(path),
+        "real_dir": os.path.realpath(path),
+        "thread": threading.get_ident(),
+        "close_begun": False,
+    }
+    _stores_cache[resolved] = stores
+    return stores
+
+
 async def _ensure_stores(data_dir=None) -> dict:
     """Lazy-init and cache the {archive, vector, kg} stores for a data dir.
 
@@ -175,89 +337,120 @@ async def _ensure_stores(data_dir=None) -> dict:
     isolated tmpdir without polluting the production cache.
     """
     resolved = _resolve_data_dir(data_dir)
-    cached = _stores_cache.get(resolved)
-    if cached is not None:
-        return cached
-
-    async with _stores_lock:
+    # An operation that already holds these stores keeps using them, also while
+    # a close is waiting for it.
+    scope = _open_scope()
+    for key, stores in scope.held if scope is not None else ():
+        if key == resolved:
+            return stores
+    while True:
         cached = _stores_cache.get(resolved)
         if cached is not None:
-            return cached
+            return _hold(resolved, cached)
+        closing = _closing_for(resolved)
+        if closing is None:
+            async with _stores_lock:
+                # Both may have changed while waiting for the lock.
+                cached = _stores_cache.get(resolved)
+                if cached is None and _closing_for(resolved) is None:
+                    cached = await _open_stores(resolved)
+                if cached is not None:
+                    return _hold(resolved, cached)
+        # The files are being closed: a second set must not open beside the
+        # first. An operation that holds other stores may be what that close
+        # waits for, so it must not wait for the close: it joins the operations
+        # the close waits for. That is safe until the closing has begun.
+        elif scope is not None and scope.held and not closing["close_begun"]:
+            return _hold(resolved, closing)
+        else:
+            await asyncio.sleep(_CLOSE_POLL_S)
 
-        from taosmd.archive import ArchiveStore
-        from taosmd.knowledge_graph import TemporalKnowledgeGraph
-        from taosmd.vector_memory import VectorMemory
 
-        path = Path(resolved)
-        path.mkdir(parents=True, exist_ok=True)
-        config = _load_config(resolved)
-        embed_mode = config.get("vector_memory", {}).get("embed_mode", "onnx")
-        # The dense embedder is configurable (seeded from the recommended recipe
-        # at setup): the low tiers default to arctic-embed-s, others to MiniLM.
-        embed_model = config.get("vector_memory", {}).get("embed_model", "minilm-onnx")
-        onnx_path = (
-            _resolve_onnx_path(resolved, embed_model) if embed_mode == "onnx" else ""
-        )
-        configured_mode = embed_mode
-        if embed_mode == "onnx" and onnx_path is None:
-            logger.warning(
-                "taosmd: ONNX model not found under %s/models or $TAOSMD_DIR; "
-                "falling back to qmd embed mode (set TAOSMD_ONNX_PATH or run setup.sh).",
-                resolved,
-            )
-            embed_mode = "qmd"
+async def close_stores(data_dir=None) -> int:
+    """Close the cached stores, releasing their SQLite handles.
 
-        archive = ArchiveStore(
-            archive_dir=str(path / "archive"),
-            index_path=str(path / "archive-index.db"),
-        )
-        await archive.init()
-        # Storage-format mode is a per-store (per-data-dir) property, not a
-        # per-agent query knob: late-interaction stores per-token matrices and
-        # cannot coexist with pooled vectors in one store. It is read from
-        # config (seeded from the recommended recipe at setup) so the live
-        # store is actually built in the mode the recipe asks for, closing the
-        # gap where the lateint recipe was recommended but silently ignored.
-        vm_cfg = config.get("vector_memory", {})
-        vmem = VectorMemory(
-            db_path=str(path / "vector-memory.db"),
-            embed_mode=embed_mode,
-            onnx_path=onnx_path or "",
-            late_interaction=bool(vm_cfg.get("late_interaction", False)),
-            colbert_model=vm_cfg.get("colbert_model", "") or "",
-            data_dir=str(path),
-            # Nothing about the vectors may stop archiving: the store then
-            # opens with vectors off rather than raising.
-            requested_embed_mode=configured_mode,
-            degrade_on_mismatch=True,
-        )
-        await vmem.init()
-        kg = TemporalKnowledgeGraph(db_path=str(path / "knowledge-graph.db"))
-        await kg.init()
-        from taosmd.claims.store import ClaimStore  # noqa: PLC0415
+    Args:
+        data_dir: The data dir to close, resolved as for :func:`ingest`.
+            ``None`` closes every data dir open in this process.
 
-        claims = ClaimStore(db_path=str(path / "claims.db"))
-        await claims.init()
-        from taosmd.mentions import MentionStore  # noqa: PLC0415
+    Returns:
+        How many data dirs were closed. Closing again, or closing a data dir
+        that was never opened, returns 0. A later call reopens the stores.
 
-        mentions = MentionStore(db_path=str(path / "a2a-mentions.db"))
-        await mentions.init()
-        from taosmd.receipts import ReceiptStore  # noqa: PLC0415
+    Concurrency:
+        ``search``, ``answer_context``, ``ingest`` and ``ingest_batch``
+        calls already running are waited for, and calls that start meanwhile
+        reopen the stores after the close. The caller must make sure nothing
+        else is using the stores: other ``taosmd`` calls, service calls,
+        background collection indexing, or a store object taken from them.
+        There is no timeout: bound it with ``asyncio.wait_for`` if that
+        matters; cancelling while it waits closes nothing.
 
-        receipts = ReceiptStore(db_path=str(path / "a2a-receipts.db"))
-        await receipts.init()
+        Call it on the thread and event loop that use the stores (SQLite
+        connections are thread-bound). Under :func:`taosmd.serve` that is the
+        server's service loop.
 
-        stores = {
-            "archive": archive,
-            "vector": vmem,
-            "kg": kg,
-            "claims": claims,
-            "mentions": mentions,
-            "receipts": receipts,
-            "data_dir": str(path),
-        }
-        _stores_cache[resolved] = stores
-        return stores
+    Raises:
+        RuntimeError: Called from a thread other than the one that opened the
+            stores; nothing is closed.
+        Exception: The first error from a store's ``close``, raised after the
+            other stores were closed and the entry dropped from the cache.
+    """
+    resolved = None if data_dir is None else _resolve_data_dir(data_dir)
+    real = None if resolved is None else os.path.realpath(resolved)
+
+    def _wanted(key: str, stores: dict) -> bool:
+        return resolved is None or key == resolved or stores["real_dir"] == real
+
+    while True:
+        # The files are free only when a close that is already running is done.
+        while any(_wanted(key, stores) for key, stores in _closing):
+            await asyncio.sleep(_CLOSE_POLL_S)
+        # The lock waits for a first open that is under way.
+        async with _stores_lock:
+            if any(_wanted(key, stores) for key, stores in _closing):
+                continue
+            entries = [(k, v) for k, v in _stores_cache.items() if _wanted(k, v)]
+            me = threading.get_ident()
+            if any(stores["thread"] != me for _, stores in entries):
+                raise RuntimeError(
+                    "close_stores() must run on the thread that opened the stores"
+                )
+            # Out of the cache in the same step: _ensure_stores must never see
+            # a half-closed entry there.
+            for entry in entries:
+                del _stores_cache[entry[0]]
+                _closing.append(entry)
+            break
+    # Wait without the lock: a call that is waited for may need it to open
+    # another data dir.
+    try:
+        try:
+            while any(stores.get("in_flight") for _, stores in entries):
+                await asyncio.sleep(_CLOSE_POLL_S)
+        except BaseException:
+            _stores_cache.update(entries)
+            raise
+        for _, stores in entries:
+            stores["close_begun"] = True
+        error: BaseException | None = None
+        for _, stores in entries:
+            # The archive goes last: its close is the only one that can wait.
+            for name in sorted(stores, key=lambda n: n == "archive"):
+                close = getattr(stores[name], "close", None)
+                if close is None:
+                    continue
+                try:
+                    await close()
+                except BaseException as exc:  # close the rest, then re-raise
+                    logger.warning("taosmd: closing the %s store failed: %r", name, exc)
+                    error = error or exc
+        if error is not None:
+            raise error
+    finally:
+        for entry in entries:
+            _closing.remove(entry)
+    return len({stores["real_dir"] for _, stores in entries})
 
 
 async def _add_vector(vmem, text: str, meta: dict) -> int:
@@ -434,6 +627,7 @@ def _coerce_event_ts(value) -> float:
     raise ValueError(f"invalid event timestamp: {value!r}")
 
 
+@_holds_stores
 async def ingest(
     transcript,
     *,
@@ -671,6 +865,7 @@ async def ingest(
     return result
 
 
+@_holds_stores
 async def ingest_batch(
     items,
     *,
@@ -1121,6 +1316,7 @@ def _resolve_search_agents(
     return search_agents
 
 
+@_holds_stores
 async def search(
     query: str,
     *,
@@ -2163,6 +2359,7 @@ async def restore_vectors(
 __all__ = [
     "ingest",
     "search",
+    "close_stores",
     "list_projects",
     "list_shelves",
     "list_pending_decisions",

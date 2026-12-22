@@ -129,7 +129,7 @@ await vmem.add("User is building taOS, a personal AI operating system on Orange 
 from taosmd import answer_context, default_budget_tokens
 
 budget = default_budget_tokens(window_tokens=32768, used_tokens=used_by_prompt_and_chat)
-r = await answer_context(question, agent="assistant", budget_tokens=budget)
+r = await answer_context(query, agent="assistant", budget_tokens=budget)
 # answer from r["context"] following r["guidance"]; r["sessions_dropped"] tells you what did not fit
 ```
 
