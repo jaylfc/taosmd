@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import json
+import sqlite3
 
 import pytest
 
@@ -288,6 +289,74 @@ def test_a_retried_batch_is_embedded_once_vectors_work_again(install):
     assert install.reconcile("a")["missing"] == 0
 
 
+def _claim_spans(install):
+    claims = run(api._ensure_stores(install.data))["claims"]
+    return [
+        json.loads(r["archive_span_ids"])
+        for r in claims._conn.execute("SELECT archive_span_ids FROM claims")
+    ]
+
+
+@pytest.mark.parametrize("failing", ["vector", "claims"])
+def test_a_batch_stopped_halfway_gets_its_claims_when_sent_again(install, monkeypatch, failing):
+    stores = run(api._ensure_stores(install.data))
+
+    async def _locked(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    store, method = (stores["vector"], "add") if failing == "vector" else (stores["claims"], "add_claim")
+    item = ("id-1", "Alice uses Python.")
+    with monkeypatch.context() as m:
+        m.setattr(store, method, _locked)
+        with pytest.raises(sqlite3.OperationalError):
+            _batch(install, item)
+    assert _batch(install, item)["ingested"] == 1
+    assert _archive_rows(install) == 1
+    (span,) = install.vmem().archived_rows("a")
+    spans = _claim_spans(install)
+    assert spans and all(s == [span] for s in spans)
+
+
+@pytest.mark.parametrize("change", ["text", "project"])
+def test_the_same_id_with_other_content_is_archived_too(install, change):
+    http = _Client(0)
+    install.vmem()._http = http
+
+    def _send(text, project):
+        return run(api.ingest_batch(
+            [{"id": "id-1", "text": text}], agent="a", project=project, data_dir=install.data
+        ))
+
+    first = ("the first text", "p1")
+    second = ("another text", "p1") if change == "text" else ("the first text", "p2")
+    assert _send(*first)["vector_failures"] == 1
+    for _ in range(2):  # archived once, however often it is sent
+        assert _send(*second)["vector_failures"] == 1
+        assert _archive_rows(install) == 2
+    http.dim = 768
+    assert _send(*second)["ingested"] == 1
+    assert _archive_rows(install) == 2
+    (row,) = install.vmem()._conn.execute("SELECT text, metadata_json FROM vector_memory")
+    assert (row["text"], json.loads(row["metadata_json"])["project"]) == second
+    # The first text is still a turn without a vector, which reconcile repairs.
+    assert install.reconcile("a", repair=True)["readded"] == 1
+
+
+def test_an_item_with_another_secret_is_archived_too(install):
+    http = _Client(0)
+    install.vmem()._http = http
+    for n, secret in enumerate(("one", "two"), 1):
+        out = _batch(install, ("id-1", f"note <private>{secret}</private>"))
+        assert (out["ingested"], out["vector_failures"]) == (1, 1)
+        assert _archive_rows(install) == n
+    archive = run(api._ensure_stores(install.data))["archive"]
+    texts = {
+        json.loads(r["data_json"])["content"]
+        for r in archive._conn.execute("SELECT data_json FROM archive_index")
+    }
+    assert texts == {"note [REDACTED:private]"}  # the archive cannot tell them apart
+
+
 # -- N4: the state says off when nothing can be written or found ---------------
 
 
@@ -489,6 +558,9 @@ def test_an_unnamed_store_of_another_length_is_off_and_can_be_repaired(
     assert _state(install.path) == before
     assert install.reindex("a")["reindexed_ok"] is True
     assert process_vector_state() == "reindex_needed"
+    install.open()  # the marker is set by now, and b is still named
+    assert _marker(install.vmem()).endswith("embedder=minilm-onnx")
+    assert process_vector_state() == "reindex_needed"
     assert install.reindex("b")["reindexed_ok"] is True
     assert process_vector_state() == "on"
     assert _marker(install.vmem()).endswith("embedder=minilm-onnx")
@@ -510,3 +582,44 @@ def test_an_unnamed_store_with_some_rows_of_the_model_is_named(install, monkeypa
     assert _marker(vmem) == _MINILM
     assert process_vector_state() == "reindex_needed"
     assert install.ingest("a two").get("vector_failures", 0) == 0
+
+
+# -- R1: an empty store that another process fills while this one opens --------
+
+
+@pytest.mark.parametrize("marked_first", [True, False])
+def test_an_empty_store_is_not_marked_over_a_row_that_just_arrived(
+    install, monkeypatch, marked_first
+):
+    _working_onnx(monkeypatch)
+    run(_onnx_process(install, "minilm-onnx").close())
+    arctic = f"{_UNNAMED};embedder=arctic-embed-s"
+    other = sqlite3.connect(install.path / "vector-memory.db")
+    other.execute("DELETE FROM store_meta WHERE key = 'mode'")
+    if marked_first:
+        other.execute("INSERT INTO store_meta VALUES ('mode', ?)", (arctic,))
+    other.commit()
+    real, stored = VectorMemory._has_rows, []
+
+    def _has_rows(self):
+        found = real(self)
+        if not stored:  # the other process stores its row right after this check
+            stored.append(found)
+            other.execute("INSERT OR REPLACE INTO store_meta VALUES ('mode', ?)", (arctic,))
+            other.execute(
+                "INSERT INTO vector_memory (text, embedding, metadata_json, created_at) "
+                "VALUES ('from the other process', ?, ?, 1.0)",
+                (_f32(384), json.dumps({"agent": "a"})),
+            )
+            other.commit()
+        return found
+
+    monkeypatch.setattr(VectorMemory, "_has_rows", _has_rows)
+    late = _onnx_process(install, "minilm-onnx")
+    other.close()
+    assert stored == [False]
+    assert _marker(late) == arctic
+    assert late.vector_state == "off"
+    assert run(late.add("mixed in", {"agent": "a"})) == -1
+    assert late._conn.execute("SELECT COUNT(*) FROM vector_memory").fetchone()[0] == 1
+    run(late.close())

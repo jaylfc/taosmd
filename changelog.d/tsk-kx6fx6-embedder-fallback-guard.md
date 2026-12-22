@@ -8,7 +8,7 @@
 
 - The HTTP server, MCP, CLI and the `taosmd.api` functions never refuse a turn because of the vectors. The store opens with vector writes and vector search off, logs one warning that says what to do, and archives every turn. Search then uses keywords, the archive and the knowledge graph. Turns taken in meanwhile are counted in `vector_failures`. This covers an embedder that does not load, a broken model file, another configured embedder, another storage format, and a store that does not record its embedder while none of its vectors has the length of the one in use. `VectorMemory.init()` called directly still raises `StoreModeMismatch`.
 
-- `taosmd reindex` keeps hidden memories hidden. Before, a rebuild brought back everything hidden with `taosmd supersede`, the rows of an archived shelf and the retired chunks of a collection. Now they are re-embedded where they are, keep their id and audit history, and can still be restored. The output has a new `hidden=` count (`kept_hidden` in Python and HTTP).
+- `taosmd reindex` keeps hidden memories hidden. Before, a rebuild brought back everything hidden with `taosmd supersede`, the rows of an archived shelf and the retired chunks of a collection. Now they are re-embedded where they are, keep their id and audit history, and can still be restored. An old hidden row without an archive id is matched to its turn by text and project. If it records no project, the visible rows with the same text stay in place too. One old case is left: a memory hidden in an early version, stored without its archive id and its project, can come back if the same words were also archived in another project and have no vector there. `taosmd supersede --list-hidden` shows what is hidden. The output has a new `hidden=` count (`kept_hidden` in Python and HTTP).
 
 - `taosmd reindex` works in the case it is meant for: moving a store to the embedder that is configured now. Before, the store was refused before `reindex` could start.
 
@@ -22,14 +22,16 @@
 
 - A changed document no longer disappears from search when its new text cannot get a vector. New chunks are stored first and the old ones are hidden only when all of the new ones are in. Otherwise the old text stays, the collection shows `error`, `files_failed` in its stats counts those files, and the next run tries them again.
 
-- A batch sent again with the same ids (`POST /ingest/batch`) after its vectors could not be stored is not archived a second time. Only the vector is tried again: the item counts as `ingested` when that works, else as `skipped` and in `vector_failures`.
+- A batch sent again with the same ids, texts and project (`POST /ingest/batch`) after its vectors could not be stored is not archived a second time. Only the vector is tried again: the item counts as `ingested` when that works, else as `skipped` and in `vector_failures`. Another text under an id that has no vector yet is archived as a turn of its own. So is every item with a secret in it, because the archive holds it redacted and cannot tell whether it is the same one.
+
+- A batch that stopped halfway, for example on `database is locked`, no longer loses the claims of the item it stopped at: they are extracted when the batch is sent again.
 
 - `taosmd reconcile` restores the right turn when the same text was said more than once, and `readded` counts only vectors that were really added.
 
 ### Added
 
 - `GET /health` has a `vectors` field: `on`, `reindex_needed` (some memories have vectors of another embedder), `rebuild_unfinished`, `off` (vectors are disabled, or the last one could not be made or was refused), or `unknown` (no store open yet, or a remote embedder that was not asked yet). `status` is unchanged.
-- `taosmd reconcile` reports `other_length` (vectors of the agent that come from another embedder) and `unfinished`, and prints the `reindex` command when it is needed. With repair it also finishes a `reindex` that was cut short.
+- `taosmd reconcile` reports `other_length` (vectors of the agent that come from another embedder) and `unfinished`, and prints the `reindex` command when it is needed. With repair it also finishes a `reindex` that was cut short, unless a row without an archive id has the same text as a turn that has no row with its id. That includes the turn's own old row, so an agent with old hidden rows always needs `reindex` here. Then it leaves that text alone and keeps reporting `unfinished`, so that a hidden memory never comes back by mistake. Run `taosmd reindex` again to finish; `missing` may not count such a turn.
 
 ### What to do when a warning appears
 
