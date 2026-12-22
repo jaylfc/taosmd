@@ -342,16 +342,19 @@ def test_the_same_id_with_other_content_is_archived_too(install, change):
     assert install.reconcile("a", repair=True)["readded"] == 1
 
 
-def test_a_retried_item_with_a_secret_is_archived_once(install):
+def test_an_item_with_another_secret_is_archived_too(install):
     http = _Client(0)
     install.vmem()._http = http
-    item = ("id-1", "my key is AKIA" + "IOSFODNN7EXAMPLE")
-    for _ in range(3):
-        assert _batch(install, item)["vector_failures"] == 1
-    assert _archive_rows(install) == 1
+    for n, secret in enumerate(("one", "two"), 1):
+        out = _batch(install, ("id-1", f"note <private>{secret}</private>"))
+        assert (out["ingested"], out["vector_failures"]) == (1, 1)
+        assert _archive_rows(install) == n
     archive = run(api._ensure_stores(install.data))["archive"]
-    (row,) = archive._conn.execute("SELECT data_json FROM archive_index")
-    assert "AKIA" not in row["data_json"]  # so the two texts really differ
+    texts = {
+        json.loads(r["data_json"])["content"]
+        for r in archive._conn.execute("SELECT data_json FROM archive_index")
+    }
+    assert texts == {"note [REDACTED:private]"}  # the archive cannot tell them apart
 
 
 # -- N4: the state says off when nothing can be written or found ---------------

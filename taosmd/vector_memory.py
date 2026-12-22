@@ -1941,10 +1941,10 @@ class VectorMemory:
 
     async def begin_reindex(self, agent: str) -> tuple[list[dict], int]:
         """Clear ``agent``'s visible rows and move its hidden ones to the embedder
-        in use. Returns the hidden rows as ``{"id", "text", "span"}``, and how
-        many rows were cleared.
+        in use. Returns the rows that stay as ``{"id", "text", "span", "project",
+        "hidden"}`` (see :meth:`_rows_that_stay`), and how many were cleared.
 
-        Hidden rows are embedded first and only their vector is replaced: id,
+        Rows that stay are embedded first and only their vector is replaced: id,
         ``valid_to``, metadata and audit stay, so nothing hidden comes back and
         a restore still works. All changes, including the store marker and the
         note that a rebuild is unfinished, are one transaction: if anything
@@ -1954,20 +1954,20 @@ class VectorMemory:
         length = await self.check_can_replace(agent)
         embedded: dict[int, object] = {}
         while True:
-            for row in self._hidden_rows(agent):
+            for row in self._rows_that_stay(agent):
                 if row["id"] in embedded:
                     continue
                 vector = await self._embed_row(row["text"])
                 if not vector:
                     raise StoreModeMismatch(
-                        f"hidden row {row['id']} could not be embedded, so nothing "
+                        f"row {row['id']} could not be embedded, so nothing "
                         f"was cleared. Try again."
                     )
                 embedded[row["id"]] = vector
             self._begin()
             try:
-                hidden = self._hidden_rows(agent)
-                if any(row["id"] not in embedded for row in hidden):
+                kept = self._rows_that_stay(agent)
+                if any(row["id"] not in embedded for row in kept):
                     self._conn.rollback()  # one was hidden meanwhile
                     continue
                 # Again, now that nothing can change: embedding took its time.
@@ -1982,11 +1982,12 @@ class VectorMemory:
                         self._write_meta(f"length:{self._embedder_identity()}", str(length))
                 self._conn.executemany(
                     "UPDATE vector_memory SET embedding = ? WHERE id = ?",
-                    [(self._encode(embedded[r["id"]])[0], r["id"]) for r in hidden],
+                    [(self._encode(embedded[r["id"]])[0], r["id"]) for r in kept],
                 )
                 cleared = self._conn.execute(
-                    f"DELETE FROM vector_memory WHERE valid_to IS NULL AND {_AGENT_SQL} = ?",
-                    (agent,),
+                    f"DELETE FROM vector_memory WHERE valid_to IS NULL AND {_AGENT_SQL} = ? "
+                    "AND id NOT IN (SELECT value FROM json_each(?))",
+                    (agent, json.dumps([r["id"] for r in kept])),
                 ).rowcount
                 self._write_meta(f"reindex:{agent}", json.dumps({"pending": True}))
                 self._conn.commit()
@@ -2002,7 +2003,7 @@ class VectorMemory:
         self._spans.clear()
         self._check_store_mode(announce=False)
         self._conn.commit()
-        return hidden, cleared
+        return kept, cleared
 
     def finish_reindex(self, agent: str, last_span: int) -> None:
         """Record that ``agent``'s turns up to archive id ``last_span`` are in."""
@@ -2013,15 +2014,37 @@ class VectorMemory:
         self._repair_state = "on"
         self._report_unfinished(announce=False)
 
-    def _hidden_rows(self, agent: str) -> list[dict]:
+    def _rows_that_stay(self, agent: str) -> list[dict]:
+        """The rows a reindex embeds where they are: every hidden one, and
+        visible ones with the text of a hidden row that records neither archive
+        id nor project. Which archived turn such a row belongs to cannot be
+        told, so clearing its twin could bring the wrong one back.
+        """
+        rows = self._rows_of(agent, "valid_to IS NOT NULL")
+        unclear = {r["text"] for r in rows if r["span"] is None and r["project"] is None}
+        if unclear:
+            rows += self._rows_of(
+                agent,
+                "valid_to IS NULL AND text IN (SELECT value FROM json_each(?))",
+                json.dumps(sorted(unclear)),
+            )
+        return rows
+
+    def _rows_of(self, agent: str, where: str, *params) -> list[dict]:
         out = []
         for row in self._conn.execute(
-            "SELECT id, text, metadata_json FROM vector_memory "
-            f"WHERE valid_to IS NOT NULL AND {_AGENT_SQL} = ? ORDER BY id",
-            (agent,),
+            "SELECT id, text, metadata_json, valid_to FROM vector_memory "
+            f"WHERE {where} AND {_AGENT_SQL} = ? ORDER BY id",
+            (*params, agent),
         ):
-            span = json.loads(row["metadata_json"]).get("archive_span_id")
-            out.append({"id": row["id"], "text": row["text"], "span": span})
+            meta = json.loads(row["metadata_json"])
+            out.append({
+                "id": row["id"],
+                "text": row["text"],
+                "span": meta.get("archive_span_id"),
+                "project": meta.get("project") or None,
+                "hidden": row["valid_to"] is not None,
+            })
         return out
 
     def archived_rows(self, agent: str, *, fresh: bool = False) -> dict[int, int]:

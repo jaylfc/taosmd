@@ -579,3 +579,43 @@ def test_health_shows_the_vector_state(install, monkeypatch):
         httpd.service_loop.close()
     assert body["status"] == "ok"
     assert body["vectors"] == "reindex_needed"
+
+
+@pytest.mark.parametrize("hidden", ["p1", "p2"])
+@pytest.mark.parametrize("forgot", [(), ("hidden",), ("hidden", "visible")], ids=str)
+def test_an_old_hidden_row_is_matched_within_its_project(install, monkeypatch, forgot, hidden):
+    """The same words in two projects, one of them hidden, in rows older than
+    archive ids. ``forgot`` rows do not record their project either."""
+    for project in ("p1", "p2"):
+        install.ingest("the same words", project=project)
+    _model_arrives(install, monkeypatch)
+    conn = install.vmem()._conn
+    conn.execute(
+        "UPDATE vector_memory SET metadata_json = json_remove(metadata_json, '$.archive_span_id')"
+    )
+    is_hidden = "json_extract(metadata_json, '$.project') = ?"
+    conn.execute(f"UPDATE vector_memory SET valid_to = 1 WHERE {is_hidden}", (hidden,))
+    for state in forgot:
+        conn.execute(
+            "UPDATE vector_memory SET metadata_json = json_remove(metadata_json, '$.project') "
+            f"WHERE valid_to IS {'NOT ' if state == 'hidden' else ''}NULL"
+        )
+    conn.commit()
+
+    def _state():
+        return sorted(
+            (r["project"] or "", r["valid_to"] is not None)
+            for r in conn.execute(
+                "SELECT json_extract(metadata_json, '$.project') AS project, valid_to "
+                "FROM vector_memory"
+            )
+        )
+
+    before = _state()
+    for _ in range(2):  # and again, it changes nothing
+        out = install.reindex("a")
+        assert (out["reindexed_ok"], out["kept_hidden"]) == (True, 1)
+        assert _state() == before
+        assert len(install.found()) == 1  # both rows have the new length
+        assert install.vmem()._other_length_agents() == ({}, 0)
+    assert install.reconcile("a", repair=True)["readded"] == 0

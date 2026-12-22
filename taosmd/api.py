@@ -377,7 +377,7 @@ def _find_archive_row_by_source_id(
 def _archived_without_vector(archive, vmem, agent: str) -> dict[tuple, dict]:
     """``{(source_id, text, project): archive row}`` of ``agent``'s batch items
     that never got a vector, so a batch sent again does not archive them a second
-    time. The text is as archived, with secrets redacted.
+    time. The text is as archived, so an item with a secret in it never matches.
 
     An item whose vector row is hidden is left out: sending it again is how
     retired content comes back.
@@ -752,7 +752,10 @@ async def ingest_batch(
                     stores["archive"], stores["vector"], agent
                 )
             # Only the same turn: other text under this id is still archived.
-            earlier = archived.get((sid, redact_secrets(raw_text)[0], project or None))
+            # With a secret in it that cannot be told from the redacted text, so
+            # it is archived again rather than taken for the same turn.
+            if redact_secrets(raw_text)[0] == raw_text:
+                earlier = archived.get((sid, raw_text, project or None))
 
         # Archive every item (zero-loss), but skip re-archiving duplicate ids
         if earlier is not None:
@@ -2005,7 +2008,7 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
             "vector_before": vector_before,
             "cleared": 0,
             "readded": 0,
-            "kept_hidden": len(vmem._hidden_rows(agent)),
+            "kept_hidden": len(vmem._rows_of(agent, "valid_to IS NOT NULL")),
             "reindexed_ok": vector_before == len(archive_turns),
         }
 
@@ -2021,23 +2024,27 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         }
 
     # --- Clear the agent's visible rows, then rebuild from the archive ---
-    hidden, cleared = await vmem.begin_reindex(agent)
+    kept, cleared = await vmem.begin_reindex(agent)
     # Read again now that the old rows are gone: a turn another process stored
     # in between lost its vector to the clear and must be in this list. One it
     # stores from here on is matched by its archive id, so it is not doubled.
     archive_turns = await _archive_turns()
-    # Hidden rows older than archive ids are matched to a turn by their text.
-    hidden_texts = Counter(r["text"] for r in hidden if r["span"] is None)
+    # Rows older than archive ids are matched to a turn by their text and
+    # project, or by text alone when the row records no project.
+    kept_texts = Counter((r["text"], r["project"]) for r in kept if r["span"] is None)
 
     readded = failed = 0
     for data, row in reversed(archive_turns):  # oldest first, as ingested
         if row.get("id") in vmem.archived_rows(agent):
             continue
         text = str(data.get("content", "")).strip()
-        if hidden_texts:
+        if kept_texts:
             stored_text = redact_secrets(text)[0]
-            if hidden_texts[stored_text] > 0:
-                hidden_texts[stored_text] -= 1
+            key = (stored_text, row.get("project") or None)
+            if kept_texts[key] <= 0:
+                key = (stored_text, None)
+            if kept_texts[key] > 0:
+                kept_texts[key] -= 1
                 continue
         meta: dict = {"agent": agent}
         # Propagate role and timestamp from the archive entry where available,
@@ -2081,7 +2088,7 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         "vector_before": vector_before,
         "cleared": cleared,
         "readded": readded,
-        "kept_hidden": len(hidden),
+        "kept_hidden": sum(r["hidden"] for r in kept),
         "reindexed_ok": failed == 0,
     }
 
