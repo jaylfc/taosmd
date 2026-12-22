@@ -25,14 +25,15 @@
 
   `search`, `answer_context`, `ingest` and `ingest_batch` calls that are
   already running are waited for, including ones a running call started in the
-  background. If one store fails to close, the others are still closed, the
-  entry is dropped and the first error is raised.
+  background and including one that opens another data dir while it runs. New
+  calls for the same data dir wait and then reopen it; other data dirs are not
+  held up. If one store fails to close, the others are still closed, the entry
+  is dropped and the first error is raised.
 
   Upgrade/rollback: additive. Nothing on disk changes; rolling back only
   removes the function.
 
-  Limitations: there is no timeout, and one stuck call also holds up every
-  first open of any data dir. Bound it with `asyncio.wait_for` if that
+  Limitations: there is no timeout. Bound it with `asyncio.wait_for` if that
   matters; cancelling while it waits closes nothing. The caller must make sure
   nothing else is using the stores: other taosmd or service calls, background
   collection indexing, or a store object taken from them. Call it on the thread and event loop that use the stores

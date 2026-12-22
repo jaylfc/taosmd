@@ -22,6 +22,8 @@ DB_FILES = (
     "a2a-mentions.db",
     "a2a-receipts.db",
 )
+# Only a deadlock takes this long; opening stores can take seconds on a busy disk.
+_STUCK_S = 60
 TEXT = "Jay keeps the green tea in the second drawer."
 
 
@@ -40,6 +42,7 @@ def clean_cache(monkeypatch):
 
     monkeypatch.setattr(VectorMemory, "embed", _embed)
     monkeypatch.setattr(taosmd_api, "_stores_cache", {})
+    monkeypatch.setattr(taosmd_api, "_closing", [])
     monkeypatch.setattr(taosmd_api, "_stores_lock", asyncio.Lock())
 
 
@@ -314,7 +317,7 @@ def test_close_waits_for_a_child_task_that_outlives_its_parent(
         assert not closing.done()
         release.set()
         assert await child
-        assert await asyncio.wait_for(closing, 5) == 1
+        assert await asyncio.wait_for(closing, _STUCK_S) == 1
         assert _locked_files(target) == []
 
     asyncio.run(run())
@@ -332,8 +335,8 @@ def test_close_does_not_deadlock_with_a_child_the_parent_waits_for(tmp_path):
             assert await asyncio.create_task(_search(tmp_path))
             return closing
 
-        closing = await asyncio.wait_for(_parent(), 5)
-        assert await asyncio.wait_for(closing, 5) == 1
+        closing = await asyncio.wait_for(_parent(), _STUCK_S)
+        assert await asyncio.wait_for(closing, _STUCK_S) == 1
 
     asyncio.run(run())
 
@@ -357,9 +360,133 @@ def test_answer_context_keeps_its_data_dir_when_the_environment_changes(
         closing = asyncio.create_task(taosmd.close_stores(one))
         await asyncio.sleep(0.05)
         release.set()
-        answer = await asyncio.wait_for(running, 5)
+        answer = await asyncio.wait_for(running, _STUCK_S)
         assert "second drawer" in answer["context"]
-        assert await asyncio.wait_for(closing, 5) == 1
+        assert await asyncio.wait_for(closing, _STUCK_S) == 1
         assert not two.exists()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("in_child", [False, True], ids=["itself", "child-task"])
+def test_a_running_call_can_open_a_second_data_dir_during_a_close(tmp_path, in_child):
+    one, two = tmp_path / "one", tmp_path / "two"
+
+    async def run():
+        @taosmd_api._holds_stores
+        async def _call():
+            await taosmd_api._ensure_stores(one)
+            closing = asyncio.create_task(taosmd.close_stores(one))
+            await asyncio.sleep(0.02)
+            if in_child:
+                await asyncio.create_task(_search(two))
+            else:
+                await taosmd_api._ensure_stores(two)
+            return closing
+
+        closing = await asyncio.wait_for(_call(), _STUCK_S)
+        assert await asyncio.wait_for(closing, _STUCK_S) == 1
+        assert _locked_files(one) == []
+        assert await taosmd.close_stores(two) == 1
+
+    asyncio.run(run())
+
+
+def test_close_all_lets_two_calls_use_each_others_data_dir(tmp_path):
+    one, two = tmp_path / "one", tmp_path / "two"
+
+    async def run():
+        closing = []
+
+        @taosmd_api._holds_stores
+        async def _call(first, second):
+            mine = await taosmd_api._ensure_stores(first)
+            theirs = taosmd_api._stores_cache
+            while len(theirs) < 2 and not closing:
+                await asyncio.sleep(0.001)
+            if not closing:
+                closing.append(asyncio.create_task(taosmd.close_stores()))
+            await asyncio.sleep(0.02)
+            other = await taosmd_api._ensure_stores(second)
+            # Still usable, and still the same stores for both calls.
+            assert await other["archive"].query(limit=1) == []
+            return mine, other
+
+        a, b = await asyncio.wait_for(
+            asyncio.gather(_call(one, two), _call(two, one)), _STUCK_S
+        )
+        assert a[0] is b[1] and a[1] is b[0]
+        assert await asyncio.wait_for(closing[0], _STUCK_S) == 2
+        assert _locked_files(one) == _locked_files(two) == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("alias", [False, True], ids=["same-path", "symlink"])
+def test_a_new_call_reopens_only_after_the_close(tmp_path, monkeypatch, alias):
+    real, other = tmp_path / "real", tmp_path / "other"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+
+    async def run():
+        await _ingest(real)
+        first = taosmd_api._stores_cache[str(real)]
+        started, release = _gate_embedder(monkeypatch)
+        running = asyncio.create_task(_search(real))
+        await started.wait()
+        closing = asyncio.create_task(taosmd.close_stores(real))
+        await asyncio.sleep(0.02)
+
+        # A second set of stores must not open beside the first.
+        late = asyncio.create_task(taosmd_api._ensure_stores(link if alias else real))
+        await asyncio.sleep(0.05)
+        assert not late.done() and not closing.done()
+        # Another data dir is not held up.
+        await asyncio.wait_for(taosmd_api._ensure_stores(other), _STUCK_S)
+
+        release.set()
+        assert await running
+        assert await asyncio.wait_for(closing, _STUCK_S) == 1
+        assert await asyncio.wait_for(late, _STUCK_S) is not first
+        assert await taosmd.close_stores() == 2
+        assert _locked_files(real) == []
+
+    asyncio.run(run())
+
+
+def test_a_second_close_returns_only_when_the_files_are_free(tmp_path, monkeypatch):
+    async def run():
+        await _ingest(tmp_path)
+        started, release = _gate_embedder(monkeypatch)
+        running = asyncio.create_task(_search(tmp_path))
+        await started.wait()
+        first = asyncio.create_task(taosmd.close_stores(tmp_path))
+        await asyncio.sleep(0.02)
+        second = asyncio.create_task(taosmd.close_stores(tmp_path))
+        await asyncio.sleep(0.02)
+        # The first one gives up, so the second has to do the work.
+        first.cancel()
+        await asyncio.sleep(0.02)
+        assert not second.done()
+        release.set()
+        assert await running
+        assert await asyncio.wait_for(second, _STUCK_S) == 1
+        assert _locked_files(tmp_path) == []
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ask_for", ["absolute", "relative"])
+def test_a_relative_data_dir_is_closed_after_a_chdir(tmp_path, monkeypatch, ask_for):
+    data, elsewhere = tmp_path / "data", tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(tmp_path)
+
+    async def run():
+        await _search("data")
+        monkeypatch.chdir(elsewhere)
+        assert await taosmd.close_stores(data if ask_for == "absolute" else "data") == 1
+        assert _locked_files(data) == []
 
     asyncio.run(run())
