@@ -2074,65 +2074,90 @@ class VectorMemory:
 
         ``turns`` are the agent's archived turns as ``(archive id, stored text,
         project)``. A row with an archive id gets the project of that turn. One
-        without stayed only because it may be the twin of a hidden row. It gets
-        the project whose turns have such a twin, when that is a single one. If
-        there is none, no turn it can belong to was hidden: it is deleted and
-        the caller adds those turns again. Otherwise it stays as it is.
+        without gets a project only when a single one still has a turn of its
+        text that no other row stands for. Otherwise nothing says whose it is
+        and it is deleted: the caller adds the turns that were certainly not
+        hidden again and reports the others. When the hidden row records no
+        project either, no turn is certain, and the row stays as it is.
+
+        With the projects known, a visible row whose turn was certainly not
+        hidden need not stay either. It is deleted, and the caller adds the turn
+        again with its archive id.
 
         Returns how many rows were deleted.
         """
         self._begin()
         try:
-            rows = self._rows_of(agent, "TRUE")
-            old = [r for r in rows if r["span"] is None]
-            hidden = {(r["text"], r["project"]) for r in old if r["hidden"]}
-            texts = {text for text, _ in hidden}
-            unlabelled = [
-                r for r in rows
-                if not r["hidden"] and r["project"] is None and r["text"] in texts
-            ]
-            known = {r["span"] for r in rows}
-            project_of = {span: project for span, _, project in turns}
-            # Turns per text and project that no labelled row stands for.
-            left: dict[str, Counter] = {text: Counter() for text in texts}
-            for span, text, project in turns:
-                if text in texts and span not in known:
-                    left[text][project] += 1
-            for r in old:
-                if r["text"] in texts and r["project"] is not None:
-                    left[r["text"]][r["project"]] -= 1
-            label: list[tuple[str, int]] = []
-            drop: list[tuple[int]] = []
-            for r in unlabelled:
-                text = r["text"]
-                if r["span"] is not None:
-                    if project_of.get(r["span"]):
-                        label.append((project_of[r["span"]], r["id"]))
-                    continue
-                any_project = (text, None) in hidden
-                twins = [
-                    project for project, n in left[text].items()
-                    if n > 0 and (any_project or (text, project) in hidden)
-                ]
-                if len(twins) == 1:
-                    if twins[0] is not None:
-                        label.append((twins[0], r["id"]))
-                    if not any_project:
-                        left[text][twins[0]] -= 1
-                elif not twins and +left[text]:
-                    drop.append((r["id"],))
+            label, drop = self._settle(self._rows_of(agent, "TRUE"), turns)
             self._conn.executemany(
                 "UPDATE vector_memory SET metadata_json = "
                 "json_set(metadata_json, '$.project', ?) WHERE id = ?",
                 label,
             )
-            self._conn.executemany("DELETE FROM vector_memory WHERE id = ?", drop)
+            self._conn.executemany(
+                "DELETE FROM vector_memory WHERE id = ?", [(i,) for i in sorted(drop)]
+            )
             self._conn.commit()
         except BaseException:
             self._conn.rollback()
             raise
         self._bm25_dirty = True
         return len(drop)
+
+    def rows_after_settling(
+        self, agent: str, turns: list[tuple[int, str, str | None]]
+    ) -> list[dict]:
+        """The rows a reindex would keep, for a dry run. Changes nothing."""
+        rows = self._rows_that_stay(agent)
+        _, drop = self._settle(rows, turns)
+        return [r for r in rows if r["id"] not in drop]
+
+    @staticmethod
+    def _settle(
+        rows: list[dict], turns: list[tuple[int, str, str | None]]
+    ) -> tuple[list[tuple[str, int]], set[int]]:
+        """What :meth:`settle_visible` does to ``rows``: ``(project, row id)``
+        pairs to write, and the ids to delete. Sets the projects in ``rows``.
+        """
+        old = [r for r in rows if r["span"] is None]
+        hidden = {(r["text"], r["project"]) for r in old if r["hidden"]}
+        texts = {text for text, _ in hidden}
+        known = {r["span"] for r in rows}
+        project_of = {span: project for span, _, project in turns}
+        # Turns per text and project that no labelled row stands for.
+        left: dict[str, Counter] = {text: Counter() for text in texts}
+        for span, text, project in turns:
+            if text in texts and span not in known:
+                left[text][project] += 1
+        for r in old:
+            if r["text"] in texts and r["project"] is not None:
+                left[r["text"]][r["project"]] -= 1
+        label: list[tuple[str, int]] = []
+        drop: set[int] = set()
+        for r in rows:
+            if r["hidden"] or r["project"] is not None or r["text"] not in texts:
+                continue
+            if r["span"] is not None:
+                r["project"] = project_of.get(r["span"])
+            else:
+                possible = list(+left[r["text"]])
+                if len(possible) > 1 and (r["text"], None) in hidden:
+                    continue
+                if len(possible) != 1:
+                    drop.add(r["id"])
+                    continue
+                r["project"] = possible[0]
+            if r["project"] is not None:
+                label.append((r["project"], r["id"]))
+        # The turns :func:`taosmd.api._hidden_turns` will not hold back.
+        old = [r for r in old if r["id"] not in drop]
+        together = {r["text"] for r in old if r["project"] is None}
+        drop |= {
+            r["id"] for r in old
+            if not r["hidden"] and r["text"] in texts - together
+            and (r["text"], r["project"]) not in hidden
+        }
+        return label, drop
 
     def _rows_of(self, agent: str, where: str, *params) -> list[dict]:
         out = []

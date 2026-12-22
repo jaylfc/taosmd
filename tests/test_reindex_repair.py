@@ -903,21 +903,46 @@ _UNLABELLED = {
         [(0, "", False), (1, "", True)],
         (0, 0),
     ),
-    # Twice in p1 and once in p2, whose turn is certainly not hidden.
+    # Twice in p1 and once in p2, whose turn is certainly not hidden and is
+    # built again. The row may be of either, so it gets no project by guessing.
     "same-project-and-another": (
         ("p1", "p1", "p2"),
         {"old": [0, 1], "hide": [1], "noproject": [0], "gone": [2]},
-        [(0, "p1", False), (1, "p1", True), (2, "p2", False)],
+        [(1, "p1", True), (2, "p2", False)],
         [(0, "", False), (1, "p1", True)],
-        (0, 1),
+        (1, 1),
     ),
-    # The row may be of p1 or of p2, and both have a hidden twin: it stays.
+    # The same rows, but this time it was the other project's.
+    "another-and-same-project": (
+        ("p1", "p2", "p2"),
+        {"old": [0, 1], "hide": [1], "noproject": [0], "gone": [2]},
+        [(0, "p1", False), (1, "p2", True)],
+        [(0, "", False), (1, "p2", True)],
+        (1, 1),
+    ),
+    # The row of p2 has no archive id and nothing hidden: one row afterwards.
+    "same-project-and-an-old-row-of-another": (
+        ("p1", "p1", "p2"),
+        {"old": [0, 1, 2], "hide": [1], "noproject": [0]},
+        [(0, "p1", False), (1, "p1", True), (2, "p2", False)],
+        [(0, "", False), (1, "p1", True), (2, "p2", False)],
+        (0, 0),
+    ),
+    # The row may be of p1 or of p2, and both have a hidden twin: it goes.
     "two-hidden-projects": (
         ("p1", "p1", "p2", "p2"),
         {"old": [0, 1, 2], "hide": [1, 2], "noproject": [0], "gone": [3]},
+        [(1, "p1", True), (2, "p2", True)],
         [(0, "", False), (1, "p1", True), (2, "p2", True)],
-        [(0, "", False), (1, "p1", True), (2, "p2", True)],
-        (1, 1),
+        (2, 1),
+    ),
+    # Neither row says whose it is, so no turn is certain: the row stays.
+    "two-projects-hidden-too": (
+        ("p1", "p2"),
+        {"old": [0, 1], "hide": [1], "noproject": [0, 1]},
+        [(0, "", False), (1, "", True)],
+        [(0, "", False), (1, "", True)],
+        (0, 0),
     ),
     # The archive id says which turn it is, so its project is known.
     "known-archive-id": (
@@ -945,6 +970,16 @@ def test_a_visible_row_without_a_project_gets_it_back(install, case, command):
     # Whatever ran before, a reindex ends in the same place.
     install.reindex()
     assert _same(install) == reindexed
+
+
+@pytest.mark.parametrize("case", _UNLABELLED)
+def test_a_dry_run_tells_what_the_reindex_will_leave_out(install, case):
+    projects, edits, _, _, unclear = _UNLABELLED[case]
+    _build(install, projects, **edits)
+    before = _same(install)
+    out = run(api.reindex(agent="a", data_dir=install.data, check=True))
+    assert out["unclear_hidden"] == unclear[0]
+    assert _same(install) == before
 
 
 def test_a_project_does_not_see_the_rebuilt_row_of_another(install):

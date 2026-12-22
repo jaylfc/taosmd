@@ -1962,6 +1962,14 @@ def _stored_text(data: dict) -> str:
     return redact_secrets(str(data.get("content", "")).strip())[0]
 
 
+def _settling(turns: list[tuple[dict, dict]]) -> list[tuple[int, str, str | None]]:
+    """Archived turns as :meth:`VectorMemory.settle_visible` takes them."""
+    return [
+        (row["id"], _stored_text(data), row.get("project") or None)
+        for data, row in turns
+    ]
+
+
 def _hidden_turns(
     turns: list[tuple[dict, dict]], rows: list[dict]
 ) -> tuple[set[int], int]:
@@ -2266,8 +2274,9 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
 
     A hidden row of an early version records no archive id. When more turns
     have its words than there are rows for them, none of those turns is added,
-    and visible rows with the words stay where they are. The surplus is reported
-    as ``unclear_hidden`` and the reindex counts as finished.
+    and visible rows with the words stay where they are, except one without a
+    project when the hidden row has one and several are possible. The surplus
+    is reported as ``unclear_hidden`` and the reindex counts as finished.
 
     If it is cut short, the store remembers that; run it again to finish. Stop
     other taosmd processes first: one that still runs the old embedder keeps
@@ -2341,7 +2350,9 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         vector_before += 1
 
     if check:
-        _, unclear = _hidden_turns(archive_turns, vmem._rows_of(agent, "TRUE"))
+        _, unclear = _hidden_turns(
+            archive_turns, vmem.rows_after_settling(agent, _settling(archive_turns))
+        )
         return {
             "agent": agent,
             "archive_turns": len(archive_turns),
@@ -2375,14 +2386,8 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
     # stores from here on is matched by its archive id, so it is not doubled.
     archive_turns = await _archive_turns()
     # Visible rows with the words of an old hidden row were not cleared, so the
-    # turns they belong to are still known. Those without a project get it back.
-    cleared += vmem.settle_visible(
-        agent,
-        [
-            (row["id"], _stored_text(data), row.get("project") or None)
-            for data, row in archive_turns
-        ],
-    )
+    # turns they belong to are still known. Now look up the missing projects.
+    cleared += vmem.settle_visible(agent, _settling(archive_turns))
     blocked, unclear = _hidden_turns(archive_turns, vmem._rows_of(agent, "TRUE"))
     vmem.set_unclear_hidden(agent, unclear)
 
