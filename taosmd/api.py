@@ -265,6 +265,7 @@ async def _open_stores(resolved: str) -> dict:
     onnx_path = (
         _resolve_onnx_path(resolved, embed_model) if embed_mode == "onnx" else ""
     )
+    configured_mode = embed_mode
     if embed_mode == "onnx" and onnx_path is None:
         logger.warning(
             "taosmd: ONNX model not found under %s/models or $TAOSMD_DIR; "
@@ -292,6 +293,10 @@ async def _open_stores(resolved: str) -> dict:
         late_interaction=bool(vm_cfg.get("late_interaction", False)),
         colbert_model=vm_cfg.get("colbert_model", "") or "",
         data_dir=str(path),
+        # Nothing about the vectors may stop archiving: the store then
+        # opens with vectors off rather than raising.
+        requested_embed_mode=configured_mode,
+        degrade_on_mismatch=True,
     )
     await vmem.init()
     kg = TemporalKnowledgeGraph(db_path=str(path / "knowledge-graph.db"))
@@ -448,6 +453,20 @@ async def close_stores(data_dir=None) -> int:
     return len({stores["real_dir"] for _, stores in entries})
 
 
+async def _add_vector(vmem, text: str, meta: dict) -> int:
+    """``vmem.add``, with a refused vector reported as -1.
+
+    The archive row is already written by now, so the caller carries on.
+    """
+    from taosmd.vector_memory import StoreModeMismatch  # noqa: PLC0415
+
+    try:
+        return await vmem.add(text, metadata=meta)
+    except StoreModeMismatch as exc:
+        logger.warning("taosmd: vector not written: %s", exc)
+        return -1
+
+
 def _session_meta(item: dict) -> dict:
     """The session fields of a turn (``session_id``, ``turn_index``,
     ``session_date``) as vector metadata; malformed values are left out.
@@ -546,6 +565,35 @@ def _find_archive_row_by_source_id(
         if isinstance(data, dict) and data.get("source_id") == source_id:
             return {"archive_span_id": row["id"], "vector_id": None}
     return None
+
+
+def _archived_without_vector(archive, vmem, agent: str) -> dict[str, dict]:
+    """``{source_id: archive row}`` of ``agent``'s batch items that never got a
+    vector, so a batch sent again does not archive them a second time.
+
+    An item whose vector row is hidden is left out: sending it again is how
+    retired content comes back.
+    """
+    have = vmem.archived_rows(agent, fresh=True)
+    out: dict[str, dict] = {}
+    for row in archive._conn.execute(
+        "SELECT id, project, data_json FROM archive_index "
+        "WHERE event_type = 'conversation' AND agent_name = ? ORDER BY id",
+        (agent,),
+    ):
+        if row["id"] in have:
+            continue
+        try:
+            data = json.loads(row["data_json"] or "{}")
+        except (json.JSONDecodeError, TypeError):
+            continue
+        user_md = data.get("metadata") if isinstance(data, dict) else None
+        if isinstance(user_md, dict) and isinstance(user_md.get("source_id"), str):
+            out.setdefault(
+                user_md["source_id"],
+                {"id": row["id"], "project": row["project"], "data": data},
+            )
+    return out
 
 
 def _coerce_event_ts(value) -> float:
@@ -774,7 +822,7 @@ async def ingest(
             # gate can look up the verification status of the claims it backs.
             if isinstance(span_id, int) and span_id >= 0:
                 meta["archive_span_id"] = span_id
-            if await stores["vector"].add(text, metadata=meta) == -1:
+            if await _add_vector(stores["vector"], text, meta) == -1:
                 vector_failures += 1
             # Claims layer (additive): extract facts as claims tagged with the same
             # archive span. Stored unverified; the verify-pass checks them async.
@@ -850,7 +898,10 @@ async def ingest_batch(
         empty ones; duplicates are not re-archived. When one or more vector
         writes fail (embedder down), ``"vector_failures": int`` and
         ``"degraded": True`` are added: the items are safe in the archive but
-        not searchable until :func:`reconcile` repairs the gap.
+        not searchable until :func:`reconcile` repairs the gap. An item sent
+        again after that is not archived again: only its vector is tried, and
+        it counts as ``ingested`` if that works, else as ``skipped`` and in
+        ``vector_failures``.
 
     Raises:
         ValueError: On a structurally invalid request (bad agent, items not
@@ -879,6 +930,7 @@ async def ingest_batch(
     ensure_agent(agent, data_dir=data_dir)
 
     seen = stores["vector"].existing_source_ids(agent=agent)
+    archived: dict[str, dict] | None = None  # read once, at the first new id
     ingested = 0
     skipped = 0
     vector_failures = 0
@@ -886,8 +938,20 @@ async def ingest_batch(
         raw_text = item["text"]
         sid = item.get("id")
 
+        earlier = None
+        if sid and sid not in seen:
+            if archived is None:
+                archived = _archived_without_vector(
+                    stores["archive"], stores["vector"], agent
+                )
+            earlier = archived.get(sid)
+
         # Archive every item (zero-loss), but skip re-archiving duplicate ids
-        if not (sid and sid in seen):
+        if earlier is not None:
+            # The archive has it, so its vector is made from what is archived.
+            span_id = earlier["id"]
+            raw_text = str(earlier["data"].get("content", ""))
+        elif not (sid and sid in seen):
             user_md = dict(item.get("metadata") or {})
             if sid:
                 user_md["source_id"] = sid
@@ -917,16 +981,28 @@ async def ingest_batch(
         user_md = dict(item.get("metadata") or {})
         if sid:
             user_md["source_id"] = sid
+        row_project = project
+        if earlier is not None:
+            user_md, row_project = earlier["data"]["metadata"], earlier["project"]
         meta: dict = {"agent": agent, "metadata": user_md}
-        if project:
-            meta["project"] = project
+        if row_project:
+            meta["project"] = row_project
         # Provenance: same archive-span linkage as the single ingest path, so
         # batch-ingested rows are gate-visible and reconcile/verify can trace
         # them back to their archive row.
         if isinstance(span_id, int) and span_id >= 0:
             meta["archive_span_id"] = span_id
-        if await stores["vector"].add(text, metadata=meta) == -1:
+        stored = await _add_vector(stores["vector"], text, meta) != -1
+        if not stored:
             vector_failures += 1
+        if earlier is not None:
+            # Its claims were extracted when it was archived.
+            seen.add(sid)
+            if stored:
+                ingested += 1
+            else:
+                skipped += 1
+            continue
         # Claims layer, same as single ingest: extract facts tagged with the
         # backing archive span; stored unverified for the async verify-pass.
         if "claims" in stores and isinstance(span_id, int) and span_id >= 0:
@@ -959,7 +1035,7 @@ async def ingest_batch(
             "taosmd ingest_batch: %d/%d vector writes failed (embed backend %s); "
             "items are archived and recoverable via reconcile",
             vector_failures,
-            ingested,
+            len(items),
             stores["vector"]._embedder_identity(),
         )
         result["vector_failures"] = vector_failures
@@ -1515,50 +1591,85 @@ def _crystals_stats(data_dir: str) -> dict:
         return {"total_crystals": 0, "with_lessons": 0}
 
 
-async def _store_stats(*, stores: dict, data_dir: str, arc_stats: dict | None = None) -> dict:
-    """Per-store counts for the ``stores`` block of :func:`dashboard_stats`.
+def _vector_file_stats(data_dir: str) -> dict:
+    """Read-only row count from ``<data_dir>/vector-memory.db``.
 
-    kg, vector and archive come from the already-initialised stores. catalog
-    and crystals are read read-only from their own db files: a missing file
-    reports zeros and is never created, and a store whose stats() raises
-    reports zeros and logs a warning instead of failing the whole response.
+    For a caller that holds no vector store. Reports zero and never creates
+    the file when it is absent.
     """
-    kg = stores.get("kg")
+    db_path = Path(data_dir) / "vector-memory.db"
+    if not db_path.is_file():
+        return {"count": 0}
     try:
-        kg_s = await kg.stats()
-        kg_block = {
-            "entities": int(kg_s.get("entities", 0)),
-            "triples": int(kg_s.get("triples", 0)),
-            "active_triples": int(kg_s.get("active_triples", 0)),
-        }
+        conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            count = conn.execute("SELECT COUNT(*) FROM vector_memory").fetchone()[0]
+        finally:
+            conn.close()
+        return {"count": int(count)}
     except Exception:
-        logger.warning("taosmd: kg stats failed", exc_info=True)
-        kg_block = {"entities": 0, "triples": 0, "active_triples": 0}
+        logger.warning("taosmd: vector stats failed for %s", db_path, exc_info=True)
+        return {"count": 0}
+
+
+async def store_stats(*, stores: dict, data_dir: str, arc_stats: dict | None = None) -> dict:
+    """Per-store counts from stores the caller already holds.
+
+    This is the ``stores`` block of :func:`dashboard_stats` (``GET /stats``)
+    for a caller that keeps its own stores, such as a controller with a single
+    archive writer. It opens no store of its own.
+
+    Args:
+        stores: May hold ``kg``, ``vector`` and ``archive`` (initialised
+            stores). All are optional and other keys are ignored.
+        data_dir: The directory holding ``session-catalog.db``, ``crystals.db``
+            and, when ``stores`` has no ``vector``, ``vector-memory.db``. They
+            are opened read-only and never created.
+        arc_stats: The result of the archive's ``stats()`` if the caller
+            already has it, so it is not read twice.
+
+    Returns:
+        ``{"kg", "vector", "archive", "catalog", "crystals"}``. A ``kg`` or
+        ``archive`` missing from ``stores``, and a missing file, report zeros
+        without a warning. A store or file that is there but cannot be read
+        reports zeros and logs a warning.
+    """
+    kg_block = {"entities": 0, "triples": 0, "active_triples": 0}
+    kg = stores.get("kg")
+    if kg is not None:
+        try:
+            kg_s = await kg.stats()
+            kg_block = {
+                "entities": int(kg_s.get("entities", 0)),
+                "triples": int(kg_s.get("triples", 0)),
+                "active_triples": int(kg_s.get("active_triples", 0)),
+            }
+        except Exception:
+            logger.warning("taosmd: kg stats failed", exc_info=True)
 
     vector = stores.get("vector")
-    try:
-        vector_s = await vector.stats()
-        vector_block = {"count": int(vector_s.get("count", 0))}
-    except Exception:
-        logger.warning("taosmd: vector stats failed", exc_info=True)
+    if vector is None:
+        vector_block = _vector_file_stats(data_dir)
+    else:
         vector_block = {"count": 0}
+        try:
+            vector_s = await vector.stats()
+            vector_block = {"count": int(vector_s.get("count", 0))}
+        except Exception:
+            logger.warning("taosmd: vector stats failed", exc_info=True)
 
+    archive_block = {"total_events": 0, "disk_usage_mb": 0.0}
     archive = stores.get("archive")
+    if arc_stats is None and archive is not None:
+        try:
+            arc_stats = await archive.stats()
+        except Exception:
+            logger.warning("taosmd: archive stats failed", exc_info=True)
     if arc_stats is not None:
         archive_block = {
             "total_events": int(arc_stats.get("total_events", 0)),
             "disk_usage_mb": float(arc_stats.get("disk_usage_mb", 0.0)),
         }
-    else:
-        try:
-            arc_s = await archive.stats()
-            archive_block = {
-                "total_events": int(arc_s.get("total_events", 0)),
-                "disk_usage_mb": float(arc_s.get("disk_usage_mb", 0.0)),
-            }
-        except Exception:
-            logger.warning("taosmd: archive stats failed", exc_info=True)
-            archive_block = {"total_events": 0, "disk_usage_mb": 0.0}
 
     return {
         "kg": kg_block,
@@ -1648,7 +1759,7 @@ async def dashboard_stats(*, scope: str | None = None, data_dir=None) -> dict:
         "top_agents": top_agents,
         "top_projects": top_projects,
         "recent_activity": recent,
-        "stores": await _store_stats(
+        "stores": await store_stats(
             stores=stores, data_dir=stores["data_dir"], arc_stats=arc_stats
         ),
     }
@@ -1865,7 +1976,12 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
             "missing": int,         # archive turns absent from the vector store
             "readded": int,         # entries re-added (0 when repair=False)
             "checked_ok": bool,     # True when missing == 0
+            "other_length": int,    # the agent's vectors from another embedder
+            "unfinished": bool,     # True when a reindex of it was cut short
         }``
+
+        ``other_length`` rows are not found by vector search; :func:`reindex`
+        repairs them, reconcile does not.
     """
     import json as _json
     from collections import Counter
@@ -1925,16 +2041,19 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
         # carry its own row's span and metadata: stamping N copies with one
         # representative row would collapse distinct provenance onto a
         # single span.
+        #
+        # Only turns whose archive id has no vector row: a repeated text may
+        # have one for some of its turns. Of those the newest are the missing
+        # ones, because a vector row without an archive id is an old one.
+        have = vmem.archived_rows(agent, fresh=True)
+        known = set(have.values())
         text_to_rows: dict[str, list[tuple[dict, dict]]] = {}
         for text, data, row in archive_texts:
-            text_to_rows.setdefault(text, []).append((data, row))
+            if row.get("id") not in have:
+                text_to_rows.setdefault(text, []).append((data, row))
 
         for text, count in missing.items():
-            rows_for_text = text_to_rows.get(text, [({}, {})])
-            for i in range(count):
-                data, row = (
-                    rows_for_text[i] if i < len(rows_for_text) else rows_for_text[-1]
-                )
+            for data, row in text_to_rows.get(text, [])[-count:]:
                 meta: dict = {"agent": agent}
                 # Propagate role and timestamp from the archive entry where available.
                 if "role" in data:
@@ -1961,11 +2080,17 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
                 span_id = row.get("id")
                 if isinstance(span_id, int) and span_id >= 0:
                     meta["archive_span_id"] = span_id
-                added_id = await vmem.add(text, metadata=meta)
-                if added_id != -1:
+                added_id = await _add_vector(vmem, text, meta)
+                if added_id != -1 and added_id not in known:
+                    known.add(added_id)
                     readded += 1
 
     vector_total = sum(vector_counter.values())
+    needed = vmem.reindex_needed(agent)
+    if repair and needed["unfinished"] and readded == total_missing:
+        # Every archived turn has a vector again: the cut-short reindex is done.
+        vmem.finish_reindex(agent, _last_span(rows))
+        needed["unfinished"] = False
     return {
         "agent": agent,
         "archive_turns": sum(archive_counter.values()),
@@ -1973,7 +2098,12 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
         "missing": total_missing,
         "readded": readded,
         "checked_ok": total_missing == 0,
+        **needed,
     }
+
+
+def _last_span(rows: list[dict]) -> int:
+    return max((r["id"] for r in rows if isinstance(r.get("id"), int)), default=-1)
 
 
 async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
@@ -1982,8 +2112,17 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
     Switching embedders (e.g. MiniLM -> arctic-embed-s) produces an incompatible
     vector space: a store embedded under the old model cannot be queried with the
     new model. The append-only archive is the source of truth, so the safe,
-    re-runnable fix is to clear the agent's vector rows and re-add every archive
-    turn, which re-embeds each one under the *currently configured* embedder.
+    re-runnable fix is to clear the agent's visible vector rows and re-add every
+    archive turn, which re-embeds each one under the *currently configured*
+    embedder.
+
+    Hidden rows (superseded, archived shelves, retired collection chunks) stay
+    hidden: they are re-embedded where they are and their turns are not added
+    again. Rows with no archived turn behind them are not rebuilt.
+
+    If it is cut short, the store remembers that; run it again to finish. Stop
+    other taosmd processes first: one that still runs the old embedder keeps
+    archiving, but it cannot write vectors to the rebuilt store.
 
     This is per-agent so live agents can be cut over one at a time. The archive
     is never modified, so a reindex can always be re-run.
@@ -2002,10 +2141,19 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
             "vector_before": int,   # agent's vector entries before reindex (incl. superseded)
             "cleared": int,         # rows deleted (0 when check=True)
             "readded": int,         # rows re-embedded and re-added (0 when check=True)
-            "reindexed_ok": bool,   # True when post-reindex active entries == archive turns
+            "kept_hidden": int,     # rows that were hidden and still are
+            "reindexed_ok": bool,   # True when every archived turn has a visible
+                                    # row or a hidden one
         }``
+
+    Raises:
+        StoreModeMismatch: The rows cannot be rebuilt now, for example because
+            the configured embedder did not load. Nothing was cleared.
     """
     import json as _json
+    from collections import Counter
+
+    from taosmd.secret_filter import redact_secrets
 
     if not agent:
         raise ValueError("agent name is required")
@@ -2016,27 +2164,27 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
 
     from taosmd.archive import EVENT_CONVERSATION
 
-    # --- Collect the agent's archive turns (source of truth) ------------
-    rows = await archive.query(
-        event_type=EVENT_CONVERSATION,
-        agent_name=agent,
-        limit=1_000_000,
-    )
-    archive_turns: list[tuple[dict, dict]] = []  # (data, row) for re-embed
-    for row in rows:
-        try:
-            data = _json.loads(row.get("data_json", "{}"))
-        except (_json.JSONDecodeError, TypeError):
-            data = {}
-        text = str(data.get("content", "")).strip()
-        if not text:
-            continue
-        # Keep the index row alongside the parsed data: the project scope and
-        # archive span id live on the row, not in data_json, and both must be
-        # carried onto the rebuilt vector row (mirrors reconcile()).
-        archive_turns.append((data, row))
+    async def _archive_turns() -> list[tuple[dict, dict]]:
+        """The agent's archive turns (source of truth) as (data, row)."""
+        rows = await archive.query(
+            event_type=EVENT_CONVERSATION,
+            agent_name=agent,
+            limit=1_000_000,
+        )
+        turns = []
+        for row in rows:
+            try:
+                data = _json.loads(row.get("data_json", "{}"))
+            except (_json.JSONDecodeError, TypeError):
+                data = {}
+            # Keep the index row alongside the parsed data: the project scope
+            # and archive span id live on the row, not in data_json, and both
+            # must be carried onto the rebuilt vector row (mirrors reconcile()).
+            if str(data.get("content", "")).strip():
+                turns.append((data, row))
+        return turns
 
-    archive_count = len(archive_turns)
+    archive_turns = await _archive_turns()
 
     # --- Count the agent's current vector entries (incl. superseded) ----
     vector_before = 0
@@ -2046,19 +2194,44 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
     if check:
         return {
             "agent": agent,
-            "archive_turns": archive_count,
+            "archive_turns": len(archive_turns),
             "vector_before": vector_before,
             "cleared": 0,
             "readded": 0,
-            "reindexed_ok": vector_before == archive_count,
+            "kept_hidden": len(vmem._hidden_rows(agent)),
+            "reindexed_ok": vector_before == len(archive_turns),
         }
 
-    # --- Clear the agent's vector rows, then rebuild from the archive ---
-    cleared = await vmem.clear(agent=agent)
+    if not vector_before and not archive_turns:
+        return {
+            "agent": agent,
+            "archive_turns": 0,
+            "vector_before": 0,
+            "cleared": 0,
+            "readded": 0,
+            "kept_hidden": 0,
+            "reindexed_ok": True,
+        }
 
-    readded = 0
-    for data, row in archive_turns:
+    # --- Clear the agent's visible rows, then rebuild from the archive ---
+    hidden, cleared = await vmem.begin_reindex(agent)
+    # Read again now that the old rows are gone: a turn another process stored
+    # in between lost its vector to the clear and must be in this list. One it
+    # stores from here on is matched by its archive id, so it is not doubled.
+    archive_turns = await _archive_turns()
+    # Hidden rows older than archive ids are matched to a turn by their text.
+    hidden_texts = Counter(r["text"] for r in hidden if r["span"] is None)
+
+    readded = failed = 0
+    for data, row in reversed(archive_turns):  # oldest first, as ingested
+        if row.get("id") in vmem.archived_rows(agent):
+            continue
         text = str(data.get("content", "")).strip()
+        if hidden_texts:
+            stored_text = redact_secrets(text)[0]
+            if hidden_texts[stored_text] > 0:
+                hidden_texts[stored_text] -= 1
+                continue
         meta: dict = {"agent": agent}
         # Propagate role and timestamp from the archive entry where available,
         # mirroring the metadata reconstruction used by reconcile().
@@ -2087,22 +2260,22 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         span_id = row.get("id")
         if isinstance(span_id, int) and span_id >= 0:
             meta["archive_span_id"] = span_id
-        added_id = await vmem.add(text, metadata=meta)
-        if added_id != -1:
+        if await _add_vector(vmem, text, meta) == -1:
+            failed += 1
+        else:
             readded += 1
 
-    # --- Verify: active entries for the agent now match archive turns ---
-    active_after = 0
-    async for _text, _meta in vmem.iter_entries(agent=agent, include_superseded=False):
-        active_after += 1
+    if not failed:
+        vmem.finish_reindex(agent, _last_span([row for _, row in archive_turns]))
 
     return {
         "agent": agent,
-        "archive_turns": archive_count,
+        "archive_turns": len(archive_turns),
         "vector_before": vector_before,
         "cleared": cleared,
         "readded": readded,
-        "reindexed_ok": active_after == archive_count,
+        "kept_hidden": len(hidden),
+        "reindexed_ok": failed == 0,
     }
 
 

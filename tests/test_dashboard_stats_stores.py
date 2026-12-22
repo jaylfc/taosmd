@@ -17,8 +17,11 @@ import pytest
 
 from taosmd import api as taosmd_api
 from taosmd import http_server
+from taosmd.archive import ArchiveStore
 from taosmd.crystallize import CrystalStore
+from taosmd.knowledge_graph import TemporalKnowledgeGraph
 from taosmd.session_catalog import SessionCatalog
+from taosmd.vector_memory import VectorMemory
 
 
 def _patch_embedder(stores: dict) -> None:
@@ -323,3 +326,112 @@ def test_dashboard_stats_calls_archive_stats_once(data_dir):
         "total_events": int(arc_s["total_events"]),
         "disk_usage_mb": float(arc_s["disk_usage_mb"]),
     }
+
+
+# ---------------------------------------------------------------------------
+# Public store_stats: the same block from stores the caller already holds
+# ---------------------------------------------------------------------------
+
+_ZERO_BLOCK = {
+    "kg": {"entities": 0, "triples": 0, "active_triples": 0},
+    "vector": {"count": 0},
+    "archive": {"total_events": 0, "disk_usage_mb": 0.0},
+    "catalog": {"total_sessions": 0},
+    "crystals": {"total_crystals": 0, "with_lessons": 0},
+}
+
+
+@pytest.fixture
+def held_stores(tmp_path, monkeypatch):
+    """A kg and an archive the caller opened; opening any other store fails."""
+
+    async def _refuse(data_dir=None):
+        raise AssertionError("store_stats must not open stores of its own")
+
+    monkeypatch.setattr(taosmd_api, "_ensure_stores", _refuse)
+    kg = TemporalKnowledgeGraph(db_path=str(tmp_path / "knowledge-graph.db"))
+    archive = ArchiveStore(
+        archive_dir=str(tmp_path / "archive"),
+        index_path=str(tmp_path / "archive-index.db"),
+    )
+    asyncio.run(kg.init())
+    asyncio.run(archive.init())
+    yield {"kg": kg, "archive": archive}
+    asyncio.run(kg.close())
+    asyncio.run(archive.close())
+
+
+def _store_stats(stores, data_dir):
+    from taosmd import store_stats
+
+    return asyncio.run(store_stats(stores=stores, data_dir=str(data_dir)))
+
+
+def _warnings(caplog):
+    return [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+
+
+def test_store_stats_without_a_vector_store_opens_and_creates_nothing(
+    held_stores, tmp_path, caplog
+):
+    asyncio.run(held_stores["kg"].add_triple("the-user", "prefers", "dark mode"))
+    asyncio.run(held_stores["archive"].record("conversation", {"content": "hello"}))
+    before = sorted(p.name for p in tmp_path.iterdir())
+
+    out = _store_stats(held_stores, tmp_path)
+
+    assert set(out) == set(_ZERO_BLOCK)
+    assert out["kg"]["triples"] == 1
+    assert out["archive"]["total_events"] == 1
+    assert out["vector"] == {"count": 0}
+    assert _warnings(caplog) == []
+    assert sorted(p.name for p in tmp_path.iterdir()) == before
+
+
+def test_store_stats_counts_the_vectors_on_disk(held_stores, tmp_path, caplog):
+    async def _write():
+        vmem = VectorMemory(
+            db_path=str(tmp_path / "vector-memory.db"), embed_mode="qmd", data_dir=str(tmp_path)
+        )
+        await vmem.init()
+        _patch_embedder({"vector": vmem})
+        await vmem.add("first")
+        await vmem.add("second")
+        await vmem.close()
+
+    asyncio.run(_write())
+    assert _store_stats(held_stores, tmp_path)["vector"] == {"count": 2}
+    assert _warnings(caplog) == []
+
+
+def test_store_stats_with_no_stores_reports_zeros_quietly(tmp_path, caplog):
+    assert _store_stats({}, tmp_path) == _ZERO_BLOCK
+    assert _warnings(caplog) == []
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["kg", "vector", "archive"])
+def test_store_stats_warns_when_a_store_it_was_given_fails(name, tmp_path, caplog):
+    class _Broken:
+        async def stats(self):
+            raise RuntimeError("broken store")
+
+    assert _store_stats({name: _Broken()}, tmp_path) == _ZERO_BLOCK
+    assert _warnings(caplog) == [f"taosmd: {name} stats failed"]
+
+
+def test_store_stats_warns_about_an_unreadable_vector_file(tmp_path, caplog):
+    (tmp_path / "vector-memory.db").write_bytes(b"not a database, long enough to be read as one")
+    assert _store_stats({}, tmp_path) == _ZERO_BLOCK
+    assert len(_warnings(caplog)) == 1
+    assert "vector stats failed" in _warnings(caplog)[0]
+
+
+def test_store_stats_matches_the_dashboard_block(data_dir):
+    stores = _setup_stores(data_dir)
+    asyncio.run(
+        taosmd_api.ingest("A memory for the overview.", agent="s", data_dir=str(data_dir))
+    )
+    block = asyncio.run(taosmd_api.dashboard_stats(data_dir=str(data_dir)))["stores"]
+    assert block["vector"] == {"count": 1}
+    assert _store_stats(stores, data_dir) == block

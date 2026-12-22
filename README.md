@@ -806,7 +806,7 @@ The environment variable and config key reach every stage that resolves its URL 
 
 | Method | Path | Request | Response |
 |--------|------|---------|----------|
-| `GET` | `/health` | (none) | `{"status": "ok", "version": <str>, "capabilities": [<str>], "sealing": <str>, "sealing_redacted": <bool>}` |
+| `GET` | `/health` | (none) | `{"status": "ok", "version": <str>, "capabilities": [<str>], "sealing": <str>, "sealing_redacted": <bool>, "vectors": <str>}`; `vectors` is `on`, `reindex_needed`, `rebuild_unfinished`, `off` (vectors are disabled, or the last one could not be made or was refused) or `unknown` (no store open yet, or a remote embedder that was not asked yet) |
 | `GET` | `/version` | (none) | `{"version", "commit", "commit_source", "built_at", "built_at_source", "capabilities"}` |
 | `POST` | `/ingest` | `{"text": str, "agent": str, "project"?: str, "timestamp"?: number\|str, "role"?: str, "source_id"?: str, "session_id"?: str, "turn_index"?: int, "session_date"?: str}` | `{"archived": int, "agent": str, "project": str\|null, "data_dir": str, ...}` (adds `"vector_failures": int` and `"degraded": true` when the embedder fails). A `timestamp` that is not a number or an offset-aware ISO-8601 string is a `400`. A `session_id` over 200 characters or with control characters is left out of the stored turn, so session expansion cannot find it. A retried `source_id` on the same shelf reports a duplicate and writes nothing new. |
 | `POST` | `/ingest/batch` | `{"items": [{"text": str, "id"?: str, "metadata"?: obj}], "agent": str, "project"?: str}` | `{"ingested": int, "skipped": int, ...}` |

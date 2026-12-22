@@ -135,6 +135,7 @@ from .api import (
     search,
     list_projects,
     list_shelves,
+    store_stats,
     list_pending_decisions,
     resolve_pending_decision,
 )
@@ -299,6 +300,7 @@ __all__ = [
     "ProjectInfo",
     "list_projects",
     "list_shelves",
+    "store_stats",
     # Activation surfaces
     "service",
     "serve",

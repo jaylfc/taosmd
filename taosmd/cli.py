@@ -1285,6 +1285,15 @@ def _reconcile_cmd(args: argparse.Namespace) -> int:
             f"{status}"
             f"{readded_col}"
         )
+        if result.get("other_length") or result.get("unfinished"):
+            print(
+                f"  {result['agent']} needs `taosmd reindex --agent {result['agent']}`: "
+                + (
+                    f"{result['other_length']} vector(s) are from another embedder"
+                    if result.get("other_length")
+                    else "an earlier reindex did not finish"
+                )
+            )
         if not result["checked_ok"]:
             any_missing = True
 
@@ -1470,7 +1479,8 @@ def _reindex_cmd(args: argparse.Namespace) -> int:
         "note: reindex clears the agent's vector rows and rebuilds them from the "
         "zero-loss archive under the CURRENTLY configured embedder. Set "
         "vector_memory.embed_model to the target embedder (e.g. arctic-embed-s) "
-        "BEFORE running."
+        "and stop other taOSmd processes BEFORE running. Hidden memories stay "
+        "hidden. If it is cut short, run it again."
     )
 
     agent_names: list[str]
@@ -1484,9 +1494,18 @@ def _reindex_cmd(args: argparse.Namespace) -> int:
             print("No registered agents found.")
             return 0
 
+    from .vector_memory import StoreModeMismatch  # noqa: PLC0415
+
     any_mismatch = False
     for agent in agent_names:
-        result = asyncio.run(service.reindex(agent=agent, data_dir=data_dir, check=check))
+        try:
+            result = asyncio.run(
+                service.reindex(agent=agent, data_dir=data_dir, check=check)
+            )
+        except StoreModeMismatch as exc:
+            print(f"[reindex] {agent:<24} REFUSED: {exc}", file=sys.stderr)
+            any_mismatch = True
+            continue
         mode = "check" if check else "reindex"
         status = "ok" if result["reindexed_ok"] else "MISMATCH"
         print(
@@ -1495,6 +1514,7 @@ def _reindex_cmd(args: argparse.Namespace) -> int:
             f"vector={result['vector_before']}  "
             f"cleared={result['cleared']}  "
             f"re-added={result['readded']}  "
+            f"hidden={result.get('kept_hidden', 0)}  "
             f"{status}"
         )
         if not result["reindexed_ok"]:

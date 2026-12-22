@@ -768,8 +768,13 @@ def chunk_text(text: str, max_chars: int = 2000) -> list[str]:
 # Ingest pipeline
 # ---------------------------------------------------------------------------
 
-def _supersede_collection_rows(vmem, collection_id: str, file_path: str) -> int:
-    """Soft-supersede the active vector rows of one collection file.
+def _supersede_collection_rows(
+    vmem, collection_id: str, keep: dict[str, str | None]
+) -> int:
+    """Soft-supersede the active vector rows of some collection files.
+
+    ``keep`` maps each file path to the ``file_hash`` whose rows stay, or None
+    to hide them all.
 
     Zero-loss: rows are stamped ``valid_to`` (the existing supersede
     machinery) with a ``hidden_by: collection-reindex:<ts>`` marker in their
@@ -783,6 +788,8 @@ def _supersede_collection_rows(vmem, collection_id: str, file_path: str) -> int:
         "SELECT id, metadata_json FROM vector_memory WHERE valid_to IS NULL"
     ).fetchall()
     superseded = 0
+    if not keep:
+        return superseded
     for row in rows:
         try:
             meta = json.loads(row["metadata_json"])
@@ -793,7 +800,10 @@ def _supersede_collection_rows(vmem, collection_id: str, file_path: str) -> int:
             continue
         if user_md.get("collection_id") != collection_id:
             continue
-        if user_md.get("file_path") != file_path:
+        path = user_md.get("file_path")
+        if path not in keep:
+            continue
+        if keep[path] is not None and user_md.get("file_hash") == keep[path]:
             continue
         meta["hidden_by"] = marker
         vmem._conn.execute(
@@ -833,8 +843,8 @@ async def ingest_folder(
     """Walk a collection's source folder and index its documents.
 
     Incremental by content hash: files whose hash matches the stored state
-    are skipped; changed files get their old rows superseded (never deleted)
-    and their new chunks ingested; files that disappeared from the source,
+    are skipped; changed files get their new chunks ingested and then their old
+    rows superseded (never deleted); files that disappeared from the source,
     or whose content was emptied, are superseded too (and reported apart, as
     ``files_deleted`` and ``files_emptied``, because a vanished file and a
     blanked one call for different responses).
@@ -843,9 +853,13 @@ async def ingest_folder(
     metadata preservation come for free and every chunk lands in the
     zero-loss archive.
 
+    A file whose new chunks did not all get a vector keeps its old rows visible
+    and is tried again by the next run, whatever its content is by then.
+
     Sets the collection status to ``indexing`` for the duration, then
     ``ready`` (stats updated, ``last_indexed`` stamped) or ``error`` (the
-    failure recorded on the row). Raises on validation errors so a caller
+    failure recorded on the row; ``stats["files_failed"]`` counts files that
+    could not be stored). Raises on validation errors so a caller
     driving it synchronously still sees them.
     """
     from . import api as _api  # noqa: PLC0415 - avoid import cycle at module load
@@ -883,10 +897,21 @@ async def ingest_folder(
 
             stores = await _api._ensure_stores(data_dir)
             vmem = stores["vector"]
+            if vmem.vectors_disabled:
+                # Retiring old chunks now would hide them with nothing to
+                # replace them. Change nothing, so a later run retries.
+                from .vector_memory import StoreModeMismatch  # noqa: PLC0415
+
+                raise StoreModeMismatch(
+                    "vector writes are off because this store's embedder is not the "
+                    "one in use, so the collection was not indexed and its chunks "
+                    "are unchanged. The warning logged when the store was opened "
+                    "says how to fix it (often: install taosmd[onnx] and check the "
+                    "model files with scripts/setup.sh). Then index again."
+                )
 
             items: list[dict] = []
-            indexed: list[tuple[str, str]] = []
-            changed: list[str] = []
+            indexed: list[tuple[str, str, set[str]]] = []
             emptied: set[str] = set()
             unchanged = 0
             errors: list[str] = []
@@ -927,16 +952,17 @@ async def ingest_folder(
                 if chunks is None:
                     unchanged += 1
                     continue
-                if rel in prior:
-                    changed.append(rel)
                 # Parse front-matter from markdown files at index time.
                 fm: dict = {}
                 if abs_path.suffix.lower() in {".md", ".markdown"}:
                     fm = _parse_front_matter(str(abs_path))
+                chunk_ids: set[str] = set()
                 for i, chunk in enumerate(chunks):
                     chunk_id = hashlib.sha256(
                         f"{collection_id}:{rel}:{file_hash}:{i}".encode("utf-8")
                     ).hexdigest()
+                    if chunk.strip():  # a blank chunk never gets a vector
+                        chunk_ids.add(chunk_id)
                     chunk_md: dict = {
                         "collection_id": collection_id,
                         "file_path": rel,
@@ -954,7 +980,7 @@ async def ingest_folder(
                         "id": chunk_id,
                         "metadata": chunk_md,
                     })
-                indexed.append((rel, file_hash))
+                indexed.append((rel, file_hash, chunk_ids))
 
             # Everything that has to be retired this pass: files gone from
             # disk plus files still on disk whose content is now empty. They
@@ -963,23 +989,32 @@ async def ingest_folder(
             retired = sorted(set(prior) - seen)
             removed = [rel for rel in retired if rel not in emptied]
 
-            chunks_superseded = 0
-            for rel in [*changed, *retired]:
-                chunks_superseded += _supersede_collection_rows(vmem, collection_id, rel)
-
+            # New chunks first: old ones are hidden only once every chunk that
+            # replaces them can be found.
             if items:
                 result = await _api.ingest_batch(items, agent=collection_id, data_dir=data_dir)
+                stored = vmem.existing_source_ids(agent=collection_id)
             else:
                 result = {"ingested": 0, "skipped": 0}
+                stored = set()
+            failed = [rel for rel, _, ids in indexed if not ids <= stored]
+            done = {rel: file_hash for rel, file_hash, ids in indexed if ids <= stored}
+            chunks_superseded = _supersede_collection_rows(
+                vmem, collection_id, {**done, **dict.fromkeys(retired)}
+            )
 
-            for rel, file_hash in indexed:
+            for rel, file_hash in done.items():
                 store.set_file_state(collection_id, rel, file_hash)
+            for rel in failed:
+                # No content has this hash, so the next run reads the file again.
+                store.set_file_state(collection_id, rel, "")
             for rel in retired:
                 store.remove_file_state(collection_id, rel)
 
             now = time.time()
             stats = {
-                "files_indexed": len(indexed),
+                "files_indexed": len(done),
+                "files_failed": len(failed),
                 "files_unchanged": unchanged,
                 "files_deleted": len(removed),
                 "files_emptied": len(emptied),
@@ -994,7 +1029,16 @@ async def ingest_folder(
                 stats["vector_failures"] = result["vector_failures"]
                 stats["degraded"] = True
             store.set_stats(collection_id, stats)
-            store.set_status(collection_id, "ready", last_indexed=now)
+            if failed:
+                store.set_status(
+                    collection_id,
+                    "error",
+                    error=f"{len(failed)} file(s) could not be stored in vector search. "
+                    f"What was indexed of them before is unchanged, and the next run "
+                    f"tries them again.",
+                )
+            else:
+                store.set_status(collection_id, "ready", last_indexed=now)
             return stats
         except Exception as exc:
             store.set_status(collection_id, "error", error=f"{type(exc).__name__}: {exc}")
