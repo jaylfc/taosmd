@@ -463,8 +463,8 @@ def _shared_rows(install):
 
 
 def _same_words_in_two_projects(install, case):
-    """One hidden row, and which archived turn is its own is known only for
-    ``archive ids``."""
+    """One hidden row. Which archived turn is its own cannot be told for one
+    ``added directly``: it has no turn."""
     install.ingest("the same words", project="p1")
     vmem = install.vmem()
     if case == "added directly":
@@ -487,7 +487,7 @@ def _same_words_in_two_projects(install, case):
 
 @pytest.mark.parametrize(
     "case, sure",
-    [("added directly", False), ("older than archive ids", False), ("archive ids", True)],
+    [("added directly", False), ("older than archive ids", True), ("archive ids", True)],
 )
 def test_reconcile_after_a_reindex_cut_short_does_not_guess(install, monkeypatch, case, sure):
     vmem = _same_words_in_two_projects(install, case)
@@ -516,8 +516,9 @@ def test_reconcile_after_a_reindex_cut_short_does_not_guess(install, monkeypatch
     assert process_vector_state() == "on"
 
 
-def test_reconcile_leaves_the_turn_of_an_old_hidden_row_to_reindex(install, monkeypatch):
-    """Said once only: the row is that turn's own, but nothing in it says so."""
+def test_reconcile_finishes_once_the_old_hidden_row_has_its_id(install, monkeypatch):
+    """Only one turn can be the hidden row's, so the reindex writes its id into
+    the row before it is cut short, and reconcile can finish."""
     _hide_without_archive_id(install)
     before = install.rows()
 
@@ -529,11 +530,10 @@ def test_reconcile_leaves_the_turn_of_an_old_hidden_row_to_reindex(install, monk
         with pytest.raises(KeyboardInterrupt):
             install.reindex()
 
-    assert install.reconcile(repair=True)["unfinished"] is True
-    assert install.rows() == before  # every turn has its row, the hidden one too
+    assert install.reconcile(repair=True)["unfinished"] is False
+    assert install.rows() == before
     assert install.reindex()["reindexed_ok"] is True
     assert install.rows() == before
-    assert install.reconcile()["unfinished"] is False
 
 
 def test_reconcile_with_no_reindex_cut_short_still_adds_a_turn_with_the_same_words(install):

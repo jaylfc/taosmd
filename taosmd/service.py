@@ -283,8 +283,9 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
     was deliberately superseded (superseded rows count as present).
 
     Returns ``{"agent", "archive_turns", "vector_entries", "missing", "readded",
-    "checked_ok"}``. When ``repair=False`` this is a dry-run: ``readded`` is
-    always 0.
+    "checked_ok", "unclear_hidden"}``. ``unclear_hidden`` counts turns left out
+    because they cannot be told from a memory hidden by an early version. When
+    ``repair=False`` this is a dry-run: ``readded`` is always 0.
     """
     return await _api.reconcile(agent=agent, data_dir=data_dir, repair=repair)
 
@@ -301,8 +302,8 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
     re-run and is applied per-agent (live agents cut over one at a time).
 
     Returns ``{"agent", "archive_turns", "vector_before", "cleared", "readded",
-    "reindexed_ok"}``. When ``check=True`` this is a dry-run: ``cleared`` and
-    ``readded`` are 0 and nothing is modified.
+    "failed", "unclear_hidden", "reindexed_ok"}``. When ``check=True`` this is a
+    dry-run: ``cleared`` and ``readded`` are 0 and nothing is modified.
     """
     return await _api.reindex(agent=agent, data_dir=data_dir, check=check)
 

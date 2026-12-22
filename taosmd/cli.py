@@ -1250,6 +1250,13 @@ def _supersede_cmd(args) -> int:
     return 0
 
 
+_UNCLEAR_HIDDEN = (
+    "{} turns have the same words as a memory hidden by an early version and were "
+    "left out of vector search. They are still in the archive. See `taosmd supersede "
+    "--list-hidden`; restore the hidden row, then run reindex again."
+)
+
+
 def _reconcile_cmd(args: argparse.Namespace) -> int:
     """Handle ``taosmd reconcile``: compare archive to vector store and repair gaps."""
     import asyncio  # noqa: PLC0415
@@ -1275,7 +1282,10 @@ def _reconcile_cmd(args: argparse.Namespace) -> int:
     for agent in agent_names:
         result = asyncio.run(service.reconcile(agent=agent, data_dir=data_dir, repair=repair))
         mode = "check" if not repair else "repair"
-        status = "ok" if result["checked_ok"] else "MISSING"
+        if result["checked_ok"]:
+            status = "ok"
+        else:
+            status = "MISSING" if result["missing"] else "UNCLEAR"
         readded_col = f"  re-added={result['readded']}" if repair else ""
         print(
             f"[{mode}] {result['agent']:<24} "
@@ -1294,7 +1304,9 @@ def _reconcile_cmd(args: argparse.Namespace) -> int:
                     else "an earlier reindex did not finish"
                 )
             )
-        if not result["checked_ok"]:
+        if result["unclear_hidden"]:
+            print("  " + _UNCLEAR_HIDDEN.format(result["unclear_hidden"]))
+        if result["missing"]:
             any_missing = True
 
     if any_missing and not repair:
@@ -1507,7 +1519,12 @@ def _reindex_cmd(args: argparse.Namespace) -> int:
             any_mismatch = True
             continue
         mode = "check" if check else "reindex"
-        status = "ok" if result["reindexed_ok"] else "MISMATCH"
+        # Running it again cannot change what is left out as unclear.
+        unclear = result["unclear_hidden"]
+        only_unclear = bool(unclear) and not result["failed"] and (
+            not check or result["vector_before"] + unclear == result["archive_turns"]
+        )
+        status = "ok" if result["reindexed_ok"] else "UNCLEAR" if only_unclear else "MISMATCH"
         print(
             f"[{mode}] {result['agent']:<24} "
             f"archive={result['archive_turns']}  "
@@ -1517,7 +1534,9 @@ def _reindex_cmd(args: argparse.Namespace) -> int:
             f"hidden={result.get('kept_hidden', 0)}  "
             f"{status}"
         )
-        if not result["reindexed_ok"]:
+        if unclear:
+            print("  " + _UNCLEAR_HIDDEN.format(unclear))
+        if not result["reindexed_ok"] and not only_unclear:
             any_mismatch = True
 
     if check:

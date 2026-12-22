@@ -67,14 +67,17 @@ _AGENT_SQL = (
 #: Stores open in this process, for :func:`process_vector_state`.
 _OPEN_STORES: weakref.WeakSet = weakref.WeakSet()
 _OPEN_STORES_LOCK = threading.Lock()
-_VECTOR_STATES = ("on", "unknown", "reindex_needed", "rebuild_unfinished", "off")
+_VECTOR_STATES = (
+    "on", "unknown", "hidden_unclear", "reindex_needed", "rebuild_unfinished", "off",
+)
 
 
 def process_vector_state() -> str:
     """Worst vector state of any store open in this process, or ``unknown``.
 
     One of ``on``, ``unknown`` (a remote embedder that was not asked yet),
-    ``reindex_needed`` (some rows are from another embedder),
+    ``hidden_unclear`` (turns were left out because they cannot be told from a
+    hidden memory), ``reindex_needed`` (some rows are from another embedder),
     ``rebuild_unfinished`` (a reindex was interrupted) and ``off`` (vectors are
     disabled, or the last one could not be made or was refused). The word
     only, because it feeds the unauthenticated ``GET /health``.
@@ -1434,6 +1437,8 @@ class VectorMemory:
             )
             if json.loads(r["value"])["pending"]
         ]
+        if self.unclear_hidden():
+            self._repair_state = "hidden_unclear"
         if agents or untagged:
             self._repair_state = "reindex_needed"
         if pending:
@@ -1804,13 +1809,37 @@ class VectorMemory:
     def reindex_needed(self, agent: str) -> dict:
         """What :func:`taosmd.api.reindex` would repair for ``agent``.
 
-        ``{"other_length": rows from another embedder, "unfinished": bool}``.
+        ``{"other_length": rows from another embedder, "unfinished": bool,
+        "unclear_hidden": turns the last writing run left out as unclear}``.
         """
         state = self._read_meta(f"reindex:{agent}")
         return {
             "other_length": self._other_length_agents()[0].get(agent, 0),
             "unfinished": bool(state and json.loads(state)["pending"]),
+            "unclear_hidden": self.unclear_hidden().get(agent, 0),
         }
+
+    def unclear_hidden(self) -> dict[str, int]:
+        """``{agent: turns left out of vector search as unclear}``."""
+        return {
+            r["key"].partition(":")[2]: int(r["value"])
+            for r in self._conn.execute(
+                "SELECT key, value FROM store_meta WHERE key LIKE 'unclear:%'"
+            )
+        }
+
+    def set_unclear_hidden(self, agent: str, count: int) -> None:
+        """Remember how many of ``agent``'s turns are left out as unclear."""
+        if count == self.unclear_hidden().get(agent, 0):
+            return
+        if count:
+            self._write_meta(f"unclear:{agent}", str(count))
+        else:
+            self._conn.execute("DELETE FROM store_meta WHERE key = ?", (f"unclear:{agent}",))
+        self._conn.commit()
+        if self._repair_state == "hidden_unclear":
+            self._repair_state = "on"
+        self._report_unfinished(announce=False)
 
     def _row_lengths(self, skip_agent: str | None = None):
         """Yield the length of each readable stored vector, oldest first.
@@ -1939,14 +1968,18 @@ class VectorMemory:
             self._conn.commit()
         self._conn.execute("BEGIN IMMEDIATE")
 
-    async def begin_reindex(self, agent: str) -> tuple[list[dict], int]:
+    async def begin_reindex(
+        self, agent: str, spans: dict[int, int] | None = None
+    ) -> tuple[list[dict], int]:
         """Clear ``agent``'s visible rows and move its hidden ones to the embedder
         in use. Returns the rows that stay as ``{"id", "text", "span", "project",
         "hidden"}`` (see :meth:`_rows_that_stay`), and how many were cleared.
 
         Rows that stay are embedded first and only their vector is replaced: id,
         ``valid_to``, metadata and audit stay, so nothing hidden comes back and
-        a restore still works. All changes, including the store marker and the
+        a restore still works. ``spans`` is ``{hidden row id: archive id}`` for
+        hidden rows without one whose turn is certain; the id is written into
+        their metadata. All changes, including the store marker and the
         note that a rebuild is unfinished, are one transaction: if anything
         fails before it, nothing has changed. The caller then adds the archived
         turns again and calls :meth:`finish_reindex`.
@@ -1984,6 +2017,14 @@ class VectorMemory:
                     "UPDATE vector_memory SET embedding = ? WHERE id = ?",
                     [(self._encode(embedded[r["id"]])[0], r["id"]) for r in kept],
                 )
+                # Only a row that is still there, hidden and without an id.
+                self._conn.executemany(
+                    "UPDATE vector_memory SET metadata_json = "
+                    "json_set(metadata_json, '$.archive_span_id', ?) "
+                    f"WHERE id = ? AND {_AGENT_SQL} = ? AND valid_to IS NOT NULL "
+                    "AND json_extract(metadata_json, '$.archive_span_id') IS NULL",
+                    [(span, row_id, agent) for row_id, span in (spans or {}).items()],
+                )
                 cleared = self._conn.execute(
                     f"DELETE FROM vector_memory WHERE valid_to IS NULL AND {_AGENT_SQL} = ? "
                     "AND id NOT IN (SELECT value FROM json_each(?))",
@@ -2016,18 +2057,28 @@ class VectorMemory:
 
     def _rows_that_stay(self, agent: str) -> list[dict]:
         """The rows a reindex embeds where they are: every hidden one, and
-        visible ones with the text of a hidden row that records neither archive
-        id nor project. Which archived turn such a row belongs to cannot be
-        told, so clearing its twin could bring the wrong one back.
+        visible ones with the text (and project, when it records one) of a
+        hidden row that has no archive id. Which archived turn such a hidden row
+        belongs to cannot be told from it, so a visible twin is never cleared.
+        When an old row of that text records no project, every visible row with
+        the text stays, whatever its project.
         """
         rows = self._rows_of(agent, "valid_to IS NOT NULL")
-        unclear = {r["text"] for r in rows if r["span"] is None and r["project"] is None}
-        if unclear:
-            rows += self._rows_of(
+        old = {(r["text"], r["project"]) for r in rows if r["span"] is None}
+        if old:
+            visible = self._rows_of(
                 agent,
                 "valid_to IS NULL AND text IN (SELECT value FROM json_each(?))",
-                json.dumps(sorted(unclear)),
+                json.dumps(sorted({text for text, _ in old})),
             )
+            any_project = {text for text, project in old if project is None}
+            any_project |= {
+                r["text"] for r in visible if r["span"] is None and r["project"] is None
+            }
+            rows += [
+                r for r in visible
+                if r["text"] in any_project or (r["text"], r["project"]) in old
+            ]
         return rows
 
     def _rows_of(self, agent: str, where: str, *params) -> list[dict]:
