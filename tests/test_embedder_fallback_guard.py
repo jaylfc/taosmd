@@ -169,9 +169,16 @@ def test_missing_sentence_transformers_is_refused(tmp_path, monkeypatch):
     assert _state(tmp_path) == before
 
 
-def test_fresh_fallback_store_records_the_embedder_in_use(tmp_path, monkeypatch):
+@pytest.mark.parametrize("marker", [None, _MINILM], ids=["fresh", "empty-minilm"])
+def test_fallback_is_recorded_with_its_first_vector_not_at_open(
+    tmp_path, monkeypatch, marker
+):
+    """v0.5.43 refuses a marker naming another embedder before it archives."""
+    _seed(tmp_path, marker, [])
     _no_onnxruntime(monkeypatch)
     vm = _open(tmp_path)
+    assert _marker(vm) == marker
+    assert asyncio.run(vm.add("the first vector")) > 0
     assert _marker(vm) == f"{_BASE};dense_format=f32;embedder=qmd:qmd"
     asyncio.run(vm.close())
 
@@ -261,17 +268,6 @@ def test_cleared_store_takes_the_new_length(tmp_path):
     asyncio.run(vm.close())
 
 
-# -- An empty store is never refused under a fallback --------------------------
-
-
-def test_empty_store_under_fallback_opens_and_is_remarked(tmp_path, monkeypatch):
-    _seed(tmp_path, _MINILM, [])
-    _no_onnxruntime(monkeypatch)
-    vm = _open(tmp_path)
-    assert _marker(vm) == f"{_BASE};dense_format=f32;embedder=qmd:qmd"
-    asyncio.run(vm.close())
-
-
 # -- Through the API, a fallback never stops archiving -------------------------
 
 
@@ -328,12 +324,49 @@ def test_api_fallback_keeps_archiving_and_keyword_search(
     assert len(told) == 1, [r.getMessage() for r in told]
 
 
-def test_api_still_refuses_a_real_configuration_mismatch(api_stores, monkeypatch):
-    _seed(api_stores, f"{_BASE};dense_format=f32;embedder=arctic-embed-s", [_f32(384)])
+@pytest.mark.parametrize(
+    "marker",
+    [
+        f"{_BASE};dense_format=f32;embedder=arctic-embed-s",
+        f"{_BASE};dense_format=f32;embedder=qmd:qmd",
+        "late_interaction=1;binary_quant=0;dense_format=none;embedder=minilm-onnx",
+    ],
+    ids=["another-model", "the-fallback", "another-format"],
+)
+def test_api_archives_under_a_store_of_another_configuration(
+    api_stores, monkeypatch, caplog, marker
+):
+    _seed(api_stores, marker, [_f32(384)])
+    before = _state(api_stores)
     _install_model(api_stores)
     _working_onnx(monkeypatch)
-    with pytest.raises(StoreModeMismatch):
-        asyncio.run(api._ensure_stores(str(api_stores)))
+    data = str(api_stores)
+    out = asyncio.run(api.ingest("the walrus ate a pineapple", agent="a", data_dir=data))
+    hits = asyncio.run(api.search("pineapple walrus", agent="a", data_dir=data))
+    assert out["vector_failures"] == 1
+    assert _archived(api_stores) == ["the walrus ate a pineapple"]
+    assert any("pineapple" in h["text"] for h in hits), hits
+    assert _state(api_stores) == before
+    assert len(_reindex_advice(caplog)) == 1
+
+
+def test_api_archives_when_the_model_file_is_broken(api_stores, monkeypatch):
+    _seed(api_stores, _MINILM, [_f32(384)])
+    before = _state(api_stores)
+    _install_model(api_stores)
+    _working_onnx(monkeypatch)
+
+    def _broken(*args, **kwargs):
+        raise RuntimeError("INVALID_PROTOBUF: Protobuf parsing failed")
+
+    sys.modules["onnxruntime"].InferenceSession = _broken
+    data = str(api_stores)
+    out = asyncio.run(api.ingest("the walrus ate a pineapple", agent="a", data_dir=data))
+    assert out["vector_failures"] == 1
+    assert _archived(api_stores) == ["the walrus ate a pineapple"]
+    with pytest.raises(StoreModeMismatch, match="Protobuf parsing failed"):
+        asyncio.run(api.reindex(agent="a", data_dir=data))
+    assert _state(api_stores) == before
 
 
 # -- A refused vector never loses the archive row, or existing vectors ---------
@@ -473,7 +506,7 @@ def test_store_filled_by_the_fallback_keeps_vectors_on(
     marker = _BQ_MINILM if binary_quant else _MINILM
     _seed(tmp_path, marker, [_blob(768, binary_quant)] * 2)
     _no_onnxruntime(monkeypatch)
-    vm = _open(tmp_path, binary_quant=binary_quant, degrade_on_fallback=degrade)
+    vm = _open(tmp_path, binary_quant=binary_quant, degrade_on_mismatch=degrade)
     assert vm.vectors_disabled is False
     assert asyncio.run(vm.add("another from the fallback")) > 0
     assert len(asyncio.run(vm.search("another fallback", limit=5))) == 3
@@ -482,13 +515,10 @@ def test_store_filled_by_the_fallback_keeps_vectors_on(
     asyncio.run(vm.close())
 
 
-@pytest.mark.parametrize("model_files", [True, False], ids=["no-onnxruntime", "no-model"])
 def test_api_store_filled_by_the_fallback_keeps_vectors_on(
-    api_stores, monkeypatch, caplog, model_files
+    api_stores, monkeypatch, caplog
 ):
     _seed(api_stores, _MINILM, [_f32(768)] * 2)
-    if model_files:
-        _install_model(api_stores)
     _no_onnxruntime(monkeypatch)
     data = str(api_stores)
     vmem = asyncio.run(api._ensure_stores(data))["vector"]
@@ -504,6 +534,22 @@ def test_api_store_filled_by_the_fallback_keeps_vectors_on(
     )
     assert _marker(vmem) == _MINILM
     assert len(_reindex_advice(caplog)) == 1
+
+
+@pytest.mark.parametrize("rows", [0, 2], ids=["empty", "filled-by-the-fallback"])
+def test_api_says_vectors_are_off_when_nothing_can_embed(
+    api_stores, monkeypatch, caplog, rows
+):
+    """Model files without onnxruntime: the late fallback has no QMD client."""
+    _seed(api_stores, _MINILM, [_f32(768)] * rows)
+    _install_model(api_stores)
+    _no_onnxruntime(monkeypatch)
+    data = str(api_stores)
+    out = asyncio.run(api.ingest("the walrus ate a pineapple", agent="a", data_dir=data))
+    assert out["vector_failures"] == 1
+    assert asyncio.run(api._ensure_stores(data))["vector"].vectors_disabled is True
+    told = [r.getMessage() for r in caplog.records if "install taosmd[onnx]" in r.getMessage()]
+    assert len(told) == 1 and "are off" in told[0], told
 
 
 @pytest.mark.parametrize(
@@ -567,29 +613,6 @@ def test_recorded_embedder_with_an_unexpected_length_is_still_refused(
         asyncio.run(vm.add("an odd width"))
     assert _rows(vm) == before
     asyncio.run(vm.close())
-
-
-def test_per_agent_reindex_repairs_a_shared_store(api_stores, monkeypatch):
-    vmem, _ = _populated(api_stores, agents=("a", "b"), dim=768)
-    asyncio.run(vmem.close())
-    api._stores_cache.clear()
-    conn = sqlite3.connect(api_stores / "vector-memory.db")
-    conn.execute("UPDATE store_meta SET value = ?", (_MINILM,))
-    conn.commit()
-    conn.close()
-    _install_model(api_stores)
-    _working_onnx(monkeypatch)
-    data = str(api_stores)
-
-    for agent in ("a", "b"):
-        out = asyncio.run(api.reindex(agent=agent, data_dir=data))
-        assert out["readded"] == 1 and out["reindexed_ok"], out
-        # A part-repaired store still answers through the API.
-        asyncio.run(api.search("turn", agent="b", data_dir=data))
-
-    vmem = asyncio.run(api._ensure_stores(data))["vector"]
-    lengths = [len(base64.b64decode(r[2])) // 4 for r in _rows(vmem)]
-    assert lengths == [384, 384]
 
 
 def test_search_skips_the_rows_of_the_minority_length(tmp_path, monkeypatch):

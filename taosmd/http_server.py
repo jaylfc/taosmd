@@ -1585,6 +1585,8 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                             404, {"error": "dashboard disabled (managed_by=taos)"}
                         )
                 elif method == "GET" and path == "/health":
+                    from .vector_memory import process_vector_state  # noqa: PLC0415
+
                     # "status" and "version" are the existing contract (taOS and
                     # the dashboard consume both); "commit" and "commit_source"
                     # mirror GET /version; "capabilities" is additive.
@@ -1604,6 +1606,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                             "sealing": keywrap.process_sealing_state(),
                             # Yes or no: a secret was blanked for good since start.
                             "sealing_redacted": keywrap.process_redacted(),
+                            # Can vector search see every memory (on,
+                            # reindex_needed, rebuild_unfinished, off, unknown)?
+                            "vectors": process_vector_state(),
                         },
                     )
                 elif method == "GET" and path == "/version":

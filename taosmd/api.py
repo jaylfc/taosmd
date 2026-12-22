@@ -226,10 +226,10 @@ async def _ensure_stores(data_dir=None) -> dict:
             late_interaction=bool(vm_cfg.get("late_interaction", False)),
             colbert_model=vm_cfg.get("colbert_model", "") or "",
             data_dir=str(path),
-            # A fallback must never stop archiving: the store then opens with
-            # vectors off rather than raising.
+            # Nothing about the vectors may stop archiving: the store then
+            # opens with vectors off rather than raising.
             requested_embed_mode=configured_mode,
-            degrade_on_fallback=True,
+            degrade_on_mismatch=True,
         )
         await vmem.init()
         kg = TemporalKnowledgeGraph(db_path=str(path / "knowledge-graph.db"))
@@ -1688,7 +1688,12 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
             "missing": int,         # archive turns absent from the vector store
             "readded": int,         # entries re-added (0 when repair=False)
             "checked_ok": bool,     # True when missing == 0
+            "other_length": int,    # the agent's vectors from another embedder
+            "unfinished": bool,     # True when a reindex of it was cut short
         }``
+
+        ``other_length`` rows are not found by vector search; :func:`reindex`
+        repairs them, reconcile does not.
     """
     import json as _json
     from collections import Counter
@@ -1789,6 +1794,11 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
                     readded += 1
 
     vector_total = sum(vector_counter.values())
+    needed = vmem.reindex_needed(agent)
+    if repair and needed["unfinished"] and readded == total_missing:
+        # Every archived turn has a vector again: the cut-short reindex is done.
+        vmem.finish_reindex(agent, _last_span(rows))
+        needed["unfinished"] = False
     return {
         "agent": agent,
         "archive_turns": sum(archive_counter.values()),
@@ -1796,7 +1806,12 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
         "missing": total_missing,
         "readded": readded,
         "checked_ok": total_missing == 0,
+        **needed,
     }
+
+
+def _last_span(rows: list[dict]) -> int:
+    return max((r["id"] for r in rows if isinstance(r.get("id"), int)), default=-1)
 
 
 async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
@@ -1805,8 +1820,17 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
     Switching embedders (e.g. MiniLM -> arctic-embed-s) produces an incompatible
     vector space: a store embedded under the old model cannot be queried with the
     new model. The append-only archive is the source of truth, so the safe,
-    re-runnable fix is to clear the agent's vector rows and re-add every archive
-    turn, which re-embeds each one under the *currently configured* embedder.
+    re-runnable fix is to clear the agent's visible vector rows and re-add every
+    archive turn, which re-embeds each one under the *currently configured*
+    embedder.
+
+    Hidden rows (superseded, archived shelves, retired collection chunks) stay
+    hidden: they are re-embedded where they are and their turns are not added
+    again. Rows with no archived turn behind them are not rebuilt.
+
+    If it is cut short, the store remembers that; run it again to finish. Stop
+    other taosmd processes first: one that still runs the old embedder keeps
+    archiving, but it cannot write vectors to the rebuilt store.
 
     This is per-agent so live agents can be cut over one at a time. The archive
     is never modified, so a reindex can always be re-run.
@@ -1825,10 +1849,19 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
             "vector_before": int,   # agent's vector entries before reindex (incl. superseded)
             "cleared": int,         # rows deleted (0 when check=True)
             "readded": int,         # rows re-embedded and re-added (0 when check=True)
-            "reindexed_ok": bool,   # True when post-reindex active entries == archive turns
+            "kept_hidden": int,     # rows that were hidden and still are
+            "reindexed_ok": bool,   # True when every archived turn has a visible
+                                    # row or a hidden one
         }``
+
+    Raises:
+        StoreModeMismatch: The rows cannot be rebuilt now, for example because
+            the configured embedder did not load. Nothing was cleared.
     """
     import json as _json
+    from collections import Counter
+
+    from taosmd.secret_filter import redact_secrets
 
     if not agent:
         raise ValueError("agent name is required")
@@ -1839,27 +1872,27 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
 
     from taosmd.archive import EVENT_CONVERSATION
 
-    # --- Collect the agent's archive turns (source of truth) ------------
-    rows = await archive.query(
-        event_type=EVENT_CONVERSATION,
-        agent_name=agent,
-        limit=1_000_000,
-    )
-    archive_turns: list[tuple[dict, dict]] = []  # (data, row) for re-embed
-    for row in rows:
-        try:
-            data = _json.loads(row.get("data_json", "{}"))
-        except (_json.JSONDecodeError, TypeError):
-            data = {}
-        text = str(data.get("content", "")).strip()
-        if not text:
-            continue
-        # Keep the index row alongside the parsed data: the project scope and
-        # archive span id live on the row, not in data_json, and both must be
-        # carried onto the rebuilt vector row (mirrors reconcile()).
-        archive_turns.append((data, row))
+    async def _archive_turns() -> list[tuple[dict, dict]]:
+        """The agent's archive turns (source of truth) as (data, row)."""
+        rows = await archive.query(
+            event_type=EVENT_CONVERSATION,
+            agent_name=agent,
+            limit=1_000_000,
+        )
+        turns = []
+        for row in rows:
+            try:
+                data = _json.loads(row.get("data_json", "{}"))
+            except (_json.JSONDecodeError, TypeError):
+                data = {}
+            # Keep the index row alongside the parsed data: the project scope
+            # and archive span id live on the row, not in data_json, and both
+            # must be carried onto the rebuilt vector row (mirrors reconcile()).
+            if str(data.get("content", "")).strip():
+                turns.append((data, row))
+        return turns
 
-    archive_count = len(archive_turns)
+    archive_turns = await _archive_turns()
 
     # --- Count the agent's current vector entries (incl. superseded) ----
     vector_before = 0
@@ -1869,21 +1902,44 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
     if check:
         return {
             "agent": agent,
-            "archive_turns": archive_count,
+            "archive_turns": len(archive_turns),
             "vector_before": vector_before,
             "cleared": 0,
             "readded": 0,
-            "reindexed_ok": vector_before == archive_count,
+            "kept_hidden": len(vmem._hidden_rows(agent)),
+            "reindexed_ok": vector_before == len(archive_turns),
         }
 
-    # --- Clear the agent's vector rows, then rebuild from the archive ---
-    if vector_before:
-        await vmem.check_can_replace(agent)
-    cleared = await vmem.clear(agent=agent)
+    if not vector_before and not archive_turns:
+        return {
+            "agent": agent,
+            "archive_turns": 0,
+            "vector_before": 0,
+            "cleared": 0,
+            "readded": 0,
+            "kept_hidden": 0,
+            "reindexed_ok": True,
+        }
 
-    readded = 0
-    for data, row in archive_turns:
+    # --- Clear the agent's visible rows, then rebuild from the archive ---
+    hidden = await vmem.begin_reindex(agent)
+    # Read again now that the old rows are gone: a turn another process stored
+    # in between lost its vector to the clear and must be in this list. One it
+    # stores from here on is matched by its archive id, so it is not doubled.
+    archive_turns = await _archive_turns()
+    # Hidden rows older than archive ids are matched to a turn by their text.
+    hidden_texts = Counter(r["text"] for r in hidden if r["span"] is None)
+
+    readded = failed = 0
+    for data, row in reversed(archive_turns):  # oldest first, as ingested
+        if row.get("id") in vmem.archived_rows(agent):
+            continue
         text = str(data.get("content", "")).strip()
+        if hidden_texts:
+            stored_text = redact_secrets(text)[0]
+            if hidden_texts[stored_text] > 0:
+                hidden_texts[stored_text] -= 1
+                continue
         meta: dict = {"agent": agent}
         # Propagate role and timestamp from the archive entry where available,
         # mirroring the metadata reconstruction used by reconcile().
@@ -1912,22 +1968,22 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         span_id = row.get("id")
         if isinstance(span_id, int) and span_id >= 0:
             meta["archive_span_id"] = span_id
-        added_id = await _add_vector(vmem, text, meta)
-        if added_id != -1:
+        if await _add_vector(vmem, text, meta) == -1:
+            failed += 1
+        else:
             readded += 1
 
-    # --- Verify: active entries for the agent now match archive turns ---
-    active_after = 0
-    async for _text, _meta in vmem.iter_entries(agent=agent, include_superseded=False):
-        active_after += 1
+    if not failed:
+        vmem.finish_reindex(agent, _last_span([row for _, row in archive_turns]))
 
     return {
         "agent": agent,
-        "archive_turns": archive_count,
+        "archive_turns": len(archive_turns),
         "vector_before": vector_before,
-        "cleared": cleared,
+        "cleared": vector_before - len(hidden),
         "readded": readded,
-        "reindexed_ok": active_after == archive_count,
+        "kept_hidden": len(hidden),
+        "reindexed_ok": failed == 0,
     }
 
 

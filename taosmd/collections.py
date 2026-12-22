@@ -889,10 +889,11 @@ async def ingest_folder(
                 from .vector_memory import StoreModeMismatch  # noqa: PLC0415
 
                 raise StoreModeMismatch(
-                    "vector writes are off because the store's embedder could not "
-                    "be loaded, so the collection was not indexed and its chunks "
-                    "are unchanged. To fix, install taosmd[onnx] and check the "
-                    "model files (scripts/setup.sh), then index again."
+                    "vector writes are off because this store's embedder is not the "
+                    "one in use, so the collection was not indexed and its chunks "
+                    "are unchanged. The warning logged when the store was opened "
+                    "says how to fix it (often: install taosmd[onnx] and check the "
+                    "model files with scripts/setup.sh). Then index again."
                 )
 
             items: list[dict] = []
