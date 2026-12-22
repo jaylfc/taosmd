@@ -374,6 +374,35 @@ def _find_archive_row_by_source_id(
     return None
 
 
+def _archived_without_vector(archive, vmem, agent: str) -> dict[str, dict]:
+    """``{source_id: archive row}`` of ``agent``'s batch items that never got a
+    vector, so a batch sent again does not archive them a second time.
+
+    An item whose vector row is hidden is left out: sending it again is how
+    retired content comes back.
+    """
+    have = vmem.archived_rows(agent, fresh=True)
+    out: dict[str, dict] = {}
+    for row in archive._conn.execute(
+        "SELECT id, project, data_json FROM archive_index "
+        "WHERE event_type = 'conversation' AND agent_name = ? ORDER BY id",
+        (agent,),
+    ):
+        if row["id"] in have:
+            continue
+        try:
+            data = json.loads(row["data_json"] or "{}")
+        except (json.JSONDecodeError, TypeError):
+            continue
+        user_md = data.get("metadata") if isinstance(data, dict) else None
+        if isinstance(user_md, dict) and isinstance(user_md.get("source_id"), str):
+            out.setdefault(
+                user_md["source_id"],
+                {"id": row["id"], "project": row["project"], "data": data},
+            )
+    return out
+
+
 def _coerce_event_ts(value) -> float:
     """Coerce an event timestamp to a float epoch-seconds UTC value.
 
@@ -674,7 +703,10 @@ async def ingest_batch(
         empty ones; duplicates are not re-archived. When one or more vector
         writes fail (embedder down), ``"vector_failures": int`` and
         ``"degraded": True`` are added: the items are safe in the archive but
-        not searchable until :func:`reconcile` repairs the gap.
+        not searchable until :func:`reconcile` repairs the gap. An item sent
+        again after that is not archived again: only its vector is tried, and
+        it counts as ``ingested`` if that works, else as ``skipped`` and in
+        ``vector_failures``.
 
     Raises:
         ValueError: On a structurally invalid request (bad agent, items not
@@ -703,6 +735,7 @@ async def ingest_batch(
     ensure_agent(agent, data_dir=data_dir)
 
     seen = stores["vector"].existing_source_ids(agent=agent)
+    archived: dict[str, dict] | None = None  # read once, at the first new id
     ingested = 0
     skipped = 0
     vector_failures = 0
@@ -710,8 +743,20 @@ async def ingest_batch(
         raw_text = item["text"]
         sid = item.get("id")
 
+        earlier = None
+        if sid and sid not in seen:
+            if archived is None:
+                archived = _archived_without_vector(
+                    stores["archive"], stores["vector"], agent
+                )
+            earlier = archived.get(sid)
+
         # Archive every item (zero-loss), but skip re-archiving duplicate ids
-        if not (sid and sid in seen):
+        if earlier is not None:
+            # The archive has it, so its vector is made from what is archived.
+            span_id = earlier["id"]
+            raw_text = str(earlier["data"].get("content", ""))
+        elif not (sid and sid in seen):
             user_md = dict(item.get("metadata") or {})
             if sid:
                 user_md["source_id"] = sid
@@ -741,16 +786,28 @@ async def ingest_batch(
         user_md = dict(item.get("metadata") or {})
         if sid:
             user_md["source_id"] = sid
+        row_project = project
+        if earlier is not None:
+            user_md, row_project = earlier["data"]["metadata"], earlier["project"]
         meta: dict = {"agent": agent, "metadata": user_md}
-        if project:
-            meta["project"] = project
+        if row_project:
+            meta["project"] = row_project
         # Provenance: same archive-span linkage as the single ingest path, so
         # batch-ingested rows are gate-visible and reconcile/verify can trace
         # them back to their archive row.
         if isinstance(span_id, int) and span_id >= 0:
             meta["archive_span_id"] = span_id
-        if await _add_vector(stores["vector"], text, meta) == -1:
+        stored = await _add_vector(stores["vector"], text, meta) != -1
+        if not stored:
             vector_failures += 1
+        if earlier is not None:
+            # Its claims were extracted when it was archived.
+            seen.add(sid)
+            if stored:
+                ingested += 1
+            else:
+                skipped += 1
+            continue
         # Claims layer, same as single ingest: extract facts tagged with the
         # backing archive span; stored unverified for the async verify-pass.
         if "claims" in stores and isinstance(span_id, int) and span_id >= 0:
@@ -783,7 +840,7 @@ async def ingest_batch(
             "taosmd ingest_batch: %d/%d vector writes failed (embed backend %s); "
             "items are archived and recoverable via reconcile",
             vector_failures,
-            ingested,
+            len(items),
             stores["vector"]._embedder_identity(),
         )
         result["vector_failures"] = vector_failures
@@ -1788,16 +1845,19 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
         # carry its own row's span and metadata: stamping N copies with one
         # representative row would collapse distinct provenance onto a
         # single span.
+        #
+        # Only turns whose archive id has no vector row: a repeated text may
+        # have one for some of its turns. Of those the newest are the missing
+        # ones, because a vector row without an archive id is an old one.
+        have = vmem.archived_rows(agent, fresh=True)
+        known = set(have.values())
         text_to_rows: dict[str, list[tuple[dict, dict]]] = {}
         for text, data, row in archive_texts:
-            text_to_rows.setdefault(text, []).append((data, row))
+            if row.get("id") not in have:
+                text_to_rows.setdefault(text, []).append((data, row))
 
         for text, count in missing.items():
-            rows_for_text = text_to_rows.get(text, [({}, {})])
-            for i in range(count):
-                data, row = (
-                    rows_for_text[i] if i < len(rows_for_text) else rows_for_text[-1]
-                )
+            for data, row in text_to_rows.get(text, [])[-count:]:
                 meta: dict = {"agent": agent}
                 # Propagate role and timestamp from the archive entry where available.
                 if "role" in data:
@@ -1825,7 +1885,8 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
                 if isinstance(span_id, int) and span_id >= 0:
                     meta["archive_span_id"] = span_id
                 added_id = await _add_vector(vmem, text, meta)
-                if added_id != -1:
+                if added_id != -1 and added_id not in known:
+                    known.add(added_id)
                     readded += 1
 
     vector_total = sum(vector_counter.values())
@@ -1957,7 +2018,7 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         }
 
     # --- Clear the agent's visible rows, then rebuild from the archive ---
-    hidden = await vmem.begin_reindex(agent)
+    hidden, cleared = await vmem.begin_reindex(agent)
     # Read again now that the old rows are gone: a turn another process stored
     # in between lost its vector to the clear and must be in this list. One it
     # stores from here on is matched by its archive id, so it is not doubled.
@@ -2015,7 +2076,7 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         "agent": agent,
         "archive_turns": len(archive_turns),
         "vector_before": vector_before,
-        "cleared": vector_before - len(hidden),
+        "cleared": cleared,
         "readded": readded,
         "kept_hidden": len(hidden),
         "reindexed_ok": failed == 0,

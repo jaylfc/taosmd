@@ -6,7 +6,7 @@
 
   WHAT: the store is checked after the embedder has really loaded. When its vectors do not belong to the embedder in use, no vector is written and nothing stored is changed. `add()` also refuses a vector whose length differs from the ones already stored.
 
-- The HTTP server, MCP, CLI and the `taosmd.api` functions never refuse a turn because of the vectors. The store opens with vector writes and vector search off, logs one warning that says what to do, and archives every turn. Search then uses keywords, the archive and the knowledge graph. Turns taken in meanwhile are counted in `vector_failures`. This covers an embedder that does not load, a broken model file, another configured embedder and another storage format. `VectorMemory.init()` called directly still raises `StoreModeMismatch`.
+- The HTTP server, MCP, CLI and the `taosmd.api` functions never refuse a turn because of the vectors. The store opens with vector writes and vector search off, logs one warning that says what to do, and archives every turn. Search then uses keywords, the archive and the knowledge graph. Turns taken in meanwhile are counted in `vector_failures`. This covers an embedder that does not load, a broken model file, another configured embedder, another storage format, and a store that does not record its embedder while none of its vectors has the length of the one in use. `VectorMemory.init()` called directly still raises `StoreModeMismatch`.
 
 - `taosmd reindex` keeps hidden memories hidden. Before, a rebuild brought back everything hidden with `taosmd supersede`, the rows of an archived shelf and the retired chunks of a collection. Now they are re-embedded where they are, keep their id and audit history, and can still be restored. The output has a new `hidden=` count (`kept_hidden` in Python and HTTP).
 
@@ -16,11 +16,19 @@
 
 - `reindex` checks the embedder before it clears anything. If the rows cannot be rebuilt it changes nothing, prints `REFUSED` with the reason and exits 1.
 
+- When another process moves the store to another embedder, a process that still runs the old one notices at its next write or search. It logs one warning, turns its vectors off until it is restarted, and keeps archiving. It cannot run `reindex` either.
+
 - Indexing a collection while vectors are off is refused with an error. Old chunks stay visible, the collection shows `error`, and a later run tries again.
+
+- A changed document no longer disappears from search when its new text cannot get a vector. New chunks are stored first and the old ones are hidden only when all of the new ones are in. Otherwise the old text stays, the collection shows `error`, `files_failed` in its stats counts those files, and the next run tries them again.
+
+- A batch sent again with the same ids (`POST /ingest/batch`) after its vectors could not be stored is not archived a second time. Only the vector is tried again: the item counts as `ingested` when that works, else as `skipped` and in `vector_failures`.
+
+- `taosmd reconcile` restores the right turn when the same text was said more than once, and `readded` counts only vectors that were really added.
 
 ### Added
 
-- `GET /health` has a `vectors` field: `on`, `reindex_needed` (some memories have vectors of another embedder), `rebuild_unfinished`, `off`, or `unknown` (no store open yet). `status` is unchanged.
+- `GET /health` has a `vectors` field: `on`, `reindex_needed` (some memories have vectors of another embedder), `rebuild_unfinished`, `off` (vectors are disabled, or the last one could not be made or was refused), or `unknown` (no store open yet, or a remote embedder that was not asked yet). `status` is unchanged.
 - `taosmd reconcile` reports `other_length` (vectors of the agent that come from another embedder) and `unfinished`, and prints the `reindex` command when it is needed. With repair it also finishes a `reindex` that was cut short.
 
 ### What to do when a warning appears
@@ -49,4 +57,4 @@ If the change was not wanted, set the old embedder again instead. Nothing was ch
 - While vectors are off, turns taken in meanwhile are found through the archive and the knowledge graph, not by keyword search over vector rows.
 - Until every agent is reindexed, the store holds two vector lengths, and vector search does not find the memories of the agents still to do. If those are the majority, vector search fails for the agents already done; `taosmd.api.search` then answers from its other sources and a direct `VectorMemory.search()` raises `ValueError`, as in earlier versions.
 - Rows added directly through `VectorMemory.add()` with no archived turn are removed by `reindex` and not rebuilt, unless they are hidden. Rows with no agent are not touched.
-- A process that was already running with the old embedder keeps archiving after the rebuild, but it cannot write vectors until it is restarted.
+- A process that was already running with the old embedder keeps archiving after the rebuild, but it cannot write or search vectors until it is restarted.
