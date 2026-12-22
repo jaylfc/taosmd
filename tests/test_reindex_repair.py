@@ -541,8 +541,8 @@ def test_a_process_on_the_fallback_cannot_write_into_a_repaired_store(install, m
             install.open()
             assert install.reindex("a")["reindexed_ok"] is True
         before = install.rows()
-        with pytest.raises(StoreModeMismatch, match="another process"):
-            run(stale.add("written after the repair", {"agent": "b"}))
+        assert run(stale.add("written after the repair", {"agent": "b"})) == -1
+        assert stale.vector_state == "off"
         assert install.rows() == before
         run(stale.close())
         # Back to the start for the second marker.

@@ -606,11 +606,11 @@ def test_unnamed_marker_over_other_lengths_stays_refused_after_reopen(
 ):
     _seed(tmp_path, marker, [encode([0.25] * 768) if encode else _f32(768)] * 2)
     _working_onnx(monkeypatch)
+    before = _state(tmp_path)
     for _ in range(2):
-        vm = _open(tmp_path)
-        with pytest.raises(StoreModeMismatch, match="384.*768"):
-            asyncio.run(vm.add("the configured width"))
-        asyncio.run(vm.close())
+        with pytest.raises(StoreModeMismatch, match="does not record its embedder"):
+            _open(tmp_path)
+        assert _state(tmp_path) == before
 
 
 def test_recorded_embedder_with_an_unexpected_length_is_still_refused(
