@@ -1170,6 +1170,10 @@ class VectorMemory:
                 out[k] = v
         return out
 
+    @staticmethod
+    def _without_embedder(sig: str) -> str:
+        return ";".join(p for p in sig.split(";") if not p.startswith("embedder="))
+
     def _read_meta(self, key: str) -> str | None:
         row = self._conn.execute(
             "SELECT value FROM store_meta WHERE key = ?", (key,)
@@ -1235,9 +1239,10 @@ class VectorMemory:
 
         "Off" raises StoreModeMismatch unless ``degrade_on_mismatch`` is set.
 
-        Under a fallback an empty store's marker is left alone until the first
-        vector is stored (see :meth:`_claim_store`): an older version refuses a
-        marker that names another embedder, before it archives anything.
+        Under a fallback an empty store's marker does not name the fallback
+        until the first vector is stored (see :meth:`_claim_store`): an older
+        version refuses a marker that names another embedder, before it
+        archives anything.
         """
         name = Path(self._db_path).name
         recorded = self._read_meta("mode")
@@ -1281,6 +1286,10 @@ class VectorMemory:
             conflict = {k: v for k, v in conflict.items() if k != "embedder"}
             if fell_back and not conflict:
                 self._marker_on_write = True
+                if recorded is None:
+                    # The format is certain already, and rows can arrive
+                    # without add() (sync merge). No version refuses this.
+                    self._write_meta("mode", self._without_embedder(current))
                 return
         elif has_rows and recorded is None and (
             self.late_interaction or self.binary_quant
@@ -1356,9 +1365,7 @@ class VectorMemory:
                 )
             )
         ):
-            current = ";".join(
-                part for part in current.split(";") if not part.startswith("embedder=")
-            )
+            current = self._without_embedder(current)
         if recorded != current:  # new, or compatible but older
             self._write_meta("mode", current)
         self._report_unfinished(announce)
@@ -1945,7 +1952,14 @@ class VectorMemory:
         state = json.loads(state)
         if not state["pending"] and span > state["upto"]:
             return None
-        return self.archived_rows(agent).get(span)
+        row_id = self.archived_rows(agent).get(span)
+        if row_id is not None and not self._conn.execute(
+            "SELECT 1 FROM vector_memory WHERE id = ?", (row_id,)
+        ).fetchone():
+            # Deleted on this connection, which data_version does not show.
+            self._spans.pop(agent, None)
+            row_id = self.archived_rows(agent).get(span)
+        return row_id
 
     def _claim_store(self, length: int) -> None:
         """Check that a vector of ``length`` may be written now.

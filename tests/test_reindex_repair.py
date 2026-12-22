@@ -289,6 +289,18 @@ def test_reindex_with_the_same_embedder_does_not_bring_hidden_rows_back(
     assert install.found() == ["my daughter lives at 9 New Road in York"]
 
 
+def test_a_vector_deleted_after_a_reindex_is_really_restored(install, monkeypatch):
+    _model_arrives(install, monkeypatch)
+    install.ingest("turn one")
+    install.ingest("turn two")
+    install.reindex("a")
+    conn = install.vmem()._conn
+    conn.execute("DELETE FROM vector_memory WHERE text = 'turn one'")
+    conn.commit()
+    assert install.reconcile("a", repair=True)["readded"] == 1
+    assert set(install.rows()) == {"turn one", "turn two"}
+
+
 def _token_embed(self, dim):
     async def _embed(text, task="search_document"):
         return [[0.5] * dim, [0.25] * dim]

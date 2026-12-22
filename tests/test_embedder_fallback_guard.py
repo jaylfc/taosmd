@@ -177,7 +177,7 @@ def test_fallback_is_recorded_with_its_first_vector_not_at_open(
     _seed(tmp_path, marker, [])
     _no_onnxruntime(monkeypatch)
     vm = _open(tmp_path)
-    assert _marker(vm) == marker
+    assert _marker(vm) == (marker or f"{_BASE};dense_format=f32")
     assert asyncio.run(vm.add("the first vector")) > 0
     assert _marker(vm) == f"{_BASE};dense_format=f32;embedder=qmd:qmd"
     asyncio.run(vm.close())
