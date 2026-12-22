@@ -420,6 +420,8 @@ async def answer_context(
             raise ValueError(f"cannot read 'now' as a date: {now!r}")
 
     available = budget_tokens
+    # Once, so that search and the session read below use the same stores.
+    data_dir = _api._resolve_data_dir(data_dir)
 
     hits = await _api.search(
         query,

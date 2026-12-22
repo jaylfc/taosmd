@@ -42,9 +42,9 @@ logger = logging.getLogger(__name__)
 _DEFAULT_DATA_DIR = os.path.expanduser("~/.taosmd")
 _stores_lock = asyncio.Lock()
 _stores_cache: dict[str, dict] = {}
-# The (data dir, stores) pairs the running search / ingest holds; close_stores
-# waits for them before closing anything.
-_held_stores: contextvars.ContextVar[list | None] = contextvars.ContextVar(
+# The stores the running search / ingest holds; close_stores waits for them
+# before closing anything.
+_held_stores: contextvars.ContextVar[_HoldScope | None] = contextvars.ContextVar(
     "taosmd_held_stores", default=None
 )
 # One lock per (data_dir, agent) serialises the ingest check-then-write so two
@@ -176,32 +176,63 @@ def _resolve_onnx_path(data_dir: str, model_name: str = "minilm-onnx") -> str | 
     return None
 
 
+class _HoldScope:
+    """The stores one running operation holds, and the task that runs it."""
+
+    def __init__(self, inherited=()):
+        self.task = asyncio.current_task()
+        self.open = True
+        self.held: list = []
+        for resolved, stores in inherited:
+            self.hold(resolved, stores)
+
+    def hold(self, resolved: str, stores: dict) -> None:
+        stores["in_flight"] = stores.get("in_flight", 0) + 1
+        self.held.append((resolved, stores))
+
+    def release(self) -> None:
+        self.open = False
+        for _, stores in self.held:
+            stores["in_flight"] -= 1
+
+
+def _open_scope() -> _HoldScope | None:
+    """The current scope, unless the operation that owned it has ended.
+
+    A task started inside an operation inherits its context and can outlive it.
+    """
+    scope = _held_stores.get()
+    return scope if scope is not None and scope.open else None
+
+
 def _holds_stores(fn):
     """Make :func:`close_stores` wait until ``fn`` is done with its stores."""
 
     @functools.wraps(fn)
     async def wrapper(*args, **kwargs):
-        if _held_stores.get() is not None:
+        outer = _open_scope()
+        if outer is not None and outer.task is asyncio.current_task():
             return await fn(*args, **kwargs)
-        held: list = []
-        token = _held_stores.set(held)
+        # A child task counts for itself, since it may outlive its parent. It
+        # starts with the parent's stores: going to the lock for them would
+        # deadlock against a close that is waiting for the parent.
+        scope = _HoldScope(outer.held if outer is not None else ())
+        token = _held_stores.set(scope)
         try:
             return await fn(*args, **kwargs)
         finally:
             # Count down first: reset() raises if an abandoned coroutine is
             # finalised from another context, and the count must still drop.
-            for _, stores in held:
-                stores["in_flight"] -= 1
+            scope.release()
             _held_stores.reset(token)
 
     return wrapper
 
 
 def _hold(resolved: str, stores: dict) -> dict:
-    held = _held_stores.get()
-    if held is not None:
-        stores["in_flight"] = stores.get("in_flight", 0) + 1
-        held.append((resolved, stores))
+    scope = _open_scope()
+    if scope is not None:
+        scope.hold(resolved, stores)
     return stores
 
 
@@ -214,7 +245,8 @@ async def _ensure_stores(data_dir=None) -> dict:
     resolved = _resolve_data_dir(data_dir)
     # An operation that already holds these stores keeps using them: going to
     # the lock here would deadlock against a close that is waiting for it.
-    for key, stores in _held_stores.get() or ():
+    scope = _open_scope()
+    for key, stores in scope.held if scope is not None else ():
         if key == resolved:
             return stores
     cached = _stores_cache.get(resolved)

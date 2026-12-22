@@ -24,18 +24,21 @@
   ```
 
   `search`, `answer_context`, `ingest` and `ingest_batch` calls that are
-  already running are waited for. If one store fails to close, the others
-  are still closed, the entry is dropped and the first error is raised.
+  already running are waited for, including ones a running call started in the
+  background. If one store fails to close, the others are still closed, the
+  entry is dropped and the first error is raised.
 
   Upgrade/rollback: additive. Nothing on disk changes; rolling back only
   removes the function.
 
   Limitations: there is no timeout, and one stuck call also holds up every
   first open of any data dir. Bound it with `asyncio.wait_for` if that
-  matters; cancelling while it waits closes nothing. The caller must make sure nothing else is using the stores: other
-  taosmd or service calls, background collection indexing, or a store object
-  taken from them. Call it on the thread and event loop that use the stores
+  matters; cancelling while it waits closes nothing. The caller must make sure
+  nothing else is using the stores: other taosmd or service calls, background
+  collection indexing, or a store object taken from them. Call it on the thread and event loop that use the stores
   (another thread gets `RuntimeError`; under `taosmd.serve` that is the service
   loop). The internal lock is still bound to the first event loop that had two
-  callers contend for it, as before. A remote server configured for this
-  process means nothing local is open, so the call returns 0.
+  callers contend for it, as before. Service calls routed to a remote
+  server open nothing local; stores opened by calling `taosmd` functions
+  directly still need closing. If a store's own close fails or is interrupted,
+  a second call cannot retry it, because the entry is already dropped.

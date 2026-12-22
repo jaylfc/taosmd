@@ -270,3 +270,96 @@ def test_remote_server_configured_returns_zero(tmp_path):
     assert asyncio.run(taosmd.close_stores(tmp_path)) == 0
     assert asyncio.run(taosmd.close_stores()) == 0
     assert [p.name for p in tmp_path.iterdir()] == ["config.json"]
+
+
+def _gate_embedder(monkeypatch):
+    """Make every embed call wait; returns (started, release) events."""
+    started, release = asyncio.Event(), asyncio.Event()
+    fake = VectorMemory.embed
+
+    async def _gated(self, text, task="search_document"):
+        started.set()
+        await release.wait()
+        return await fake(self, text, task)
+
+    monkeypatch.setattr(VectorMemory, "embed", _gated)
+    return started, release
+
+
+@pytest.mark.parametrize("child_dir", ["same", "other"])
+@pytest.mark.parametrize("child_starts", ["before-parent-ends", "after-parent-ends"])
+def test_close_waits_for_a_child_task_that_outlives_its_parent(
+    tmp_path, monkeypatch, child_dir, child_starts
+):
+    parent_dir = tmp_path / "same"
+    target = tmp_path / child_dir
+
+    async def run():
+        await _ingest(parent_dir)
+        await _ingest(target)
+        started, release = _gate_embedder(monkeypatch)
+
+        @taosmd_api._holds_stores
+        async def _parent():
+            await taosmd_api._ensure_stores(parent_dir)
+            child = asyncio.create_task(_search(target))
+            if child_starts == "before-parent-ends":
+                await started.wait()
+            return child
+
+        child = await _parent()
+        await started.wait()
+        closing = asyncio.create_task(taosmd.close_stores(target))
+        await asyncio.sleep(0.05)
+        assert not closing.done()
+        release.set()
+        assert await child
+        assert await asyncio.wait_for(closing, 5) == 1
+        assert _locked_files(target) == []
+
+    asyncio.run(run())
+
+
+def test_close_does_not_deadlock_with_a_child_the_parent_waits_for(tmp_path):
+    async def run():
+        await _ingest(tmp_path)
+
+        @taosmd_api._holds_stores
+        async def _parent():
+            await taosmd_api._ensure_stores(tmp_path)
+            closing = asyncio.create_task(taosmd.close_stores(tmp_path))
+            await asyncio.sleep(0.02)
+            assert await asyncio.create_task(_search(tmp_path))
+            return closing
+
+        closing = await asyncio.wait_for(_parent(), 5)
+        assert await asyncio.wait_for(closing, 5) == 1
+
+    asyncio.run(run())
+
+
+def test_answer_context_keeps_its_data_dir_when_the_environment_changes(
+    tmp_path, monkeypatch
+):
+    one, two = tmp_path / "one", tmp_path / "two"
+    monkeypatch.setenv("TAOSMD_DATA_DIR", str(one))
+
+    async def run():
+        await taosmd.ingest(
+            {"content": TEXT, "session_id": "s", "turn_index": 0}, agent="a"
+        )
+        started, release = _gate_embedder(monkeypatch)
+        running = asyncio.create_task(
+            taosmd.answer_context("green tea", agent="a", budget_tokens=500)
+        )
+        await started.wait()
+        monkeypatch.setenv("TAOSMD_DATA_DIR", str(two))
+        closing = asyncio.create_task(taosmd.close_stores(one))
+        await asyncio.sleep(0.05)
+        release.set()
+        answer = await asyncio.wait_for(running, 5)
+        assert "second drawer" in answer["context"]
+        assert await asyncio.wait_for(closing, 5) == 1
+        assert not two.exists()
+
+    asyncio.run(run())
