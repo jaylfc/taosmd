@@ -451,6 +451,103 @@ def test_a_reindex_cut_short_is_reported_until_finished(install, monkeypatch, ca
     ]
 
 
+def _shared_rows(install):
+    """``(project, hidden)`` of every row with the words both projects have."""
+    return sorted(
+        (r["project"], r["valid_to"] is not None)
+        for r in install.vmem()._conn.execute(
+            "SELECT json_extract(metadata_json, '$.project') AS project, valid_to "
+            "FROM vector_memory WHERE text = 'the same words'"
+        )
+    )
+
+
+def _same_words_in_two_projects(install, case):
+    """One hidden row, and which archived turn is its own is known only for
+    ``archive ids``."""
+    install.ingest("the same words", project="p1")
+    vmem = install.vmem()
+    if case == "added directly":
+        run(vmem.add("the same words", metadata={"agent": "a", "project": "p2"}))
+    else:
+        install.ingest("the same words", project="p2")
+    install.ingest("another turn", project="p1")
+    if case == "older than archive ids":
+        vmem._conn.execute(
+            "UPDATE vector_memory SET metadata_json = "
+            "json_remove(metadata_json, '$.archive_span_id')"
+        )
+    vmem._conn.execute(
+        "UPDATE vector_memory SET valid_to = 1 WHERE text = 'the same words' "
+        "AND json_extract(metadata_json, '$.project') = 'p2'"
+    )
+    vmem._conn.commit()
+    return vmem
+
+
+@pytest.mark.parametrize(
+    "case, sure",
+    [("added directly", False), ("older than archive ids", False), ("archive ids", True)],
+)
+def test_reconcile_after_a_reindex_cut_short_does_not_guess(install, monkeypatch, case, sure):
+    vmem = _same_words_in_two_projects(install, case)
+    before = _shared_rows(install)
+    assert before == [("p1", False), ("p2", True)]
+
+    async def _crash(vmem, text, meta):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(api, "_add_vector", _crash)
+        with pytest.raises(KeyboardInterrupt):
+            install.reindex()
+    assert _shared_rows(install) == [("p2", True)]
+
+    for _ in range(2):  # and again, it changes nothing
+        out = install.reconcile(repair=True)
+        assert _shared_rows(install) == (before if sure else [("p2", True)])
+        assert out["unfinished"] is not sure
+        assert vmem.reindex_needed("a")["unfinished"] is not sure
+        assert "another turn" in install.found()
+
+    assert install.reindex()["reindexed_ok"] is True
+    assert _shared_rows(install) == before
+    assert install.reconcile(repair=True)["unfinished"] is False
+    assert process_vector_state() == "on"
+
+
+def test_reconcile_leaves_the_turn_of_an_old_hidden_row_to_reindex(install, monkeypatch):
+    """Said once only: the row is that turn's own, but nothing in it says so."""
+    _hide_without_archive_id(install)
+    before = install.rows()
+
+    async def _crash(vmem, text, meta):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(api, "_add_vector", _crash)
+        with pytest.raises(KeyboardInterrupt):
+            install.reindex()
+
+    assert install.reconcile(repair=True)["unfinished"] is True
+    assert install.rows() == before  # every turn has its row, the hidden one too
+    assert install.reindex()["reindexed_ok"] is True
+    assert install.rows() == before
+    assert install.reconcile()["unfinished"] is False
+
+
+def test_reconcile_with_no_reindex_cut_short_still_adds_a_turn_with_the_same_words(install):
+    _same_words_in_two_projects(install, "older than archive ids")
+    run(
+        run(api._ensure_stores(install.data))["archive"].record(
+            "conversation", {"content": "the same words"}, agent_name="a", project="p3"
+        )
+    )
+    out = install.reconcile(repair=True)
+    assert (out["missing"], out["readded"], out["unfinished"]) == (1, 1, False)
+    assert _shared_rows(install) == [("p1", False), ("p2", True), ("p3", False)]
+
+
 # -- Another process at the same time ------------------------------------------
 
 

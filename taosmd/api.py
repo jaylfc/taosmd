@@ -1791,7 +1791,10 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
         }``
 
         ``other_length`` rows are not found by vector search; :func:`reindex`
-        repairs them, reconcile does not.
+        repairs them, reconcile does not. ``unfinished`` stays True after a
+        repair when a row without an archive id has the text of a turn that has
+        no row with its id, also when it is that turn's own old row: run :func:`reindex` again. ``missing`` may not count
+        such a turn.
     """
     import json as _json
     from collections import Counter
@@ -1843,6 +1846,17 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
 
     total_missing = sum(missing.values())
     readded = 0
+    needed = vmem.reindex_needed(agent)
+
+    # A reindex that was cut short left the hidden rows and took the visible
+    # ones. A row without an archive id may then belong to another turn with the
+    # same text, and only reindex can match them. Such a text is left alone and
+    # the rebuild stays unfinished: guessing could show a hidden memory again.
+    unsure: set[str] = set()
+    if repair and needed["unfinished"]:
+        have = vmem.archived_rows(agent, fresh=True)
+        unsure = {r["text"] for r in vmem._rows_of(agent, "TRUE") if r["span"] is None}
+        unsure &= {text for text, _, row in archive_texts if row.get("id") not in have}
 
     if repair and missing:
         # Build a lookup of text → [(archive data, index row), ...] keeping
@@ -1863,6 +1877,8 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
                 text_to_rows.setdefault(text, []).append((data, row))
 
         for text, count in missing.items():
+            if text in unsure:
+                continue
             for data, row in text_to_rows.get(text, [])[-count:]:
                 meta: dict = {"agent": agent}
                 # Propagate role and timestamp from the archive entry where available.
@@ -1896,8 +1912,7 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
                     readded += 1
 
     vector_total = sum(vector_counter.values())
-    needed = vmem.reindex_needed(agent)
-    if repair and needed["unfinished"] and readded == total_missing:
+    if repair and needed["unfinished"] and readded == total_missing and not unsure:
         # Every archived turn has a vector again: the cut-short reindex is done.
         vmem.finish_reindex(agent, _last_span(rows))
         needed["unfinished"] = False

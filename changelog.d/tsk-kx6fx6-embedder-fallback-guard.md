@@ -31,7 +31,7 @@
 ### Added
 
 - `GET /health` has a `vectors` field: `on`, `reindex_needed` (some memories have vectors of another embedder), `rebuild_unfinished`, `off` (vectors are disabled, or the last one could not be made or was refused), or `unknown` (no store open yet, or a remote embedder that was not asked yet). `status` is unchanged.
-- `taosmd reconcile` reports `other_length` (vectors of the agent that come from another embedder) and `unfinished`, and prints the `reindex` command when it is needed. With repair it also finishes a `reindex` that was cut short.
+- `taosmd reconcile` reports `other_length` (vectors of the agent that come from another embedder) and `unfinished`, and prints the `reindex` command when it is needed. With repair it also finishes a `reindex` that was cut short, unless a row without an archive id has the same text as a turn that has no row with its id. That includes the turn's own old row, so an agent with old hidden rows always needs `reindex` here. Then it leaves that text alone and keeps reporting `unfinished`, so that a hidden memory never comes back by mistake. Run `taosmd reindex` again to finish; `missing` may not count such a turn.
 
 ### What to do when a warning appears
 
