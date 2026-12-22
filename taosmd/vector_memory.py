@@ -14,6 +14,8 @@ import math
 import os
 import sqlite3
 import time
+from collections import Counter
+from itertools import islice
 from pathlib import Path
 
 import numpy as np
@@ -38,6 +40,14 @@ _NO_MODULE_INFO_WARNED: set = set()
 # module-level constant for backward-compat imports in existing tests.
 # Inside VectorMemory, prefer self._token_dim which may differ for pylate models.
 _EMBED_DIM = 384
+
+# Native vector lengths of the embedders we ship by name. Any other embedder is
+# judged by the length of the rows already stored.
+_NATIVE_DIMS = {
+    "minilm-onnx": 384,
+    "arctic-embed-s": 384,
+    "all-MiniLM-L6-v2": 384,
+}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS vector_memory (
@@ -465,6 +475,9 @@ class VectorMemory:
         self.vectors_disabled = False
         # Length of the vectors already in the store, read lazily by add().
         self._store_dim: int | None = None
+        # Native length of the embedder in use, set when it loaded without a
+        # fallback. Vectors of that length are accepted whatever is stored.
+        self._writer_length: int | None = None
         # Resolve the QMD remote embed route from config once, in __init__, and
         # only in qmd mode: a later set_embed_route does not change a live
         # instance, and local/onnx modes never touch the config. Unset keeps
@@ -1101,8 +1114,9 @@ class VectorMemory:
         and no marker is assumed dense MiniLM (the historical default).
 
         Must run after the embedder is resolved. A store that records an
-        embedder is refused if a fallback would now use another one. A store
-        with rows and no recorded embedder still opens after a fallback, but
+        embedder is refused if a fallback would now use another one, unless
+        none of its rows has that embedder's native length: the fallback wrote
+        them, so it carries on and the marker is left alone. A store with rows and no recorded embedder still opens after a fallback, but
         the fallback's name is not written into it: the rows are not its work.
         An empty store is never refused over its embedder under a fallback.
         """
@@ -1117,6 +1131,9 @@ class VectorMemory:
             is not None
         )
         fell_back = self._embed_mode != self._requested_embed_mode
+        self._writer_length = (
+            None if fell_back else self._native_length(cur["embedder"])
+        )
         if fell_back and has_rows and "embedder" not in self._parse_mode(recorded or ""):
             current = ";".join(
                 part for part in current.split(";") if not part.startswith("embedder=")
@@ -1130,6 +1147,24 @@ class VectorMemory:
             # block the real embedder. Either way it is re-marked below.
             if not has_rows and (fell_back or rec.get("embedder") == "qmd:qmd"):
                 conflict.pop("embedder", None)
+            if (
+                fell_back
+                and set(conflict) == {"embedder"}
+                and self._rows_are_not_from(rec["embedder"])
+            ):
+                logger.warning(
+                    "vector store %s records embedder %s, but its rows do not have "
+                    "that embedder's vector length: the fallback embedder wrote "
+                    "them. Vectors stay on with the fallback and the store marker "
+                    "is unchanged. To move to %s, install taosmd[onnx] (for a "
+                    "sentence-transformers store, sentence-transformers), check "
+                    "the model files (scripts/setup.sh), restart, then run "
+                    "`taosmd reindex --agent NAME` for each agent.",
+                    Path(self._db_path).name,
+                    rec["embedder"],
+                    rec["embedder"],
+                )
+                return
             if fell_back and set(conflict) == {"embedder"} and self._degrade_on_fallback:
                 self.vectors_disabled = True
                 logger.warning(
@@ -1443,15 +1478,18 @@ class VectorMemory:
             logger.debug("QMD embedding failed: %s", e)
         return []
 
-    def _read_store_dim(self, skip_agent: str | None = None) -> int | None:
-        """Length of the vectors already stored, or None if none can be read.
+    def _native_length(self, embedder: str) -> int | None:
+        """A shipped embedder's vector length, in ``_row_lengths`` units."""
+        dim = _NATIVE_DIMS.get(embedder)
+        if dim is None:
+            return None
+        return (dim + 7) // 8 if self.binary_quant else dim
 
-        Components for a dense store, packed bytes for a binary-quant one. The
-        most common length among the oldest 32 readable rows, so one stray row
-        cannot decide it and the cost does not grow with the store.
+    def _row_lengths(self, skip_agent: str | None = None):
+        """Yield the length of each readable stored vector, oldest first.
+
+        Components for a dense store, packed bytes for a binary-quant one.
         """
-        counts: dict[int, int] = {}
-        seen = 0
         sql, params = "SELECT embedding FROM vector_memory", ()
         if skip_agent is not None:
             sql += " WHERE json_extract(metadata_json, '$.agent') IS NOT ?"
@@ -1467,18 +1505,37 @@ class VectorMemory:
             else:
                 vec, _ = self._read_dense_row(raw, use_numpy=False)
                 n = len(vec) if vec is not None else 0
-            if not n:
-                continue
-            counts[n] = counts.get(n, 0) + 1
-            seen += 1
-            if seen == 32:
-                break
-        cursor.close()
-        return max(counts, key=counts.get) if counts else None
+            if n:
+                yield n
+
+    def _read_store_dim(self, skip_agent: str | None = None) -> int | None:
+        """Length of the vectors already stored, or None if none can be read.
+
+        The most common length among the oldest 32 readable rows, so one stray
+        row cannot decide it and the cost does not grow with the store.
+        """
+        lengths = list(islice(self._row_lengths(skip_agent), 32))
+        return Counter(lengths).most_common(1)[0][0] if lengths else None
+
+    def _rows_are_not_from(self, embedder: str) -> bool:
+        """True if the store has vectors and none has ``embedder``'s length.
+
+        Every row is read, not a sample: a part-repaired store has the right
+        embedder's rows newest, and they must still keep the fallback out.
+        """
+        native = self._native_length(embedder)
+        if native is None or self.late_interaction:
+            return False
+        found = False
+        for n in self._row_lengths():
+            if n == native:
+                return False
+            found = True
+        return found
 
     def _require_store_dim(self, length: int) -> None:
         """Raise StoreModeMismatch if ``length`` differs from the store's."""
-        if length == self._store_dim:
+        if length in (self._store_dim, self._writer_length):
             return
         # Nothing cached, or a disagreement: re-read, since another process may
         # have cleared and rebuilt the store.
@@ -1497,7 +1554,8 @@ class VectorMemory:
         """Raise StoreModeMismatch unless ``agent``'s rows can be re-embedded.
 
         Call before clearing them: the embedder must produce a vector, and its
-        length must match the rows of other agents, which stay.
+        length must match the rows of other agents, which stay, unless it is the
+        native length of the recorded embedder.
         """
         vector: list = []
         if not self.vectors_disabled:
@@ -1515,6 +1573,8 @@ class VectorMemory:
             length = len(base64.b64decode(pack_sign_bits(vector)))
         else:
             length = len(vector)
+        if length == self._writer_length:
+            return
         kept = self._read_store_dim(skip_agent=agent)
         if kept is not None and length != kept:
             scale = 8 if self.binary_quant else 1
@@ -1528,8 +1588,8 @@ class VectorMemory:
         """Add a text passage with its embedding. Returns row ID.
 
         Raises StoreModeMismatch, writing nothing, if the vector's length
-        differs from the vectors already stored (not checked for
-        late-interaction stores). Returns -1 while vectors are disabled.
+        differs from the vectors already stored and is not the native length of
+        the recorded embedder (not checked for late-interaction stores). Returns -1 while vectors are disabled.
         """
         if self.vectors_disabled:
             return -1

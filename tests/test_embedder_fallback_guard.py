@@ -14,7 +14,7 @@ import pytest
 
 from taosmd import api, config
 from taosmd.collections import CollectionStore, ingest_folder
-from taosmd.vector_memory import StoreModeMismatch, VectorMemory
+from taosmd.vector_memory import StoreModeMismatch, VectorMemory, pack_sign_bits
 
 _BASE = "late_interaction=0;binary_quant=0"
 _MINILM = f"{_BASE};dense_format=f32;embedder=minilm-onnx"
@@ -38,6 +38,16 @@ class _Http:
 
     async def post(self, *args, **kwargs):
         return _Response(self.dim)
+
+
+class _Embed:
+    """Stand-in for ``VectorMemory.embed`` with a settable width."""
+
+    def __init__(self, width):
+        self.width = width
+
+    async def __call__(self, text, task="search_document"):
+        return [0.5] * self.width["dim"]
 
 
 def _model_dir(tmp_path):
@@ -350,16 +360,13 @@ def test_ingest_keeps_archive_rows_when_vectors_are_refused(api_stores):
     assert len(_archived(api_stores)) == 3
 
 
-def _populated(data_dir, agents=("a",)):
+def _populated(data_dir, agents=("a",), dim=8):
     """Stores whose embedder is a settable stand-in, one turn per agent."""
     data = str(data_dir)
     stores = asyncio.run(api._ensure_stores(data))
-    width = {"dim": 8}
+    width = {"dim": dim}
 
-    async def _embed(text, task="search_document"):
-        return [0.5] * width["dim"]
-
-    stores["vector"].embed = _embed
+    stores["vector"].embed = _Embed(width)
     for agent in agents:
         asyncio.run(api.ingest(f"turn from {agent}", agent=agent, data_dir=data))
     return stores["vector"], width
@@ -387,7 +394,7 @@ def test_reindex_may_change_length_when_every_row_is_replaced(api_stores):
 
 
 def test_reindex_on_a_fallback_store_clears_nothing(api_stores, monkeypatch):
-    vmem, _ = _populated(api_stores)
+    vmem, _ = _populated(api_stores, dim=384)
     asyncio.run(vmem.close())
     api._stores_cache.clear()
     conn = sqlite3.connect(api_stores / "vector-memory.db")
@@ -443,3 +450,134 @@ def test_collection_index_with_vectors_off_hides_nothing(api_stores, rewrite, de
     assert stats["files_indexed"] == len(rewrite)
     assert stats["files_deleted"] == len(delete)
     registry.close()
+
+
+# -- A store the fallback already filled, under a marker naming another one -----
+
+_BQ_MINILM = "late_interaction=0;binary_quant=1;embedder=minilm-onnx"
+
+
+def _blob(dim, binary_quant=False):
+    return pack_sign_bits([0.25] * dim) if binary_quant else _f32(dim)
+
+
+def _reindex_advice(caplog):
+    return [r for r in caplog.records if "taosmd reindex" in r.getMessage()]
+
+
+@pytest.mark.parametrize("degrade", [False, True], ids=["raising", "degrading"])
+@pytest.mark.parametrize("binary_quant", [False, True], ids=["dense", "binary-quant"])
+def test_store_filled_by_the_fallback_keeps_vectors_on(
+    tmp_path, monkeypatch, caplog, binary_quant, degrade
+):
+    marker = _BQ_MINILM if binary_quant else _MINILM
+    _seed(tmp_path, marker, [_blob(768, binary_quant)] * 2)
+    _no_onnxruntime(monkeypatch)
+    vm = _open(tmp_path, binary_quant=binary_quant, degrade_on_fallback=degrade)
+    assert vm.vectors_disabled is False
+    assert asyncio.run(vm.add("another from the fallback")) > 0
+    assert len(asyncio.run(vm.search("another fallback", limit=5))) == 3
+    assert _marker(vm) == marker
+    assert len(_reindex_advice(caplog)) == 1
+    asyncio.run(vm.close())
+
+
+@pytest.mark.parametrize("model_files", [True, False], ids=["no-onnxruntime", "no-model"])
+def test_api_store_filled_by_the_fallback_keeps_vectors_on(
+    api_stores, monkeypatch, caplog, model_files
+):
+    _seed(api_stores, _MINILM, [_f32(768)] * 2)
+    if model_files:
+        _install_model(api_stores)
+    _no_onnxruntime(monkeypatch)
+    data = str(api_stores)
+    vmem = asyncio.run(api._ensure_stores(data))["vector"]
+    vmem.embed = _Embed({"dim": 768})
+
+    out = asyncio.run(api.ingest("the walrus ate a pineapple", agent="a", data_dir=data))
+
+    assert out.get("vector_failures", 0) == 0
+    assert vmem.vectors_disabled is False
+    assert len(_rows(vmem)) == 3
+    assert any(
+        "pineapple" in h["text"] for h in asyncio.run(vmem.search("pineapple"))
+    )
+    assert _marker(vmem) == _MINILM
+    assert len(_reindex_advice(caplog)) == 1
+
+
+@pytest.mark.parametrize(
+    "marker, dims",
+    [
+        (_MINILM, (768, 768, 384)),
+        (f"{_BASE};dense_format=f32;embedder=some-other-model", (768, 768)),
+    ],
+    ids=["half-repaired", "embedder-of-unknown-length"],
+)
+def test_fallback_stays_out_unless_every_row_is_provably_its_own(
+    tmp_path, monkeypatch, marker, dims
+):
+    _seed(tmp_path, marker, [_f32(d) for d in dims])
+    before = _state(tmp_path)
+    _no_onnxruntime(monkeypatch)
+    with pytest.raises(StoreModeMismatch, match=r"install taosmd\[onnx\]"):
+        _open(tmp_path)
+    assert _state(tmp_path) == before
+
+
+# -- The embedder the marker records can repair the store ----------------------
+
+
+@pytest.mark.parametrize("binary_quant", [False, True], ids=["dense", "binary-quant"])
+def test_recorded_embedder_writes_despite_older_rows(tmp_path, monkeypatch, binary_quant):
+    marker = _BQ_MINILM if binary_quant else _MINILM
+    _seed(tmp_path, marker, [_blob(768, binary_quant)] * 2)
+    _working_onnx(monkeypatch)
+    vm = _open(tmp_path, binary_quant=binary_quant)
+    assert asyncio.run(vm.add("the right width")) > 0
+    asyncio.run(vm.check_can_replace("a"))
+    asyncio.run(vm.close())
+
+
+def test_recorded_embedder_with_an_unexpected_length_is_still_refused(
+    tmp_path, monkeypatch
+):
+    _seed(tmp_path, _MINILM, [_f32(384)])
+    _working_onnx(monkeypatch, dim=16)
+    vm = _open(tmp_path)
+    before = _rows(vm)
+    with pytest.raises(StoreModeMismatch, match="16.*384"):
+        asyncio.run(vm.add("an odd width"))
+    assert _rows(vm) == before
+    asyncio.run(vm.close())
+
+
+def test_per_agent_reindex_repairs_a_shared_store(api_stores, monkeypatch):
+    vmem, _ = _populated(api_stores, agents=("a", "b"), dim=768)
+    asyncio.run(vmem.close())
+    api._stores_cache.clear()
+    conn = sqlite3.connect(api_stores / "vector-memory.db")
+    conn.execute("UPDATE store_meta SET value = ?", (_MINILM,))
+    conn.commit()
+    conn.close()
+    _install_model(api_stores)
+    _working_onnx(monkeypatch)
+    data = str(api_stores)
+
+    for agent in ("a", "b"):
+        out = asyncio.run(api.reindex(agent=agent, data_dir=data))
+        assert out["readded"] == 1 and out["reindexed_ok"], out
+
+    vmem = asyncio.run(api._ensure_stores(data))["vector"]
+    lengths = [len(base64.b64decode(r[2])) // 4 for r in _rows(vmem)]
+    assert lengths == [384, 384]
+
+
+def test_search_skips_the_rows_of_the_minority_length(tmp_path, monkeypatch):
+    _seed(tmp_path, _MINILM, [_f32(768), _f32(384), _f32(384)])
+    _working_onnx(monkeypatch)
+    vm = _open(tmp_path)
+    hits = asyncio.run(vm.search("seed", limit=10))
+    assert sorted(h["text"] for h in hits) == ["seed 1", "seed 2"]
+    assert all(-1.01 <= h["similarity"] <= 1.5 for h in hits), hits
+    asyncio.run(vm.close())
