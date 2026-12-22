@@ -822,24 +822,10 @@ _CASES = {
         [(0, "p1", False), (1, "p1", True)],
         1,
     ),
-    # The hidden row has no turn and is of p2, so it stands for neither turn.
-    "hidden-without-a-turn": (
-        ("p1", "p3"),
-        {"old": [0], "noproject": [0], "gone": [1], "hidden_directly": "p2"},
-        [(0, "", False), (9, "p2", True)],
-        1,
-    ),
     "two-hidden": (
         _P,
         {"old": [0, 1], "hide": [0, 1]},
         [(0, "p1", True), (1, "p1", True)],
-        0,
-    ),
-    # A visible row without a project may be either turn's own. It stays.
-    "visible-without-project": (
-        ("p1", "p2"),
-        {"old": [0, 1], "hide": [1], "noproject": [0]},
-        [(0, "", False), (1, "p2", True)],
         0,
     ),
 }
@@ -873,6 +859,129 @@ def test_shared_words_of_an_old_hidden_row_never_come_back(install, case, comman
         assert out[ok] is (unclear == 0)
         assert out.get("missing", 0) == 0
         assert install.vmem().reindex_needed("a")["unfinished"] is False
+
+
+#: Visible rows that record no project: name: (projects, edits, rows after a
+#: reindex, rows after a reconcile, unclear after each of them)
+_UNLABELLED = {
+    # The hidden row is of p2, so the turn of p1 is not hidden and is rebuilt.
+    "other-project": (
+        ("p1", "p2"),
+        {"old": [0, 1], "hide": [1], "noproject": [0]},
+        [(0, "p1", False), (1, "p2", True)],
+        [(0, "", False), (1, "p2", True)],
+        (0, 0),
+    ),
+    # The same, but the visible row belongs to a turn without a project.
+    "no-project-at-all": (
+        (None, "p2"),
+        {"old": [0, 1], "hide": [1]},
+        [(0, "", False), (1, "p2", True)],
+        [(0, "", False), (1, "p2", True)],
+        (0, 0),
+    ),
+    # The hidden row has no turn and is of p2, so neither turn is hidden.
+    "hidden-without-a-turn": (
+        ("p1", "p3"),
+        {"old": [0], "noproject": [0], "gone": [1], "hidden_directly": "p2"},
+        [(0, "p1", False), (1, "p3", False), (9, "p2", True)],
+        [(0, "", False), (9, "p2", True)],
+        (0, 1),
+    ),
+    # Twice in one project: the row gets the project, not an archive id.
+    "same-project": (
+        _P,
+        {"old": [0, 1], "hide": [1], "noproject": [0]},
+        [(0, "p1", False), (1, "p1", True)],
+        [(0, "", False), (1, "p1", True)],
+        (0, 0),
+    ),
+    "same-project-hidden-too": (
+        _P,
+        {"old": [0, 1], "hide": [1], "noproject": [0, 1]},
+        [(0, "p1", False), (1, "", True)],
+        [(0, "", False), (1, "", True)],
+        (0, 0),
+    ),
+    # Twice in p1 and once in p2, whose turn is certainly not hidden.
+    "same-project-and-another": (
+        ("p1", "p1", "p2"),
+        {"old": [0, 1], "hide": [1], "noproject": [0], "gone": [2]},
+        [(0, "p1", False), (1, "p1", True), (2, "p2", False)],
+        [(0, "", False), (1, "p1", True)],
+        (0, 1),
+    ),
+    # The row may be of p1 or of p2, and both have a hidden twin: it stays.
+    "two-hidden-projects": (
+        ("p1", "p1", "p2", "p2"),
+        {"old": [0, 1, 2], "hide": [1, 2], "noproject": [0], "gone": [3]},
+        [(0, "", False), (1, "p1", True), (2, "p2", True)],
+        [(0, "", False), (1, "p1", True), (2, "p2", True)],
+        (1, 1),
+    ),
+    # The archive id says which turn it is, so its project is known.
+    "known-archive-id": (
+        _P,
+        {"old": [1], "hide": [1], "noproject": [0]},
+        [(0, "p1", False), (1, "p1", True)],
+        [(0, "", False), (1, "p1", True)],
+        (0, 0),
+    ),
+}
+
+
+@pytest.mark.parametrize("command", ["reindex", "reconcile"])
+@pytest.mark.parametrize("case", _UNLABELLED)
+def test_a_visible_row_without_a_project_gets_it_back(install, case, command):
+    projects, edits, reindexed, reconciled, unclear = _UNLABELLED[case]
+    _build(install, projects, **edits)
+    rows = reindexed if command == "reindex" else reconciled
+    for _ in range(2):  # and again, it changes nothing
+        out, ok = _command(install, command)
+        assert _same(install) == rows
+        assert out["unclear_hidden"] == unclear[command == "reconcile"]
+        assert out[ok] is (out["unclear_hidden"] == 0)
+        assert len(install.found()) == sum(not hidden for *_, hidden in rows)
+    # Whatever ran before, a reindex ends in the same place.
+    install.reindex()
+    assert _same(install) == reindexed
+
+
+def test_a_project_does_not_see_the_rebuilt_row_of_another(install):
+    edits = _UNLABELLED["other-project"][1]
+    _build(install, ("p1", "p2"), **edits)
+
+    def _seen(project):
+        return [
+            h
+            for h in run(
+                api.search(_X, agent="a", project=project, data_dir=install.data)
+            )
+            if h.get("source") != "archive"
+        ]
+
+    assert _seen("p2")  # the row without a project is seen everywhere
+    install.reindex()
+    assert _seen("p1") and not _seen("p2")
+
+
+def test_a_reindex_cut_short_after_the_clear_still_gives_the_project_back(
+    install, monkeypatch
+):
+    projects, edits, rows, *_ = _UNLABELLED["other-project"]
+    _build(install, projects, **edits)
+
+    async def _crash(vmem, text, meta):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(api, "_add_vector", _crash)
+        with pytest.raises(KeyboardInterrupt):
+            install.reindex()
+    install.open()
+    out = install.reindex()
+    assert _same(install) == rows
+    assert (out["unclear_hidden"], out["reindexed_ok"]) == (0, True)
 
 
 def test_the_hidden_row_itself_does_not_change(install):

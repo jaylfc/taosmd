@@ -1955,6 +1955,13 @@ async def resolve_pending_decision(
         await store.close()
 
 
+def _stored_text(data: dict) -> str:
+    """An archived turn's words as its vector row stores them."""
+    from taosmd.secret_filter import redact_secrets  # noqa: PLC0415
+
+    return redact_secrets(str(data.get("content", "")).strip())[0]
+
+
 def _hidden_turns(
     turns: list[tuple[dict, dict]], rows: list[dict]
 ) -> tuple[set[int], int]:
@@ -1976,8 +1983,6 @@ def _hidden_turns(
     """
     from collections import Counter  # noqa: PLC0415
 
-    from taosmd.secret_filter import redact_secrets  # noqa: PLC0415
-
     blocked: set[int] = set()
     unclear = 0
     old = [r for r in rows if r["span"] is None]
@@ -1991,7 +1996,7 @@ def _hidden_turns(
     for data, row in turns:
         if row["id"] in known:
             continue
-        text = redact_secrets(str(data.get("content", "")).strip())[0]
+        text = _stored_text(data)
         key = (text, row.get("project") or None)
         if text in together or key in hidden:
             blocked.add(row["id"])
@@ -2370,7 +2375,14 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
     # stores from here on is matched by its archive id, so it is not doubled.
     archive_turns = await _archive_turns()
     # Visible rows with the words of an old hidden row were not cleared, so the
-    # turns they belong to are still known.
+    # turns they belong to are still known. Those without a project get it back.
+    cleared += vmem.settle_visible(
+        agent,
+        [
+            (row["id"], _stored_text(data), row.get("project") or None)
+            for data, row in archive_turns
+        ],
+    )
     blocked, unclear = _hidden_turns(archive_turns, vmem._rows_of(agent, "TRUE"))
     vmem.set_unclear_hidden(agent, unclear)
 

@@ -2049,7 +2049,8 @@ class VectorMemory:
         hidden row that has no archive id. Which archived turn such a hidden row
         belongs to cannot be told from it, so a visible twin is never cleared.
         When an old row of that text records no project, every visible row with
-        the text stays, whatever its project.
+        the text stays, whatever its project. So does a visible row that records
+        none; :meth:`settle_visible` then looks up its project.
         """
         rows = self._rows_of(agent, "valid_to IS NOT NULL")
         old = {(r["text"], r["project"]) for r in rows if r["span"] is None}
@@ -2060,14 +2061,78 @@ class VectorMemory:
                 json.dumps(sorted({text for text, _ in old})),
             )
             any_project = {text for text, project in old if project is None}
-            any_project |= {
-                r["text"] for r in visible if r["span"] is None and r["project"] is None
-            }
+            any_project |= {r["text"] for r in visible if r["project"] is None}
             rows += [
                 r for r in visible
                 if r["text"] in any_project or (r["text"], r["project"]) in old
             ]
         return rows
+
+    def settle_visible(self, agent: str, turns: list[tuple[int, str, str | None]]) -> int:
+        """Give visible rows without a project theirs back, after a reindex
+        cleared the others. Without one, a row is found from every project.
+
+        ``turns`` are the agent's archived turns as ``(archive id, stored text,
+        project)``. A row with an archive id gets the project of that turn. One
+        without stayed only because it may be the twin of a hidden row. It gets
+        the project whose turns have such a twin, when that is a single one. If
+        there is none, no turn it can belong to was hidden: it is deleted and
+        the caller adds those turns again. Otherwise it stays as it is.
+
+        Returns how many rows were deleted.
+        """
+        self._begin()
+        try:
+            rows = self._rows_of(agent, "TRUE")
+            old = [r for r in rows if r["span"] is None]
+            hidden = {(r["text"], r["project"]) for r in old if r["hidden"]}
+            texts = {text for text, _ in hidden}
+            unlabelled = [
+                r for r in rows
+                if not r["hidden"] and r["project"] is None and r["text"] in texts
+            ]
+            known = {r["span"] for r in rows}
+            project_of = {span: project for span, _, project in turns}
+            # Turns per text and project that no labelled row stands for.
+            left: dict[str, Counter] = {text: Counter() for text in texts}
+            for span, text, project in turns:
+                if text in texts and span not in known:
+                    left[text][project] += 1
+            for r in old:
+                if r["text"] in texts and r["project"] is not None:
+                    left[r["text"]][r["project"]] -= 1
+            label: list[tuple[str, int]] = []
+            drop: list[tuple[int]] = []
+            for r in unlabelled:
+                text = r["text"]
+                if r["span"] is not None:
+                    if project_of.get(r["span"]):
+                        label.append((project_of[r["span"]], r["id"]))
+                    continue
+                any_project = (text, None) in hidden
+                twins = [
+                    project for project, n in left[text].items()
+                    if n > 0 and (any_project or (text, project) in hidden)
+                ]
+                if len(twins) == 1:
+                    if twins[0] is not None:
+                        label.append((twins[0], r["id"]))
+                    if not any_project:
+                        left[text][twins[0]] -= 1
+                elif not twins and +left[text]:
+                    drop.append((r["id"],))
+            self._conn.executemany(
+                "UPDATE vector_memory SET metadata_json = "
+                "json_set(metadata_json, '$.project', ?) WHERE id = ?",
+                label,
+            )
+            self._conn.executemany("DELETE FROM vector_memory WHERE id = ?", drop)
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+        self._bm25_dirty = True
+        return len(drop)
 
     def _rows_of(self, agent: str, where: str, *params) -> list[dict]:
         out = []
