@@ -59,3 +59,7 @@
   Limitations: catalog and crystals counts reflect the last split/crystallize
   run, not a live scan of the archive; `disk_usage_mb` is the archive's
   on-disk byte total rounded to MB.
+
+  Performance: `GET /stats` reads the archive statistics once per request;
+  the `stores` block reuses the result that the rest of the response is
+  built from.
