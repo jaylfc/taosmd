@@ -349,6 +349,9 @@ def test_a_retried_item_with_a_secret_is_archived_once(install):
     for _ in range(3):
         assert _batch(install, item)["vector_failures"] == 1
     assert _archive_rows(install) == 1
+    archive = run(api._ensure_stores(install.data))["archive"]
+    (row,) = archive._conn.execute("SELECT data_json FROM archive_index")
+    assert "AKIA" not in row["data_json"]  # so the two texts really differ
 
 
 # -- N4: the state says off when nothing can be written or found ---------------
@@ -551,6 +554,9 @@ def test_an_unnamed_store_of_another_length_is_off_and_can_be_repaired(
     assert install.ingest("archived meanwhile")["vector_failures"] == 1
     assert _state(install.path) == before
     assert install.reindex("a")["reindexed_ok"] is True
+    assert process_vector_state() == "reindex_needed"
+    install.open()  # the marker is set by now, and b is still named
+    assert _marker(install.vmem()).endswith("embedder=minilm-onnx")
     assert process_vector_state() == "reindex_needed"
     assert install.reindex("b")["reindexed_ok"] is True
     assert process_vector_state() == "on"
