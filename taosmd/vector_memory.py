@@ -67,14 +67,16 @@ _AGENT_SQL = (
 #: Stores open in this process, for :func:`process_vector_state`.
 _OPEN_STORES: weakref.WeakSet = weakref.WeakSet()
 _OPEN_STORES_LOCK = threading.Lock()
-_VECTOR_STATES = ("on", "reindex_needed", "rebuild_unfinished", "off")
+_VECTOR_STATES = ("on", "unknown", "reindex_needed", "rebuild_unfinished", "off")
 
 
 def process_vector_state() -> str:
     """Worst vector state of any store open in this process, or ``unknown``.
 
-    One of ``on``, ``reindex_needed`` (some rows are from another embedder),
-    ``rebuild_unfinished`` (a reindex was interrupted) and ``off``. The word
+    One of ``on``, ``unknown`` (a remote embedder that was not asked yet),
+    ``reindex_needed`` (some rows are from another embedder),
+    ``rebuild_unfinished`` (a reindex was interrupted) and ``off`` (vectors are
+    disabled, or the last one could not be made or was refused). The word
     only, because it feeds the unauthenticated ``GET /health``.
     """
     with _OPEN_STORES_LOCK:
@@ -507,7 +509,11 @@ class VectorMemory:
         # archiving.
         self._degrade_on_mismatch = degrade_on_mismatch
         self.vectors_disabled = False
-        self.vector_state = "on"
+        # What a repair still has to do; one part of ``vector_state``.
+        self._repair_state = "on"
+        # Whether the embedder answered when last asked; None before that.
+        self._embedder_answers: bool | None = None
+        self._write_refused = False
         # Why reindex cannot repair the store now, or "".
         self._reindex_blocked = ""
         # The marker a reindex gives a store built by another embedder.
@@ -516,15 +522,20 @@ class VectorMemory:
         self._marker_on_write = False
         # The recorded embedder, when a fallback wrote every row instead of it.
         self._filled_under: str | None = None
+        # How the marker differed from this instance when the store was checked.
         self._seen_conflict: dict = {}
+        # The store is in another storage format, not only from another embedder.
+        self._other_format = False
         self._data_version: int | None = None
+        # Another process committed, and the rows were not looked at since.
+        self._unchecked = False
         # agent -> (last row id read, {archive span id: row id})
         self._spans: dict[str, tuple[int, dict[int, int]]] = {}
         # Length of the vectors already in the store, read lazily by add().
         self._store_dim: int | None = None
         # Native length of the embedder in use, set when it loaded without a
-        # fallback and the marker already named it. Vectors of that length are
-        # accepted whatever is stored.
+        # fallback and the marker names it. Vectors of that length are accepted
+        # whatever is stored.
         self._writer_length: int | None = None
         # Resolve the QMD remote embed route from config once, in __init__, and
         # only in qmd mode: a later set_embed_route does not change a live
@@ -1185,6 +1196,17 @@ class VectorMemory:
             "INSERT OR REPLACE INTO store_meta (key, value) VALUES (?, ?)", (key, value)
         )
 
+    @property
+    def vector_state(self) -> str:
+        """Whether vector search can see every memory, one of ``_VECTOR_STATES``."""
+        if self.vectors_disabled or self._write_refused or self._embedder_answers is False:
+            return "off"
+        if self._repair_state != "on":
+            return self._repair_state
+        if self._embed_mode == "qmd" and self._embedder_answers is None:
+            return "unknown"
+        return "on"
+
     def _has_rows(self) -> bool:
         return (
             self._conn.execute("SELECT 1 FROM vector_memory LIMIT 1").fetchone()
@@ -1208,7 +1230,6 @@ class VectorMemory:
             logger.error("store mode mismatch: %s", self._db_path)
             raise StoreModeMismatch(message)
         self.vectors_disabled = True
-        self.vector_state = "off"
         if not can_reindex:
             self._reindex_blocked = message
         logger.warning(
@@ -1235,6 +1256,9 @@ class VectorMemory:
         another embedder configured         off      allowed, sets the marker
         another storage format configured   off      allowed if no rows of
                                                      others stay
+        marker names no embedder, and no    off      allowed, sets the marker
+        row has the length of the one
+        in use
         ==================================  =======  ==========================
 
         "Off" raises StoreModeMismatch unless ``degrade_on_mismatch`` is set.
@@ -1253,7 +1277,9 @@ class VectorMemory:
         named = self._parse_mode(recorded or "").get("embedder")
         native = self._native_length(cur["embedder"])
         self.vectors_disabled = False
-        self.vector_state = "on"
+        self._repair_state = "on"
+        self._write_refused = False
+        self._other_format = False
         self._reindex_blocked = ""
         self._marker_on_reindex = None
         self._marker_on_write = False
@@ -1264,6 +1290,7 @@ class VectorMemory:
         conflict = self._mode_conflict(recorded)
         self._seen_conflict = conflict
         self._changed_elsewhere()
+        self._unchecked = False  # the rows are looked at below
 
         if fell_back and recorded is None and not has_rows:
             # The format is certain already, and rows can arrive without add()
@@ -1303,7 +1330,7 @@ class VectorMemory:
             if fell_back and set(conflict) == {"embedder"}:
                 if not no_embedder and self._rows_are_not_from(conflict["embedder"]):
                     self._filled_under = conflict["embedder"]
-                    self.vector_state = "reindex_needed"
+                    self._repair_state = "reindex_needed"
                     self._reindex_blocked = (
                         f"vector store {name} records embedder {named}, which could "
                         f"not be loaded, so reindex would only write the fallback's "
@@ -1334,8 +1361,10 @@ class VectorMemory:
                     can_reindex=False,
                 )
                 return
-            other_format = set(conflict) != {"embedder"}
-            self._marker_on_reindex = self._store_mode_signature(new_format=other_format)
+            self._other_format = set(conflict) != {"embedder"}
+            self._marker_on_reindex = self._store_mode_signature(
+                new_format=self._other_format
+            )
             built = (
                 f"was built with {recorded}"
                 if recorded is not None
@@ -1352,23 +1381,28 @@ class VectorMemory:
             )
             return
 
-        # Rows under an unnamed marker are not tagged with an embedder that
-        # did not write them: a fallback's, or one whose length they lack.
-        if (
-            has_rows
-            and named is None
-            and (
-                fell_back
-                or (
-                    native is not None
-                    and not self.late_interaction
-                    and self._read_store_dim() not in (None, native)
+        if has_rows and named is None:
+            if fell_back:
+                # Not tagged with an embedder that may not have written them.
+                current = self._without_embedder(current)
+            elif self._rows_are_not_from(cur["embedder"]):
+                self._marker_on_reindex = current
+                self._refuse_vectors(
+                    f"vector store at {name} does not record its embedder, and none "
+                    f"of its vectors has the length of {cur['embedder']}, the one in "
+                    f"use, so another embedder wrote them. To move the store to "
+                    f"{cur['embedder']}: stop taOSmd, run `taosmd reindex --agent "
+                    f"NAME` for each agent (it re-embeds from the archive), then "
+                    f"start taOSmd again.",
+                    can_reindex=True,
                 )
-            )
-        ):
-            current = self._without_embedder(current)
+                return
+            else:
+                self._writer_length = native
         if recorded != current:  # new, or compatible but older
             self._write_meta("mode", current)
+        # An empty store may have been taken over from another embedder.
+        self._seen_conflict = {}
         self._report_unfinished(announce)
 
     def _report_unfinished(self, announce: bool) -> None:
@@ -1382,9 +1416,9 @@ class VectorMemory:
             if json.loads(r["value"])["pending"]
         ]
         if agents or untagged:
-            self.vector_state = "reindex_needed"
+            self._repair_state = "reindex_needed"
         if pending:
-            self.vector_state = "rebuild_unfinished"
+            self._repair_state = "rebuild_unfinished"
         if not announce:
             return
         if pending:
@@ -1415,9 +1449,41 @@ class VectorMemory:
         changed = version != self._data_version
         self._data_version = version
         if changed:
+            self._unchecked = True
             self._store_dim = None
             self._spans.clear()
         return changed
+
+    def _moved_elsewhere(self) -> bool:
+        """True if another process moved the store to another embedder.
+
+        The marker is compared every time. The rows are looked at only when the
+        marker cannot tell (the fallback filled the store under another name)
+        and something was committed since they last passed.
+        """
+        self._changed_elsewhere()
+        if self._marker_on_write and not self._has_rows():
+            return False  # still empty, so still free to take
+        expected = {} if self._marker_on_write else self._seen_conflict
+        if self._mode_conflict(self._read_meta("mode")) != expected:
+            return True
+        if (
+            self._unchecked
+            and self._filled_under is not None
+            and not self._rows_are_not_from(self._filled_under)
+        ):
+            return True
+        self._unchecked = False
+        return False
+
+    def _refuse_moved(self) -> None:
+        """Turn vectors off until a restart, or raise if the caller wants that."""
+        self._write_refused = True
+        self._refuse_vectors(
+            f"another process moved vector store {Path(self._db_path).name} to "
+            f"another embedder. Restart this process to use its vectors again.",
+            can_reindex=False,
+        )
 
     async def close(self) -> None:
         with _OPEN_STORES_LOCK:
@@ -1799,8 +1865,8 @@ class VectorMemory:
         name = Path(self._db_path).name
         if self._reindex_blocked:
             raise StoreModeMismatch(f"{self._reindex_blocked} Nothing was cleared.")
-        embed = self.embed_tokens if self.late_interaction else self.embed
-        vector = await embed("taosmd embedder check", task="search_document")
+        vector = await self._embed_row("taosmd embedder check")
+        self._embedder_answers = bool(vector)
         if not vector:
             raise StoreModeMismatch(
                 f"the embedder for vector store {name} is not available, so nothing "
@@ -1808,9 +1874,16 @@ class VectorMemory:
                 f"model files (scripts/setup.sh)."
             )
         length = 0 if self.late_interaction else self._encode(vector)[1]
+        self._check_kept_rows(agent, length)
+        return length
+
+    def _check_kept_rows(self, agent: str, length: int) -> None:
+        """Raise unless every row that is not ``agent``'s can stay beside
+        vectors of ``length`` from the embedder in use."""
+        name = Path(self._db_path).name
         kept = [(a, n) for a, n, _ in self._length_counts() if a != agent]
         if self._marker_on_reindex is not None:
-            if set(self._seen_conflict) != {"embedder"}:
+            if self._other_format:
                 if self._conn.execute(
                     f"SELECT 1 FROM vector_memory WHERE {_AGENT_SQL} IS NOT ? LIMIT 1",
                     (agent,),
@@ -1823,14 +1896,15 @@ class VectorMemory:
             elif self.late_interaction and kept or any(n == length for _, n in kept):
                 raise StoreModeMismatch(
                     f"rows of other agents in vector store {name} come from embedder "
-                    f"{self._seen_conflict['embedder']} and have the same vector "
-                    f"length as the new one, so the two could not be told apart. "
+                    f"{self._seen_conflict.get('embedder', 'unknown')} and have the "
+                    f"same vector length as the new one, so the two could not be told "
+                    f"apart. "
                     f"Nothing was cleared. Set the old embedder again to keep using "
                     f"this store."
                 )
-            return length
+            return
         if self.late_interaction or length == self._writer_length:
-            return length
+            return
         kept_dim = self._read_store_dim(skip_agent=agent)
         if kept_dim is not None and length != kept_dim:
             scale = 8 if self.binary_quant else 1
@@ -1839,7 +1913,6 @@ class VectorMemory:
                 f"rows in vector store {name} are {kept_dim * scale}-dim, so nothing "
                 f"was cleared."
             )
-        return length
 
     def _begin(self) -> None:
         """Take the write lock, so a check and the write after it are one step."""
@@ -1847,9 +1920,10 @@ class VectorMemory:
             self._conn.commit()
         self._conn.execute("BEGIN IMMEDIATE")
 
-    async def begin_reindex(self, agent: str) -> list[dict]:
+    async def begin_reindex(self, agent: str) -> tuple[list[dict], int]:
         """Clear ``agent``'s visible rows and move its hidden ones to the embedder
-        in use. Returns the hidden rows as ``{"id", "text", "span"}``.
+        in use. Returns the hidden rows as ``{"id", "text", "span"}``, and how
+        many rows were cleared.
 
         Hidden rows are embedded first and only their vector is replaced: id,
         ``valid_to``, metadata and audit stay, so nothing hidden comes back and
@@ -1877,6 +1951,12 @@ class VectorMemory:
                 if any(row["id"] not in embedded for row in hidden):
                     self._conn.rollback()  # one was hidden meanwhile
                     continue
+                # Again, now that nothing can change: embedding took its time.
+                moved = self._moved_elsewhere()
+                if moved:
+                    self._conn.rollback()
+                    break
+                self._check_kept_rows(agent, length)
                 if self._marker_on_reindex is not None:
                     self._write_meta("mode", self._marker_on_reindex)
                     if length:
@@ -1885,22 +1965,25 @@ class VectorMemory:
                     "UPDATE vector_memory SET embedding = ? WHERE id = ?",
                     [(self._encode(embedded[r["id"]])[0], r["id"]) for r in hidden],
                 )
-                self._conn.execute(
+                cleared = self._conn.execute(
                     f"DELETE FROM vector_memory WHERE valid_to IS NULL AND {_AGENT_SQL} = ?",
                     (agent,),
-                )
+                ).rowcount
                 self._write_meta(f"reindex:{agent}", json.dumps({"pending": True}))
                 self._conn.commit()
                 break
             except BaseException:
                 self._conn.rollback()
                 raise
+        if moved:
+            self._refuse_moved()
+            raise StoreModeMismatch(f"{self._reindex_blocked} Nothing was cleared.")
         self._bm25_dirty = True
         self._store_dim = None
         self._spans.clear()
         self._check_store_mode(announce=False)
         self._conn.commit()
-        return hidden
+        return hidden, cleared
 
     def finish_reindex(self, agent: str, last_span: int) -> None:
         """Record that ``agent``'s turns up to archive id ``last_span`` are in."""
@@ -1908,7 +1991,7 @@ class VectorMemory:
             f"reindex:{agent}", json.dumps({"pending": False, "upto": last_span})
         )
         self._conn.commit()
-        self.vector_state = "on"
+        self._repair_state = "on"
         self._report_unfinished(announce=False)
 
     def _hidden_rows(self, agent: str) -> list[dict]:
@@ -1922,9 +2005,15 @@ class VectorMemory:
             out.append({"id": row["id"], "text": row["text"], "span": span})
         return out
 
-    def archived_rows(self, agent: str) -> dict[int, int]:
-        """``{archive span id: row id}`` for ``agent``, hidden rows included."""
+    def archived_rows(self, agent: str, *, fresh: bool = False) -> dict[int, int]:
+        """``{archive span id: row id}`` for ``agent``, hidden rows included.
+
+        ``fresh`` reads every row again: one deleted on this connection is
+        otherwise still listed, because ``data_version`` does not show that.
+        """
         self._changed_elsewhere()
+        if fresh:
+            self._spans.pop(agent, None)
         last, spans = self._spans.get(agent, (0, {}))
         for row_id, span in self._conn.execute(
             "SELECT id, json_extract(metadata_json, '$.archive_span_id') "
@@ -1957,31 +2046,14 @@ class VectorMemory:
         if row_id is not None and not self._conn.execute(
             "SELECT 1 FROM vector_memory WHERE id = ?", (row_id,)
         ).fetchone():
-            # Deleted on this connection, which data_version does not show.
-            self._spans.pop(agent, None)
-            row_id = self.archived_rows(agent).get(span)
+            row_id = self.archived_rows(agent, fresh=True).get(span)
         return row_id
 
     def _claim_store(self, length: int) -> None:
-        """Check that a vector of ``length`` may be written now.
-
-        Runs inside the write transaction. Another process may have moved the
-        store to another embedder since it was opened here.
-        """
-        changed = self._changed_elsewhere()
+        """Take an empty store for this embedder, and check that a vector of
+        ``length`` may be written. Runs inside the write transaction."""
         if self._marker_on_write and not self._has_rows():
             self._write_meta("mode", self._store_mode_signature())
-        elif changed or self._marker_on_write:
-            conflict = self._mode_conflict(self._read_meta("mode"))
-            expected = {} if self._marker_on_write else self._seen_conflict
-            if conflict != expected or (
-                self._filled_under is not None
-                and not self._rows_are_not_from(self._filled_under)
-            ):
-                raise StoreModeMismatch(
-                    f"another process moved vector store {Path(self._db_path).name} "
-                    f"to another embedder. Nothing was written. Restart this process."
-                )
         if not self.late_interaction:
             self._require_store_dim(length)
 
@@ -2017,8 +2089,9 @@ class VectorMemory:
         Raises StoreModeMismatch, writing nothing, if the vector's length
         differs from the vectors already stored and is not the length of the
         recorded embedder (not checked for late-interaction stores), or if
-        another process moved the store to another embedder. Returns -1 while
-        vectors are disabled or the text could not be embedded, and the
+        another process moved the store to another embedder (with
+        ``degrade_on_mismatch`` that turns vectors off instead). Returns -1
+        while vectors are disabled or the text could not be embedded, and the
         existing row's id for an archived turn that a reindex already added.
         """
         if self.vectors_disabled:
@@ -2030,11 +2103,16 @@ class VectorMemory:
         metadata = metadata or {}
 
         vector = await self._embed_row(text)
+        self._embedder_answers = bool(vector)
         if not vector:
             return -1
 
         self._begin()
         try:
+            if self._moved_elsewhere():
+                self._conn.rollback()
+                self._refuse_moved()
+                return -1
             existing = self._row_of_rebuilt_turn(metadata)
             if existing is not None:
                 self._conn.rollback()
@@ -2045,10 +2123,15 @@ class VectorMemory:
                 (text, self._encode(vector)[0], json.dumps(metadata), time.time()),
             )
             self._conn.commit()
-        except BaseException:
+        except BaseException as exc:
             self._conn.rollback()
+            if isinstance(exc, StoreModeMismatch):
+                self._write_refused = True
             raise
-        self._marker_on_write = False
+        self._write_refused = False
+        if self._marker_on_write:
+            self._marker_on_write = False
+            self._seen_conflict = {}  # the marker names this embedder now
         self._bm25_dirty = True  # corpus changed; invalidate BM25 cache
         return cursor.lastrowid
 
@@ -2396,8 +2479,15 @@ class VectorMemory:
                 query, limit=limit, project=project, search_agents=search_agents
             )
         query_emb = await self.embed(query, task="search_query")
+        if query.strip():
+            self._embedder_answers = bool(query_emb)
         if not query_emb:
             return []
+        if self._moved_elsewhere():
+            self._refuse_moved()
+            return await self.search_bm25(
+                query, limit=limit, project=project, search_agents=search_agents
+            )
 
         # Extract meaningful keywords from query (3+ chars, not stop words)
         stop = {
