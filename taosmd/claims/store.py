@@ -157,27 +157,22 @@ class ClaimStore:
     async def claimed_span_ids(self, span_ids: list[int] | None = None) -> set[int]:
         """Archive span ids that back a claim, or just those of ``span_ids``.
 
-        With no argument every span in the table is read; with a list the
-        query is limited to those ids, one JSON list for all of them.
+        One query for all of them: each query reads the whole table, and a
+        repair asks for every turn of an agent.
         """
         if span_ids is None:
             out: set[int] = set()
             for (spans,) in self._conn.execute("SELECT archive_span_ids FROM claims"):
                 out.update(json.loads(spans))
             return out
-        wanted = {int(s) for s in span_ids}
-        if not wanted:
+        if not span_ids:
             return set()
-        out: set[int] = set()
-        for i in range(0, len(wanted), _IDS_PER_QUERY):
-            chunk = sorted(wanted)[i:i + _IDS_PER_QUERY]
-            rows = self._conn.execute(
-                "SELECT s.value FROM claims, json_each(claims.archive_span_ids) AS s "
-                "WHERE s.value IN (SELECT value FROM json_each(?))",
-                (json.dumps(chunk),),
-            )
-            out.update(int(r[0]) for r in rows)
-        return out
+        rows = self._conn.execute(
+            "SELECT DISTINCT s.value FROM claims, json_each(claims.archive_span_ids) AS s "
+            "WHERE s.value IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(span_ids)),),
+        )
+        return {r[0] for r in rows}
 
     async def statuses_for_spans(self, span_ids: list[int]) -> dict[int, str]:
         """Worst status among claims backed by any of these archive spans.
@@ -274,7 +269,7 @@ class ClaimStore:
         worst = await self.statuses_for_spans(span_ids)
         if not worst:
             return None
-        return max(worst.values(), key=lambda s: _STATUS_ORDER.index(s))
+        return max(worst.values(), key=_STATUS_ORDER.index)
 
     async def rate(self) -> dict:
         counts: dict = {s: 0 for s in VALID_STATUSES}

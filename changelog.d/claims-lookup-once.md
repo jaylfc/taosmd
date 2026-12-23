@@ -1,3 +1,13 @@
 ### Fixed
 
-- `ClaimStore.statuses_for_spans` now returns the worst status for a list of archive spans in one query (`json_each` expansion) instead of reading and decoding the whole `claims` table per call, and `_attach_and_gate_claims` asks it once for all hits of a search instead of once per hit. `claimed_span_ids` takes an optional list and reads only those ids, so the restore path no longer scans the whole table either. On 500,000 claims the read in Python was ~2.9 s per call; the 200-id query is ~0.24 s. A 10-hit search now runs a single `SELECT` on `claims`, not one per hit. No schema change: the stored files are untouched.
+- Search with the claims gate (on by default) no longer gets slow when an agent has many claims.
+
+  WHY: for every hit, search read and decoded every claim in the store. With 500,000 claims and 10 hits that took about 16 seconds.
+
+  WHAT: search now asks once for all hits, and only for the claims that belong to them. The same lookup takes about a quarter of a second with 500,000 claims. Which hits are shown, their `claim_status` and their order do not change. `taosmd reconcile`, `taosmd reindex` and opening a store with unfinished claims also ask only for the turns they work on.
+
+  HOW: nothing to do. For Python callers, `ClaimStore.statuses_for_spans(ids)` returns the worst status per archive id, and `ClaimStore.claimed_span_ids(ids)` takes an optional list of ids.
+
+  UPGRADE AND ROLLBACK: the stored files do not change, so both directions work.
+
+  KNOWN LIMITATION: the lookup still reads the claims table once per search, so its time grows with the number of claims.

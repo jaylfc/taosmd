@@ -85,8 +85,20 @@ def test_claimed_span_ids_with_ids(tmp_path):
     cs = _store(tmp_path)
     _claim(cs, [1, 2], "supported")
     _claim(cs, [3], "contradicted")
-    assert asyncio.run(cs.claimed_span_ids([1, 2, 3])) == {1, 2, 3}
+    assert asyncio.run(cs.claimed_span_ids([2, 3, 99])) == {2, 3}
     assert asyncio.run(cs.claimed_span_ids([99])) == set()
+    assert asyncio.run(cs.claimed_span_ids([])) == set()
+    assert asyncio.run(cs.claimed_span_ids()) == {1, 2, 3}
+
+
+def test_claimed_span_ids_is_one_query_for_many_ids(tmp_path):
+    """A repair asks for every turn of an agent; each query reads the table."""
+    cs = _store(tmp_path)
+    _claim(cs, [1, 4000], "supported")
+    seen = []
+    cs._conn.set_trace_callback(seen.append)
+    assert asyncio.run(cs.claimed_span_ids(list(range(1, 5001)))) == {1, 4000}
+    assert len([q for q in seen if q.lstrip().upper().startswith("SELECT")]) == 1
 
 
 def test_unchecked_spans_passes_the_ids(monkeypatch):
@@ -104,7 +116,5 @@ def test_unchecked_spans_passes_the_ids(monkeypatch):
 
     monkeypatch.setattr(ClaimStore, "covered_span_ids", _covered)
 
-    import asyncio as _asyncio
-
-    _asyncio.run(a._unchecked_spans(ClaimStore(db_path=":memory:"), [4, 5, 6], "t"))
+    asyncio.run(a._unchecked_spans(ClaimStore(db_path=":memory:"), [4, 5, 6], "t"))
     assert seen and seen[0] == [4, 5, 6]
