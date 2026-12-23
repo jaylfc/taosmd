@@ -72,6 +72,7 @@ def test_a_memory_hidden_after_the_scan_does_not_come_back(install, monkeypatch,
     out = install.reconcile(repair=True)
     assert not left
     assert (out["missing"], out["readded"], out["checked_ok"]) == (1, 0, False)
+    assert out["unclear_hidden"] == 1
     assert _same(install) == [(0, "p1", True)]
     assert install.found() == []
 
@@ -96,16 +97,17 @@ def test_an_old_row_added_after_the_scan_stops_the_turn(install, monkeypatch, ot
 
 def test_a_change_to_other_words_stops_nothing(install, monkeypatch, other):  # noqa: F811
     _build(install, ("p1", "p1"), old=[0], gone=[1])
-    install.ingest("other words")
+    old_style = {"agent": "a", "project": "p1"}  # no archive id, like turn 0
+    run(install.vmem().add("other words", old_style))
     second = other()
-    _while_embedding(
-        monkeypatch,
-        install.vmem(),
-        lambda: _write(
-            second, "UPDATE vector_memory SET valid_to = 1 WHERE text = 'other words'"
-        ),
-    )
+
+    def _others_change():
+        _write(second, "UPDATE vector_memory SET valid_to = 1 WHERE text = 'other words'")
+        return second.add("new words", old_style)
+
+    left = _while_embedding(monkeypatch, install.vmem(), _others_change)
     out = install.reconcile(repair=True)
+    assert not left
     assert (out["missing"], out["readded"]) == (1, 1)
     assert _same(install) == [(0, "p1", False), (1, "p1", False)]
 

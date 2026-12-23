@@ -18,3 +18,5 @@
 ### Known limitations
 
 - The archive is read once per run. A turn archived after that read is not part of the run, and `unclear_hidden` does not count it until the next one.
+- A turn left alone because its words were hidden during the run is in both `missing` (the count from the start) and `unclear_hidden` (the count from the end) of that one reply. The next run reports it only as unclear.
+- Every repair now takes the write lock once at its end, also when nothing was missing. If another process holds the lock longer than the SQLite busy timeout, the run ends with `database is locked`; run it again.
