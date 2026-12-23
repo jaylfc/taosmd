@@ -41,6 +41,7 @@ from typing import Any
 
 from .agents import AgentRegistry, InvalidAgentNameError, NAME_RE
 from .archive import EVENT_A2A
+from .vector_memory import _COPIED_HIDE
 
 logger = logging.getLogger(__name__)
 
@@ -318,6 +319,7 @@ async def shelf_unarchive(
 
         # Clear the hidden_by marker and restore the row
         del meta["hidden_by"]
+        meta.pop(_COPIED_HIDE, None)
         vmem._conn.execute(
             "UPDATE vector_memory SET valid_to = NULL, metadata_json = ? WHERE id = ?",
             (json.dumps(meta), row["id"]),

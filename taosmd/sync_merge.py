@@ -21,7 +21,7 @@ import sqlite3
 import time
 
 from .predicate_vocab import normalise, SINGULAR_PREDICATES
-from .vector_memory import StoreModeMismatch
+from .vector_memory import _COPIED_HIDE, StoreModeMismatch
 
 
 def _content_key(text: str, metadata_json: str) -> str:
@@ -34,6 +34,26 @@ def _content_key(text: str, metadata_json: str) -> str:
     project = meta.get("project") or ""
     normalised = " ".join(text.split()).lower()
     return hashlib.sha256(json.dumps([agent, project, normalised]).encode()).hexdigest()
+
+
+def _copied_hide(metadata_json: str) -> dict | None:
+    """The note on a row that was written hidden because its words were."""
+    try:
+        meta = json.loads(metadata_json)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    note = meta.get(_COPIED_HIDE) if isinstance(meta, dict) else None
+    return note if isinstance(note, dict) else None
+
+
+def _with_hide_of(metadata_json: str, other_json: str) -> str:
+    """The metadata, with what ``other_json`` says about who hid the row."""
+    meta, other = json.loads(metadata_json), json.loads(other_json)
+    for key in (_COPIED_HIDE, "hidden_by"):
+        meta.pop(key, None)
+        if key in other:
+            meta[key] = other[key]
+    return json.dumps(meta)
 
 
 def _get_store_mode(conn: sqlite3.Connection) -> str | None:
@@ -103,7 +123,11 @@ def _compare_store_modes(local_conn: sqlite3.Connection, peer_conn: sqlite3.Conn
 
 
 def _build_local_key_index(local_conn: sqlite3.Connection) -> dict[str, dict]:
-    """Build a map of content_key -> local row dict for all local vector_memory rows."""
+    """Build a map of content_key -> local row dict for all local vector_memory rows.
+
+    Of several rows with one key the last one is taken, but one with a copied
+    hide only when there is no other: a peer's hide is for the other.
+    """
     index = {}
     rows = local_conn.execute("""
         SELECT id, text, metadata_json, created_at, valid_to
@@ -111,6 +135,8 @@ def _build_local_key_index(local_conn: sqlite3.Connection) -> dict[str, dict]:
     """).fetchall()
     for row in rows:
         key = _content_key(row["text"], row["metadata_json"])
+        if key in index and _copied_hide(row["metadata_json"]) is not None:
+            continue
         index[key] = {
             "id": row["id"],
             "text": row["text"],
@@ -150,6 +176,13 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
     converge on the same closure time whichever merges first, and the row is
     hidden either way. Every hide a merge applies writes a ``supersede_audit``
     row (reason 'sync', the peer id if available).
+
+    A row that ``reconcile`` or ``reindex`` wrote hidden because the same words
+    were hidden says nothing about other machines: from the peer it neither hides
+    a local row nor replaces its metadata. The hide it was made for travels with
+    its own row. A local row of that kind stays marked as one, until a peer's own
+    hide arrives for it: from then on it is hidden by that one, since the time of
+    that one, and passes it on.
     """
     # Open local read-write, peer read-only via URI
     local_conn = sqlite3.connect(local_db_path)
@@ -178,6 +211,8 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
             SELECT text, embedding, metadata_json, created_at, valid_to
             FROM vector_memory
         """).fetchall()
+        # Rows with a copied hide last: one is only for a key without another row.
+        peer_rows.sort(key=lambda r: _copied_hide(r["metadata_json"]) is not None)
 
         for prow in peer_rows:
             text = prow["text"]
@@ -189,18 +224,24 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
             key = _content_key(text, metadata_json)
 
             match_row = local_index.get(key)
+            copied = _copied_hide(metadata_json)
 
             if match_row is None:
+                if copied is not None:  # the row id in it is one of the peer's
+                    metadata_json = json.dumps(
+                        {**json.loads(metadata_json), _COPIED_HIDE: {**copied, "row": None}}
+                    )
                 # Key absent locally -> INSERT as new row (no id column, fresh autoincrement)
-                local_conn.execute("""
+                cur = local_conn.execute("""
                     INSERT INTO vector_memory (text, embedding, metadata_json, created_at, valid_to)
                     VALUES (?, ?, ?, ?, ?)
                 """, (text, embedding, metadata_json, created_at, valid_to))
                 added += 1
-                # Update local index so subsequent peer rows with same key see it
-                # (though peer shouldn't have duplicate keys, defensive)
-                local_index[key] = {"id": None, "text": text, "metadata_json": metadata_json,
+                # Later peer rows with the same key (the words said twice) see it
+                local_index[key] = {"id": cur.lastrowid, "text": text, "metadata_json": metadata_json,
                                     "created_at": created_at, "valid_to": valid_to}
+            elif copied is not None:
+                deduped += 1
             else:
                 # Key present -> keep local row, maybe update metadata/valid_to
                 deduped += 1
@@ -220,6 +261,10 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
                     if metadata_json > local_metadata_json:
                         update_metadata = True
                         new_metadata_json = metadata_json
+
+                local_copied = _copied_hide(local_metadata_json)
+                if update_metadata and local_copied is not None:
+                    new_metadata_json = _with_hide_of(new_metadata_json, local_metadata_json)
 
                 new_valid_to = local_valid_to
                 hid_this = False
@@ -251,9 +296,15 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
                             # Only peer has valid_to set -> closure wins (bus 7401)
                             new_valid_to = valid_to
                         hid_this = True
+                        if local_copied is not None:
+                            # The peer's own hide takes over, with its own time:
+                            # an earlier one could lose to an older restore elsewhere.
+                            new_valid_to = valid_to
+                            new_metadata_json = _with_hide_of(new_metadata_json, metadata_json)
                 # else: only local has it or neither -> keep local_valid_to (which may be None)
 
-                if update_metadata or new_valid_to != local_valid_to:
+                own_hide = hid_this and local_copied is not None
+                if update_metadata or own_hide or new_valid_to != local_valid_to:
                     local_conn.execute("""
                         UPDATE vector_memory
                         SET metadata_json = ?, valid_to = ?
@@ -261,7 +312,7 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
                     """, (new_metadata_json, new_valid_to, match_row["id"]))
                     if update_metadata and new_metadata_json != local_metadata_json:
                         metadata_updated += 1
-                    if hid_this and local_valid_to is None:
+                    if hid_this and (local_valid_to is None or own_hide):
                         # Every hide a merge applies is audited with reason 'sync'
                         # and the peer id when available.
                         local_conn.execute(
@@ -269,7 +320,7 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
                             "VALUES (?, ?, ?, ?, ?)",
                             (match_row["id"], time.time(), "sync", peer_id or "", ""),
                         )
-                        hid += 1
+                        hid += local_valid_to is None
                     # Update local index for consistency
                     match_row["metadata_json"] = new_metadata_json
                     match_row["valid_to"] = new_valid_to

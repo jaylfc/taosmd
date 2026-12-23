@@ -280,10 +280,11 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
     truth; the vector store is a derived index. A crash between the two sequential
     writes in :func:`ingest` leaves a turn in the archive but absent from vector
     recall. Reconcile re-adds those missing entries without touching anything that
-    was deliberately superseded (superseded rows count as present).
+    was deliberately superseded (superseded rows count as present). A missing turn
+    whose words were hidden after it was archived is added as a hidden row.
 
     Returns ``{"agent", "archive_turns", "vector_entries", "missing", "readded",
-    "checked_ok", "unclear_hidden"}``. ``unclear_hidden`` counts turns left out
+    "added_hidden", "checked_ok", "unclear_hidden"}``. ``unclear_hidden`` counts turns left out
     because they cannot be told from a memory hidden by an early version. When
     ``repair=False`` this is a dry-run: ``readded`` is always 0. The reply also
     has ``claims_unchecked`` and ``claims_restored``, and ``claim_failures``
@@ -304,7 +305,7 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
     re-run and is applied per-agent (live agents cut over one at a time).
 
     Returns ``{"agent", "archive_turns", "vector_before", "cleared", "readded",
-    "failed", "unclear_hidden", "reindexed_ok"}``, plus ``claim_failures`` when
+    "added_hidden", "failed", "unclear_hidden", "reindexed_ok"}``, plus ``claim_failures`` when
     above 0 and ``overtaken`` when another reindex of the agent began meanwhile
     and is not finished. When ``check=True`` this is a
     dry-run: ``cleared`` and ``readded`` are 0 and nothing is modified.
@@ -346,11 +347,14 @@ async def restore_hidden(
 ) -> dict:
     """Restore hidden vector rows by id, or all rows hidden since ``since``.
 
-    Returns ``{"restored": int, "ids": [int, ...]}``. Never deletes.
+    Returns ``{"restored": int, "ids": [int, ...], "same_words_hidden": [int, ...]}``.
+    The last are rows that are still hidden and were written hidden because one
+    of the restored rows was (see :func:`reconcile`). Never deletes.
     """
     restored = await _api.restore_vectors(
         ids, since=since, agent=agent, data_dir=data_dir)
-    return {"restored": len(restored), "ids": restored}
+    left = await _api.still_hidden_with(restored, data_dir=data_dir)
+    return {"restored": len(restored), "ids": restored, "same_words_hidden": left}
 
 
 async def stats(*, agent: str, data_dir=None) -> dict:

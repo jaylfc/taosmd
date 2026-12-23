@@ -151,10 +151,10 @@ def test_a_stale_process_is_refused_while_the_rebuild_runs(install, monkeypatch)
     late = _archive_only(install, "late a")
     real, got = api._add_vector, []
 
-    async def _add(vmem, text, meta):
+    async def _add(vmem, text, meta, *args):
         if not got:
             got.append(await real(stale, "late a", late))
-        return await real(vmem, text, meta)
+        return await real(vmem, text, meta, *args)
 
     monkeypatch.setattr(api, "_add_vector", _add)
     install.reindex("a")
@@ -218,11 +218,11 @@ def test_reconcile_finishes_a_cut_short_reindex_with_repeated_texts(install, mon
         install.ingest(text)
     real, calls = api._add_vector, []
 
-    async def _crash(vmem, text, meta):
+    async def _crash(vmem, text, meta, *args):
         calls.append(text)
         if len(calls) == 3:
             raise KeyboardInterrupt
-        return await real(vmem, text, meta)
+        return await real(vmem, text, meta, *args)
 
     with monkeypatch.context() as m:
         m.setattr(api, "_add_vector", _crash)
@@ -541,9 +541,9 @@ def test_cleared_counts_the_rows_that_were_deleted(install, monkeypatch):
     vmem = install.vmem()
     real = vmem.begin_reindex
 
-    async def _begin(agent):
+    async def _begin(agent, turns):
         await other.add("added meanwhile", {"agent": "a"})
-        return await real(agent)
+        return await real(agent, turns)
 
     monkeypatch.setattr(vmem, "begin_reindex", _begin)
     assert install.reindex("a")["cleared"] == 2

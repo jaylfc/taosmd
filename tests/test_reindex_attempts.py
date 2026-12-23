@@ -91,6 +91,49 @@ def test_a_reindex_overtaken_by_one_that_was_cut_short_says_so(
     assert set(two_turns.rows()) == {"turn one", "turn two"}
 
 
+def test_an_older_reindex_does_not_show_a_turn_hidden_meanwhile(
+    two_turns, other, monkeypatch  # noqa: F811
+):
+    """A newer reindex added the turns, reconcile ended it after reading an older
+    archive, and then the turns were hidden: the older run must add neither."""
+    second = other()
+
+    async def _newer_run():
+        attempt = (await second.begin_reindex("a"))[2]
+        for span, text in enumerate(("turn one", "turn two"), 1):
+            row = await second.add(text, {"agent": "a", "archive_span_id": span})
+            await second.supersede(row, agent="a")
+        assert second.finish_reindex("a", 0, attempt) is True
+
+    real, left = api._add_vector, [_newer_run]
+
+    async def _add(*args):  # the older run has cleared the rows by now
+        if left:
+            await left.pop()()
+        return await real(*args)
+
+    monkeypatch.setattr(api, "_add_vector", _add)
+    out = two_turns.reindex()
+    assert not left
+    assert out["failed"] == 0
+    hidden = [r["hidden"] for r in second._rows_of("a", "TRUE")]
+    assert hidden == [True, True]
+    assert two_turns.found() == []
+
+
+def test_a_row_deleted_after_it_was_seen_stands_for_no_turn(two_turns, other):  # noqa: F811
+    vmem, second = two_turns.vmem(), other()
+    since = vmem.rows_from_now("a")
+    turn = {"agent": "a", "archive_span_id": 3}
+    row = run(second.add("turn three", turn))
+    assert since.row_of(3) == row
+    second._conn.execute("DELETE FROM vector_memory WHERE id = ?", (row,))
+    second._conn.commit()
+    added = run(vmem.add("turn three", turn, since=since))
+    assert added not in (-1, row)
+    assert "turn three" in two_turns.rows()
+
+
 @pytest.mark.parametrize("overtaken", [True, False])
 def test_a_reindex_with_a_failed_turn_also_says_it_was_overtaken(
     two_turns, other, monkeypatch, overtaken  # noqa: F811

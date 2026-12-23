@@ -150,7 +150,7 @@ def test_ingest_surrogate_text_is_stored_and_rebuilds(live_server_ctx):
     ctx = live_server_ctx
     # The vector store is not part of this bug: stub its add() so the ingest
     # path exercises the archive write over HTTP.
-    async def _fake_add(text: str, metadata: dict | None = None, since=None) -> int:
+    async def _fake_add(text: str, metadata: dict | None = None, **kwargs) -> int:
         return 0
 
     ctx.stores["vector"].add = _fake_add  # type: ignore[assignment]

@@ -50,7 +50,7 @@ class _FakeEmbedder:
 def _patch_embedder(stores):
     stores["vector"]._embedder = _FakeEmbedder()
     stores["vector"]._vec_available = False
-    async def fake_add(text, metadata=None, since=None):
+    async def fake_add(text, metadata=None, **kwargs):
         emb = stores["vector"]._embedder.embed_text(text)
         md = dict(metadata or {})
         import json as _json, time as _time

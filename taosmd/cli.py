@@ -1238,6 +1238,8 @@ def _supersede_cmd(args) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
         print(f"restored {result['restored']} row(s)")
+        if result["same_words_hidden"]:
+            print("same words, still hidden: " + " ".join(map(str, result["same_words_hidden"])))
         return 0
 
     if not args.agent and not args.force:
@@ -1258,6 +1260,12 @@ _UNCLEAR_HIDDEN = (
     "{} turn(s) have the same words as a memory hidden by an early version and were "
     "left out of vector search. They are still in the archive. See `taosmd supersede "
     "--list-hidden`; restore the hidden row, then run reindex again."
+)
+
+_ADDED_HIDDEN = (
+    "{n} missing turn(s) were added as hidden rows, because the same words were hidden "
+    "after them. See `taosmd supersede --list-hidden --agent {agent}`; `taosmd supersede "
+    "--restore ID` shows one again."
 )
 
 
@@ -1312,6 +1320,8 @@ def _reconcile_cmd(args: argparse.Namespace) -> int:
                     else "an earlier reindex did not finish"
                 )
             )
+        if result.get("added_hidden"):
+            print("  " + _ADDED_HIDDEN.format(n=result["added_hidden"], agent=agent))
         if result["unclear_hidden"]:
             print("  " + _UNCLEAR_HIDDEN.format(result["unclear_hidden"]))
         if result["missing"]:
@@ -1545,6 +1555,8 @@ def _reindex_cmd(args: argparse.Namespace) -> int:
         )
         if result.get("claim_failures"):
             print(f"  claim_failures={result['claim_failures']}")
+        if result.get("added_hidden"):
+            print("  " + _ADDED_HIDDEN.format(n=result["added_hidden"], agent=agent))
         if unclear:
             print("  " + _UNCLEAR_HIDDEN.format(unclear))
         if overtaken:

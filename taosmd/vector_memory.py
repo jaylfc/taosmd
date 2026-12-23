@@ -68,6 +68,25 @@ _AGENT_SQL = (
     "THEN json_extract(metadata_json, '$.agent') END"
 )
 
+#: Metadata key of a row written hidden because its words were: ``{"row": id of
+#: the row hidden first (None on another machine), "at": time of that hide}``.
+_COPIED_HIDE = "hidden_with"
+
+
+def _collection_file(meta: dict) -> tuple:
+    """The collection and file path a row was indexed from."""
+    user = meta.get("metadata")
+    user = user if isinstance(user, dict) else {}
+    return user.get("collection_id"), user.get("file_path")
+
+
+def _time(value) -> float | None:
+    """``value`` when it is a usable time. An archive or a row of another machine
+    can hold anything."""
+    number = isinstance(value, (int, float)) and abs(value) < 1e18  # NaN is not
+    return value if number else None
+
+
 #: Stores open in this process, for :func:`process_vector_state`.
 _OPEN_STORES: weakref.WeakSet = weakref.WeakSet()
 _OPEN_STORES_LOCK = threading.Lock()
@@ -489,7 +508,12 @@ class _RowsFromNow:
     def row_of(self, span: int | None) -> int | None:
         """The new row of the archived turn ``span``, hidden or not."""
         self._read_new()
-        return self._spans.get(span)
+        row_id = self._spans.get(span)
+        if row_id is not None and not self._conn.execute(
+            "SELECT 1 FROM vector_memory WHERE id = ?", (row_id,)
+        ).fetchone():
+            return None  # deleted since
+        return row_id
 
     def changed(self, text: str) -> bool:
         """Whether a row of ``text`` without an archive id was added, removed,
@@ -510,6 +534,126 @@ class _RowsFromNow:
                 (json.dumps(list(old)),),
             )
         }
+
+
+class _HiddenWords:
+    """What was hidden for an agent, to decide about a turn that lost its row.
+
+    ``rebuild`` is the reindex itself; other callers leave such a turn alone
+    while a rebuild is unfinished. ``known`` is False when it is not known
+    whether the turn had a visible row: a hide of one single row by its id then
+    says nothing about the turn.
+
+    ``added`` has the ids of the rows :meth:`VectorMemory.add` wrote hidden,
+    ``left`` counts the turns it left alone. The rows are read at the first add,
+    so one of these can be made for a whole call that may not need it.
+    """
+
+    #: How often :meth:`VectorMemory.add` reads the rows without the lock.
+    TRIES = 3
+
+    def __init__(self, conn, agent: str, caller: str, rebuild: bool, known: bool):
+        self._conn, self._agent = conn, agent
+        self.caller, self.rebuild, self._known = caller, rebuild, known
+        self.added: set[int] = set()
+        self.left = 0
+        self._state: tuple | None = None
+
+    def _now(self) -> tuple:
+        # Answered from the index on valid_to and the primary key.
+        return tuple(self._conn.execute(
+            "SELECT COUNT(*), TOTAL(id), MAX(valid_to), "
+            "(SELECT MAX(id) FROM supersede_audit) "
+            "FROM vector_memory WHERE valid_to IS NOT NULL"
+        ).fetchone())
+
+    def outdated(self) -> bool:
+        """Whether rows were hidden or restored since the last read."""
+        return self._now() != self._state
+
+    def refresh(self) -> None:
+        self._state = self._now()  # first: a change after it is then seen
+        self._texts: dict[str, list[dict]] = {}
+        self._needles: dict[str, list[dict]] = {}
+        for row in self._conn.execute(
+            "SELECT v.id, v.text, v.metadata_json, v.valid_to, a.at, a.reason, a.ref "
+            "FROM vector_memory v LEFT JOIN supersede_audit a ON a.id = "
+            "(SELECT MAX(id) FROM supersede_audit WHERE row_id = v.id) "
+            f"WHERE v.valid_to IS NOT NULL AND {_AGENT_SQL} = ?",
+            (self._agent,),
+        ):
+            reason = row["reason"]
+            # Hidden again by a call that writes no audit; or by a merge, which
+            # can be much later than the hide it applied.
+            if reason in ("restored", "sync"):
+                reason = None
+            self._note(
+                row["id"], row["text"], json.loads(row["metadata_json"]), row["valid_to"],
+                row["at"], reason, row["ref"],
+            )
+
+    def _note(
+        self, row_id: int, text: str, meta: dict, valid_to: float,
+        at: float | None, reason: str | None, ref: str | None,
+    ) -> None:
+        """Take in a hidden row; the last three are of its latest audit row."""
+        copy = meta.get(_COPIED_HIDE)
+        times = [copy.get("at")] if isinstance(copy, dict) else [valid_to, reason and at]
+        span, project = meta.get("archive_span_id"), meta.get("project") or None
+        hide = {
+            "row": row_id,
+            "text": text,
+            "valid_to": valid_to,
+            "marker": meta.get("hidden_by"),
+            "file": _collection_file(meta),
+            "copy": copy is not None,
+            "by_id": reason == "explicit",
+            "at": max((t for t in times if _time(t) is not None), default=None),
+            "not_project": project if span is None else None,
+        }
+        # A row without an archive id may be the row of the turn itself. That is
+        # told by the count of such rows (api._hidden_turns), not here, but only
+        # among the turns of its project.
+        if span is not None or project is not None:
+            self._texts.setdefault(text, []).append(hide)
+        if reason == "substring" and ref:
+            self._needles.setdefault(ref, []).append(hide)
+
+    def match(self, words: set[str], meta: dict, archived_at: float | None) -> dict | None:
+        """The hide that covers a turn with these ``words``, or None.
+
+        A turn archived after the hide was said again and is not covered. When
+        one of the two times is not known it cannot be told, so it is.
+        """
+        archived_at = _time(archived_at)
+        project = meta.get("project") or None
+        hides = [h for w in words for h in self._texts.get(w, ())]
+        for needle, found in self._needles.items():
+            if any(needle in w for w in words):
+                hides += [h for h in found if h["text"] not in words]
+        file = _collection_file(meta)
+        hides = [
+            h for h in hides
+            if (archived_at is None or h["at"] is None or archived_at <= h["at"])
+            and (h["not_project"] is None or h["not_project"] != project)
+            and (self._known or not (h["by_id"] or h["copy"]))
+            and (
+                not str(h["marker"] or "").startswith("collection-reindex:")
+                or h["file"] == file
+            )
+        ]
+        # A hide by the person wins over an archived shelf: taking the shelf out
+        # of the archive must not show what the person hid.
+        return max(
+            hides,
+            key=lambda h: (not h["marker"], not h["copy"], h["at"] or 0, h["row"]),
+            default=None,
+        )
+
+    def wrote(self, row_id: int, text: str, meta: dict, valid_to: float) -> None:
+        """Take in the row ``add`` just wrote hidden, still under the lock."""
+        self._note(row_id, text, meta, valid_to, None, None, None)  # it has its time
+        self._state = self._now()
 
 
 class VectorMemory:
@@ -2116,7 +2260,9 @@ class VectorMemory:
             self._conn.commit()
         self._conn.execute("BEGIN IMMEDIATE")
 
-    async def begin_reindex(self, agent: str) -> tuple[list[dict], int, str]:
+    async def begin_reindex(
+        self, agent: str, turns: list[tuple[int, str, str | None]] = ()
+    ) -> tuple[list[dict], int, str]:
         """Clear ``agent``'s visible rows and move its hidden ones to the embedder
         in use. Returns the rows that stay as ``{"id", "text", "span", "project",
         "hidden"}`` (see :meth:`_rows_that_stay`), how many were cleared, and the
@@ -2128,6 +2274,10 @@ class VectorMemory:
         note that a rebuild is unfinished, are one transaction: if anything
         fails before it, nothing has changed. The caller then adds the archived
         turns again and calls :meth:`finish_reindex`.
+
+        ``turns`` are the agent's archived turns as :meth:`settle_visible` takes
+        them. Which of them had no row before the clear is noted with it, for
+        :meth:`turns_without_row`.
         """
         length = await self.check_can_replace(agent)
         attempt = uuid.uuid4().hex
@@ -2163,6 +2313,7 @@ class VectorMemory:
                     "UPDATE vector_memory SET embedding = ? WHERE id = ?",
                     [(self._encode(embedded[r["id"]])[0], r["id"]) for r in kept],
                 )
+                self._note_turns_without_row(agent, turns)
                 cleared = self._conn.execute(
                     f"DELETE FROM vector_memory WHERE valid_to IS NULL AND {_AGENT_SQL} = ? "
                     "AND id NOT IN (SELECT value FROM json_each(?))",
@@ -2186,6 +2337,63 @@ class VectorMemory:
         self._conn.commit()
         return kept, cleared, attempt
 
+    def _note_turns_without_row(
+        self, agent: str, turns: list[tuple[int, str, str | None]]
+    ) -> None:
+        """Note which ``turns`` have no row, before a reindex clears the rows.
+
+        After an interruption the first note stays, less the turns that have a
+        row by now: the clear took the rows of all others. Without one (an older
+        version was interrupted) null is noted: nobody can tell.
+        """
+        rows = self._rows_of(agent, "TRUE")
+        have = {r["span"] for r in rows}
+        note: list[int] | None = []
+        if self._rebuild_pending(agent):
+            earlier = self.turns_without_row(agent)
+            note = None if earlier is None else sorted(earlier - have)
+        else:
+            # A visible row without an archive id stands for one turn of its
+            # words, the oldest: such rows are old ones (as in api.reconcile).
+            # When it names a project, only for a turn of that project.
+            old = Counter(
+                (r["text"], r["project"])
+                for r in rows if r["span"] is None and not r["hidden"]
+            )
+            for span, text, project in sorted(turns, key=lambda t: t[0]):
+                if span in have:
+                    continue
+                key = (text, project) if old[text, project] > 0 else (text, None)
+                if old[key] > 0:
+                    old[key] -= 1
+                else:
+                    note.append(span)
+        # Not in the marker: that one is read on every add.
+        self._write_meta(f"reindex_missing:{agent}", json.dumps(note))
+
+    def _rebuild_pending(self, agent: str) -> bool:
+        state = self._read_meta(f"reindex:{agent}")
+        return state is not None and json.loads(state)["pending"]
+
+    def turns_without_row(self, agent: str) -> set[int] | None:
+        """The archived turns that had no row when the unfinished reindex of
+        ``agent`` cleared the others. None: that is not known, because an older
+        version began it."""
+        state = json.loads(self._read_meta(f"reindex:{agent}") or '{"pending": false}')
+        note = self._read_meta(f"reindex_missing:{agent}")
+        if not state["pending"]:
+            return set()
+        if not state.get("attempt") or note is None:
+            return None  # a note may be left of a rebuild before that one
+        note = json.loads(note)
+        return None if note is None else set(note)
+
+    def hidden_words(
+        self, agent: str, *, caller: str, rebuild: bool = False, known: bool = True
+    ) -> _HiddenWords:
+        """What was hidden for ``agent``, for :meth:`add`; see :class:`_HiddenWords`."""
+        return _HiddenWords(self._conn, agent, caller, rebuild, known)
+
     def finish_reindex(self, agent: str, last_span: int, attempt: str | None) -> bool:
         """Record that ``agent``'s turns up to archive id ``last_span`` are in.
 
@@ -2199,6 +2407,10 @@ class VectorMemory:
         try:
             state = json.loads(self._read_meta(f"reindex:{agent}") or '{"pending": true}')
             ours = state.get("attempt") == attempt
+            if state["pending"] and ours:
+                self._conn.execute(
+                    "DELETE FROM store_meta WHERE key = ?", (f"reindex_missing:{agent}",)
+                )
             if ours or not state["pending"]:
                 upto = max(last_span, state.get("upto", last_span))
                 self._write_meta(f"reindex:{agent}", json.dumps({"pending": False, "upto": upto}))
@@ -2428,7 +2640,13 @@ class VectorMemory:
         return base64.b64encode(arr.tobytes()).decode("ascii"), len(vector)
 
     async def add(
-        self, text: str, metadata: dict | None = None, *, since: _RowsFromNow | None = None
+        self,
+        text: str,
+        metadata: dict | None = None,
+        *,
+        since: _RowsFromNow | None = None,
+        hides: _HiddenWords | None = None,
+        archived_at: float | None = None,
     ) -> int:
         """Add a text passage with its embedding. Returns row ID.
 
@@ -2446,13 +2664,22 @@ class VectorMemory:
         instead of adding a second one. When ``since`` was made from a scan, -1
         is returned instead, also when the scan no longer holds for this text:
         any other result is then a row this call added.
+
+        ``hides`` (:meth:`hidden_words`) is for a turn that was archived at
+        ``archived_at`` and lost its row. If its words were hidden since, the
+        row is written hidden, in the same way, with an audit row, and its id is
+        also in ``hides.added``. While a reindex is unfinished only the reindex
+        does that: for others nothing is written, ``hides.left`` goes up and -1
+        is returned.
         """
         if self.vectors_disabled:
             return -1
         # Redact secrets before storage
         from .secret_filter import redact_secrets
 
+        words = {text}
         text, _ = redact_secrets(text)
+        words.add(text)
         metadata = metadata or {}
 
         vector = await self._embed_row(text)
@@ -2460,6 +2687,12 @@ class VectorMemory:
         if not vector:
             return -1
 
+        # What was hidden is read without the lock, because it can be many rows.
+        # With hides coming in all the time, the last try reads them under it.
+        for _ in range(_HiddenWords.TRIES if hides is not None else 0):
+            if not hides.outdated():
+                break
+            hides.refresh()
         self._begin()
         try:
             if self._moved_elsewhere():
@@ -2474,12 +2707,39 @@ class VectorMemory:
             if existing is not None:
                 self._conn.rollback()
                 return -1 if since is not None and since.scanned else existing
+            hide = None
+            if hides is not None:
+                if hides.outdated():
+                    hides.refresh()
+                hide = hides.match(words, metadata, archived_at)
+                if hide is not None and not hides.rebuild and self._rebuild_pending(
+                    metadata.get("agent")
+                ):
+                    self._conn.rollback()
+                    hides.left += 1
+                    return -1
+            if hide is not None:
+                metadata = {**metadata, _COPIED_HIDE: {"row": hide["row"], "at": hide["at"]}}
+                if hide["marker"]:
+                    metadata["hidden_by"] = hide["marker"]
             self._claim_store(0 if self.late_interaction else self._encode(vector)[1])
             cursor = self._conn.execute(
-                "INSERT INTO vector_memory (text, embedding, metadata_json, created_at) VALUES (?, ?, ?, ?)",
-                (text, self._encode(vector)[0], json.dumps(metadata), time.time()),
+                "INSERT INTO vector_memory (text, embedding, metadata_json, created_at, valid_to) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (
+                    text, self._encode(vector)[0], json.dumps(metadata), time.time(),
+                    hide and hide["valid_to"],
+                ),
             )
+            if hide is not None:
+                self._audit(
+                    cursor.lastrowid, "same words hidden", str(hide["row"]),
+                    hides.caller, time.time(),
+                )
+                hides.wrote(cursor.lastrowid, text, metadata, hide["valid_to"])
             self._conn.commit()
+            if hide is not None:
+                hides.added.add(cursor.lastrowid)
         except BaseException as exc:
             self._conn.rollback()
             if isinstance(exc, StoreModeMismatch):
@@ -3374,7 +3634,7 @@ class VectorMemory:
                 "UPDATE vector_memory SET valid_to = ? WHERE id = ? AND valid_to IS NULL",
                 (end, rid),
             )
-            self._audit(rid, "substring", needle, caller, now)
+            self._audit(rid, "substring", text_or_substring, caller, now)
         self._conn.commit()
         self._bm25_dirty = True  # active corpus changed; invalidate BM25 cache
         return ids
@@ -3432,6 +3692,8 @@ class VectorMemory:
             except ValueError:
                 meta = {}
             marker = meta.pop("hidden_by", None) if isinstance(meta, dict) else None
+            if isinstance(meta, dict):
+                meta.pop(_COPIED_HIDE, None)
             self._conn.execute(
                 "UPDATE vector_memory SET valid_to = NULL, metadata_json = ? WHERE id = ?",
                 (
@@ -3465,6 +3727,20 @@ class VectorMemory:
             if row is not None:
                 rows.append(row)
         return self._restore_rows(rows, caller)
+
+    def still_hidden_with(self, row_ids: list[int]) -> list[int]:
+        """Rows that :meth:`add` hid because one of ``row_ids`` was hidden, and
+        that are hidden still. A restore of that row does not restore them."""
+        return [
+            r["id"]
+            for r in self._conn.execute(
+                "SELECT id FROM vector_memory WHERE valid_to IS NOT NULL AND "
+                f"CASE WHEN json_valid(metadata_json) THEN "
+                f"json_extract(metadata_json, '$.{_COPIED_HIDE}.row') END "
+                "IN (SELECT value FROM json_each(?)) ORDER BY id",
+                (json.dumps(list(row_ids)),),
+            )
+        ]
 
     async def restore_all(
         self,

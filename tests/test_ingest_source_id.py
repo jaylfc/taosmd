@@ -243,7 +243,7 @@ def test_same_source_id_is_stored_once(isolated):
 
     # Degraded store: every vector add() returns -1, so no vector row is ever
     # stored; dedup must still hold via the archive row stamped with source_id.
-    async def _fail_add(text: str, metadata: dict | None = None, since=None) -> int:
+    async def _fail_add(text: str, metadata: dict | None = None, **kwargs) -> int:
         return -1
 
     stores["vector"].add = _fail_add  # type: ignore[assignment]
