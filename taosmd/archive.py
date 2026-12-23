@@ -22,6 +22,7 @@ import re
 import secrets
 import sqlite3
 import time
+import threading
 import weakref
 import asyncio
 import zlib
@@ -326,6 +327,28 @@ def _inside(path: Path, root: Path) -> bool:
         return False
 
 
+class WriteSignal:
+    """Counts writes and wakes the threads that wait for the next one."""
+
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._count = 0
+
+    def count(self) -> int:
+        with self._changed:
+            return self._count
+
+    def bump(self) -> None:
+        with self._changed:
+            self._count += 1
+            self._changed.notify_all()
+
+    def wait(self, seen: int, timeout: float) -> bool:
+        """Wait until the count is not ``seen``. False when ``timeout`` is over first."""
+        with self._changed:
+            return self._changed.wait_for(lambda: self._count != seen, timeout)
+
+
 class ArchiveStore:
     """Append-only event archive with daily JSONL files and SQLite index."""
 
@@ -402,6 +425,9 @@ class ArchiveStore:
         # Track which pending directories we have already warned about, to avoid
         # log flooding. Cleared when a directory's fsync succeeds.
         self._dir_sync_warned: set[Path] = set()
+        # Bumped after every committed bus message (see record), so an open
+        # /a2a/stream sends it at once. Other events do not bump it.
+        self.a2a_written = WriteSignal()
 
     async def init(self) -> None:
         self._archive_dir.mkdir(parents=True, exist_ok=True)
@@ -994,6 +1020,8 @@ class ArchiveStore:
                 if hits and prep is not None:
                     self._store_install_key_id()
                 self._conn.commit()
+                if event_type == EVENT_A2A:
+                    self.a2a_written.bump()
             except BaseException:
                 try:
                     self._conn.rollback()
@@ -2129,6 +2157,18 @@ class ArchiveStore:
             params,
         ).fetchall()
         return [dict(r) for r in rows]
+
+    async def highest_id(self) -> int:
+        """The highest archive id of any event type, 0 when the archive is empty."""
+        row = self._conn.execute("SELECT MAX(id) FROM archive_index").fetchone()
+        return row[0] or 0
+
+    async def first_id_after(self, timestamp: float) -> int | None:
+        """The lowest archive id with a later timestamp, None when there is none."""
+        row = self._conn.execute(
+            "SELECT MIN(id) FROM archive_index WHERE timestamp > ?", (timestamp,)
+        ).fetchone()
+        return row[0]
 
     async def get_event(self, event_id: int) -> dict | None:
         """Get a single event by index ID, including full data from JSONL."""

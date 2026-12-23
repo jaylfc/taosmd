@@ -708,6 +708,78 @@ async def a2a_import(
     return {"imported": imported, "deduped": deduped, "total": len(envelopes)}
 
 
+def _a2a_admin_names(
+    thread: str | None, data_dir
+) -> tuple[list[str], set[str], set[int]]:
+    """``(alias_sources, deleted, superseded)`` for a read of ``thread``.
+
+    ``alias_sources`` are the channel names that were renamed to ``thread``, so
+    a read of the canonical name includes the history of the old names.
+    """
+    if data_dir is None:
+        return [], set(), set()
+    from .admin import A2AAdminState  # noqa: PLC0415
+    admin = A2AAdminState(data_dir)
+    alias_sources = []
+    if thread is not None:
+        alias_sources = [k for k, v in admin.channel_aliases().items() if v == thread]
+    return alias_sources, admin.deleted_channels(), admin.superseded_messages()
+
+
+def _a2a_rows_to_messages(
+    rows: list[dict],
+    alias_sources: list[str],
+    deleted: set[str],
+    superseded: set[int],
+) -> list[dict]:
+    """Turn archive rows into bus messages, in the order given.
+
+    Rows of deleted channels, superseded messages and admin actions are left out.
+    """
+    result = []
+    for row in rows:
+        try:
+            data = json.loads(row.get("data_json", "{}"))
+        except (json.JSONDecodeError, TypeError):
+            data = {}
+        # Skip admin-suppressed items
+        row_id = row["id"]
+        if row_id in superseded:
+            continue
+        msg_thread = data.get("thread") or row.get("app_id") or "general"
+        # A deleted channel is delisted and unreadable by its own name, but if
+        # it was renamed first its rows are still surfaced as alias-merged
+        # history under the (live) canonical thread. Only skip a deleted-thread
+        # row when it is NOT being merged in as alias history for this query,
+        # so "rename then delete the old name" keeps the history under the new
+        # name without mutating the zero-loss archive.
+        if msg_thread in deleted and msg_thread not in alias_sources:
+            continue
+        # Skip admin-action rows (they have no "from" field)
+        if data.get("admin_action"):
+            continue
+        msg = {
+            "id": row_id,
+            "ts": row["timestamp"],
+            "from": data.get("from"),
+            "body": data.get("body"),
+            "thread": msg_thread,
+            "reply_to": data.get("reply_to"),
+            "kind": data.get("kind") or "chat",
+            "intent": data.get("intent") or "request",
+        }
+        # First-class envelope fields (taOSmd #211): stored verbatim,
+        # omitted from output when absent (no null noise).
+        if "refs" in data:
+            msg["refs"] = data["refs"]
+        if "blocks" in data:
+            msg["blocks"] = data["blocks"]
+        if "acked_by" in data:
+            msg["acked_by"] = data["acked_by"]
+        result.append(msg)
+    return result
+
+
 async def a2a_feed(
     *,
     thread: str | None = None,
@@ -742,24 +814,7 @@ async def a2a_feed(
     stores = await _api._ensure_stores(data_dir)
     archive = stores["archive"]
 
-    # Apply admin alias resolution: reads of a new channel name include history
-    # from the old name. Resolve thread through the alias map so callers
-    # querying the canonical name see both old and new messages.
-    alias_sources: list[str] = []
-    if data_dir is not None:
-        from .admin import A2AAdminState  # noqa: PLC0415
-        _admin_state = A2AAdminState(data_dir)
-        _aliases = _admin_state.channel_aliases()
-        _deleted = _admin_state.deleted_channels()
-        _superseded = _admin_state.superseded_messages()
-        # Find all channel names that alias to thread (so we can include
-        # their history when querying the canonical name).
-        if thread is not None:
-            alias_sources = [k for k, v in _aliases.items() if v == thread]
-    else:
-        _deleted = set()
-        _superseded = set()
-        alias_sources = []
+    alias_sources, deleted, superseded = _a2a_admin_names(thread, data_dir)
 
     # Query with no thread filter when we need to merge history from aliases
     if alias_sources and thread is not None:
@@ -780,48 +835,69 @@ async def a2a_feed(
     rows = list(reversed(rows))
     if raw_count is not None:
         raw_count.append(len(rows))
-    result = []
-    for row in rows:
-        try:
-            data = json.loads(row.get("data_json", "{}"))
-        except (json.JSONDecodeError, TypeError):
-            data = {}
-        # Skip admin-suppressed items
-        row_id = row["id"]
-        if row_id in _superseded:
-            continue
-        msg_thread = data.get("thread") or row.get("app_id") or "general"
-        # A deleted channel is delisted and unreadable by its own name, but if
-        # it was renamed first its rows are still surfaced as alias-merged
-        # history under the (live) canonical thread. Only skip a deleted-thread
-        # row when it is NOT being merged in as alias history for this query,
-        # so "rename then delete the old name" keeps the history under the new
-        # name without mutating the zero-loss archive.
-        if msg_thread in _deleted and msg_thread not in alias_sources:
-            continue
-        # Skip admin-action rows (they have no "from" field)
-        if data.get("admin_action"):
-            continue
-        msg = {
-            "id": row_id,
-            "ts": row["timestamp"],
-            "from": data.get("from"),
-            "body": data.get("body"),
-            "thread": msg_thread,
-            "reply_to": data.get("reply_to"),
-            "kind": data.get("kind") or "chat",
-            "intent": data.get("intent") or "request",
-        }
-        # First-class envelope fields (taOSmd #211): stored verbatim,
-        # omitted from output when absent (no null noise).
-        if "refs" in data:
-            msg["refs"] = data["refs"]
-        if "blocks" in data:
-            msg["blocks"] = data["blocks"]
-        if "acked_by" in data:
-            msg["acked_by"] = data["acked_by"]
-        result.append(msg)
-    return result
+    return _a2a_rows_to_messages(rows, alias_sources, deleted, superseded)
+
+
+async def a2a_feed_page(
+    *,
+    after_id: int,
+    thread: str | None = None,
+    limit: int = 200,
+    data_dir=None,
+) -> dict:
+    """One page of the bus behind message id ``after_id``, in id order.
+
+    Returns ``{"messages", "position", "more"}``. ``position`` is the
+    ``after_id`` of the next read. ``more`` says that the page was full, so the
+    next read should follow at once. Both count the rows as they were read,
+    before any row is dropped, so a page of dropped rows skips nothing.
+
+    Reads the local archive only: ids of a remote server are not paged here.
+    """
+    stores = await _api._ensure_stores(data_dir)
+    archive = stores["archive"]
+    alias_sources, deleted, superseded = _a2a_admin_names(thread, data_dir)
+    # Read before the page: a row written in between has a higher id and is
+    # left for the next read instead of being stepped over.
+    head = await archive.highest_id()
+    rows = await archive.query(
+        event_type=EVENT_A2A,
+        app_id=None if alias_sources else thread,
+        after_id=after_id,
+        before_id=head + 1,
+        ascending=True,
+        order_by_id=True,
+        limit=limit,
+    )
+    more = len(rows) >= limit
+    position = rows[-1]["id"] if more else head
+    if alias_sources:
+        names = {thread, *alias_sources}
+        rows = [r for r in rows if r.get("app_id") in names]
+    return {
+        "messages": _a2a_rows_to_messages(rows, alias_sources, deleted, superseded),
+        "position": position,
+        "more": more,
+    }
+
+
+async def a2a_stream_start(*, since: float | None = None, data_dir=None) -> int:
+    """The ``after_id`` a new stream starts from: ``since``, or now."""
+    stores = await _api._ensure_stores(data_dir)
+    archive = stores["archive"]
+    head = await archive.highest_id()
+    if since is None:
+        return head
+    first = await archive.first_id_after(since)
+    return head if first is None else first - 1
+
+
+async def a2a_write_signal(*, data_dir=None):
+    """The signal that a bus message was written, None for a remote server."""
+    if _get_remote(data_dir) is not None:
+        return None
+    stores = await _api._ensure_stores(data_dir)
+    return stores["archive"].a2a_written
 
 
 async def a2a_alarms_clear(alarm_key: str, *, data_dir=None) -> dict:

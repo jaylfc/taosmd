@@ -193,6 +193,7 @@ Your ID: AGENT_NAME          (replace with this agent's own name/identifier)
 
    Live stream (Server-Sent Events):
    curl -N "SERVER_URL/a2a/stream?thread=CHANNEL"
+   To resume after a gap, add -H "Last-Event-ID: ID" with the last id you read.
 
 --- MCP tools (if the MCP server is configured) ---
 
@@ -591,7 +592,7 @@ senders and counts.
 | `POST` | `/a2a/import` | body JSON `{"envelopes": [{"from", "body", "thread"?, "kind"?, "reply_to"?, "recipient"?, "refs"?, "blocks"?}]}`; at most 100 envelopes per batch, each at most 64 KB | `{"imported", "deduped", "total"}`; idempotent batch import with dedup; each envelope's `from` must match the verified registry token `sub`; grant check mirrors `/a2a/send`; a verified token is required in every mode (no token, or no registry verifier configured, returns `401`) |
 | `GET`  | `/a2a/messages` | `?thread=&since=&limit=&fields=&format=` | `{"messages": [...]}`; `since` is an epoch timestamp in seconds, not a message id (values below 1e9 are `400`); `fields=id,sender,body` projects each message down to those keys (unknown names are ignored); `format=ndjson` emits one message per line (`application/x-ndjson`; any other value is `400`) |
 
-| `GET`  | `/a2a/stream` | `?thread=&since=` | SSE stream (`text/event-stream`); omit `thread` for every channel; `since` defaults to now and follows the same epoch rule as `/a2a/messages`; a `: keepalive` comment frame is sent about once a second |
+| `GET`  | `/a2a/stream` | `?thread=&since=&after_id=` | SSE stream (`text/event-stream`); omit `thread` for every channel; a message is sent as soon as it is written, with its message id on the `id:` line; to resume, send the last id you read in the `Last-Event-ID` header or as `after_id=` (`0` for everything; an id above the newest one is `400`); `since` follows the same epoch rule as `/a2a/messages` and sends every later message, without a cap; the header counts before `after_id`, `after_id` before `since`, and without any of them the stream starts now; a message that another process writes into the same archive can take up to 5 seconds; a `: keepalive` comment frame is sent about every 5 seconds when there is nothing to send; a server that forwards to a remote one looks once a second, sends no `id:` lines, ignores `Last-Event-ID` and answers `after_id` with `400` |
 | `GET`  | `/a2a/channels` | n/a | `{"channels": [...]}` |
 | `GET`  | `/a2a/census` | n/a | `{"census": {sender: {"total", "channels": {channel: count}}}}` |
 | `GET`  | `/a2a/members` | `?channel=<name>` (required) | `{"members": [...]}` |
@@ -656,8 +657,8 @@ Rules:
   the response is still `200`, with those rows absent. `/a2a/messages` pages
   the feed until `limit` readable rows are found and scans at most `limit * 5`
   rows, so a long run of unreadable rows can return fewer than `limit`
-  messages. The stream resolves the ACL on every poll and moves its cursor
-  past rows it skipped.
+  messages. The stream resolves the ACL for every page it reads and moves its
+  position past rows it skipped.
 - `GET /a2a/channels` and `GET /a2a/census` leave out restricted channels the
   caller may not read: the channel row (name, members, counts, timestamps) is
   absent, and the census drops that channel's per-sender counts, recomputes
@@ -853,7 +854,7 @@ parameter is a 400, never a silent no-op. The accepted set is:
 | `GET /a2a/mentions` | `since`, `limit`, `reader` |
 | `GET /a2a/inbox` | `consumer`, `limit`, `include_kinds`, `exclude_acked_by` |
 | `GET /a2a/inbox/unhandled` | `consumer`, `limit` |
-| `GET /a2a/stream` | `thread`, `since` |
+| `GET /a2a/stream` | `thread`, `since`, `after_id` |
 | `GET /a2a/threads` | `principal` |
 | `GET /a2a/threads/{thread}/messages` | `before`, `after`, `limit` |
 | `GET /a2a/channels` | (none) |
