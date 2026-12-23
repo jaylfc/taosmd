@@ -477,7 +477,12 @@ def test_a_batch_sent_again_adds_no_vector_beside_an_old_row(install, monkeypatc
 
 def _without_claims(install, monkeypatch, *texts):
     """Turns that have no claims and no pending key, as after a killed process."""
+
+    async def _lost(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
     with monkeypatch.context() as m:
+        m.setattr(_stores(install)["claims"], "add_turn", _lost, raising=False)
         _break_claims(m, install)
         for text in texts:
             install.ingest(text)
@@ -705,4 +710,4 @@ def test_an_error_in_the_pass_does_not_stop_the_stores_opening(install, monkeypa
     caplog.clear()
     install.open()
     assert _stats(install) == 1
-    assert len(_warnings(caplog, "could not be restored")) == 1
+    assert len(_warnings(caplog, "open: the claims store cannot be read")) == 1

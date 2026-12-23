@@ -327,6 +327,8 @@ async def _open_stores(resolved: str) -> dict:
         "close_begun": False,
     }
     _stores_cache[resolved] = stores
+    # Uses these stores: _ensure_stores would wait for the lock held here.
+    await _restore_pending(stores, _RESTORE_AT_OPEN, "open")
     return stores
 
 
@@ -627,6 +629,100 @@ def _coerce_event_ts(value) -> float:
     raise ValueError(f"invalid event timestamp: {value!r}")
 
 
+# Turns without claims that one ingest call, and one opening of the stores,
+# try to restore.
+_RESTORE_PER_CALL = 20
+_RESTORE_AT_OPEN = 200
+
+
+async def _write_turn_claims(claims, span_id: int, text: str, call: str) -> int:
+    """Extract and store the claims of one archived turn, all or none.
+
+    Returns the number of new claim rows. The text is redacted here also when it
+    comes from the archive: rows of older versions can hold a secret.
+    """
+    from taosmd.claims.extract import claims_from_text, regex_extractor_id  # noqa: PLC0415
+    from taosmd.secret_filter import redact_secrets  # noqa: PLC0415
+
+    found = claims_from_text(redact_secrets(text)[0], span_id)
+    return await claims.add_turn(
+        span_id, found, extractor_id=regex_extractor_id(), run_id=call
+    )
+
+
+async def _unchecked_spans(claims, span_ids: list[int], call: str) -> set[int] | None:
+    """The span ids in no claim and not in the coverage log.
+
+    None when the claims store cannot be read.
+    """
+    if claims is None or not span_ids:
+        return set()
+    from taosmd.claims.extract import regex_extractor_id  # noqa: PLC0415
+
+    try:
+        left = set(span_ids) - await claims.claimed_span_ids()
+        return left - await claims.covered_span_ids(
+            regex_extractor_id(), "claims", sorted(left)
+        )
+    except sqlite3.Error as exc:
+        logger.warning("taosmd %s: the claims store cannot be read (%s)", call, exc)
+        return None
+
+
+async def _restore_pending(stores: dict, limit: int, call: str) -> None:
+    """Make the missing claims of at most ``limit`` pending turns, oldest first.
+
+    Claims only, never a vector. A turn that fails again stays pending and ends
+    the pass. Never raises: the caller's own work is done already.
+    """
+    try:
+        vmem, claims = stores["vector"], stores.get("claims")
+        ids = [span for span, _ in vmem.claims_pending()[:limit]]
+        if not ids or claims is None:
+            return
+        marks = ",".join("?" * len(ids))
+        rows = {
+            row["id"]: row["data_json"]
+            for row in stores["archive"]._conn.execute(
+                "SELECT id, data_json FROM archive_index "
+                f"WHERE event_type = 'conversation' AND id IN ({marks})",
+                ids,
+            )
+        }
+        unchecked = await _unchecked_spans(claims, list(rows), call)
+        if unchecked is None:
+            return
+        # Done already: a turn that has its claims, or has no archive row.
+        done = [span for span in ids if span not in unchecked]
+        try:
+            for span in ids:
+                if span in unchecked:
+                    try:
+                        data = json.loads(rows[span])
+                        text = str(data.get("content", "")).strip()
+                    except (json.JSONDecodeError, TypeError, AttributeError):
+                        text = ""
+                    await _write_turn_claims(claims, span, text, call)
+                    done.append(span)
+        finally:
+            vmem.clear_claims_pending(done)
+    except Exception as exc:
+        logger.warning(
+            "taosmd %s: missing claims could not be restored (%s); they stay pending",
+            call, exc,
+        )
+
+
+def _clear_pending(vmem, agent: str, done: set[int], call: str) -> None:
+    """Forget the pending turns of ``agent`` that are in ``done``."""
+    try:
+        vmem.clear_claims_pending(
+            [span for span, _ in vmem.claims_pending(agent) if span in done]
+        )
+    except sqlite3.Error as exc:
+        logger.warning("taosmd %s: pending turns could not be cleared (%s)", call, exc)
+
+
 class _ClaimsStep:
     """The claims step of one call. A claims failure stops nothing.
 
@@ -641,6 +737,8 @@ class _ClaimsStep:
         self.agent = agent
         self.call = call
         self.failures = 0
+        self.restored = 0  # new claim rows
+        self.done: set[int] = set()  # span ids whose claims are in
         self._unremembered = False  # a key could not be written: try no more
 
     async def add(self, span_id, text: str) -> bool:
@@ -649,17 +747,9 @@ class _ClaimsStep:
         if claims is None or not isinstance(span_id, int) or span_id < 0:
             return True
         if not self.failures:
-            from taosmd.claims.extract import (  # noqa: PLC0415
-                claims_from_text,
-                regex_extractor_id,
-            )
-            from taosmd.secret_filter import redact_secrets  # noqa: PLC0415
-
-            found = claims_from_text(redact_secrets(text)[0], span_id)
             try:
-                await claims.add_turn(
-                    span_id, found, extractor_id=regex_extractor_id(), run_id=self.call
-                )
+                self.restored += await _write_turn_claims(claims, span_id, text, self.call)
+                self.done.add(span_id)
                 return True
             except sqlite3.Error as exc:
                 logger.warning(
@@ -679,6 +769,98 @@ class _ClaimsStep:
                     self.call, exc,
                 )
         return False
+
+    async def restore_pending(self) -> None:
+        """After a claims write that worked, restore some turns left earlier."""
+        if self.done and not self.failures:
+            await _restore_pending(self.stores, _RESTORE_PER_CALL, self.call)
+
+
+def _turn_meta(
+    turn: dict, agent: str, project: str | None, source_id: str | None, span_id
+) -> dict:
+    """The vector metadata of one turn as :func:`ingest` stores it.
+
+    One builder for a new turn and for the retry that adds its vector later
+    from the archived turn.
+    """
+    meta: dict = {"agent": agent}
+    if project:
+        meta["project"] = project
+    role = turn.get("role")
+    if role is not None:
+        from .answer_context import _sanitise_field  # noqa: PLC0415
+
+        if isinstance(role, str):
+            role_s, role_changed = _sanitise_field(role)
+            meta["role"] = role_s
+            if role_changed:
+                meta.setdefault("_sanitised_fields", [])
+                if "role" not in meta["_sanitised_fields"]:
+                    meta["_sanitised_fields"].append("role")
+        else:
+            meta["role"] = role
+    if "timestamp" in turn:
+        meta["timestamp"] = turn["timestamp"]
+    # Session structure, so answer_context() can rebuild a turn's
+    # neighbours in order and head each session with its own date. All
+    # three are optional and only ever added to NEW rows.
+    session_meta = _session_meta(turn)
+    sanitised = session_meta.pop("_sanitised_fields", [])
+    meta.update(session_meta)
+    if sanitised:
+        meta.setdefault("_sanitised_fields", [])
+        for f in sanitised:
+            if f not in meta["_sanitised_fields"]:
+                meta["_sanitised_fields"].append(f)
+    # Idempotency key, same name and storage as ingest_batch:
+    # source_id in the stored user metadata of the vector row.
+    if source_id is not None:
+        meta["source_id"] = source_id
+    # Provenance: tag the vector row with its archive span so the recall
+    # gate can look up the verification status of the claims it backs.
+    if isinstance(span_id, int) and span_id >= 0:
+        meta["archive_span_id"] = span_id
+    return meta
+
+
+def _may_add_vector(vmem, agent: str, data: dict) -> bool:
+    """Whether a retry may add the vector of an archived turn that has none.
+
+    Not when an old row without an archive id, visible or hidden, has its words:
+    it may be the row of this very turn.
+    """
+    for text in {str(data.get("content", "")).strip(), _stored_text(data)}:
+        if any(r["span"] is None for r in vmem._rows_of(agent, "text = ?", text)):
+            return False
+    return True
+
+
+async def _retry_turn(
+    stores: dict, claims_step: _ClaimsStep, agent: str, source_id: str, span_id: int
+) -> int | None:
+    """Make what an archived turn sent again still lacks: claims, then vector.
+
+    Returns the new row id, -1 if the vector write failed, and None if no vector
+    was due. Nothing is done while vectors are off, or if the turn has a row.
+    """
+    vmem = stores["vector"]
+    if vmem.vectors_disabled or vmem._write_refused:
+        return None
+    if span_id in vmem.archived_rows(agent, fresh=True):
+        return None
+    row = stores["archive"]._conn.execute(
+        "SELECT project, data_json FROM archive_index WHERE id = ?", (span_id,)
+    ).fetchone()
+    data = json.loads(row["data_json"])
+    text = str(data.get("content", "")).strip()
+    if not text:
+        return None
+    await claims_step.add(span_id, text)
+    if not _may_add_vector(vmem, agent, data):
+        return None
+    meta = _turn_meta(data, agent, row["project"], source_id, span_id)
+    return await _add_vector(vmem, text, meta)
 
 
 @_holds_stores
@@ -816,6 +998,14 @@ async def ingest(
                     )
             if existing is not None:
                 duplicate = True
+                if "vector_id" in existing:  # no visible row has the source_id
+                    new_id = await _retry_turn(
+                        stores, claims_step, agent, source_id, existing["archive_span_id"]
+                    )
+                    if new_id == -1:
+                        vector_failures += 1
+                    else:
+                        existing["vector_id"] = new_id
                 if duplicate_archive_id is None:
                     duplicate_archive_id = existing["archive_span_id"]
                     # Two row shapes can reach here. A normal ingest stores a
@@ -825,7 +1015,7 @@ async def ingest(
                     if "vector_id" in existing:
                         duplicate_vector_id = existing[
                             "vector_id"
-                        ]  # archive-only fallback
+                        ]  # archive-only fallback, or the row the retry added
                     else:
                         duplicate_vector_id = existing.get("id")  # vector row
                 continue
@@ -843,43 +1033,7 @@ async def ingest(
             if not text:
                 continue
 
-            meta: dict = {"agent": agent}
-            if project:
-                meta["project"] = project
-            role = item.get("role")
-            if role is not None:
-                from .answer_context import _sanitise_field  # noqa: PLC0415
-
-                if isinstance(role, str):
-                    role_s, role_changed = _sanitise_field(role)
-                    meta["role"] = role_s
-                    if role_changed:
-                        meta.setdefault("_sanitised_fields", [])
-                        if "role" not in meta["_sanitised_fields"]:
-                            meta["_sanitised_fields"].append("role")
-                else:
-                    meta["role"] = role
-            if "timestamp" in item:
-                meta["timestamp"] = item["timestamp"]
-            # Session structure, so answer_context() can rebuild a turn's
-            # neighbours in order and head each session with its own date. All
-            # three are optional and only ever added to NEW rows.
-            session_meta = _session_meta(item)
-            sanitised = session_meta.pop("_sanitised_fields", [])
-            meta.update(session_meta)
-            if sanitised:
-                meta.setdefault("_sanitised_fields", [])
-                for f in sanitised:
-                    if f not in meta["_sanitised_fields"]:
-                        meta["_sanitised_fields"].append(f)
-            # Idempotency key, same name and storage as ingest_batch:
-            # source_id in the stored user metadata of the vector row.
-            if source_id is not None:
-                meta["source_id"] = source_id
-            # Provenance: tag the vector row with its archive span so the recall
-            # gate can look up the verification status of the claims it backs.
-            if isinstance(span_id, int) and span_id >= 0:
-                meta["archive_span_id"] = span_id
+            meta = _turn_meta(item, agent, project, source_id, span_id)
             # Claims layer (additive): extract facts as claims tagged with the same
             # archive span. Stored unverified; the verify-pass checks them async.
             # Before the vector, as in ingest_batch.
@@ -887,6 +1041,7 @@ async def ingest(
             if await _add_vector(stores["vector"], text, meta) == -1:
                 vector_failures += 1
 
+    await claims_step.restore_pending()
     update_stats(agent, last_ingest_at=int(time.time()), data_dir=data_dir)
     result = {
         "archived": archived,
@@ -907,7 +1062,7 @@ async def ingest(
             "taosmd ingest: %d/%d vector writes failed (embed backend %s); "
             "turns are archived and recoverable via reconcile",
             vector_failures,
-            archived,
+            len(items),
             stores["vector"]._embedder_identity(),
         )
         result["vector_failures"] = vector_failures
@@ -1058,6 +1213,12 @@ async def ingest_batch(
         # Before the vector: an item with a vector is never looked at again. An
         # item sent again repeats this, which adds only what is missing.
         await claims_step.add(span_id, text)
+        if earlier is not None and not _may_add_vector(
+            stores["vector"], agent, earlier["data"]
+        ):
+            seen.add(sid)
+            skipped += 1
+            continue
         stored = await _add_vector(stores["vector"], text, meta) != -1
         if not stored:
             vector_failures += 1
@@ -1072,6 +1233,7 @@ async def ingest_batch(
             seen.add(sid)
         ingested += 1
 
+    await claims_step.restore_pending()
     if ingested:
         update_stats(agent, last_ingest_at=int(time.time()), data_dir=data_dir)
     result = {
@@ -1831,6 +1993,7 @@ async def dashboard_stats(*, scope: str | None = None, data_dir=None) -> dict:
         # Whole store, whatever the scope: counts and times only.
         "sealing": arc.sealing_summary(),
         "vectors": _vector_stats(stores["vector"], agent),
+        "claims_pending": len(stores["vector"].claims_pending(agent)),
         "top_agents": top_agents,
         "top_projects": top_projects,
         "recent_activity": recent,
@@ -2099,6 +2262,13 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
     and the surplus is reported as ``unclear_hidden`` (see
     :func:`_hidden_turns`).
 
+    **Claims**
+
+    A repair also makes the claims of every archived turn that was never looked
+    at: its span id is in no claim and not in the coverage log. This does not
+    depend on the vectors. A check reports the number as ``claims_unchecked``
+    and writes and extracts nothing.
+
     **Chunking**
 
     ``add()`` stores each turn as one row (no splitting). The comparison is done
@@ -2127,6 +2297,10 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
                                     # from a memory hidden by an early version
             "other_length": int,    # the agent's vectors from another embedder
             "unfinished": bool,     # True when a reindex of it was cut short
+            "claims_unchecked": int,  # turns a repair looks at for claims
+            "claims_restored": int,   # claims added (0 when repair=False)
+            "claim_failures": int,    # only when above 0: turns whose claims
+                                      # could not be written
         }``
 
         ``other_length`` rows are not found by vector search; :func:`reindex`
@@ -2210,6 +2384,21 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
             del turns[:visible[key]]
 
     total_missing = sum(missing.values()) + sum(map(len, extra.values()))
+
+    # Claims come first and do not depend on the vectors: hidden and unclear
+    # turns get theirs too.
+    claims_step = _ClaimsStep(stores, agent, "reconcile")
+    words = {
+        row["id"]: text for text, _, row in archive_texts if isinstance(row.get("id"), int)
+    }
+    unchecked = await _unchecked_spans(stores.get("claims"), list(words), "reconcile")
+    if repair and unchecked is not None:
+        for span, text in words.items():
+            if span in unchecked:
+                await claims_step.add(span, text)
+                await asyncio.sleep(0)  # a first run reads every old turn
+        _clear_pending(vmem, agent, claims_step.done | (set(words) - unchecked), "reconcile")
+
     readded = 0
     needed = vmem.reindex_needed(agent)
 
@@ -2292,7 +2481,7 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
         needed["unfinished"] = False
     if repair:
         vmem.set_unclear_hidden(agent, unclear)
-    return {
+    result = {
         "agent": agent,
         "archive_turns": sum(archive_counter.values()),
         "vector_entries": vector_total,
@@ -2301,7 +2490,12 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
         "checked_ok": total_missing == 0 and not unclear,
         **needed,
         "unclear_hidden": unclear,
+        "claims_unchecked": len(unchecked or ()),
+        "claims_restored": claims_step.restored,
     }
+    if claims_step.failures:
+        result["claim_failures"] = claims_step.failures
+    return result
 
 
 def _last_span(rows: list[dict]) -> int:
@@ -2355,6 +2549,8 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
                                     # from a memory hidden by an early version
             "reindexed_ok": bool,   # True when every archived turn has a visible
                                     # row or a hidden one
+            "claim_failures": int,  # only when above 0: turns added whose
+                                    # claims could not be written
         }``
 
     Raises:
@@ -2441,6 +2637,11 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
     blocked, unclear = _hidden_turns(archive_turns, vmem._rows_of(agent, "TRUE"))
     vmem.set_unclear_hidden(agent, unclear)
 
+    claims_step = _ClaimsStep(stores, agent, "reindex")
+    unchecked = await _unchecked_spans(
+        stores.get("claims"), [row["id"] for _, row in archive_turns], "reindex"
+    ) or set()
+
     readded = failed = 0
     for data, row in reversed(archive_turns):  # oldest first, as ingested
         if row.get("id") in blocked or row.get("id") in vmem.archived_rows(agent):
@@ -2474,6 +2675,8 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         span_id = row.get("id")
         if isinstance(span_id, int) and span_id >= 0:
             meta["archive_span_id"] = span_id
+        if span_id in unchecked:
+            await claims_step.add(span_id, text)
         if await _add_vector(vmem, text, meta) == -1:
             failed += 1
         else:
@@ -2481,8 +2684,9 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
 
     if not failed:
         vmem.finish_reindex(agent, _last_span([row for _, row in archive_turns]))
+    _clear_pending(vmem, agent, claims_step.done, "reindex")
 
-    return {
+    result = {
         "agent": agent,
         "archive_turns": len(archive_turns),
         "vector_before": vector_before,
@@ -2493,6 +2697,9 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         "unclear_hidden": unclear,
         "reindexed_ok": failed == 0 and not unclear,
     }
+    if claims_step.failures:
+        result["claim_failures"] = claims_step.failures
+    return result
 
 
 async def supersede_vectors(

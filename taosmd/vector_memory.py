@@ -1217,6 +1217,38 @@ class VectorMemory:
             self._conn.rollback()
             raise
 
+    def claims_pending(self, agent: str | None = None) -> list[tuple[int, str]]:
+        """``(archive span id, agent)`` of the turns still without claims, oldest
+        first. A key or value that cannot be read is left out.
+        """
+        out = []
+        for row in self._conn.execute(
+            "SELECT key, value FROM store_meta WHERE key GLOB 'claims_pending:*'"
+        ):
+            try:
+                span = int(row["key"].partition(":")[2])
+                value = json.loads(row["value"])
+                if value["v"] == 1 and 0 <= span < 2**63 and agent in (None, value["agent"]):
+                    out.append((span, value["agent"]))
+            except (ValueError, KeyError, TypeError):
+                continue
+        return sorted(out, key=lambda turn: turn[0])
+
+    def clear_claims_pending(self, span_ids) -> None:
+        """Forget the pending turns ``span_ids``: their claims are in."""
+        if not span_ids:
+            return
+        self._begin()
+        try:
+            self._conn.executemany(
+                "DELETE FROM store_meta WHERE key = ?",
+                [(f"claims_pending:{span}",) for span in span_ids],
+            )
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+
     def _mark_checked(self, value: str, recorded: str | None, has_rows: bool) -> bool:
         """Set the marker if the store is still as it was when it was checked.
 

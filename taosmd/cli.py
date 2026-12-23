@@ -1298,7 +1298,11 @@ def _reconcile_cmd(args: argparse.Namespace) -> int:
             f"missing={result['missing']}  "
             f"{status}"
             f"{readded_col}"
+            f"  claims_unchecked={result['claims_unchecked']}"
+            f"  claims_restored={result['claims_restored']}"
         )
+        if result.get("claim_failures"):
+            print(f"  claim_failures={result['claim_failures']}")
         if result.get("other_length") or result.get("unfinished"):
             print(
                 f"  {result['agent']} needs `taosmd reindex --agent {result['agent']}`: "
@@ -1538,6 +1542,8 @@ def _reindex_cmd(args: argparse.Namespace) -> int:
             f"hidden={result.get('kept_hidden', 0)}  "
             f"{status}"
         )
+        if result.get("claim_failures"):
+            print(f"  claim_failures={result['claim_failures']}")
         if unclear:
             print("  " + _UNCLEAR_HIDDEN.format(unclear))
         if not result["reindexed_ok"] and not only_unclear:
