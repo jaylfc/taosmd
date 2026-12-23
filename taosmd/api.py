@@ -2217,7 +2217,7 @@ def _settling(turns: list[tuple[dict, dict]]) -> list[tuple[int, str, str | None
 
 
 def _hidden_turns(
-    turns: list[tuple[dict, dict]], rows: list[dict]
+    turns: list[tuple[dict, dict]], rows: list[dict], texts: dict[int, str] | None = None
 ) -> tuple[set[int], int]:
     """Which archived turns must not be added, because of old hidden rows.
 
@@ -2230,13 +2230,16 @@ def _hidden_turns(
     keeps them), but a row that records one still covers only a turn of it.
 
     ``turns`` are the agent's archived turns as ``(data, index row)`` and
-    ``rows`` its vector rows (``VectorMemory._rows_of``).
+    ``rows`` its vector rows (``VectorMemory._rows_of``). ``texts`` keeps the
+    stored words per archive id from one call to the next: working them out for
+    many turns takes seconds.
 
     Returns ``(blocked, unclear)``: the archive ids that must not be added, and
     how many of them no old row can stand for.
     """
     from collections import Counter  # noqa: PLC0415
 
+    texts = {} if texts is None else texts
     blocked: set[int] = set()
     unclear = 0
     old = [r for r in rows if r["span"] is None]
@@ -2250,7 +2253,9 @@ def _hidden_turns(
     for data, row in turns:
         if row["id"] in known:
             continue
-        text = _stored_text(data)
+        text = texts.get(row["id"])
+        if text is None:
+            text = texts[row["id"]] = _stored_text(data)
         key = (text, row.get("project") or None)
         if text in together or key in hidden:
             blocked.add(row["id"])
@@ -2409,7 +2414,8 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
     # Texts with an old hidden row are counted turn by turn, not by text.
     hidden_texts = {r["text"] for r in old_rows if r["span"] is None and r["hidden"]}
     turns_of_agent = [(data, row) for _, data, row in archive_texts]
-    blocked, unclear = _hidden_turns(turns_of_agent, old_rows)
+    stored_texts: dict[int, str] = {}
+    blocked, unclear = _hidden_turns(turns_of_agent, old_rows, stored_texts)
     extra: dict[tuple, list[tuple[str, dict, dict]]] = {}
     if hidden_texts:
         from taosmd.secret_filter import redact_secrets  # noqa: PLC0415
@@ -2505,9 +2511,13 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
         # Every archived turn has a vector again: the cut-short reindex is done.
         needed["unfinished"] = not vmem.finish_reindex(agent, _last_span(rows), attempt)
     if repair:
-        unclear = vmem.recount_unclear_hidden(
-            agent, lambda rows: _hidden_turns(turns_of_agent, rows)[1]
-        )
+        def _count(rows: list[dict]) -> int:
+            return _hidden_turns(turns_of_agent, rows, stored_texts)[1]
+
+        # Once before the write lock: a row hidden meanwhile can need the stored
+        # words of many turns, and nobody can write while those are worked out.
+        _count(vmem._rows_of(agent, "TRUE"))
+        unclear = vmem.recount_unclear_hidden(agent, _count)
 
     # Claims do not depend on the vectors: hidden and unclear turns get theirs
     # too. They come last: a first run can take long, and what was found missing

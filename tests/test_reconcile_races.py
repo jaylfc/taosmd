@@ -6,7 +6,7 @@ import inspect
 
 import pytest
 
-from taosmd import api
+from taosmd import api, secret_filter
 
 from .test_reindex_repair import (
     _T0,
@@ -171,3 +171,27 @@ def test_a_repair_of_fifty_turns_is_as_before(install, other):  # noqa: F811
     assert set(install.rows()) == texts | {"here from the start"}
     out = install.reconcile(repair=True)
     assert (out["missing"], out["readded"], out["checked_ok"]) == (0, 0, True)
+
+
+@pytest.mark.parametrize("hidden", ["before the run", "during the run"])
+def test_no_words_are_filtered_under_the_write_lock(install, monkeypatch, other, hidden):  # noqa: F811
+    # Filtering the words of many turns takes seconds, and others must wait.
+    early = hidden == "before the run"
+    _build(install, ("p1", "p1", "p1"), old=[0], gone=[1, 2], hide=[0] if early else [])
+    _archive_only(install, "missing words")
+    second, vmem = other(), install.vmem()
+    left = [] if early else _while_embedding(
+        monkeypatch,
+        vmem,
+        lambda: _write(second, "UPDATE vector_memory SET valid_to = 1 WHERE text = ?", _X),
+    )
+    real, locked = secret_filter.redact_secrets, []
+
+    def _redact(text):
+        locked.append(vmem._conn.in_transaction)
+        return real(text)
+
+    monkeypatch.setattr(secret_filter, "redact_secrets", _redact)
+    assert install.reconcile(repair=True)["unclear_hidden"] > 0
+    assert not left
+    assert locked and not any(locked)
