@@ -335,3 +335,374 @@ def test_after_one_key_that_cannot_be_written_no_other_is_tried(install, monkeyp
     assert (out["ingested"], out["claim_failures"]) == (3, 3)
     assert len(tries) == 1
     assert len(_warnings(caplog, "could not be remembered")) == 1
+
+
+# -- a retry finishes a turn that never got its vector ----------------------------
+
+_TURN = {"role": "user", "content": _FACT, "source_id": "s1"}
+
+
+def _send(install, turn=_TURN, agent="a", **kwargs):
+    return run(api.ingest(dict(turn), agent=agent, data_dir=install.data, **kwargs))
+
+
+def _send_failing(install, monkeypatch, turn=_TURN, **kwargs):
+    """The turn is archived; its claims and its vector write fail."""
+
+    async def _locked(*args, **kw):
+        raise sqlite3.OperationalError("database is locked")
+
+    with monkeypatch.context() as m:
+        _break_claims(m, install)
+        m.setattr(install.vmem(), "add", _locked)
+        with pytest.raises(sqlite3.OperationalError):
+            _send(install, turn, **kwargs)
+
+
+def _span(install):
+    return _count(install, "archive", "SELECT MIN(id) FROM archive_index")
+
+
+def _vector_rows(install):
+    return [
+        (r["id"], r["text"], json.loads(r["metadata_json"]))
+        for r in install.vmem()._conn.execute("SELECT * FROM vector_memory ORDER BY id")
+    ]
+
+
+def _claim_spans(install):
+    rows = _stores(install)["claims"]._conn.execute("SELECT archive_span_ids FROM claims")
+    return [json.loads(r["archive_span_ids"]) for r in rows]
+
+
+def test_a_retry_after_a_failed_vector_write_makes_claims_and_vector(install, monkeypatch):
+    _send_failing(install, monkeypatch)
+    out = _send(install)
+    assert (out["duplicate"], out["archived"], out["archive_id"]) == (True, 0, _span(install))
+    ((row_id, text, meta),) = _vector_rows(install)
+    assert out["vector_id"] == row_id
+    assert (text, meta["archive_span_id"], meta["source_id"]) == (_FACT, _span(install), "s1")
+    assert _claim_spans(install) == [[_span(install)]]
+    assert _archived(install) == 1
+    assert install.found() == [_FACT] and _pending(install) == {}
+    again = _send(install)
+    assert again["vector_id"] == row_id and len(_vector_rows(install)) == 1
+
+
+def test_the_retry_row_is_the_row_a_normal_ingest_writes(install, monkeypatch):
+    turn = dict(_TURN, session_id="one", turn_index=3, session_date="2026-01-02", timestamp=5.0)
+    _send(install, turn, agent="b", project="p")
+    _send_failing(install, monkeypatch, turn, project="p")
+    _send(install, turn, project="p")
+    (_, _, normal), (_, _, retried) = _vector_rows(install)
+    drop = ("agent", "archive_span_id")
+    assert {k: v for k, v in retried.items() if k not in drop} == {
+        k: v for k, v in normal.items() if k not in drop
+    }
+    assert retried["agent"] == "a" and retried["project"] == "p"
+
+
+def test_a_retry_whose_vector_fails_again_counts_it(install, monkeypatch):
+    _send_failing(install, monkeypatch)
+    install.vmem()._http = _Client(0)
+    out = _send(install)
+    assert (out["vector_failures"], out["degraded"], out["vector_id"]) == (1, True, None)
+    assert len(_claim_spans(install)) == 1
+
+
+def test_a_retry_with_two_archive_rows_of_one_source_id(install, monkeypatch):
+    _send_failing(install, monkeypatch)
+    run(_stores(install)["archive"].record("conversation", dict(_TURN), agent_name="a"))
+    out = _send(install)
+    assert _archived(install) == 2
+    ((row_id, _, meta),) = _vector_rows(install)
+    assert (out["vector_id"], meta["archive_span_id"]) == (row_id, out["archive_id"])
+
+
+@pytest.mark.parametrize("off", ["disabled", "refused"])
+def test_a_retry_while_vectors_are_off_changes_nothing(install, monkeypatch, off):
+    install.ingest(_NO_FACT)
+    _send_failing(install, monkeypatch)
+    if off == "disabled":
+        vmem = _model_arrives(install, monkeypatch)
+        assert vmem.vectors_disabled is True
+    else:
+        vmem = install.vmem()
+        vmem._refuse_moved()
+    before = (_claims(install), _vector_rows(install), _pending(install))
+    extracted = []
+    monkeypatch.setattr(
+        "taosmd.claims.extract.claims_from_text", lambda *a: extracted.append(a) or []
+    )
+    out = _send(install)
+    assert out["duplicate"] is True and out["vector_id"] is None
+    assert "vector_failures" not in out and "claim_failures" not in out
+    assert extracted == []
+    assert (_claims(install), _vector_rows(install), _pending(install)) == before
+
+
+def _old_row(install, hidden):
+    """A vector row of an early version: the turn's words and no archive id."""
+    vmem = install.vmem()
+    row_id = run(vmem.add(_FACT, {"agent": "a"}))
+    if hidden:
+        assert run(vmem.supersede(row_id))
+
+
+@pytest.mark.parametrize("hidden", [True, False])
+def test_a_retry_adds_no_vector_beside_an_old_row_of_the_same_words(install, monkeypatch, hidden):
+    _send_failing(install, monkeypatch)
+    _old_row(install, hidden)
+    out = _send(install)
+    assert out["vector_id"] is None and "vector_failures" not in out
+    assert len(_vector_rows(install)) == 1
+    assert install.found() == ([] if hidden else [_FACT])
+    assert _claim_spans(install) == [[_span(install)]]
+
+
+@pytest.mark.parametrize("hidden", [True, False])
+def test_a_batch_sent_again_adds_no_vector_beside_an_old_row(install, monkeypatch, hidden):
+    install.vmem()._http = _Client(0)
+    assert _batch(install, _FACT)["vector_failures"] == 1
+    install.vmem()._http = _Client(768)
+    _old_row(install, hidden)
+    out = _batch(install, _FACT)
+    assert (out["ingested"], out["skipped"]) == (0, 1)
+    assert "vector_failures" not in out
+    assert install.found() == ([] if hidden else [_FACT])
+
+
+# -- reconcile and reindex restore claims -----------------------------------------
+
+
+def _without_claims(install, monkeypatch, *texts):
+    """Turns that have no claims and no pending key, as after a killed process."""
+    with monkeypatch.context() as m:
+        _break_claims(m, install)
+        for text in texts:
+            install.ingest(text)
+    vmem = install.vmem()
+    vmem._conn.execute("DELETE FROM store_meta WHERE key LIKE 'claims_pending:%'")
+    vmem._conn.commit()
+
+
+def _no_extraction(monkeypatch):
+    def _no(*args):
+        raise AssertionError("extracted again")
+
+    monkeypatch.setattr("taosmd.claims.extract.claims_from_text", _no)
+
+
+def test_reconcile_restores_the_claims_of_a_turn_without_a_key(install, monkeypatch):
+    _without_claims(install, monkeypatch, _TWO_FACTS, _NO_FACT)
+    out = install.reconcile(repair=True)
+    assert (out["claims_unchecked"], out["claims_restored"], out["readded"]) == (2, 2, 0)
+    assert "claim_failures" not in out
+    assert _claims(install) == 2
+    assert [r[1:] for r in _coverage(install)] == [("regex@1", "reconcile", 0, "claims")]
+    _no_extraction(monkeypatch)
+    again = install.reconcile(repair=True)
+    assert (again["claims_unchecked"], again["claims_restored"]) == (0, 0)
+    assert _claims(install) == 2
+
+
+def test_a_supported_claim_stays_supported(install, monkeypatch):
+    install.ingest(_FACT)
+    claims = _stores(install)["claims"]
+    run(claims.set_status(1, "supported", "judge"))
+    _without_claims(install, monkeypatch, "alice uses python.")
+    out = install.reconcile(repair=True)
+    assert out["claims_restored"] == 0  # merged into the row that has the verdict
+    got = run(claims.get(1))
+    assert got["status"] == "supported" and len(got["archive_span_ids"]) == 2
+
+
+def test_reconcile_check_reads_only(install, monkeypatch):
+    _without_claims(install, monkeypatch, _FACT)
+    install.vmem().set_claims_pending(_span(install), "a")
+
+    def _dump():
+        return list(_stores(install)["claims"]._conn.iterdump())
+
+    before = (_dump(), _pending(install))
+    _no_extraction(monkeypatch)
+    out = install.reconcile(repair=False)
+    assert (out["claims_unchecked"], out["claims_restored"], out["checked_ok"]) == (1, 0, True)
+    assert (_dump(), _pending(install)) == before
+
+
+def test_reconcile_restores_claims_while_vectors_are_off(install, monkeypatch):
+    install.ingest(_NO_FACT)
+    _without_claims(install, monkeypatch, _FACT)
+    assert _model_arrives(install, monkeypatch).vectors_disabled is True
+    out = install.reconcile(repair=True)
+    assert (out["claims_restored"], out["readded"]) == (1, 0)
+
+
+def test_reconcile_gives_a_hidden_turn_its_claims_and_no_vector(install, monkeypatch):
+    _send_failing(install, monkeypatch)
+    _old_row(install, hidden=True)
+    out = install.reconcile(repair=True)
+    assert (out["claims_restored"], out["readded"]) == (1, 0)
+    assert install.found() == [] and _pending(install) == {}
+
+
+def test_reconcile_clears_every_key_whose_claims_are_in(install, monkeypatch):
+    install.ingest("Bob uses Rust.", agent="b")
+    install.ingest("Carol uses Go.")
+    with monkeypatch.context() as m:
+        _break_claims(m, install)
+        install.ingest(_FACT)
+    bob, carol = _span(install), _span(install) + 1
+    vmem = install.vmem()
+    # Keys left behind for turns that have their claims, one of another agent.
+    vmem.set_claims_pending(carol, "a")
+    vmem.set_claims_pending(bob, "b")
+    assert len(_pending(install)) == 3
+    install.reconcile(repair=True)
+    assert list(_pending(install)) == [f"claims_pending:{bob}"]
+
+
+def test_reconcile_goes_on_when_claim_writes_fail(install, monkeypatch):
+    install.vmem()._http = _Client(0)
+    _without_claims(install, monkeypatch, _FACT, "Bob uses Rust.")
+    install.vmem()._http = _Client(768)
+    tries = _break_claims(monkeypatch, install)
+    out = install.reconcile(repair=True)
+    assert (out["claim_failures"], out["claims_restored"], out["readded"]) == (2, 0, 2)
+    assert len(tries) == 1 and len(_pending(install)) == 2
+
+
+def test_reindex_makes_the_claims_of_the_turns_it_adds(install, monkeypatch):
+    _model_arrives(install, monkeypatch)
+    install.ingest(_NO_FACT)
+    _without_claims(install, monkeypatch, _FACT)
+    out = install.reindex()
+    assert out["reindexed_ok"] is True and "claim_failures" not in out
+    assert _claims(install) == 1
+    _no_extraction(monkeypatch)
+    install.reindex()
+    assert _claims(install) == 1
+
+
+def test_reindex_counts_claim_failures(install, monkeypatch):
+    _model_arrives(install, monkeypatch)
+    _without_claims(install, monkeypatch, _FACT)
+    _break_claims(monkeypatch, install)
+    out = install.reindex()
+    assert (out["claim_failures"], out["readded"], out["reindexed_ok"]) == (1, 1, True)
+    assert len(_pending(install)) == 1
+
+
+def test_reconcile_on_the_command_line_prints_both_numbers(install, monkeypatch, capsys):
+    _without_claims(install, monkeypatch, _FACT)
+    cli.main(["--data-dir", install.data, "reconcile", "--agent", "a", "--check"])
+    assert "claims_unchecked=1  claims_restored=0" in capsys.readouterr().out
+    cli.main(["--data-dir", install.data, "reconcile", "--agent", "a"])
+    assert "claims_unchecked=1  claims_restored=1" in capsys.readouterr().out
+
+
+# -- missing claims come back by themselves ---------------------------------------
+
+
+def _stats(install):
+    return run(api.dashboard_stats(data_dir=install.data))["claims_pending"]
+
+
+def _leave_pending(install, monkeypatch, *texts):
+    with monkeypatch.context() as m:
+        _break_claims(m, install)
+        return _batch(install, *texts)
+
+
+def test_the_next_ingest_that_works_brings_the_claims_back(install, monkeypatch):
+    install.ingest(_NO_FACT)
+    out = _leave_pending(install, monkeypatch, _FACT, "Bob uses Rust.", "Carol uses Go.")
+    assert out["claim_failures"] == 3 and len(install.vmem().archived_rows("a")) == 4
+    assert _stats(install) == 3
+    assert run(api.dashboard_stats(scope="b", data_dir=install.data))["claims_pending"] == 0
+    rows = _vector_rows(install)
+    install.ingest("Dan uses Java.")
+    assert _stats(install) == 0 and _claims(install) == 4
+    assert _vector_rows(install)[:-1] == rows  # claims only, never a vector
+
+
+def test_a_restart_brings_the_claims_back(install, monkeypatch):
+    _leave_pending(install, monkeypatch, _FACT, "Bob uses Rust.", "Carol uses Go.")
+    install.open()
+    assert _stats(install) == 0 and _claims(install) == 3
+
+
+def test_one_call_restores_at_most_twenty(install, monkeypatch):
+    _leave_pending(install, monkeypatch, *[f"Person{n} uses Python." for n in range(25)])
+    assert _stats(install) == 25
+    install.ingest("Dan uses Java.")
+    assert _stats(install) == 5
+    install.ingest("Eve uses Ruby.")
+    assert _stats(install) == 0
+
+
+def test_opening_the_stores_restores_at_most_its_bound(install, monkeypatch):
+    monkeypatch.setattr(api, "_RESTORE_AT_OPEN", 2, raising=False)
+    _leave_pending(install, monkeypatch, _FACT, "Bob uses Rust.", "Carol uses Go.")
+    install.open()
+    assert _stats(install) == 1
+
+
+def test_pending_turns_come_back_oldest_first_by_number(install, monkeypatch):
+    _leave_pending(install, monkeypatch, *[f"Person{n} uses Python." for n in range(12)])
+    real, order = ClaimStore.add_turn, []
+
+    async def _record(self, span_id, *args, **kwargs):
+        order.append(span_id)
+        return await real(self, span_id, *args, **kwargs)
+
+    monkeypatch.setattr(ClaimStore, "add_turn", _record)
+    install.open()
+    assert len(order) == 12 and order == sorted(order) and order[-1] > 9
+
+
+def test_bad_and_orphaned_keys_block_nothing(install, monkeypatch):
+    _leave_pending(install, monkeypatch, _FACT)
+    vmem = install.vmem()
+    vmem.set_claims_pending(0, "a")  # no archive row has this id
+    bad = [("claims_pending:x", "{}"), ("claims_pending:7", "not json"),
+           ("claims_pending:8", "[1]"), ("claims_pending:6", '{"v": 2, "agent": "a"}')]
+    vmem._conn.executemany("INSERT OR REPLACE INTO store_meta VALUES (?, ?)", bad)
+    vmem._conn.commit()
+    monkeypatch.setattr(api, "_RESTORE_AT_OPEN", 2, raising=False)
+    install.open()
+    assert _claims(install) == 1
+    assert _stats(install) == 0
+    left = install.vmem()._conn.execute(
+        "SELECT key FROM store_meta WHERE key LIKE 'claims_pending:%' ORDER BY key"
+    )
+    assert [r[0] for r in left] == sorted(k for k, _ in bad)
+
+
+def test_a_turn_that_fails_again_ends_the_pass(install, monkeypatch, caplog):
+    _leave_pending(install, monkeypatch, _FACT, "Bob uses Rust.")
+    tries = []
+
+    async def _locked(self, *args, **kwargs):
+        tries.append(args)
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(ClaimStore, "add_turn", _locked)
+    caplog.clear()
+    install.open()
+    assert len(tries) == 1 and _stats(install) == 2
+    assert len(_warnings(caplog, "could not be restored")) == 1
+
+
+def test_an_error_in_the_pass_does_not_stop_the_stores_opening(install, monkeypatch, caplog):
+    _leave_pending(install, monkeypatch, _FACT)
+
+    async def _broken(self, *args, **kwargs):
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+    monkeypatch.setattr(ClaimStore, "covered_span_ids", _broken)
+    caplog.clear()
+    install.open()
+    assert _stats(install) == 1
+    assert len(_warnings(caplog, "could not be restored")) == 1

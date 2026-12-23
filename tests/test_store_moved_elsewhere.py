@@ -314,9 +314,14 @@ def test_a_batch_stopped_halfway_gets_its_claims_when_sent_again(install, monkey
             assert _archive_rows(install) == 1
             assert len(install.vmem().archived_rows("a")) == 1
             assert _claim_spans(install) == []
-            return
-        with pytest.raises(sqlite3.OperationalError):
-            _batch(install, item)
+        else:
+            with pytest.raises(sqlite3.OperationalError):
+                _batch(install, item)
+    if failing == "claims":  # they come back with the next claims write that works
+        (span,) = install.vmem().archived_rows("a")
+        assert _batch(install, ("id-2", "Bob uses Rust."))["ingested"] == 1
+        assert [span] in _claim_spans(install)
+        return
     assert _batch(install, item)["ingested"] == 1
     assert _archive_rows(install) == 1
     (span,) = install.vmem().archived_rows("a")
