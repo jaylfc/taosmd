@@ -160,7 +160,7 @@ Endpoints
 ``POST /a2a/inbox/advance`` ``{"to_id": int}``                           -> ``{"ok": true}`` (principal derived from the verified token ``sub``)
 ``POST /a2a/ack``          ``{"message_id": int}``                      -> ``{"id", "acked_by", "ok"}`` (``by`` derived from the verified token ``sub``)
 ``GET  /a2a/inbox/unhandled`` ``?consumer=&limit=``                     -> ``{"messages": [...]}`` (composed query: mentions past cursor minus acks; never lists inform or done mail, which needs no answer)
-``GET  /a2a/stream``       ``?thread=&since=``             -> SSE stream (text/event-stream); ``since`` is an epoch timestamp in seconds, not a message id; values below 1e9 return 400
+``GET  /a2a/stream``       ``?thread=&since=&after_id=``   -> SSE stream (text/event-stream), sent as messages are written; each frame has the message id on its ``id:`` line; resume with ``after_id=`` or the ``Last-Event-ID`` header; ``since`` is an epoch timestamp in seconds, not a message id; values below 1e9 return 400
 ``GET  /a2a/threads``      ``?principal=``                  -> ``{"threads": [...]}`` thread list for the principal, ordered by latest activity desc; each entry has ``thread``, ``kind``, ``participants``, ``last_message: {id, ts, from, body_preview}`` (see notes below)
 ``GET  /a2a/threads/{thread}/messages`` ``?before=&after=&limit=`` -> ``{"thread", "messages": [...]}`` cursor-paginated message envelope, oldest-first
 ``POST /a2a/threads``                 ``{"thread", "participants", "agent"?}`` -> ``{"thread", "created", "active_members"}`` create a thread with initial participants (the verified token sub becomes owner; a verified token is required, 401 without one)
@@ -211,6 +211,7 @@ Cursor vs since param table (``before``/``after`` vs ``since``):
                             epoch timestamp (float >= 1e9). A bare integer is always a message id; a float is
                             always a timestamp. This makes the id-vs-timestamp trap unambiguous for the new
                             cursor params. Pass the ``id`` of the first/last message in the current page.
+                            ``GET /a2a/stream`` takes ``after_id``, a message id only.
 
 Collections (data plane; create/index/delete are admin, see below)
 ``GET  /collections [?project=]``              -> ``{"collections": [...]}`` (project matches links of either type)
@@ -394,6 +395,26 @@ _SINCE_MIN_EPOCH = 1_000_000_000
 # int_max_str_digits limit (3.10) or when the limit has been disabled
 # (sys.set_int_max_str_digits(0)). CPython's default limit is 4300 digits.
 _CURSOR_MAX_DIGITS = 4300
+
+
+# How long an open /a2a/stream waits before it looks for itself. Messages of
+# this process wake it at once; this is for messages another process wrote.
+_STREAM_CHECK_SECONDS = 5.0
+
+
+def _parse_stream_id(name: str, raw: str, head: int) -> int:
+    """Parse the message id a stream resumes after; ``name`` is for the error.
+
+    Only ASCII digits: no sign, no decimal point, no timestamp. An id above
+    ``head`` (the newest one here) is refused: it is from another store.
+    """
+    if re.fullmatch(r"[0-9]+", raw) and len(raw) <= _CURSOR_MAX_DIGITS:
+        value = int(raw)
+        if value <= head:
+            return value
+    raise _BadRequest(
+        f"{name} must be the id of a message in this archive (0 for all of them)"
+    )
 
 
 def _parse_since(since_raw: str | None) -> float | None:
@@ -3249,12 +3270,18 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
         def _handle_a2a_stream(self, qs: dict) -> None:
             """Server-Sent Events stream for the A2A bus.
 
-            Runs in its own request thread (ThreadingHTTPServer); polls the
-            archive once per second via the service loop and pushes new
-            messages as ``data:`` SSE frames. Each ``runner.run(...)`` call
-            is a quick, bounded archive query; the sleep happens here in
-            the request thread, never inside the service loop. Disconnects
-            are detected via write errors and exit the loop cleanly.
+            Runs in its own request thread (ThreadingHTTPServer). A message
+            written by this server wakes it at once; a message written by
+            another process is found after at most ``_STREAM_CHECK_SECONDS``.
+            The wait is here in the request thread, never on the service loop.
+            Disconnects are detected via write errors and exit the loop cleanly.
+
+            The position is a message id, so nothing is skipped or capped. It
+            starts from the ``Last-Event-ID`` header, else ``after_id=``, else
+            ``since=``, else now. With a remote server configured there are no
+            ids to resume from: that server is polled once a second. Started
+            by ``since=``, messages that do not carry a later time are held
+            back for as long as the stream is open.
 
             When the subscriber's identity is known (authenticated proxy
             path, ``sub`` claim present in the Bearer token) a delivered
@@ -3262,66 +3289,127 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             subscribers that carry no identifying token produce no delivered
             mark.
             """
-            _validate_a2a_params(qs, frozenset({"thread", "since"}), self._raw_qs)
+            _validate_a2a_params(
+                qs, frozenset({"thread", "since", "after_id"}), self._raw_qs
+            )
             thread = (qs.get("thread") or [None])[0]
-            since_raw = (qs.get("since") or [None])[0]
-            last_ts = _parse_since(since_raw)
-            if last_ts is None:
-                last_ts = time.time()
+            since = _parse_since((qs.get("since") or [None])[0])
+            after_raw = (qs.get("after_id") or [None])[0]
+            remote = service._get_remote(data_dir) is not None
+            not_before = None
+            if remote:
+                if after_raw is not None:
+                    raise _BadRequest(
+                        "after_id is not available through a server that forwards to "
+                        "another one; connect to that server directly"
+                    )
+                position = time.time() if since is None else since
+            else:
+                head = runner.run(service.a2a_stream_start(data_dir=data_dir))
+                after_id = None
+                if after_raw is not None:
+                    after_id = _parse_stream_id("after_id", after_raw, head)
+                resume = (self.headers.get("Last-Event-ID") or "").strip()
+                if resume:
+                    position = _parse_stream_id("Last-Event-ID", resume, head)
+                elif after_id is not None:
+                    position = after_id
+                elif since is not None:
+                    not_before = since
+                    position = runner.run(
+                        service.a2a_stream_start(since=since, data_dir=data_dir)
+                    )
+                else:
+                    position = head
 
             subscriber_agent = self._get_authenticated_agent_id()
 
-            # Send SSE response headers before entering the poll loop.
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "keep-alive")
             self.end_headers()
 
+            def send(messages: list[dict]) -> bool:
+                # Channel ACL read filter: the ACL map is resolved once per
+                # read, so a changed ACL takes effect on the next one. The
+                # position moves past DENIED rows too, they are never re-read.
+                readable = self._filter_readable(
+                    messages, {}, self._channel_aliases(), {}
+                )
+                for msg in readable:
+                    frame = f"data: {json.dumps(msg)}\n\n"
+                    if not remote:
+                        frame = f"id: {msg['id']}\n{frame}"
+                    self.wfile.write(frame.encode("utf-8"))
+                    if subscriber_agent is not None:
+                        try:
+                            runner.run(
+                                service.a2a_record_delivered(
+                                    msg["id"],
+                                    subscriber_agent,
+                                    ts=time.time(),
+                                    data_dir=data_dir,
+                                )
+                            )
+                        except Exception:  # noqa: BLE001 - the message was sent
+                            logger.exception(
+                                "a2a stream: no delivered mark for message %s", msg["id"]
+                            )
+                self.wfile.flush()
+                return bool(readable)
+
+            def keepalive() -> None:
+                self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+
             try:
-                while True:
+                while remote:
                     msgs = runner.run(
                         service.a2a_feed(
                             thread=thread,
-                            since=last_ts,
+                            since=position,
                             limit=200,
                             data_dir=data_dir,
                         )
                     )
-                    # Keep only messages strictly newer than last_ts to avoid
-                    # re-sending the boundary row on subsequent polls.
-                    new_msgs = [m for m in msgs if m["ts"] > last_ts]
-                    if new_msgs:
-                        # Channel ACL read filter: the ACL map is resolved
-                        # once per poll, so a changed ACL takes effect on the
-                        # next poll. The cursor moves past DENIED rows too, so
-                        # they are never re-polled.
-                        readable = self._filter_readable(
-                            new_msgs,
-                            {},
-                            self._channel_aliases(),
-                            {},
-                        )
-                        last_ts = max(m["ts"] for m in new_msgs)
-                        for msg in readable:
-                            frame = f"data: {json.dumps(msg)}\n\n"
-                            self.wfile.write(frame.encode("utf-8"))
-                            if subscriber_agent is not None:
-                                runner.run(
-                                    service.a2a_record_delivered(
-                                        msg["id"],
-                                        subscriber_agent,
-                                        ts=time.time(),
-                                        data_dir=data_dir,
-                                    )
-                                )
-                        if not readable:
-                            self.wfile.write(b": keepalive\n\n")
-                        self.wfile.flush()
-                    else:
-                        self.wfile.write(b": keepalive\n\n")
-                        self.wfile.flush()
+                    # Keep only messages strictly newer than the position to
+                    # avoid re-sending the boundary row on subsequent polls.
+                    new_msgs = [m for m in msgs if m["ts"] > position]
+                    if not send(new_msgs):
+                        keepalive()
+                    position = max([position, *(m["ts"] for m in new_msgs)])
                     time.sleep(1.0)
+                last_write = float("-inf")
+                while True:
+                    # Asked for every time: a store can be closed and reopened.
+                    signal = runner.run(service.a2a_write_signal(data_dir=data_dir))
+                    if signal is None:
+                        return  # a remote server was configured meanwhile
+                    # Before the read, or a message written between the read
+                    # and the wait would not end the wait.
+                    seen = signal.count()
+                    page = runner.run(
+                        service.a2a_feed_page(
+                            after_id=position, thread=thread, data_dir=data_dir
+                        )
+                    )
+                    msgs = page["messages"]
+                    if not_before is not None:
+                        msgs = [m for m in msgs if m["ts"] > not_before]
+                    sent = send(msgs)
+                    # By the clock, not by the wake: a keepalive must not tell
+                    # that something was written to a channel this client may
+                    # not read.
+                    if not sent and time.monotonic() - last_write >= _STREAM_CHECK_SECONDS:
+                        keepalive()
+                        sent = True
+                    if sent:
+                        last_write = time.monotonic()
+                    position = page["position"]
+                    if not page["more"]:
+                        quiet = time.monotonic() - last_write
+                        signal.wait(seen, max(0.0, _STREAM_CHECK_SECONDS - quiet))
             except (BrokenPipeError, ConnectionResetError, OSError):
                 # Client disconnected; exit the thread cleanly.
                 return

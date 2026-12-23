@@ -389,14 +389,21 @@ def test_stream_poll_cursor_moves_past_denied_rows(srv, monkeypatch):
     for i in range(4):
         assert srv.send(ALICE, CHAN, body=f"{CANARY}-{i}", token=_token(ALICE))[0] == 200
     dump = json.loads(srv.archive_dump())
-    newest_denied = max(m["ts"] for m in dump if m["thread"] == CHAN)
-    spy = _FeedSpy(monkeypatch)
+    newest_denied = max(m["id"] for m in dump if m["thread"] == CHAN)
+    positions = []
+    real_page = service.a2a_feed_page
+
+    async def spy_page(**kwargs):
+        positions.append(kwargs["after_id"])
+        return await real_page(**kwargs)
+
+    monkeypatch.setattr(service, "a2a_feed_page", spy_page)
+    monkeypatch.setattr(http_server, "_STREAM_CHECK_SECONDS", 0.5)
     raw, frames = _stream(srv, since, token=_token("bob"), window=3.4)
     _assert_no_leak(raw)
-    sinces = [c["since"] for c in spy.calls]
-    assert len(sinces) >= 2, sinces
-    assert sinces[0] == pytest.approx(since)
-    assert all(s >= newest_denied for s in sinces[1:]), (sinces, newest_denied)
+    assert len(positions) >= 2, positions
+    assert positions[0] < newest_denied
+    assert all(p >= newest_denied for p in positions[1:]), (positions, newest_denied)
 
 
 def test_stream_delivers_allowed_message_posted_after_denied_run(srv):

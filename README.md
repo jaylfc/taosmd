@@ -886,7 +886,7 @@ The list is derived at runtime by probing the running build (see `taosmd/capabil
 |--------|------|---------|----------|
 | `POST` | `/a2a/send` | `{"from": str, "body": str, "thread"?: str, "reply_to"?: str, "kind"?, "refs"?, "blocks"?}` | send receipt with the new message `id` |
 | `GET` | `/a2a/messages` | `?thread=<str>&since=<unix-ts>&limit=<int>` | `{"messages": [...]}` (oldest-first) |
-| `GET` | `/a2a/stream` | `?thread=<str>&since=<unix-ts>` | SSE stream (`text/event-stream`), one JSON message per `data:` frame |
+| `GET` | `/a2a/stream` | `?thread=<str>&since=<unix-ts>&after_id=<int>` | SSE stream (`text/event-stream`), sent as messages are written: one JSON message per `data:` frame, its message id on the `id:` line; resume with that id in `Last-Event-ID` or `after_id=` |
 | `GET` | `/a2a/channels` | (none) | `{"channels": [...]}` (list of all named channels) |
 | `GET` | `/a2a/members` | `?channel=<name>` | `{"members": [...]}` (distinct sender names on the channel) |
 
