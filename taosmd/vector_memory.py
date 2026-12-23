@@ -1202,6 +1202,21 @@ class VectorMemory:
             "INSERT OR REPLACE INTO store_meta (key, value) VALUES (?, ?)", (key, value)
         )
 
+    def set_claims_pending(self, span_id: int, agent: str) -> None:
+        """Remember that archive turn ``span_id`` has no claims yet.
+
+        Kept here because claims.db is what failed. Works while vectors are off.
+        """
+        self._begin()
+        try:
+            self._write_meta(
+                f"claims_pending:{span_id}", json.dumps({"v": 1, "agent": agent})
+            )
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+
     def _mark_checked(self, value: str, recorded: str | None, has_rows: bool) -> bool:
         """Set the marker if the store is still as it was when it was checked.
 

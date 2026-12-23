@@ -145,7 +145,7 @@ def test_a_batch_goes_on_when_every_claim_write_fails(install, monkeypatch, capl
     assert _pending(install) == _keys_of_archive(install)
     assert len(_warnings(caplog, "claims of")) == 1
     # The next call tries again.
-    assert _batch(install, _FACT, "Bob uses Rust.", "Carol uses Go.", "Dan uses C.")[
+    assert _batch(install, _FACT, "Bob uses Rust.", "Carol uses Go.", "Dan uses Java.")[
         "claim_failures"
     ] == 1
     assert len(tries) == 2
@@ -202,7 +202,7 @@ def test_a_turn_without_facts_is_logged_as_looked_at_once(install):
         out = _batch(install, _NO_FACT)
         assert out["vector_failures"] == 1 and "claim_failures" not in out
     (span,) = [r[0] for r in _coverage(install)]
-    assert _coverage(install) == [(span, "regex@1", "ingest", 0, "claims")]
+    assert _coverage(install) == [(span, "regex@1", "ingest_batch", 0, "claims")]
     assert _pending(install) == {}
 
 
@@ -229,10 +229,15 @@ def test_claims_are_written_before_a_vector_write_that_raises(install, monkeypat
 def test_both_writes_failing_still_stores_the_turns(install, monkeypatch, caplog):
     _break_claims(monkeypatch, install)
 
-    def _locked(*args, **kwargs):
-        raise sqlite3.OperationalError("database is locked")
+    vmem = install.vmem()
+    real = vmem._write_meta
 
-    monkeypatch.setattr(install.vmem(), "_write_meta", _locked)
+    def _locked(key, value):
+        if key.startswith("claims_pending:"):
+            raise sqlite3.OperationalError("database is locked")
+        real(key, value)
+
+    monkeypatch.setattr(vmem, "_write_meta", _locked)
     out = _batch(install, _FACT, "Bob uses Rust.")
     assert (out["ingested"], out["claim_failures"]) == (2, 2)
     assert _archived(install) == 2
@@ -275,7 +280,8 @@ def test_older_readers_of_store_meta_ignore_the_pending_keys(install, monkeypatc
     assert _read() == before
     assert before[2].startswith(_BASE)
     vmem = install.open()  # a restart reads store_meta too
-    assert (vmem.vectors_disabled, vmem.vector_state) == (False, "on")
+    assert vmem.vectors_disabled is False
+    assert "vector_failures" not in install.ingest("two")
 
 
 # -- collections and the command line ---------------------------------------------

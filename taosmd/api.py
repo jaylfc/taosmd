@@ -627,6 +627,58 @@ def _coerce_event_ts(value) -> float:
     raise ValueError(f"invalid event timestamp: {value!r}")
 
 
+class _ClaimsStep:
+    """The claims step of one call. A claims failure stops nothing.
+
+    After the first failure the claims store is not tried again in the call,
+    because every try can wait for the busy timeout. Each turn left without
+    claims is counted in ``failures`` and remembered in the vector store.
+    """
+
+    def __init__(self, stores: dict, agent: str, call: str):
+        self.stores = stores
+        self.agent = agent
+        self.call = call
+        self.failures = 0
+        self._unremembered = False  # warned once
+
+    async def add(self, span_id, text: str) -> bool:
+        """Store the claims of archive turn ``span_id``. False if that failed."""
+        claims = self.stores.get("claims")
+        if claims is None or not isinstance(span_id, int) or span_id < 0:
+            return True
+        if not self.failures:
+            from taosmd.claims.extract import (  # noqa: PLC0415
+                claims_from_text,
+                regex_extractor_id,
+            )
+            from taosmd.secret_filter import redact_secrets  # noqa: PLC0415
+
+            found = claims_from_text(redact_secrets(text)[0], span_id)
+            try:
+                await claims.add_turn(
+                    span_id, found, extractor_id=regex_extractor_id(), run_id=self.call
+                )
+                return True
+            except sqlite3.Error as exc:
+                logger.warning(
+                    "taosmd %s: the claims of a turn could not be written (%s); "
+                    "it is archived, and claim_failures counts such turns",
+                    self.call, exc,
+                )
+        self.failures += 1
+        try:
+            self.stores["vector"].set_claims_pending(span_id, self.agent)
+        except sqlite3.Error as exc:
+            if not self._unremembered:
+                self._unremembered = True
+                logger.warning(
+                    "taosmd %s: a turn without claims could not be remembered (%s)",
+                    self.call, exc,
+                )
+        return False
+
+
 @_holds_stores
 async def ingest(
     transcript,
@@ -698,7 +750,9 @@ async def ingest(
         a new agent and no store files. When one or more vector writes fail
         (embedder down), ``"vector_failures": int`` and ``"degraded": True``
         are added: the turns are safe in the archive but not searchable until
-        :func:`reconcile` repairs the gap.
+        :func:`reconcile` repairs the gap. When the claims of one or more turns
+        could not be written, ``"claim_failures": int`` (the number of turns)
+        is added. Those turns are archived and searchable as usual.
     """
     if not agent:
         raise ValueError("agent name is required")
@@ -725,6 +779,7 @@ async def ingest(
     async with lock:
         archived = 0
         vector_failures = 0
+        claims_step = _ClaimsStep(stores, agent, "ingest")
         duplicate = False
         duplicate_archive_id: int | None = None
         duplicate_vector_id: int | None = None
@@ -823,19 +878,12 @@ async def ingest(
             # gate can look up the verification status of the claims it backs.
             if isinstance(span_id, int) and span_id >= 0:
                 meta["archive_span_id"] = span_id
-            if await _add_vector(stores["vector"], text, meta) == -1:
-                vector_failures += 1
             # Claims layer (additive): extract facts as claims tagged with the same
             # archive span. Stored unverified; the verify-pass checks them async.
-            if "claims" in stores and isinstance(span_id, int) and span_id >= 0:
-                from taosmd.claims.extract import claims_from_text  # noqa: PLC0415
-                from taosmd.secret_filter import redact_secrets  # noqa: PLC0415
-
-                redacted_text = redact_secrets(text)[0]
-                for c in claims_from_text(redacted_text, span_id):
-                    await stores["claims"].add_claim(
-                        c["text"], c["archive_span_ids"], c["source_extractor"]
-                    )
+            # Before the vector, as in ingest_batch.
+            await claims_step.add(span_id, text)
+            if await _add_vector(stores["vector"], text, meta) == -1:
+                vector_failures += 1
 
     update_stats(agent, last_ingest_at=int(time.time()), data_dir=data_dir)
     result = {
@@ -862,6 +910,8 @@ async def ingest(
         )
         result["vector_failures"] = vector_failures
         result["degraded"] = True
+    if claims_step.failures:
+        result["claim_failures"] = claims_step.failures
     return result
 
 
@@ -902,7 +952,9 @@ async def ingest_batch(
         not searchable until :func:`reconcile` repairs the gap. An item sent
         again with the same id, text and project is not archived again: only its
         vector is tried, and it counts as ``ingested`` if that works, else as
-        ``skipped`` and in ``vector_failures``.
+        ``skipped`` and in ``vector_failures``. When the claims of one or more
+        items could not be written, ``"claim_failures": int`` (the number of
+        items) is added. It changes neither ``ingested`` nor ``degraded``.
 
     Raises:
         ValueError: On a structurally invalid request (bad agent, items not
@@ -936,6 +988,7 @@ async def ingest_batch(
     ingested = 0
     skipped = 0
     vector_failures = 0
+    claims_step = _ClaimsStep(stores, agent, "ingest_batch")
     for item in items:
         raw_text = item["text"]
         sid = item.get("id")
@@ -1002,14 +1055,7 @@ async def ingest_batch(
         # backing archive span; stored unverified for the async verify-pass.
         # Before the vector: an item with a vector is never looked at again. An
         # item sent again repeats this, which adds only what is missing.
-        if "claims" in stores and isinstance(span_id, int) and span_id >= 0:
-            from taosmd.claims.extract import claims_from_text  # noqa: PLC0415
-
-            redacted_text = redact_secrets(text)[0]
-            for c in claims_from_text(redacted_text, span_id):
-                await stores["claims"].add_claim(
-                    c["text"], c["archive_span_ids"], c["source_extractor"]
-                )
+        await claims_step.add(span_id, text)
         stored = await _add_vector(stores["vector"], text, meta) != -1
         if not stored:
             vector_failures += 1
@@ -1046,6 +1092,8 @@ async def ingest_batch(
         )
         result["vector_failures"] = vector_failures
         result["degraded"] = True
+    if claims_step.failures:
+        result["claim_failures"] = claims_step.failures
     return result
 
 

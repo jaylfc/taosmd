@@ -6,6 +6,7 @@ store is a compilation artifact, rebuildable from the archive.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import time
@@ -116,6 +117,32 @@ class ClaimStore:
             return int(cur.lastrowid), True
         except BaseException:
             if commit:
+                self._conn.rollback()
+            raise
+
+    async def add_turn(self, span_id: int, claims: list[dict], *,
+                       extractor_id: str, run_id: str) -> None:
+        """Write all the claims of one archived turn, or none of them.
+
+        A turn without claims is logged in ``reextract_log`` instead, so that
+        every turn looked at is in one of the two tables.
+        """
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            for c in claims:
+                await self.add_claim_ex(
+                    c["text"], c["archive_span_ids"], c["source_extractor"], commit=False
+                )
+            # A turn sent again is logged already, and the key is unique.
+            if not claims and not await self.covered_span_ids(extractor_id, "claims", [span_id]):
+                await self.log_coverage({
+                    "span_id": span_id, "extractor_id": extractor_id, "run_id": run_id,
+                    "extracted_at": time.time(), "claims_found": 0, "claims_new": 0,
+                    "claims_matched": 0, "target": "claims",
+                }, commit=False)
+            self._conn.commit()
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):  # the first error is the one to report
                 self._conn.rollback()
             raise
 

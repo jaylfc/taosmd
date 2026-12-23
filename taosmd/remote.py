@@ -87,7 +87,8 @@ class RemoteClient:
         Returns ``{"archived", "agent", "project", "data_dir"}``, plus
         ``"vector_failures"`` and ``"degraded": true`` when the server's
         embedder failed (archived but not searchable until the server runs
-        reconcile). ``project`` is forwarded so project-scoped memory works
+        reconcile), and ``"claim_failures"`` when the server could not write
+        the claims of a turn. ``project`` is forwarded so project-scoped memory works
         over the remote path.
         """
         if isinstance(text, dict):
@@ -110,7 +111,8 @@ class RemoteClient:
         Returns ``{"ingested", "skipped", "agent", "data_dir"}``, plus
         ``"vector_failures"`` and ``"degraded": true`` when the server's
         embedder failed for one or more items (archived but not searchable
-        until the server runs reconcile).
+        until the server runs reconcile), and ``"claim_failures"`` when the
+        server could not write the claims of one or more items.
         """
         body: dict = {"items": items, "agent": agent}
         if project is not None:
