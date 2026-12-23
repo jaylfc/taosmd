@@ -704,6 +704,7 @@ async def _restore_pending(stores: dict, limit: int, call: str) -> None:
                         text = ""
                     await _write_turn_claims(claims, span, text, call)
                     done.append(span)
+                    await asyncio.sleep(0)  # 200 turns can take seconds
         finally:
             vmem.clear_claims_pending(done)
     except Exception as exc:
@@ -2300,7 +2301,8 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
                                     # from a memory hidden by an early version
             "other_length": int,    # the agent's vectors from another embedder
             "unfinished": bool,     # True when a reindex of it was cut short
-            "claims_unchecked": int,  # turns a repair looks at for claims
+            "claims_unchecked": int,  # turns a repair looks at for claims; None
+                                      # when the claims store cannot be read
             "claims_restored": int,   # claims added (0 when repair=False)
             "claim_failures": int,    # only when above 0: turns whose claims
                                       # could not be written
@@ -2388,20 +2390,6 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
 
     total_missing = sum(missing.values()) + sum(map(len, extra.values()))
 
-    # Claims come first and do not depend on the vectors: hidden and unclear
-    # turns get theirs too.
-    claims_step = _ClaimsStep(stores, agent, "reconcile")
-    words = {
-        row["id"]: text for text, _, row in archive_texts if isinstance(row.get("id"), int)
-    }
-    unchecked = await _unchecked_spans(stores.get("claims"), list(words), "reconcile")
-    if repair and unchecked is not None:
-        for span, text in words.items():
-            if span in unchecked:
-                await claims_step.add(span, text)
-                await asyncio.sleep(0)  # a first run reads every old turn
-        _clear_pending(vmem, agent, claims_step.done | (set(words) - unchecked), "reconcile")
-
     readded = 0
     needed = vmem.reindex_needed(agent)
 
@@ -2484,6 +2472,22 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
         needed["unfinished"] = False
     if repair:
         vmem.set_unclear_hidden(agent, unclear)
+
+    # Claims do not depend on the vectors: hidden and unclear turns get theirs
+    # too. They come last: a first run can take long, and what was found missing
+    # above must be repaired before others change the store.
+    claims_step = _ClaimsStep(stores, agent, "reconcile")
+    words = {
+        row["id"]: text for text, _, row in archive_texts if isinstance(row.get("id"), int)
+    }
+    unchecked = await _unchecked_spans(stores.get("claims"), list(words), "reconcile")
+    if repair and unchecked is not None:
+        for span, text in words.items():
+            if span in unchecked:
+                await claims_step.add(span, text)
+                await asyncio.sleep(0)  # a first run reads every old turn
+        _clear_pending(vmem, agent, claims_step.done | (set(words) - unchecked), "reconcile")
+
     result = {
         "agent": agent,
         "archive_turns": sum(archive_counter.values()),
@@ -2493,7 +2497,7 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
         "checked_ok": total_missing == 0 and not unclear,
         **needed,
         "unclear_hidden": unclear,
-        "claims_unchecked": len(unchecked or ()),
+        "claims_unchecked": None if unchecked is None else len(unchecked),
         "claims_restored": claims_step.restored,
     }
     if claims_step.failures:

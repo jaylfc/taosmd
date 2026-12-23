@@ -13,13 +13,13 @@
 ### Added
 
 - `ingest`, `ingest_batch`, `reconcile`, `reindex` and a collection index report `claim_failures` when it is above 0 (HTTP, the MCP tool, `taosmd collections index` / `list`, `taosmd reconcile` and `taosmd reindex`). It does not set `degraded`.
-- `reconcile` restores missing claims and replies with `claims_restored` (claim rows added) and `claims_unchecked` (turns that had not been looked at). `reconcile --check` writes and extracts nothing. Both are printed; no status or exit code depends on them. `reindex` makes the claims of the turns it adds.
+- `reconcile` restores missing claims and replies with `claims_restored` (claim rows added) and `claims_unchecked` (turns that had not been looked at). `reconcile --check` only counts them (`claims_unchecked` is `null`, printed as `unknown`, when claims.db cannot be read); like every start, it first restores up to 200 remembered turns. Both are printed; no status or exit code depends on them. `reindex` makes the claims of the turns it adds.
 - `GET /stats` has `claims_pending`: turns waiting for their claims, for the scope asked. They come back by themselves: up to 20 after an ingest that wrote claims, up to 200 when the stores open.
 
 ### Upgrade and rollback
 
 - Nothing to switch on and nothing to convert.
-- One-time cost: the first `taosmd reconcile` after the upgrade reads every old turn that has no claims, about 19 ms each for a turn without facts. It can be stopped and run again; turns already done are not read again.
+- One-time cost: the first `taosmd reconcile` after the upgrade reads every old turn that has no claims, about 19 ms each for a turn without facts. It comes after the repair of the vectors, can be stopped and run again; turns already done are not read again.
 - Going back to the previous release works. It ignores the pending keys in `vector-memory.db`, so turns still waiting stay without claims there until you upgrade again.
 
 ### Known limitations

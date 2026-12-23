@@ -578,6 +578,38 @@ def test_reconcile_goes_on_when_claim_writes_fail(install, monkeypatch):
     assert len(tries) == 1 and len(_pending(install)) == 2
 
 
+def test_reconcile_repairs_the_vectors_before_it_makes_claims(install, monkeypatch):
+    install.vmem()._http = _Client(0)
+    _without_claims(install, monkeypatch, _FACT)
+    install.vmem()._http = _Client(768)
+    claims = _stores(install)["claims"]
+    vmem, real, found = install.vmem(), claims.add_turn, []
+
+    async def _record(*args, **kwargs):
+        # A long claims pass must not delay the repair of what was found missing.
+        found.append([row["text"] for row in vmem._rows_of("a", "TRUE")])
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(claims, "add_turn", _record)
+    out = install.reconcile(repair=True)
+    assert (out["readded"], out["claims_restored"]) == (1, 1)
+    assert found == [[_FACT]]
+
+
+def test_reconcile_says_when_the_claims_store_cannot_be_read(install, monkeypatch, capsys):
+    install.ingest(_FACT)
+
+    async def _broken(self, *args):
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+    monkeypatch.setattr(ClaimStore, "covered_span_ids", _broken)
+    out = install.reconcile(repair=True)
+    assert (out["claims_unchecked"], out["claims_restored"]) == (None, 0)
+    assert out["checked_ok"] is True
+    cli.main(["--data-dir", install.data, "reconcile", "--agent", "a"])
+    assert "claims_unchecked=unknown  claims_restored=0" in capsys.readouterr().out
+
+
 def test_reindex_makes_the_claims_of_the_turns_it_adds(install, monkeypatch):
     _model_arrives(install, monkeypatch)
     install.ingest(_NO_FACT)

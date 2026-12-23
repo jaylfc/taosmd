@@ -1298,7 +1298,7 @@ def _reconcile_cmd(args: argparse.Namespace) -> int:
             f"missing={result['missing']}  "
             f"{status}"
             f"{readded_col}"
-            f"  claims_unchecked={result['claims_unchecked']}"
+            f"  claims_unchecked={'unknown' if result['claims_unchecked'] is None else result['claims_unchecked']}"
             f"  claims_restored={result['claims_restored']}"
         )
         if result.get("claim_failures"):
