@@ -2391,6 +2391,10 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
     # --- Build vector multiset (including superseded) -------------------
     # One read for everything below, and after the archive: ``add`` checks under
     # the write lock that what was worked out from it still holds.
+    # Whether a reindex is unfinished comes first: one that begins after this read
+    # clears rows seen below, and must not be marked as done here.
+    needed = vmem.reindex_needed(agent)
+    attempt = needed.pop("attempt")
     old_rows = vmem._rows_of(agent, "TRUE")
     since = vmem.rows_from_now(agent, old_rows)
     vector_counter: Counter[str] = Counter(r["text"] for r in old_rows)
@@ -2428,7 +2432,6 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
     total_missing = sum(missing.values()) + sum(map(len, extra.values()))
 
     readded = 0
-    needed = vmem.reindex_needed(agent)
 
     # A reindex that was cut short left the hidden rows and took the visible
     # ones. A row without an archive id may then belong to another turn with the
@@ -2500,8 +2503,7 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
     vector_total = sum(vector_counter.values())
     if repair and needed["unfinished"] and readded == total_missing and not unsure:
         # Every archived turn has a vector again: the cut-short reindex is done.
-        vmem.finish_reindex(agent, _last_span(rows))
-        needed["unfinished"] = False
+        needed["unfinished"] = not vmem.finish_reindex(agent, _last_span(rows), attempt)
     if repair:
         unclear = vmem.recount_unclear_hidden(
             agent, lambda rows: _hidden_turns(turns_of_agent, rows)[1]
@@ -2590,6 +2592,8 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
                                     # from a memory hidden by an early version
             "reindexed_ok": bool,   # True when every archived turn has a visible
                                     # row or a hidden one
+            "overtaken": True,      # only when another reindex of the agent began
+                                    # meanwhile and is not finished: run it again
             "claim_failures": int,  # only when above 0: turns added whose
                                     # claims could not be written
         }``
@@ -2667,7 +2671,7 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         }
 
     # --- Clear the agent's visible rows, then rebuild from the archive ---
-    kept, cleared = await vmem.begin_reindex(agent)
+    kept, cleared, attempt = await vmem.begin_reindex(agent)
     # Read again now that the old rows are gone: a turn another process stored
     # in between lost its vector to the clear and must be in this list. One it
     # stores from here on is matched by its archive id, so it is not doubled.
@@ -2724,8 +2728,15 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         else:
             readded += 1
 
-    if not failed:
-        vmem.finish_reindex(agent, _last_span([row for _, row in archive_turns]))
+    overtaken = not failed and not vmem.finish_reindex(
+        agent, _last_span([row for _, row in archive_turns]), attempt
+    )
+    if overtaken:
+        logger.warning(
+            "taosmd reindex: another reindex of agent %s began meanwhile and is not "
+            "finished. When it no longer runs, run reindex again.",
+            agent,
+        )
     _clear_pending(vmem, agent, claims_step.done, "reindex")
 
     result = {
@@ -2737,8 +2748,10 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         "kept_hidden": sum(r["hidden"] for r in kept),
         "failed": failed,
         "unclear_hidden": unclear,
-        "reindexed_ok": failed == 0 and not unclear,
+        "reindexed_ok": failed == 0 and not unclear and not overtaken,
     }
+    if overtaken:
+        result["overtaken"] = True
     if claims_step.failures:
         result["claim_failures"] = claims_step.failures
     return result

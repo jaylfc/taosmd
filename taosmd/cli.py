@@ -1529,7 +1529,8 @@ def _reindex_cmd(args: argparse.Namespace) -> int:
         mode = "check" if check else "reindex"
         # Running it again cannot change what is left out as unclear.
         unclear = result["unclear_hidden"]
-        only_unclear = bool(unclear) and not result["failed"] and (
+        overtaken = result.get("overtaken", False)
+        only_unclear = bool(unclear) and not result["failed"] and not overtaken and (
             not check or result["vector_before"] + unclear == result["archive_turns"]
         )
         status = "ok" if result["reindexed_ok"] else "UNCLEAR" if only_unclear else "MISMATCH"
@@ -1546,6 +1547,11 @@ def _reindex_cmd(args: argparse.Namespace) -> int:
             print(f"  claim_failures={result['claim_failures']}")
         if unclear:
             print("  " + _UNCLEAR_HIDDEN.format(unclear))
+        if overtaken:
+            print(
+                "  another reindex of this agent began meanwhile and is not finished. "
+                "When it no longer runs, run this again."
+            )
         if not result["reindexed_ok"] and not only_unclear:
             any_mismatch = True
 

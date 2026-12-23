@@ -15,6 +15,7 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
 import weakref
 from collections import Counter
 from itertools import islice
@@ -1939,13 +1940,15 @@ class VectorMemory:
         """What :func:`taosmd.api.reindex` would repair for ``agent``.
 
         ``{"other_length": rows from another embedder, "unfinished": bool,
-        "unclear_hidden": turns the last writing run left out as unclear}``.
+        "unclear_hidden": turns the last writing run left out as unclear,
+        "attempt": id of the last reindex while it is unfinished, or None}``.
         """
-        state = self._read_meta(f"reindex:{agent}")
+        state = json.loads(self._read_meta(f"reindex:{agent}") or '{"pending": false}')
         return {
             "other_length": self._other_length_agents()[0].get(agent, 0),
-            "unfinished": bool(state and json.loads(state)["pending"]),
+            "unfinished": state["pending"],
             "unclear_hidden": self.unclear_hidden().get(agent, 0),
+            "attempt": state.get("attempt"),
         }
 
     def unclear_hidden(self) -> dict[str, int]:
@@ -2113,10 +2116,11 @@ class VectorMemory:
             self._conn.commit()
         self._conn.execute("BEGIN IMMEDIATE")
 
-    async def begin_reindex(self, agent: str) -> tuple[list[dict], int]:
+    async def begin_reindex(self, agent: str) -> tuple[list[dict], int, str]:
         """Clear ``agent``'s visible rows and move its hidden ones to the embedder
         in use. Returns the rows that stay as ``{"id", "text", "span", "project",
-        "hidden"}`` (see :meth:`_rows_that_stay`), and how many were cleared.
+        "hidden"}`` (see :meth:`_rows_that_stay`), how many were cleared, and the
+        id of this attempt for :meth:`finish_reindex`.
 
         Rows that stay are embedded first and only their vector is replaced: id,
         ``valid_to``, metadata and audit stay, so nothing hidden comes back and
@@ -2126,6 +2130,7 @@ class VectorMemory:
         turns again and calls :meth:`finish_reindex`.
         """
         length = await self.check_can_replace(agent)
+        attempt = uuid.uuid4().hex
         embedded: dict[int, object] = {}
         while True:
             for row in self._rows_that_stay(agent):
@@ -2163,7 +2168,9 @@ class VectorMemory:
                     "AND id NOT IN (SELECT value FROM json_each(?))",
                     (agent, json.dumps([r["id"] for r in kept])),
                 ).rowcount
-                self._write_meta(f"reindex:{agent}", json.dumps({"pending": True}))
+                self._write_meta(
+                    f"reindex:{agent}", json.dumps({"pending": True, "attempt": attempt})
+                )
                 self._conn.commit()
                 break
             except BaseException:
@@ -2177,16 +2184,31 @@ class VectorMemory:
         self._spans.clear()
         self._check_store_mode(announce=False)
         self._conn.commit()
-        return kept, cleared
+        return kept, cleared, attempt
 
-    def finish_reindex(self, agent: str, last_span: int) -> None:
-        """Record that ``agent``'s turns up to archive id ``last_span`` are in."""
-        self._write_meta(
-            f"reindex:{agent}", json.dumps({"pending": False, "upto": last_span})
-        )
-        self._conn.commit()
+    def finish_reindex(self, agent: str, last_span: int, attempt: str | None) -> bool:
+        """Record that ``agent``'s turns up to archive id ``last_span`` are in.
+
+        ``attempt`` is the rebuild that ends here, None for one begun by 0.5.152
+        or older. False, and nothing is written, when another rebuild began since
+        and is not finished: it cleared the rows again. True when it is finished,
+        by this call or by another process.
+        """
+        self._begin()
+        try:
+            state = json.loads(self._read_meta(f"reindex:{agent}") or '{"pending": true}')
+            ours = state.get("attempt") == attempt
+            if state["pending"] and ours:
+                self._write_meta(
+                    f"reindex:{agent}", json.dumps({"pending": False, "upto": last_span})
+                )
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
         self._repair_state = "on"
         self._report_unfinished(announce=False)
+        return ours or not state["pending"]
 
     def _rows_that_stay(self, agent: str) -> list[dict]:
         """The rows a reindex embeds where they are: every hidden one, and
