@@ -2165,8 +2165,10 @@ class ArchiveStore:
 
     async def first_id_after(self, timestamp: float) -> int | None:
         """The lowest archive id with a later timestamp, None when there is none."""
+        # "+id": with a plain MIN(id) SQLite walks the table from the first id,
+        # with this it reads only the later rows from the timestamp index.
         row = self._conn.execute(
-            "SELECT MIN(id) FROM archive_index WHERE timestamp > ?", (timestamp,)
+            "SELECT MIN(+id) FROM archive_index WHERE timestamp > ?", (timestamp,)
         ).fetchone()
         return row[0]
 
