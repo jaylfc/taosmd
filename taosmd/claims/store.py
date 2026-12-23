@@ -17,6 +17,8 @@ from taosmd import _db, migrations
 VALID_STATUSES = ("unverified", "supported", "partial", "unsupported", "contradicted")
 # What counts as a hallucination for the live rate (checked but not supported).
 _HALLUCINATED = ("unsupported", "partial", "contradicted")
+# Worst-wins order: a higher index is a worse verdict.
+_STATUS_ORDER = ("supported", "unverified", "partial", "contradicted", "unsupported")
 # SQLite limits the number of ``?`` in one statement.
 _IDS_PER_QUERY = 500
 
@@ -152,12 +154,49 @@ class ClaimStore:
                 self._conn.rollback()
             raise
 
-    async def claimed_span_ids(self) -> set[int]:
-        """Every archive span id that backs a claim."""
-        out: set[int] = set()
-        for (spans,) in self._conn.execute("SELECT archive_span_ids FROM claims"):
-            out.update(json.loads(spans))
-        return out
+    async def claimed_span_ids(self, span_ids: list[int] | None = None) -> set[int]:
+        """Archive span ids that back a claim, or just those of ``span_ids``.
+
+        One query for all of them: each query reads the whole table, and a
+        repair asks for every turn of an agent.
+        """
+        if span_ids is None:
+            out: set[int] = set()
+            for (spans,) in self._conn.execute("SELECT archive_span_ids FROM claims"):
+                out.update(json.loads(spans))
+            return out
+        if not span_ids:
+            return set()
+        rows = self._conn.execute(
+            "SELECT DISTINCT s.value FROM claims, json_each(claims.archive_span_ids) AS s "
+            "WHERE s.value IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(span_ids)),),
+        )
+        return {r[0] for r in rows}
+
+    async def statuses_for_spans(self, span_ids: list[int]) -> dict[int, str]:
+        """Worst status among claims backed by any of these archive spans.
+
+        One query for every id: a claim may back several spans, so the ids are
+        expanded with json_each and the worst verdict per span is aggregated in
+        Python. A span without a claim is not in the result.
+        """
+        if not span_ids:
+            return {}
+        wanted = sorted({int(s) for s in span_ids})
+        rows = self._conn.execute(
+            "SELECT s.value, claims.status FROM claims, json_each(claims.archive_span_ids) AS s "
+            "WHERE s.value IN (SELECT value FROM json_each(?))",
+            (json.dumps(wanted),),
+        )
+        order = {s: i for i, s in enumerate(_STATUS_ORDER)}
+        worst: dict[int, str] = {}
+        for r in rows:
+            span = int(r["value"])
+            status = r["status"]
+            if span not in worst or order[status] > order[worst[span]]:
+                worst[span] = status
+        return worst
 
     async def covered_span_ids(self, extractor_id: str, target: str,
                                span_ids: list[int]) -> set[int]:
@@ -227,16 +266,10 @@ class ClaimStore:
         claim references these spans (a raw, non-claim memory)."""
         if not span_ids:
             return None
-        rows = self._conn.execute("SELECT archive_span_ids, status FROM claims").fetchall()
-        want = set(span_ids)
-        order = {s: i for i, s in enumerate(
-            ("supported", "unverified", "partial", "contradicted", "unsupported"))}
-        worst = None
-        for r in rows:
-            if want & set(json.loads(r["archive_span_ids"])):
-                if worst is None or order[r["status"]] > order[worst]:
-                    worst = r["status"]
-        return worst
+        worst = await self.statuses_for_spans(span_ids)
+        if not worst:
+            return None
+        return max(worst.values(), key=_STATUS_ORDER.index)
 
     async def rate(self) -> dict:
         counts: dict = {s: 0 for s in VALID_STATUSES}
