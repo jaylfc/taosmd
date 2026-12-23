@@ -10,16 +10,19 @@
 
   NOT AFFECTED: a message you say again after the hide stays visible. So does a batch sent again on purpose, and a turn that had its own visible entry before a `reindex`. Hidden entries of other agents, and changed chunks of other files in a collection, do not count.
 
-  HOW: nothing to switch on. `taosmd supersede --list-hidden --agent NAME` lists such entries and `taosmd supersede --restore ID` shows one again. Restoring the first entry by its id does not restore the others: the command prints `same words, still hidden:` with their ids (`same_words_hidden` in `service.restore_hidden`). `--restore-all --since DATE` and taking a shelf out of the archive bring back all of them. Python: `taosmd.reconcile()` and `taosmd.reindex()`.
+  HOW: nothing to switch on. `taosmd supersede --list-hidden --agent NAME` lists such entries and `taosmd supersede --restore ID` shows one again. Restoring the first entry by its id does not restore the others: the command prints `same words, still hidden:` with their ids (`same_words_hidden` in `service.restore_hidden`). `--restore-all --since DATE` brings back all of them. Taking a shelf out of the archive brings back the entries that were hidden because of the shelf; an added entry whose words you had hidden yourself stays hidden until you restore it. Python: `taosmd.reconcile()` and `taosmd.reindex()`.
 
 - An older `reindex` that is still running no longer adds a second, visible entry beside a turn that a newer run already added and that was hidden meanwhile.
+
+- One archived turn that cannot be added again no longer stops `reindex` after the old entries were cleared. It is counted in `failed`, the log names its archive id, the other turns are added, and the reindex counts as unfinished until a later run adds it.
 
 ### Upgrade and rollback
 
 - Nothing to convert and no new setting. Entries that an earlier release already brought back stay as they are; hide them again with `taosmd supersede`.
-- If 0.5.152 or older was stopped in the middle of a `reindex`, it is not known which turns had an entry. The next `reindex` then adds every turn whose words were hidden after it as a hidden entry, unless you had hidden only one single entry by its id. Check `taosmd supersede --list-hidden` after it.
+- If 0.5.152 or older was stopped in the middle of a `reindex`, it is not known which turns had an entry. The next `reindex` then adds every turn whose words were hidden after it as a hidden entry. Entries you had hidden one by one by their id do not count for that, however many they are, and neither do entries that were themselves added hidden, so turns with the same words can be visible again. After it, check `taosmd supersede --list-hidden` for entries that should be visible, and search for the words you had hidden.
 - Going back to the previous release works. Entries added hidden stay hidden there.
-- Sync with another machine: an entry added this way does not hide anything on the other machine. The hide you made yourself travels as before. A machine with an older release does not know the difference, so update all of them.
+- Sync with another machine: an entry added this way does not hide an entry the other machine already has. Where the other machine has no entry for that message, it arrives there hidden. The hide you made yourself travels as before, also through a machine that had added its entry hidden.
+- A machine with an older release does not know the difference: when it merges from an updated one, it can hide its own visible entry with the same words in another project. Restore it there with `taosmd supersede --restore ID`, and update all machines.
 
 ### Known limitations
 

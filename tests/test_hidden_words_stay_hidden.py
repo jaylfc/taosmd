@@ -238,6 +238,7 @@ def test_restore_all_since_brings_both_back(lost):
     lost.reconcile(repair=True)
     assert len(run(lost.vmem().restore_all(since=time.time() - 60, agent="a"))) == 2
     assert lost.found() == [X, X]
+    assert not {"hidden_with", "hidden_by"} & _meta(lost, 2).keys()
 
 
 def test_a_shelf_taken_out_of_the_archive_brings_both_back(install):  # noqa: F811
@@ -314,6 +315,200 @@ def test_an_added_hidden_row_arrives_hidden_where_the_turn_is_unknown(install, t
     assert _meta(install, 2)["hidden_with"]["row"] is None
 
 
+def _add_back(install, how, item=None):  # noqa: F811
+    """Every way a missing turn is added again; returns the reply."""
+    return install.ingest(item) if how == "ingest" else _repair(install, how)
+
+
+@pytest.mark.parametrize("how", REPAIRS)
+def test_words_said_after_a_hide_that_came_by_sync_stay_visible(install, tmp_path, how):  # noqa: F811
+    """The merge is later than the message, the hide itself is not."""
+    _turns(install, X)
+    install.close()
+    here, peer = install.path / "vector-memory.db", tmp_path / "peer.db"
+    shutil.copy(here, peer)
+    with sqlite3.connect(peer) as conn:  # hidden there, not known here yet
+        conn.execute("UPDATE vector_memory SET valid_to = ?", (time.time(),))
+    conn.close()
+    _turns(install, X, project="p2")  # said again here, after that
+    install.close()
+    assert merge_vectors(str(here), str(peer), peer_id="peer")["hid"] == 1
+    _lose(install, 2)
+    _repair(install, how)
+    assert _state(install) == {1: True, 2: False}
+
+
+@pytest.mark.parametrize("how", [*REPAIRS, "ingest"])
+def test_an_archive_time_that_is_no_number_stops_nothing(install, how):  # noqa: F811
+    item = {"role": "user", "content": X, "source_id": "s2"}
+    _turns(install, X, item, "other words")
+    _lose(install, 2)
+    _lose(install, 3)
+    _hide(install, 1)
+    archived = install.admin_args()["stores"]["archive"]._conn
+    archived.execute("UPDATE archive_index SET timestamp = 'last week' WHERE id = 2")
+    archived.commit()
+    _add_back(install, how, item)
+    want = {1: True, 2: True} if how == "ingest" else {1: True, 2: True, 3: False}
+    assert _state(install) == want  # it cannot be told when it was said: hidden
+
+
+@pytest.mark.parametrize("note", [{"row": 1}, {"row": 1, "at": "x"}, "x"])
+def test_a_broken_note_on_a_hidden_row_stops_no_reindex(install, note):  # noqa: F811
+    """Rows of another machine come in as they are."""
+    _turns(install, X, X, "other words")
+    _lose(install, 2)
+    _hide(install, 1)
+    conn = install.vmem()._conn
+    conn.execute(
+        "UPDATE vector_memory SET metadata_json = json_set(metadata_json, '$.hidden_with', "
+        "json(?)) WHERE id = 1", (json.dumps(note),),
+    )
+    conn.commit()
+    install.open()
+    assert install.reindex()["reindexed_ok"] is True
+    assert _state(install) == {1: True, 2: True, 3: False}
+
+
+def test_a_turn_that_cannot_be_added_stops_no_reindex(install, monkeypatch, caplog):  # noqa: F811
+    _turns(install, "first", "second", "third")
+    add = api._add_vector
+
+    async def _add(vmem, text, *args):
+        if text == "second":
+            raise TypeError("bad turn")
+        return await add(vmem, text, *args)
+
+    with monkeypatch.context() as m:
+        m.setattr(api, "_add_vector", _add)
+        out = install.reindex()
+    assert (out["readded"], out["failed"], out["reindexed_ok"]) == (2, 1, False)
+    assert _state(install) == {1: False, 3: False}
+    assert "archive id 2" in caplog.text and "second" not in caplog.text
+    assert install.reconcile()["unfinished"] is True
+    assert install.reindex()["reindexed_ok"] is True
+
+
+def _forget_id(install, span):  # noqa: F811
+    """The row as an early version wrote it, without its archive id."""
+    conn = install.vmem()._conn
+    conn.execute(
+        "UPDATE vector_memory SET metadata_json = json_remove(metadata_json, "
+        "'$.archive_span_id') WHERE id = ?", (_row(install, span),),
+    )
+    conn.commit()
+    install.open()
+
+
+@pytest.mark.parametrize("how", REPAIRS)
+def test_an_old_hidden_row_counts_for_turns_of_other_projects(install, how):  # noqa: F811
+    _turns(install, X, project="p1")
+    _turns(install, X, project="p2")
+    _lose(install, 2)
+    _hide(install, 1)
+    _forget_id(install, 1)
+    out = _repair(install, how)
+    assert _state(install) == {None: True, 2: True}
+    assert out["added_hidden"] == 1
+    assert install.found() == []
+
+
+def test_a_forced_hide_counts_only_with_the_words_as_they_were_given(install):  # noqa: F811
+    _turns(install, "modern art is fun", "a party is fun")
+    _lose(install, 2)
+    assert len(run(install.vmem().supersede_matching(" art ", agent="a", force=True))) == 1
+    install.reconcile(repair=True)
+    assert _state(install) == {1: True, 2: False}
+
+
+def _copied_on_a(install, tmp_path):  # noqa: F811
+    """Machine A holds the p2 turn only as a copied hide; B holds it visible."""
+    _turns(install, X, project="p1")
+    _turns(install, X, project="p2")
+    install.close()
+    a, b, c = install.path / "vector-memory.db", tmp_path / "b.db", tmp_path / "c.db"
+    shutil.copy(a, b)
+    shutil.copy(a, c)
+    _lose(install, 2)
+    return a, b, c
+
+
+def _valid_to(path, project):
+    conn = sqlite3.connect(path)
+    try:
+        return [r[0] for r in conn.execute(
+            "SELECT valid_to FROM vector_memory WHERE json_extract(metadata_json, '$.project') = ?",
+            (project,),
+        )]
+    finally:
+        conn.close()
+
+
+def test_a_hide_by_hand_travels_on_through_a_machine_with_a_copied_one(install, tmp_path):  # noqa: F811
+    a, b, c = _copied_on_a(install, tmp_path)
+    _hide(install, 1)
+    install.reconcile(repair=True)
+    with sqlite3.connect(b) as conn:  # the person hides the p2 turn on B
+        conn.execute("UPDATE vector_memory SET valid_to = ? WHERE id = 2", (time.time(),))
+    conn.close()
+    install.close()
+    merge_vectors(str(a), str(b), peer_id="b")
+    assert "hidden_with" not in _meta(install, 2)
+    reasons = {r["id"]: r["reason"] for r in run(install.vmem().list_hidden("a"))}
+    assert reasons[_row(install, 2)] == "sync"
+    install.close()
+    merge_vectors(str(c), str(a), peer_id="a")
+    assert _valid_to(c, "p2") != [None]
+
+
+def test_the_hide_of_the_first_turn_leaves_the_note_of_its_copy(install, tmp_path):  # noqa: F811
+    """Both turns have one key for the merge; the peer's hide is the first one's."""
+    _turns(install, X, X)
+    _lose(install, 2)
+    _hide(install, 1)
+    install.close()
+    here, peer = install.path / "vector-memory.db", tmp_path / "peer.db"
+    shutil.copy(here, peer)
+    install.reconcile(repair=True)
+    note = _meta(install, 2)["hidden_with"]
+    install.close()
+    merge_vectors(str(here), str(peer), peer_id="peer")
+    assert _meta(install, 2)["hidden_with"] == note
+    out = run(install.vmem().restore([1]))
+    assert out and install.vmem().still_hidden_with([1]) == [_row(install, 2)]
+
+
+def test_a_merge_keeps_an_added_row_with_its_archived_shelf(install, tmp_path):  # noqa: F811
+    a, b, _ = _copied_on_a(install, tmp_path)
+    with sqlite3.connect(b) as conn:  # newer there: its metadata replaces ours
+        conn.execute("UPDATE vector_memory SET created_at = created_at + 9999 WHERE id = 2")
+    conn.close()
+    run(admin.shelf_archive("a", expect_empty=False, **install.admin_args()))
+    assert install.reconcile(repair=True)["added_hidden"] == 1
+    install.close()
+    merge_vectors(str(a), str(b), peer_id="b")
+    assert _state(install)[2] is True
+    run(admin.shelf_unarchive("a", **install.admin_args()))
+    assert _state(install)[2] is False
+
+
+@pytest.mark.parametrize("by_hand", [False, True])
+def test_a_visible_old_row_of_another_project_stays_visible(install, by_hand):  # noqa: F811
+    """Its project tells whose row it is: not the p1 turn's, which has none."""
+    _turns(install, X, project="p1")
+    _turns(install, X, project="p1")
+    _turns(install, X, project="p2")
+    if by_hand:
+        _hide(install, 1)
+    else:
+        assert len(run(install.vmem().supersede_matching(X, agent="a", max_rows=9))) == 3
+        run(install.vmem().restore([_row(install, 3)]))
+    _lose(install, 2)
+    _forget_id(install, 3)
+    install.reindex()
+    assert _state(install) == {1: True, 2: True, 3: False}
+
+
 # --- green before and after -------------------------------------------------
 
 
@@ -382,3 +577,13 @@ def test_a_batch_sent_again_on_purpose_is_added_visibly(install):  # noqa: F811
     _hide(install, 1)
     run(api.ingest_batch([item], agent="a", data_dir=install.data))
     assert _state(install) == {1: True, 2: False}
+
+
+def test_an_old_visible_row_beside_an_old_hidden_one_of_another_project(install):  # noqa: F811
+    _turns(install, X, project="p1")
+    _turns(install, X, project="p2")
+    _hide(install, 1)
+    _forget_id(install, 1)
+    _forget_id(install, 2)
+    install.reindex()
+    assert _state(install) == {None: True, 2: False}

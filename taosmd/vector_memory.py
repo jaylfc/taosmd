@@ -80,6 +80,13 @@ def _collection_file(meta: dict) -> tuple:
     return user.get("collection_id"), user.get("file_path")
 
 
+def _time(value) -> float | None:
+    """``value`` when it is a usable time. An archive or a row of another machine
+    can hold anything."""
+    number = isinstance(value, (int, float)) and abs(value) < 1e18  # NaN is not
+    return value if number else None
+
+
 #: Stores open in this process, for :func:`process_vector_state`.
 _OPEN_STORES: weakref.WeakSet = weakref.WeakSet()
 _OPEN_STORES_LOCK = threading.Lock()
@@ -576,7 +583,9 @@ class _HiddenWords:
             (self._agent,),
         ):
             reason = row["reason"]
-            if reason == "restored":  # hidden again by a call that writes no audit
+            # Hidden again by a call that writes no audit; or by a merge, which
+            # can be much later than the hide it applied.
+            if reason in ("restored", "sync"):
                 reason = None
             self._note(
                 row["id"], row["text"], json.loads(row["metadata_json"]), row["valid_to"],
@@ -589,6 +598,8 @@ class _HiddenWords:
     ) -> None:
         """Take in a hidden row; the last three are of its latest audit row."""
         copy = meta.get(_COPIED_HIDE)
+        times = [copy.get("at")] if isinstance(copy, dict) else [valid_to, reason and at]
+        span, project = meta.get("archive_span_id"), meta.get("project") or None
         hide = {
             "row": row_id,
             "text": text,
@@ -597,11 +608,13 @@ class _HiddenWords:
             "file": _collection_file(meta),
             "copy": copy is not None,
             "by_id": reason == "explicit",
-            "at": copy["at"] if copy else max(valid_to, at if reason else valid_to),
+            "at": max((t for t in times if _time(t) is not None), default=None),
+            "not_project": project if span is None else None,
         }
         # A row without an archive id may be the row of the turn itself. That is
-        # told by the count of such rows (api._hidden_turns), not here.
-        if meta.get("archive_span_id") is not None:
+        # told by the count of such rows (api._hidden_turns), not here, but only
+        # among the turns of its project.
+        if span is not None or project is not None:
             self._texts.setdefault(text, []).append(hide)
         if reason == "substring" and ref:
             self._needles.setdefault(ref, []).append(hide)
@@ -609,9 +622,11 @@ class _HiddenWords:
     def match(self, words: set[str], meta: dict, archived_at: float | None) -> dict | None:
         """The hide that covers a turn with these ``words``, or None.
 
-        A turn archived after the hide was said again and is not covered. With
-        no ``archived_at`` it cannot be told, so it is.
+        A turn archived after the hide was said again and is not covered. When
+        one of the two times is not known it cannot be told, so it is.
         """
+        archived_at = _time(archived_at)
+        project = meta.get("project") or None
         hides = [h for w in words for h in self._texts.get(w, ())]
         for needle, found in self._needles.items():
             if any(needle in w for w in words):
@@ -619,7 +634,8 @@ class _HiddenWords:
         file = _collection_file(meta)
         hides = [
             h for h in hides
-            if (archived_at is None or archived_at <= h["at"])
+            if (archived_at is None or h["at"] is None or archived_at <= h["at"])
+            and (h["not_project"] is None or h["not_project"] != project)
             and (self._known or not (h["by_id"] or h["copy"]))
             and (
                 not str(h["marker"] or "").startswith("collection-reindex:")
@@ -630,7 +646,7 @@ class _HiddenWords:
         # of the archive must not show what the person hid.
         return max(
             hides,
-            key=lambda h: (not h["marker"], not h["copy"], h["at"], h["row"]),
+            key=lambda h: (not h["marker"], not h["copy"], h["at"] or 0, h["row"]),
             default=None,
         )
 
@@ -2339,12 +2355,17 @@ class VectorMemory:
         else:
             # A visible row without an archive id stands for one turn of its
             # words, the oldest: such rows are old ones (as in api.reconcile).
-            old = Counter(r["text"] for r in rows if r["span"] is None and not r["hidden"])
-            for span, text, _ in sorted(turns, key=lambda t: t[0]):
+            # When it names a project, only for a turn of that project.
+            old = Counter(
+                (r["text"], r["project"])
+                for r in rows if r["span"] is None and not r["hidden"]
+            )
+            for span, text, project in sorted(turns, key=lambda t: t[0]):
                 if span in have:
                     continue
-                if old[text] > 0:
-                    old[text] -= 1
+                key = (text, project) if old[text, project] > 0 else (text, None)
+                if old[key] > 0:
+                    old[key] -= 1
                 else:
                     note.append(span)
         # Not in the marker: that one is read on every add.
@@ -3613,7 +3634,7 @@ class VectorMemory:
                 "UPDATE vector_memory SET valid_to = ? WHERE id = ? AND valid_to IS NULL",
                 (end, rid),
             )
-            self._audit(rid, "substring", needle, caller, now)
+            self._audit(rid, "substring", text_or_substring, caller, now)
         self._conn.commit()
         self._bm25_dirty = True  # active corpus changed; invalidate BM25 cache
         return ids

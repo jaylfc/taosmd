@@ -951,8 +951,9 @@ async def ingest(
         from the archived turn, and ``"vector_id"`` is the new row. It is
         ``None`` when the vector row is hidden by supersede, when the words of
         the turn were hidden after it was archived (its new row is then hidden
-        too, see :func:`reconcile`), when the turn is empty, while vectors are off (the retry then changes nothing), when
-        the vector write fails again (counted in ``vector_failures``), and
+        too, see :func:`reconcile`), when the turn is empty, while vectors are
+        off (the retry then changes nothing), when the vector write fails again
+        (counted in ``vector_failures``), and
         when an old row without an archive id has the same words (the retry
         then makes the claims only). Supersede hides a turn but never deletes
         it (zero-loss), so retrying a superseded turn does not resurrect it.
@@ -2737,10 +2738,8 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
     if unchecked is None:  # try them all, so that a failure is counted
         unchecked = set(spans)
 
-    readded = failed = 0
-    for data, row in reversed(archive_turns):  # oldest first, as ingested
-        if row.get("id") in blocked or row.get("id") in vmem.archived_rows(agent):
-            continue
+    async def _add_back(data: dict, row: dict) -> int:
+        """Add one archived turn again: its new row id, or -1."""
         text = str(data.get("content", "")).strip()
         meta: dict = {"agent": agent}
         # Propagate role and timestamp from the archive entry where available,
@@ -2773,9 +2772,24 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         if span_id in unchecked:
             await claims_step.add(span_id, text)
         lost = without_row is None or span_id in without_row
-        new_id = await _add_vector(
+        return await _add_vector(
             vmem, text, meta, since, hides if lost else None, row.get("timestamp")
         )
+
+    readded = failed = 0
+    for data, row in reversed(archive_turns):  # oldest first, as ingested
+        if row.get("id") in blocked or row.get("id") in vmem.archived_rows(agent):
+            continue
+        try:
+            new_id = await _add_back(data, row)
+        except (TypeError, ValueError, LookupError, AttributeError, ArithmeticError) as exc:
+            # The rows are cleared already: what is wrong with one turn must not
+            # keep the others out of search.
+            logger.warning(
+                "taosmd reindex: the turn with archive id %s of agent %s could not be "
+                "added (%s)", row.get("id"), agent, type(exc).__name__,
+            )
+            new_id = -1
         if new_id == -1:
             failed += 1
         elif new_id not in hides.added:
