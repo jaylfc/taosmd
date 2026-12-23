@@ -1439,7 +1439,7 @@ class VectorMemory:
         ]
         if self.unclear_hidden():
             self._repair_state = "hidden_unclear"
-        if agents or untagged:
+        if agents or untagged or self._filled_under is not None:
             self._repair_state = "reindex_needed"
         if pending:
             self._repair_state = "rebuild_unfinished"

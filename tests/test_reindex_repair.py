@@ -1184,6 +1184,19 @@ def test_the_number_is_kept_shown_and_cleared(install):
     assert process_vector_state() != "hidden_unclear"
 
 
+def test_the_number_does_not_hide_that_the_fallback_filled_the_store(install):
+    _build(install, ("p1", "p2"), gone=[0], old=[1], hide=[1], noproject=[1])
+    conn = install.vmem()._conn
+    conn.execute("UPDATE store_meta SET value = ? WHERE key = 'mode'", (_MINILM,))
+    conn.commit()
+    install.open()
+    assert process_vector_state() == "reindex_needed"
+    assert install.reconcile(repair=True)["unclear_hidden"] == 1
+    assert process_vector_state() == "reindex_needed"
+    install.vmem().set_unclear_hidden("a", 0)
+    assert process_vector_state() == "reindex_needed"
+
+
 @pytest.mark.parametrize("command", ["reindex", "reconcile"])
 def test_the_command_line_says_what_was_left_out(install, capsys, command):
     _build(install, ("p1", "p2"), gone=[0], old=[1], hide=[1], noproject=[1])
