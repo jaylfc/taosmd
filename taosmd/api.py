@@ -2682,6 +2682,8 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
 
     # --- Clear the agent's visible rows, then rebuild from the archive ---
     kept, cleared, attempt = await vmem.begin_reindex(agent)
+    # A newer run may add a turn, and it may be hidden, before this one gets to it.
+    since = vmem.rows_from_now(agent)
     # Read again now that the old rows are gone: a turn another process stored
     # in between lost its vector to the clear and must be in this list. One it
     # stores from here on is matched by its archive id, so it is not doubled.
@@ -2733,7 +2735,7 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
             meta["archive_span_id"] = span_id
         if span_id in unchecked:
             await claims_step.add(span_id, text)
-        if await _add_vector(vmem, text, meta) == -1:
+        if await _add_vector(vmem, text, meta, since) == -1:
             failed += 1
         else:
             readded += 1

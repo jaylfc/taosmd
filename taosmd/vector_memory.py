@@ -489,7 +489,12 @@ class _RowsFromNow:
     def row_of(self, span: int | None) -> int | None:
         """The new row of the archived turn ``span``, hidden or not."""
         self._read_new()
-        return self._spans.get(span)
+        row_id = self._spans.get(span)
+        if row_id is not None and not self._conn.execute(
+            "SELECT 1 FROM vector_memory WHERE id = ?", (row_id,)
+        ).fetchone():
+            return None  # deleted since
+        return row_id
 
     def changed(self, text: str) -> bool:
         """Whether a row of ``text`` without an archive id was added, removed,
