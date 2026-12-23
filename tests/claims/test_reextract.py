@@ -30,8 +30,7 @@ def test_regex_pattern_hash_pinned():
         1,
         "27af6ff69de323b372de331cba134660fe7fcb7051fb894078ff7d46154a12af",
     ), "regex extraction behaviour changed: _S anchored to word boundaries; bump REGEX_EXTRACTOR_VERSION in taosmd/claims/extract.py and update this pinned hash in the same commit"
-    # Hash changed because _S pattern was anchored with `(?<![\w\-])` to prevent
-    # O(N*M) backtracking on long text without spaces. Facts content is identical.
+    # Hash changed because _S pattern was anchored with `(?<![\w\-])` to prevent O(N*M) backtracking on long text without spaces. Facts content is identical. REGEX_EXTRACTOR_VERSION was not bumped.
 
 
 def test_llm_extractor_id_changes_with_prompt():

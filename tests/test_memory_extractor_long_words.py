@@ -4,7 +4,6 @@ Verifies that `_S` anchored to word boundaries prevents O(N*M) backtracking
 on long texts without spaces (e.g. Chinese, hashes, base64, URLs).
 """
 import time
-import pytest
 
 from taosmd.memory_extractor import extract_facts_from_text
 
@@ -31,7 +30,7 @@ def test_many_a_no_space_performance():
 
 
 def test_alice_bob_same_facts():
-    """"Alice uses Python. Bob-2 works on taOS." gives the same two facts as before."""
+    """Alice uses Python. Bob-2 works on taOS gives the same two facts as before."""
     text = "Alice uses Python. Bob-2 works on taOS."
     facts = extract_facts_from_text(text)
     # Should extract exactly two facts: Alice uses Python, Bob-2 works on taOS
