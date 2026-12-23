@@ -304,10 +304,17 @@ def test_a_batch_stopped_halfway_gets_its_claims_when_sent_again(install, monkey
     async def _locked(*args, **kwargs):
         raise sqlite3.OperationalError("database is locked")
 
-    store, method = (stores["vector"], "add") if failing == "vector" else (stores["claims"], "add_claim")
+    store, method = (stores["vector"], "add") if failing == "vector" else (stores["claims"], "add_claim_ex")
     item = ("id-1", "Alice uses Python.")
     with monkeypatch.context() as m:
         m.setattr(store, method, _locked)
+        if failing == "claims":  # the batch is not stopped; the turn has no claims yet
+            out = _batch(install, item)
+            assert (out["ingested"], out["claim_failures"]) == (1, 1)
+            assert _archive_rows(install) == 1
+            assert len(install.vmem().archived_rows("a")) == 1
+            assert _claim_spans(install) == []
+            return
         with pytest.raises(sqlite3.OperationalError):
             _batch(install, item)
     assert _batch(install, item)["ingested"] == 1
