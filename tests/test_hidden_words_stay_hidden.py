@@ -1,0 +1,384 @@
+"""A turn that lost its vector does not come back visibly when its words were hidden.
+
+Every hide here goes through the calls a person makes, never through ``valid_to``.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+import time
+
+import pytest
+
+from taosmd import admin, api, cli, vector_memory
+from taosmd.collections import _supersede_collection_rows
+from taosmd.sync_merge import merge_vectors
+
+from .test_reconcile_races import _while_embedding, other  # noqa: F401 - other is a fixture
+from .test_reindex_repair import install, run  # noqa: F401 - install is a fixture
+
+X = "the door code is four two four two"
+REPAIRS = ["reconcile", "reindex"]
+
+
+def _turns(install, *texts, agent="a", **kwargs):  # noqa: F811
+    for text in texts:
+        install.ingest(text, agent=agent, **kwargs)
+
+
+def _state(install, agent="a"):  # noqa: F811
+    """``{archive id: hidden}``; fails on a turn with two rows."""
+    rows = install.vmem()._rows_of(agent, "TRUE")
+    out = {r["span"]: r["hidden"] for r in rows}
+    assert len(out) == len(rows)
+    return out
+
+
+def _row(install, span, agent="a"):  # noqa: F811
+    return next(r["id"] for r in install.vmem()._rows_of(agent, "TRUE") if r["span"] == span)
+
+
+def _meta(install, span):  # noqa: F811
+    return json.loads(install.vmem()._conn.execute(
+        "SELECT metadata_json FROM vector_memory WHERE id = ?", (_row(install, span),)
+    ).fetchone()[0])
+
+
+def _lose(install, span):  # noqa: F811
+    """The turn is archived, its vector is gone (the embedder was down)."""
+    vmem = install.vmem()
+    vmem._conn.execute("DELETE FROM vector_memory WHERE id = ?", (_row(install, span),))
+    vmem._conn.commit()
+    install.open()
+
+
+def _hide(install, span, agent="a"):  # noqa: F811
+    assert run(install.vmem().supersede(_row(install, span, agent), agent=agent))
+
+
+def _repair(install, how):  # noqa: F811
+    return install.reindex() if how == "reindex" else install.reconcile(repair=True)
+
+
+def _cut_short(install):  # noqa: F811
+    """A reindex that stops right after it cleared the rows."""
+
+    async def _stop(*args):
+        raise RuntimeError("cut short")
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(api, "_add_vector", _stop)
+        with pytest.raises(RuntimeError, match="cut short"):
+            install.reindex()
+    install.open()
+
+
+@pytest.fixture
+def lost(install):  # noqa: F811
+    """Two turns with the same words: the first is hidden, the second lost its row."""
+    _turns(install, X, X)
+    _lose(install, 2)
+    _hide(install, 1)
+    return install
+
+
+@pytest.mark.parametrize("how", REPAIRS)
+def test_a_missing_turn_with_hidden_words_is_added_hidden(lost, how):
+    out = _repair(lost, how)
+    assert _state(lost) == {1: True, 2: True}
+    assert lost.found() == []
+    assert (out["added_hidden"], out["readded"]) == (1, 0)
+    if how == "reindex":
+        assert (out["failed"], out["reindexed_ok"]) == (0, True)
+    again = lost.reconcile(repair=True)
+    assert (again["missing"], again["added_hidden"], again["unfinished"]) == (0, 0, False)
+    listed = {r["id"]: r["reason"] for r in run(lost.vmem().list_hidden("a"))}
+    assert listed[_row(lost, 2)] == "same words hidden"
+    ref = lost.vmem()._conn.execute(
+        "SELECT ref FROM supersede_audit WHERE row_id = ?", (_row(lost, 2),)
+    ).fetchall()
+    assert [r["ref"] for r in ref] == [str(_row(lost, 1))]
+
+
+@pytest.mark.parametrize("hide_when", ["before", "while it embeds"])
+def test_a_retry_adds_a_turn_with_hidden_words_hidden(install, monkeypatch, other, hide_when):  # noqa: F811
+    _turns(install, X)
+    item = {"role": "user", "content": X, "source_id": "s2"}
+    _turns(install, item)
+    _lose(install, 2)
+    if hide_when == "before":
+        _hide(install, 1)
+    else:
+        second, row = other(), _row(install, 1)
+        left = _while_embedding(monkeypatch, install.vmem(), lambda: second.supersede(row, agent="a"))
+    out = install.ingest(item)
+    assert hide_when == "before" or not left
+    assert (out["duplicate"], out["vector_id"]) == (True, None)
+    assert "degraded" not in out
+    assert _state(install) == {1: True, 2: True}
+    assert install.found() == []
+    again = install.ingest(item)
+    assert (again["archived"], again["vector_id"]) == (0, None)
+    assert "degraded" not in again
+    assert _state(install) == {1: True, 2: True}
+
+
+@pytest.mark.parametrize("how", REPAIRS)
+def test_the_searched_words_of_a_hide_count_for_a_turn_with_other_words(install, how):  # noqa: F811
+    _turns(install, f"note: {X}", f"remember, {X}!", "nothing to hide")
+    _lose(install, 2)
+    _lose(install, 3)
+    assert len(run(install.vmem().supersede_matching(X, agent="a"))) == 1
+    out = _repair(install, how)
+    assert _state(install) == {1: True, 2: True, 3: False}
+    assert install.found() == ["nothing to hide"]
+    assert out["added_hidden"] == 1
+
+
+def test_a_reindex_cut_short_and_run_again_still_hides_the_missing_turn(lost):
+    _turns(lost, "other words")
+    _cut_short(lost)
+    out = lost.reconcile(repair=True)  # leaves the turn alone
+    assert (out["readded"], out["added_hidden"], out["unfinished"]) == (1, 0, True)
+    assert _state(lost) == {1: True, 3: False}
+    _cut_short(lost)
+    out = lost.reindex()
+    assert (out["added_hidden"], out["reindexed_ok"]) == (1, True)
+    assert _state(lost) == {1: True, 2: True, 3: False}
+    assert lost.found() == ["other words"]
+    keys = [r[0] for r in lost.vmem()._conn.execute("SELECT key FROM store_meta")]
+    assert not [k for k in keys if k.startswith("reindex_missing")]
+
+
+def _cut_short_by_0_5_152(install):  # noqa: F811
+    """That version noted neither the attempt nor which turns had a row."""
+    _cut_short(install)
+    conn = install.vmem()._conn
+    conn.execute("DELETE FROM store_meta WHERE key = 'reindex_missing:a'")
+    conn.execute("UPDATE store_meta SET value = ? WHERE key = 'reindex:a'", ('{"pending": true}',))
+    conn.commit()
+    install.open()
+
+
+@pytest.mark.parametrize("cut_again", [False, True])
+@pytest.mark.parametrize("by_id", [False, True])
+def test_a_reindex_cut_short_by_an_older_version(install, by_id, cut_again):  # noqa: F811
+    """Whether turn 2 had a visible row is not known: it comes back hidden,
+    unless the person hid one single row."""
+    _turns(install, X)
+    if by_id:
+        _hide(install, 1)
+    else:
+        assert len(run(install.vmem().supersede_matching(X, agent="a"))) == 1
+    _turns(install, "other words")
+    archived = install.admin_args()["stores"]["archive"]._conn
+    _turns(install, X)
+    archived.execute("UPDATE archive_index SET timestamp = timestamp - 3600 WHERE id = 3")
+    archived.commit()
+    _cut_short_by_0_5_152(install)
+    if cut_again:
+        _cut_short(install)
+    out = install.reindex()
+    assert _state(install) == {1: True, 2: False, 3: not by_id}
+    assert (out["added_hidden"], out["failed"]) == (int(not by_id), 0)
+    assert out["reindexed_ok"]
+
+
+def test_hides_that_keep_coming_neither_stop_nor_escape_an_add(install, monkeypatch, other):  # noqa: F811
+    hidden_words = vector_memory._HiddenWords
+    noise = [f"noise {n}" for n in range(hidden_words.TRIES - 1)]
+    _turns(install, X, X, *noise)
+    _lose(install, 2)
+    second = other()
+    # The words themselves are hidden last, after the last read without the lock.
+    rows = [_row(install, span) for span in (*range(3, 3 + len(noise)), 1)]
+    read = hidden_words.refresh
+
+    def _refresh(self):
+        read(self)
+        if rows and not self._conn.in_transaction:
+            with pytest.raises(StopIteration) as done:  # inside the loop of reconcile
+                second.supersede(rows.pop(0), agent="a").send(None)
+            assert done.value.value
+
+    monkeypatch.setattr(hidden_words, "refresh", _refresh)
+    out = install.reconcile(repair=True)
+    assert not rows
+    assert out["added_hidden"] == 1
+    assert _state(install)[2] is True
+
+
+@pytest.mark.parametrize("how", REPAIRS)
+def test_the_commands_say_that_a_turn_was_added_hidden(lost, how, capsys):
+    assert cli.main(["--data-dir", lost.data, how, "--agent", "a"]) == 0
+    printed = capsys.readouterr().out
+    assert "1 missing turn(s) were added as hidden rows" in printed
+    assert "taosmd supersede --list-hidden --agent a" in printed
+
+
+@pytest.mark.parametrize("how", REPAIRS)
+def test_restore_brings_the_added_turn_back(lost, how, capsys):
+    _repair(lost, how)
+    a, b = _row(lost, 1), _row(lost, 2)
+    args = ["--data-dir", lost.data, "supersede"]
+    assert cli.main([*args, "--restore", str(a)]) == 0
+    printed = capsys.readouterr().out
+    assert "same words, still hidden" in printed and str(b) in printed
+    assert _state(lost) == {1: False, 2: True}
+    assert cli.main([*args, "--restore", str(b)]) == 0
+    assert "still hidden" not in capsys.readouterr().out
+    assert _state(lost) == {1: False, 2: False}
+    assert lost.found() == [X, X]
+    assert not {"hidden_with", "hidden_by"} & _meta(lost, 2).keys()
+
+
+def test_restore_all_since_brings_both_back(lost):
+    lost.reconcile(repair=True)
+    assert len(run(lost.vmem().restore_all(since=time.time() - 60, agent="a"))) == 2
+    assert lost.found() == [X, X]
+
+
+def test_a_shelf_taken_out_of_the_archive_brings_both_back(install):  # noqa: F811
+    _turns(install, X, X)
+    _lose(install, 2)
+    run(admin.shelf_archive("a", expect_empty=False, **install.admin_args()))
+    assert install.reconcile(repair=True)["added_hidden"] == 1
+    assert _state(install) == {1: True, 2: True}
+    out = run(admin.shelf_unarchive("a", **install.admin_args()))
+    assert out["rows_restored"] == 2
+    assert install.found() == [X, X]
+    assert not {"hidden_with", "hidden_by"} & _meta(install, 2).keys()
+
+
+def test_a_shelf_taken_out_of_the_archive_shows_no_words_the_person_hid(install):  # noqa: F811
+    _turns(install, X, X, X)
+    _lose(install, 2)
+    _hide(install, 1)
+    run(admin.shelf_archive("a", expect_empty=False, **install.admin_args()))  # hides turn 3
+    install.reconcile(repair=True)
+    run(admin.shelf_unarchive("a", **install.admin_args()))
+    assert _state(install) == {1: True, 2: True, 3: False}
+
+
+def test_the_hide_does_not_reach_another_machine(install, tmp_path):  # noqa: F811
+    """The hide of turn 1 travels as before; that of the added turn 2 does not."""
+    _turns(install, X, project="p1")
+    _turns(install, X, project="p2")
+    install.close()
+    here, peer = install.path / "vector-memory.db", tmp_path / "peer.db"
+    shutil.copy(here, peer)
+    _lose(install, 2)
+    _hide(install, 1)
+    install.reconcile(repair=True)
+    assert _state(install) == {1: True, 2: True}
+    install.close()
+    merge_vectors(str(peer), str(here), peer_id="here")
+    shutil.copy(peer, here)
+    assert _state(install) == {1: True, 2: False}
+
+
+def test_a_merge_keeps_the_note_on_an_added_hidden_row(install, tmp_path):  # noqa: F811
+    _turns(install, X)
+    _turns(install, X, project="p2")
+    install.close()
+    here, peer = install.path / "vector-memory.db", tmp_path / "peer.db"
+    shutil.copy(here, peer)
+    with sqlite3.connect(peer) as conn:  # newer there: its metadata replaces ours
+        conn.execute("UPDATE vector_memory SET created_at = created_at + 9999")
+    conn.close()
+    _lose(install, 2)
+    _hide(install, 1)
+    install.reconcile(repair=True)
+    note = _meta(install, 2)["hidden_with"]
+    install.close()
+    merge_vectors(str(here), str(peer), peer_id="peer")
+    assert _state(install) == {1: True, 2: True}
+    assert _meta(install, 2)["hidden_with"] == note
+
+
+def test_an_added_hidden_row_arrives_hidden_where_the_turn_is_unknown(install, tmp_path):  # noqa: F811
+    _turns(install, X)
+    install.close()
+    here, peer = install.path / "vector-memory.db", tmp_path / "peer.db"
+    shutil.copy(here, peer)
+    _turns(install, X, project="p2")
+    _lose(install, 2)
+    _hide(install, 1)
+    install.reconcile(repair=True)
+    install.close()
+    merge_vectors(str(peer), str(here), peer_id="here")
+    shutil.copy(peer, here)
+    assert _state(install) == {1: True, 2: True}
+    assert _meta(install, 2)["hidden_with"]["row"] is None
+
+
+# --- green before and after -------------------------------------------------
+
+
+@pytest.mark.parametrize("how", REPAIRS)
+def test_words_said_again_after_the_hide_come_back(install, how):  # noqa: F811
+    _turns(install, X)
+    _hide(install, 1)
+    _turns(install, X)
+    assert _state(install) == {1: True, 2: False}  # a new message stays visible
+    _lose(install, 2)
+    _repair(install, how)
+    assert _state(install) == {1: True, 2: False}
+
+
+def test_words_said_after_the_hide_stay_visible_beside_an_added_copy(lost):
+    """The copy is written now, but its hide is as old as the first one."""
+    _turns(lost, X)
+    lost.reconcile(repair=True)
+    _lose(lost, 3)
+    lost.reconcile(repair=True)
+    assert _state(lost)[3] is False
+
+
+@pytest.mark.parametrize("how", REPAIRS)
+def test_hidden_rows_of_others_count_for_nobody(install, how):  # noqa: F811
+    _turns(install, X)
+    _turns(install, X, agent="b")
+    _lose(install, 1)
+    _hide(install, 2, agent="b")
+    row = run(install.vmem().add(X, {}))  # a row without an agent
+    assert run(install.vmem().supersede(row))
+    _repair(install, how)
+    assert _state(install) == {1: False}
+    assert _state(install, "b") == {2: True}
+
+
+@pytest.mark.parametrize("cut_short", [False, True])
+def test_a_visible_turn_with_the_words_of_a_hidden_one_survives_a_reindex(install, cut_short):  # noqa: F811
+    _turns(install, X, X)
+    _hide(install, 1)
+    if cut_short:
+        _cut_short(install)
+    out = install.reindex()
+    assert (out["readded"], out["reindexed_ok"]) == (1, True)
+    assert _state(install) == {1: True, 2: False}
+
+
+@pytest.mark.parametrize("same_file", [False, True])
+def test_a_changed_file_hides_only_its_own_chunks(install, same_file):  # noqa: F811
+    def _chunk(path):
+        return {"id": f"{path}-{time.time()}", "text": X,
+                "metadata": {"collection_id": "c", "file_path": path, "file_hash": "1"}}
+
+    for path in ("one.md", "one.md" if same_file else "two.md"):
+        run(api.ingest_batch([_chunk(path)], agent="a", data_dir=install.data))
+    _lose(install, 2)
+    assert _supersede_collection_rows(install.vmem(), "c", {"one.md": "2"}) == 1
+    install.vmem()._conn.commit()
+    install.reconcile(repair=True)
+    assert _state(install) == {1: True, 2: same_file}
+
+
+def test_a_batch_sent_again_on_purpose_is_added_visibly(install):  # noqa: F811
+    item = {"id": "i1", "text": X}
+    run(api.ingest_batch([item], agent="a", data_dir=install.data))
+    _hide(install, 1)
+    run(api.ingest_batch([item], agent="a", data_dir=install.data))
+    assert _state(install) == {1: True, 2: False}

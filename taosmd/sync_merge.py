@@ -21,7 +21,7 @@ import sqlite3
 import time
 
 from .predicate_vocab import normalise, SINGULAR_PREDICATES
-from .vector_memory import StoreModeMismatch
+from .vector_memory import _COPIED_HIDE, StoreModeMismatch
 
 
 def _content_key(text: str, metadata_json: str) -> str:
@@ -34,6 +34,19 @@ def _content_key(text: str, metadata_json: str) -> str:
     project = meta.get("project") or ""
     normalised = " ".join(text.split()).lower()
     return hashlib.sha256(json.dumps([agent, project, normalised]).encode()).hexdigest()
+
+
+def _copied_hide(metadata_json: str) -> dict | None:
+    """The note on a row that was written hidden because its words were."""
+    try:
+        meta = json.loads(metadata_json)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return meta.get(_COPIED_HIDE) if isinstance(meta, dict) else None
+
+
+def _with_copied_hide(metadata_json: str, note: dict) -> str:
+    return json.dumps({**json.loads(metadata_json), _COPIED_HIDE: note})
 
 
 def _get_store_mode(conn: sqlite3.Connection) -> str | None:
@@ -150,6 +163,11 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
     converge on the same closure time whichever merges first, and the row is
     hidden either way. Every hide a merge applies writes a ``supersede_audit``
     row (reason 'sync', the peer id if available).
+
+    A row that ``reconcile`` or ``reindex`` wrote hidden because the same words
+    were hidden says nothing about other machines: from the peer it neither hides
+    a local row nor replaces its metadata. The hide it was made for travels with
+    its own row. A local row of that kind stays marked as one.
     """
     # Open local read-write, peer read-only via URI
     local_conn = sqlite3.connect(local_db_path)
@@ -189,8 +207,11 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
             key = _content_key(text, metadata_json)
 
             match_row = local_index.get(key)
+            copied = _copied_hide(metadata_json)
 
             if match_row is None:
+                if copied is not None:  # the row id in it is one of the peer's
+                    metadata_json = _with_copied_hide(metadata_json, {**copied, "row": None})
                 # Key absent locally -> INSERT as new row (no id column, fresh autoincrement)
                 local_conn.execute("""
                     INSERT INTO vector_memory (text, embedding, metadata_json, created_at, valid_to)
@@ -201,6 +222,8 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
                 # (though peer shouldn't have duplicate keys, defensive)
                 local_index[key] = {"id": None, "text": text, "metadata_json": metadata_json,
                                     "created_at": created_at, "valid_to": valid_to}
+            elif copied is not None:
+                deduped += 1
             else:
                 # Key present -> keep local row, maybe update metadata/valid_to
                 deduped += 1
@@ -220,6 +243,10 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
                     if metadata_json > local_metadata_json:
                         update_metadata = True
                         new_metadata_json = metadata_json
+
+                local_copied = _copied_hide(local_metadata_json)
+                if update_metadata and local_copied is not None:
+                    new_metadata_json = _with_copied_hide(new_metadata_json, local_copied)
 
                 new_valid_to = local_valid_to
                 hid_this = False

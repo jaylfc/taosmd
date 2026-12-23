@@ -420,11 +420,11 @@ def test_a_reindex_cut_short_is_reported_until_finished(install, monkeypatch, ca
 
     real, calls = api._add_vector, []
 
-    async def _crash(vmem, text, meta):
+    async def _crash(vmem, text, meta, *args):
         calls.append(text)
         if len(calls) == 3:
             raise KeyboardInterrupt
-        return await real(vmem, text, meta)
+        return await real(vmem, text, meta, *args)
 
     with monkeypatch.context() as m:
         m.setattr(api, "_add_vector", _crash)
@@ -494,7 +494,7 @@ def test_reconcile_after_a_reindex_cut_short_does_not_guess(install, monkeypatch
     before = _shared_rows(install)
     assert before == [("p1", False), ("p2", True)]
 
-    async def _crash(vmem, text, meta):
+    async def _crash(vmem, text, meta, *args):
         raise KeyboardInterrupt
 
     with monkeypatch.context() as m:
@@ -521,7 +521,7 @@ def test_reconcile_leaves_the_turn_of_an_old_hidden_row_to_reindex(install, monk
     _hide_without_archive_id(install)
     before = install.rows()
 
-    async def _crash(vmem, text, meta):
+    async def _crash(vmem, text, meta, *args):
         raise KeyboardInterrupt
 
     with monkeypatch.context() as m:
@@ -586,7 +586,7 @@ def test_a_turn_stored_during_a_reindex_is_neither_lost_nor_doubled(
 
     real_begin, real_add = vmem.begin_reindex, api._add_vector
 
-    async def _begin(agent):
+    async def _begin(agent, turns):
         # The other process archives a turn after reindex first read the archive.
         archive = api._stores_cache[install.data]["archive"]
         span = await archive.record(
@@ -595,10 +595,10 @@ def test_a_turn_stored_during_a_reindex_is_neither_lost_nor_doubled(
         late.update({"agent": "a", "archive_span_id": span})
         if vector_written == "before-the-clear":
             await other.add("a late turn", late)
-        return await real_begin(agent)
+        return await real_begin(agent, turns)
 
-    async def _add(target, text, meta, *since):
-        out = await real_add(target, text, meta)
+    async def _add(target, text, meta, *args):
+        out = await real_add(target, text, meta, *args)
         if vector_written == "during-the-rebuild" and text == "turn one":
             await other.add("a late turn", late)
         return out
@@ -1035,7 +1035,7 @@ def test_a_reindex_cut_short_after_the_clear_still_gives_the_project_back(
     projects, edits, rows, *_ = _UNLABELLED["other-project"]
     _build(install, projects, **edits)
 
-    async def _crash(vmem, text, meta):
+    async def _crash(vmem, text, meta, *args):
         raise KeyboardInterrupt
 
     with monkeypatch.context() as m:
@@ -1083,7 +1083,7 @@ def test_a_cut_short_reindex_gives_the_same_answer_again(
     # Something left to add after the clear, so that the cut happens.
     install.ingest("another turn", project="p1")
 
-    async def _crash(vmem, text, meta):
+    async def _crash(vmem, text, meta, *args):
         raise KeyboardInterrupt
 
     with monkeypatch.context() as m:

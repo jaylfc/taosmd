@@ -105,7 +105,14 @@ def test_an_older_reindex_does_not_show_a_turn_hidden_meanwhile(
             await second.supersede(row, agent="a")
         assert second.finish_reindex("a", 0, attempt) is True
 
-    left = _while_embedding(monkeypatch, two_turns.vmem(), _newer_run)
+    real, left = api._add_vector, [_newer_run]
+
+    async def _add(*args):  # the older run has cleared the rows by now
+        if left:
+            await left.pop()()
+        return await real(*args)
+
+    monkeypatch.setattr(api, "_add_vector", _add)
     out = two_turns.reindex()
     assert not left
     assert out["failed"] == 0

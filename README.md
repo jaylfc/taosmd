@@ -941,6 +941,10 @@ taosmd reconcile --check          # dry-run: report missing counts without modif
 
 A memory hidden by an early version does not record which archived turn it came from. If several turns have its words and there are not rows for all of them, `reconcile` and `reindex` add none of them and print how many were left out (`unclear_hidden`). They stay in the archive. To bring them back, find the hidden row with `taosmd supersede --list-hidden`, restore it, then run `taosmd reindex` again.
 
+A missing turn whose words were hidden after it was archived is added as a hidden row, by `reconcile`, by `reindex` and when the turn is sent to `ingest` again. The first two print how many (`added_hidden`). Words said again after the hide stay visible.
+
+After you restore the archive from an older copy, run `taosmd reindex` for every agent: archive ids are then used again, and only a new reindex drops the old notes.
+
 ### Review pending decisions
 
 Knowledge-graph updates that were deferred (for example a regex-extracted fact that contradicts a stored one) wait in a pending queue until someone decides:
@@ -959,7 +963,7 @@ Stores migrate their own schema when they open. `taosmd migrate --status` or `--
 
 ### Hidden rows: list and restore
 
-`taosmd supersede --agent NAME --match "text"` soft-hides one agent's vector rows containing the text (12+ characters, refused above 20 matches unless `--force`). Each hide is written to an audit table. `taosmd supersede --list-hidden [--agent NAME] [--json]` shows every hidden row with its reason (`unknown (before audit log)` for rows hidden by older versions), and `taosmd supersede --restore ID [ID ...]` or `--restore-all --since DATE [--agent NAME]` makes them searchable again. Nothing is deleted.
+`taosmd supersede --agent NAME --match "text"` soft-hides one agent's vector rows containing the text (12+ characters, refused above 20 matches unless `--force`). Each hide is written to an audit table. `taosmd supersede --list-hidden [--agent NAME] [--json]` shows every hidden row with its reason (`unknown (before audit log)` for rows hidden by older versions), and `taosmd supersede --restore ID [ID ...]` or `--restore-all --since DATE [--agent NAME]` makes them searchable again. A row that a repair added hidden, because the same words were hidden, has the reason `same words hidden`. `--restore` of the first row prints the ids of such rows as `same words, still hidden`. Nothing is deleted.
 
 ### Install the taOSmd-a2a skill
 
