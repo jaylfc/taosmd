@@ -110,19 +110,23 @@ Endpoints
                            through to the library's turn sanitising. ``source_id``
                            retried turn idempotent on (shelf, source_id),
                            same contract as ``/ingest/batch``: the retry reports
-                           ``duplicate`` and writes nothing new, even when the
-                           original turn was superseded -- supersede hides a
-                           turn but never deletes it, so it is not resurrected.
+                           ``duplicate`` and archives nothing new. An archived turn
+                           that never got a vector gets its claims and vector from
+                           the archive (not while vectors are off). A superseded
+                           turn is not resurrected -- supersede hides a turn but
+                           never deletes it.
                            When one or more vector writes fail (embedder down), the result
                            adds ``"vector_failures": int`` and ``"degraded": true``: the
                            turns are archived but not searchable until reconcile repairs
-                           the gap.
+                           the gap. ``"claim_failures": int`` is added when the claims
+                           of one or more turns could not be written.
 ``POST /ingest/batch``     ``{"items": [{"text", "id"?, "metadata"?: {"forget_after"?: float, "forget_reason"?: str, ...}}], "agent", "project"?}`` -> ``{"ingested", "skipped", ...}``
                            Per-item ``metadata`` may include ``forget_after`` (unix float) and
                            ``forget_reason`` (str) with the same TTL semantics as single ingest.
                            Adds ``"vector_failures": int`` and ``"degraded": true`` to the
                            result when embedding failed for one or more items (archived,
-                           repairable via reconcile), same as single ingest.
+                           repairable via reconcile), same as single ingest, and
+                           ``"claim_failures": int`` when claims could not be written.
 ``POST /refs/fetch``        ``{"ref": {"uri": "taos://<slug>/files/<path>", "sha256": "<hex>"}, "agent"}`` -> ``{"bytes": "<base64>", "sha256": "<hex>", "size": <int>}``
 ``POST /search``           ``{"query", "agent", "limit"?, "project"?, "also_include"?, "mode"?, "collection"?, "collections"?: [...], "collections_only"?: bool}`` -> ``{"hits": [...]}``
                            ``collection``/``collections`` add granted collections' indexed

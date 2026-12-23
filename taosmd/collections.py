@@ -1028,6 +1028,8 @@ async def ingest_folder(
             if result.get("vector_failures"):
                 stats["vector_failures"] = result["vector_failures"]
                 stats["degraded"] = True
+            if result.get("claim_failures"):  # searchable, so not "degraded"
+                stats["claim_failures"] = result["claim_failures"]
             store.set_stats(collection_id, stats)
             if failed:
                 store.set_status(

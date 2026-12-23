@@ -376,7 +376,7 @@ def test_ingest_keeps_archive_rows_when_vectors_are_refused(api_stores):
     data = str(api_stores)
     stores = asyncio.run(api._ensure_stores(data))
 
-    async def _refuse(text, metadata=None):
+    async def _refuse(text, metadata=None, since=None):
         raise StoreModeMismatch("wrong length")
 
     stores["vector"].add = _refuse

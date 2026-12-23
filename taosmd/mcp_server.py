@@ -232,7 +232,8 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         A retried turn is idempotent: repeating it reports ``duplicate`` and
         writes nothing new, and a superseded turn is never resurrected --
         supersede hides a turn but never deletes it (zero-loss).
-        Returns ``{"archived", "agent", "project", "data_dir"}``.
+        Returns ``{"archived", "agent", "project", "data_dir"}``, plus
+        ``"claim_failures"`` when the claims of a turn could not be written.
         """
         opts = {"project": project} if project else {}
         fields = {k: v for k, v in (("role", role), ("session_id", session_id),

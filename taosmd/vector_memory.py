@@ -43,6 +43,9 @@ _NO_MODULE_INFO_WARNED: set = set()
 # Inside VectorMemory, prefer self._token_dim which may differ for pylate models.
 _EMBED_DIM = 384
 
+# How often a store that changes while it is being marked is checked again.
+_MODE_CHECKS = 20
+
 # Native vector lengths of the embedders we ship by name. Any other embedder is
 # judged by the length of the rows already stored.
 _NATIVE_DIMS = {
@@ -448,6 +451,27 @@ def _onnx_declared_output_dim(model_dir: str) -> int | None:
     return dim or None
 
 
+class _RowsFromNow:
+    """The rows an agent got since this was made, read a few at a time."""
+
+    def __init__(self, conn, agent: str):
+        self._conn, self._agent = conn, agent
+        self._last = conn.execute("SELECT MAX(id) FROM vector_memory").fetchone()[0] or 0
+        self._spans: dict[int, int] = {}
+
+    def row_of(self, span: int | None) -> int | None:
+        """The new row of the archived turn ``span``, hidden or not."""
+        for row_id, new in self._conn.execute(
+            "SELECT id, json_extract(metadata_json, '$.archive_span_id') "
+            f"FROM vector_memory WHERE id > ? AND {_AGENT_SQL} = ? ORDER BY id",
+            (self._last, self._agent),
+        ):
+            self._last = row_id
+            if new is not None:
+                self._spans[new] = row_id
+        return self._spans.get(span)
+
+
 class VectorMemory:
     """SQLite-backed vector store with pluggable embeddings.
 
@@ -663,7 +687,7 @@ class VectorMemory:
                 )
             else:
                 self._check_store_mode()
-        except StoreModeMismatch:
+        except BaseException:  # a locked file too: leave no connection behind
             await self.close()
             raise
         self._conn.commit()
@@ -1199,6 +1223,53 @@ class VectorMemory:
             "INSERT OR REPLACE INTO store_meta (key, value) VALUES (?, ?)", (key, value)
         )
 
+    def set_claims_pending(self, span_id: int, agent: str) -> None:
+        """Remember that archive turn ``span_id`` has no claims yet.
+
+        Kept here because claims.db is what failed. Works while vectors are off.
+        """
+        self._begin()
+        try:
+            self._write_meta(
+                f"claims_pending:{span_id}", json.dumps({"v": 1, "agent": agent})
+            )
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+
+    def claims_pending(self, agent: str | None = None) -> list[tuple[int, str]]:
+        """``(archive span id, agent)`` of the turns still without claims, oldest
+        first. A key or value that cannot be read is left out.
+        """
+        out = []
+        for row in self._conn.execute(
+            "SELECT key, value FROM store_meta WHERE key GLOB 'claims_pending:*'"
+        ):
+            try:
+                span = int(row["key"].partition(":")[2])
+                value = json.loads(row["value"])
+                if value["v"] == 1 and 0 <= span < 2**63 and agent in (None, value["agent"]):
+                    out.append((span, value["agent"]))
+            except (ValueError, KeyError, TypeError):
+                continue
+        return sorted(out, key=lambda turn: turn[0])
+
+    def clear_claims_pending(self, span_ids) -> None:
+        """Forget the pending turns ``span_ids``: their claims are in."""
+        if not span_ids:
+            return
+        self._begin()
+        try:
+            self._conn.executemany(
+                "DELETE FROM store_meta WHERE key = ?",
+                [(f"claims_pending:{span}",) for span in span_ids],
+            )
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+
     def _mark_checked(self, value: str, recorded: str | None, has_rows: bool) -> bool:
         """Set the marker if the store is still as it was when it was checked.
 
@@ -1259,6 +1330,22 @@ class VectorMemory:
         )
 
     def _check_store_mode(self, announce: bool = True) -> None:
+        """Run :meth:`_check_store_once` until the store holds still.
+
+        It is run again when another process changed the store while it was
+        being marked. After ``_MODE_CHECKS`` such runs vectors are refused.
+        """
+        for _ in range(_MODE_CHECKS):
+            if self._check_store_once(announce):
+                return
+        self._refuse_vectors(
+            f"vector store {Path(self._db_path).name}: another process keeps changing "
+            f"which embedder it belongs to. Stop the other process that uses this "
+            f"data directory, then restart taOSmd.",
+            can_reindex=False,
+        )
+
+    def _check_store_once(self, announce: bool) -> bool:
         """Decide whether this instance may use the vectors in the store.
 
         Must run after the embedder is resolved. ``fallback`` below means the
@@ -1282,6 +1369,8 @@ class VectorMemory:
         ==================================  =======  ==========================
 
         "Off" raises StoreModeMismatch unless ``degrade_on_mismatch`` is set.
+
+        False means the store changed during the check: run it again.
 
         Under a fallback an empty store's marker does not name the fallback
         until the first vector is stored (see :meth:`_claim_store`): an older
@@ -1316,7 +1405,7 @@ class VectorMemory:
             # The format is certain already, and rows can arrive without add()
             # (sync merge). No version refuses a marker without an embedder.
             if not self._mark_checked(self._without_embedder(current), None, False):
-                return self._check_store_mode(announce)
+                return False
 
         # A fallback to qmd found after the HTTP client was decided has no
         # client, so it can neither store nor search a vector.
@@ -1330,7 +1419,7 @@ class VectorMemory:
                 f"model files (scripts/setup.sh), then restart.",
                 can_reindex=False,
             )
-            return
+            return True
 
         if not has_rows and (
             fell_back or named == "qmd:qmd" or self._degrade_on_mismatch
@@ -1339,7 +1428,7 @@ class VectorMemory:
             conflict = {k: v for k, v in conflict.items() if k != "embedder"}
             if fell_back and not conflict:
                 self._marker_on_write = True
-                return
+                return True
         elif has_rows and recorded is None and (
             self.late_interaction or self.binary_quant
         ):
@@ -1371,7 +1460,7 @@ class VectorMemory:
                             "start taOSmd again.",
                             name, named, named,
                         )
-                    return
+                    return True
             if fell_back and "embedder" in conflict:
                 self._refuse_vectors(
                     f"vector store at {name} was built with embedder {named}, but "
@@ -1381,7 +1470,7 @@ class VectorMemory:
                     f"check the model files (scripts/setup.sh), then restart.",
                     can_reindex=False,
                 )
-                return
+                return True
             self._other_format = set(conflict) != {"embedder"}
             self._marker_on_reindex = self._store_mode_signature(
                 new_format=self._other_format
@@ -1400,7 +1489,7 @@ class VectorMemory:
                 f"taOSmd again.",
                 can_reindex=True,
             )
-            return
+            return True
 
         if has_rows and named is None:
             if fell_back:
@@ -1417,15 +1506,16 @@ class VectorMemory:
                     f"start taOSmd again.",
                     can_reindex=True,
                 )
-                return
+                return True
             else:
                 self._writer_length = native
         if recorded != current:  # new, or compatible but older
             if not self._mark_checked(current, recorded, has_rows):
-                return self._check_store_mode(announce)
+                return False
         # An empty store may have been taken over from another embedder.
         self._seen_conflict = {}
         self._report_unfinished(announce)
+        return True
 
     def _report_unfinished(self, announce: bool) -> None:
         """Say once what is left of a repair: old rows, or a reindex cut short."""
@@ -2198,6 +2288,10 @@ class VectorMemory:
         self._spans[agent] = (last, spans)
         return spans
 
+    def rows_from_now(self, agent: str) -> _RowsFromNow:
+        """What is added for ``agent`` from now on; see :meth:`add`."""
+        return _RowsFromNow(self._conn, agent)
+
     def _row_of_rebuilt_turn(self, metadata: dict) -> int | None:
         """The row that already holds this archived turn, if a reindex added it.
 
@@ -2255,7 +2349,9 @@ class VectorMemory:
         arr = np.asarray(vector, dtype="<f4")
         return base64.b64encode(arr.tobytes()).decode("ascii"), len(vector)
 
-    async def add(self, text: str, metadata: dict | None = None) -> int:
+    async def add(
+        self, text: str, metadata: dict | None = None, *, since: _RowsFromNow | None = None
+    ) -> int:
         """Add a text passage with its embedding. Returns row ID.
 
         Raises StoreModeMismatch, writing nothing, if the vector's length
@@ -2265,6 +2361,11 @@ class VectorMemory:
         ``degrade_on_mismatch`` that turns vectors off instead). Returns -1
         while vectors are disabled or the text could not be embedded, and the
         existing row's id for an archived turn that a reindex already added.
+
+        Embedding takes time, and another process may add the same archived turn
+        meanwhile. Pass ``since`` (:meth:`rows_from_now`, taken before the turn
+        was archived or was found without a row) and that row's id is returned
+        instead of adding a second one.
         """
         if self.vectors_disabled:
             return -1
@@ -2286,6 +2387,8 @@ class VectorMemory:
                 self._refuse_moved()
                 return -1
             existing = self._row_of_rebuilt_turn(metadata)
+            if existing is None and since is not None:
+                existing = since.row_of(metadata.get("archive_span_id"))
             if existing is not None:
                 self._conn.rollback()
                 return existing

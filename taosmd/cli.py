@@ -1099,13 +1099,17 @@ def _collections_cmd(args: argparse.Namespace) -> int:
 
     data_dir = args.data_dir
 
+    def _claims(stats: dict) -> str:
+        n = stats.get("claim_failures")
+        return f" claim_failures={n}" if n else ""
+
     def _fmt(col: dict) -> str:
         stats = col.get("stats") or {}
         chunks = stats.get("chunks_ingested", 0)
         return (
             f"{col['id']}  {col['status']:<9} kind={col['kind']:<8} "
             f"name={col['name']!r} files={stats.get('files_total', 0)} "
-            f"chunks={chunks} grants={len(col.get('grants') or [])}"
+            f"chunks={chunks}{_claims(stats)} grants={len(col.get('grants') or [])}"
         )
 
     try:
@@ -1143,7 +1147,7 @@ def _collections_cmd(args: argparse.Namespace) -> int:
                 f"{args.collection_id}: files_indexed={stats['files_indexed']} "
                 f"unchanged={stats['files_unchanged']} deleted={stats['files_deleted']} "
                 f"emptied={stats['files_emptied']} "
-                f"chunks_ingested={stats['chunks_ingested']} "
+                f"chunks_ingested={stats['chunks_ingested']}{_claims(stats)} "
                 f"superseded={stats['chunks_superseded']} errors={len(stats['errors'])}"
             )
             if stats.get("degraded"):
@@ -1294,7 +1298,11 @@ def _reconcile_cmd(args: argparse.Namespace) -> int:
             f"missing={result['missing']}  "
             f"{status}"
             f"{readded_col}"
+            f"  claims_unchecked={'unknown' if result['claims_unchecked'] is None else result['claims_unchecked']}"
+            f"  claims_restored={result['claims_restored']}"
         )
+        if result.get("claim_failures"):
+            print(f"  claim_failures={result['claim_failures']}")
         if result.get("other_length") or result.get("unfinished"):
             print(
                 f"  {result['agent']} needs `taosmd reindex --agent {result['agent']}`: "
@@ -1534,6 +1542,8 @@ def _reindex_cmd(args: argparse.Namespace) -> int:
             f"hidden={result.get('kept_hidden', 0)}  "
             f"{status}"
         )
+        if result.get("claim_failures"):
+            print(f"  claim_failures={result['claim_failures']}")
         if unclear:
             print("  " + _UNCLEAR_HIDDEN.format(unclear))
         if not result["reindexed_ok"] and not only_unclear:

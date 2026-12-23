@@ -6,6 +6,7 @@ store is a compilation artifact, rebuildable from the archive.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import time
@@ -16,6 +17,8 @@ from taosmd import _db, migrations
 VALID_STATUSES = ("unverified", "supported", "partial", "unsupported", "contradicted")
 # What counts as a hallucination for the live rate (checked but not supported).
 _HALLUCINATED = ("unsupported", "partial", "contradicted")
+# SQLite limits the number of ``?`` in one statement.
+_IDS_PER_QUERY = 500
 
 
 def _normalize(text: str) -> str:
@@ -119,17 +122,56 @@ class ClaimStore:
                 self._conn.rollback()
             raise
 
+    async def add_turn(self, span_id: int, claims: list[dict], *,
+                       extractor_id: str, run_id: str) -> int:
+        """Write all the claims of one archived turn, or none of them.
+
+        A turn without claims is logged in ``reextract_log`` instead, so that
+        every turn looked at is in one of the two tables. Returns the number of
+        new claim rows.
+        """
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            added = 0
+            for c in claims:
+                _, new = await self.add_claim_ex(
+                    c["text"], c["archive_span_ids"], c["source_extractor"], commit=False
+                )
+                added += new
+            # A turn sent again is logged already, and the key is unique.
+            if not claims and not await self.covered_span_ids(extractor_id, "claims", [span_id]):
+                await self.log_coverage({
+                    "span_id": span_id, "extractor_id": extractor_id, "run_id": run_id,
+                    "extracted_at": time.time(), "claims_found": 0, "claims_new": 0,
+                    "claims_matched": 0, "target": "claims",
+                }, commit=False)
+            self._conn.commit()
+            return added
+        except BaseException:
+            with contextlib.suppress(sqlite3.Error):  # the first error is the one to report
+                self._conn.rollback()
+            raise
+
+    async def claimed_span_ids(self) -> set[int]:
+        """Every archive span id that backs a claim."""
+        out: set[int] = set()
+        for (spans,) in self._conn.execute("SELECT archive_span_ids FROM claims"):
+            out.update(json.loads(spans))
+        return out
+
     async def covered_span_ids(self, extractor_id: str, target: str,
                                span_ids: list[int]) -> set[int]:
-        if not span_ids:
-            return set()
-        placeholders = ",".join("?" * len(span_ids))
-        rows = self._conn.execute(
-            f"SELECT span_id FROM reextract_log WHERE extractor_id = ? AND target = ? "
-            f"AND span_id IN ({placeholders})",
-            (extractor_id, target, *span_ids),
-        ).fetchall()
-        return {int(r[0]) for r in rows}
+        out: set[int] = set()
+        for i in range(0, len(span_ids), _IDS_PER_QUERY):
+            chunk = span_ids[i:i + _IDS_PER_QUERY]
+            placeholders = ",".join("?" * len(chunk))
+            rows = self._conn.execute(
+                f"SELECT span_id FROM reextract_log WHERE extractor_id = ? AND target = ? "
+                f"AND span_id IN ({placeholders})",
+                (extractor_id, target, *chunk),
+            ).fetchall()
+            out.update(int(r[0]) for r in rows)
+        return out
 
     async def log_coverage(self, row: dict, *, commit: bool = True) -> None:
         if commit:

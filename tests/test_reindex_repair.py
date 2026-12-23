@@ -597,7 +597,7 @@ def test_a_turn_stored_during_a_reindex_is_neither_lost_nor_doubled(
             await other.add("a late turn", late)
         return await real_begin(agent)
 
-    async def _add(target, text, meta):
+    async def _add(target, text, meta, *since):
         out = await real_add(target, text, meta)
         if vector_written == "during-the-rebuild" and text == "turn one":
             await other.add("a late turn", late)

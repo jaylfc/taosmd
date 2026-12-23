@@ -247,7 +247,7 @@ def test_reconcile_does_not_count_a_turn_that_was_not_inserted(install, monkeypa
     _archive_only(install, "two")
     row = conn.execute("SELECT id FROM vector_memory").fetchone()[0]
 
-    async def _already_there(vmem, text, meta):
+    async def _already_there(vmem, text, meta, since=None):
         return row
 
     monkeypatch.setattr(api, "_add_vector", _already_there)
@@ -304,12 +304,24 @@ def test_a_batch_stopped_halfway_gets_its_claims_when_sent_again(install, monkey
     async def _locked(*args, **kwargs):
         raise sqlite3.OperationalError("database is locked")
 
-    store, method = (stores["vector"], "add") if failing == "vector" else (stores["claims"], "add_claim")
+    store, method = (stores["vector"], "add") if failing == "vector" else (stores["claims"], "add_claim_ex")
     item = ("id-1", "Alice uses Python.")
     with monkeypatch.context() as m:
         m.setattr(store, method, _locked)
-        with pytest.raises(sqlite3.OperationalError):
-            _batch(install, item)
+        if failing == "claims":  # the batch is not stopped; the turn has no claims yet
+            out = _batch(install, item)
+            assert (out["ingested"], out["claim_failures"]) == (1, 1)
+            assert _archive_rows(install) == 1
+            assert len(install.vmem().archived_rows("a")) == 1
+            assert _claim_spans(install) == []
+        else:
+            with pytest.raises(sqlite3.OperationalError):
+                _batch(install, item)
+    if failing == "claims":  # they come back with the next claims write that works
+        (span,) = install.vmem().archived_rows("a")
+        assert _batch(install, ("id-2", "Bob uses Rust."))["ingested"] == 1
+        assert [span] in _claim_spans(install)
+        return
     assert _batch(install, item)["ingested"] == 1
     assert _archive_rows(install) == 1
     (span,) = install.vmem().archived_rows("a")
