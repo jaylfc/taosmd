@@ -16,6 +16,8 @@
 
 - One archived turn that cannot be added again no longer stops `reindex` after the old entries were cleared. It is counted in `failed`, the log names its archive id, the other turns are added, and the reindex counts as unfinished until a later run adds it.
 
+- Sync no longer stops when the other machine has the same words twice in one project, one of them hidden, and this machine has neither. Before, that sync ended with a database error (`NOT NULL constraint failed: supersede_audit.row_id`), nothing was taken over, and every later sync with that machine did the same. Now the words arrive once, hidden. There is nothing to repair: sync again.
+
 ### Upgrade and rollback
 
 - Nothing to convert and no new setting. Entries that an earlier release already brought back stay as they are; hide them again with `taosmd supersede`.

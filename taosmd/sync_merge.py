@@ -210,6 +210,8 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
             SELECT text, embedding, metadata_json, created_at, valid_to
             FROM vector_memory
         """).fetchall()
+        # Rows with a copied hide last: one is only for a key without another row.
+        peer_rows.sort(key=lambda r: _copied_hide(r["metadata_json"]) is not None)
 
         for prow in peer_rows:
             text = prow["text"]
@@ -229,14 +231,13 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
                         {**json.loads(metadata_json), _COPIED_HIDE: {**copied, "row": None}}
                     )
                 # Key absent locally -> INSERT as new row (no id column, fresh autoincrement)
-                local_conn.execute("""
+                cur = local_conn.execute("""
                     INSERT INTO vector_memory (text, embedding, metadata_json, created_at, valid_to)
                     VALUES (?, ?, ?, ?, ?)
                 """, (text, embedding, metadata_json, created_at, valid_to))
                 added += 1
-                # Update local index so subsequent peer rows with same key see it
-                # (though peer shouldn't have duplicate keys, defensive)
-                local_index[key] = {"id": None, "text": text, "metadata_json": metadata_json,
+                # Later peer rows with the same key (the words said twice) see it
+                local_index[key] = {"id": cur.lastrowid, "text": text, "metadata_json": metadata_json,
                                     "created_at": created_at, "valid_to": valid_to}
             elif copied is not None:
                 deduped += 1

@@ -461,6 +461,44 @@ def test_a_hide_by_hand_travels_on_through_a_machine_with_a_copied_one(install, 
     assert _valid_to(c, "p2") != [None]
 
 
+@pytest.mark.parametrize("hidden_again", [True, False])
+def test_words_said_again_after_a_copied_hide_reach_a_machine_without_them(
+    install, tmp_path, hidden_again  # noqa: F811
+):
+    """The peer has the copied hide first, then its own row with the same words."""
+    _turns(install, X, project="p1")
+    install.close()
+    here, peer = install.path / "vector-memory.db", tmp_path / "peer.db"
+    shutil.copy(here, peer)
+    _turns(install, X, project="p2")
+    _lose(install, 2)
+    _hide(install, 1)
+    install.reconcile(repair=True)
+    _turns(install, X, project="p2")
+    assert _state(install) == {1: True, 2: True, 3: False}
+    if hidden_again:
+        _hide(install, 3)
+    install.close()
+    for _ in range(2):  # the second merge changes nothing
+        merge_vectors(str(peer), str(here), peer_id="here")
+        assert [v is not None for v in _valid_to(peer, "p2")] == [hidden_again]
+    shutil.copy(peer, here)
+    assert "hidden_with" not in _meta(install, 3)
+
+
+def test_the_same_words_twice_with_one_hidden_do_not_stop_a_merge(install, tmp_path):  # noqa: F811
+    """No copied hide here: both rows are new to the other machine, with one key."""
+    _turns(install, "something else")
+    install.close()
+    here, peer = install.path / "vector-memory.db", tmp_path / "peer.db"
+    shutil.copy(here, peer)
+    _turns(install, X, X, project="p2")
+    _hide(install, 3)
+    install.close()
+    merge_vectors(str(peer), str(here), peer_id="here")
+    assert [v is not None for v in _valid_to(peer, "p2")] == [True]
+
+
 def test_the_hide_of_the_first_turn_leaves_the_note_of_its_copy(install, tmp_path):  # noqa: F811
     """Both turns have one key for the merge; the peer's hide is the first one's."""
     _turns(install, X, X)
