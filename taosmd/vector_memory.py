@@ -43,6 +43,9 @@ _NO_MODULE_INFO_WARNED: set = set()
 # Inside VectorMemory, prefer self._token_dim which may differ for pylate models.
 _EMBED_DIM = 384
 
+# How often a store that changes while it is being marked is checked again.
+_MODE_CHECKS = 20
+
 # Native vector lengths of the embedders we ship by name. Any other embedder is
 # judged by the length of the rows already stored.
 _NATIVE_DIMS = {
@@ -663,7 +666,7 @@ class VectorMemory:
                 )
             else:
                 self._check_store_mode()
-        except StoreModeMismatch:
+        except BaseException:  # a locked file too: leave no connection behind
             await self.close()
             raise
         self._conn.commit()
@@ -1259,6 +1262,22 @@ class VectorMemory:
         )
 
     def _check_store_mode(self, announce: bool = True) -> None:
+        """Run :meth:`_check_store_once` until the store holds still.
+
+        It is run again when another process changed the store while it was
+        being marked. After ``_MODE_CHECKS`` such runs vectors are refused.
+        """
+        for _ in range(_MODE_CHECKS):
+            if self._check_store_once(announce):
+                return
+        self._refuse_vectors(
+            f"vector store {Path(self._db_path).name}: another process keeps changing "
+            f"which embedder it belongs to. Stop the other process that uses this "
+            f"data directory, then restart taOSmd.",
+            can_reindex=False,
+        )
+
+    def _check_store_once(self, announce: bool) -> bool:
         """Decide whether this instance may use the vectors in the store.
 
         Must run after the embedder is resolved. ``fallback`` below means the
@@ -1282,6 +1301,8 @@ class VectorMemory:
         ==================================  =======  ==========================
 
         "Off" raises StoreModeMismatch unless ``degrade_on_mismatch`` is set.
+
+        False means the store changed during the check: run it again.
 
         Under a fallback an empty store's marker does not name the fallback
         until the first vector is stored (see :meth:`_claim_store`): an older
@@ -1316,7 +1337,7 @@ class VectorMemory:
             # The format is certain already, and rows can arrive without add()
             # (sync merge). No version refuses a marker without an embedder.
             if not self._mark_checked(self._without_embedder(current), None, False):
-                return self._check_store_mode(announce)
+                return False
 
         # A fallback to qmd found after the HTTP client was decided has no
         # client, so it can neither store nor search a vector.
@@ -1330,7 +1351,7 @@ class VectorMemory:
                 f"model files (scripts/setup.sh), then restart.",
                 can_reindex=False,
             )
-            return
+            return True
 
         if not has_rows and (
             fell_back or named == "qmd:qmd" or self._degrade_on_mismatch
@@ -1339,7 +1360,7 @@ class VectorMemory:
             conflict = {k: v for k, v in conflict.items() if k != "embedder"}
             if fell_back and not conflict:
                 self._marker_on_write = True
-                return
+                return True
         elif has_rows and recorded is None and (
             self.late_interaction or self.binary_quant
         ):
@@ -1371,7 +1392,7 @@ class VectorMemory:
                             "start taOSmd again.",
                             name, named, named,
                         )
-                    return
+                    return True
             if fell_back and "embedder" in conflict:
                 self._refuse_vectors(
                     f"vector store at {name} was built with embedder {named}, but "
@@ -1381,7 +1402,7 @@ class VectorMemory:
                     f"check the model files (scripts/setup.sh), then restart.",
                     can_reindex=False,
                 )
-                return
+                return True
             self._other_format = set(conflict) != {"embedder"}
             self._marker_on_reindex = self._store_mode_signature(
                 new_format=self._other_format
@@ -1400,7 +1421,7 @@ class VectorMemory:
                 f"taOSmd again.",
                 can_reindex=True,
             )
-            return
+            return True
 
         if has_rows and named is None:
             if fell_back:
@@ -1417,15 +1438,16 @@ class VectorMemory:
                     f"start taOSmd again.",
                     can_reindex=True,
                 )
-                return
+                return True
             else:
                 self._writer_length = native
         if recorded != current:  # new, or compatible but older
             if not self._mark_checked(current, recorded, has_rows):
-                return self._check_store_mode(announce)
+                return False
         # An empty store may have been taken over from another embedder.
         self._seen_conflict = {}
         self._report_unfinished(announce)
+        return True
 
     def _report_unfinished(self, announce: bool) -> None:
         """Say once what is left of a repair: old rows, or a reindex cut short."""
