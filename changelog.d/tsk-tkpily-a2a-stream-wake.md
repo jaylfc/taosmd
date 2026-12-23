@@ -22,5 +22,6 @@
 
 - A message that another process writes into the same archive (for example the command line beside the server) can take up to 5 seconds.
 - A server that forwards to a remote taOSmd server still looks once a second and sends no `id:` lines. It ignores `Last-Event-ID` and answers `after_id=` with a 400. Connect to the other server directly.
-- When the clock of the computer was set back, `since=` can also send messages that carry an earlier timestamp. Compare ids to drop repeats.
-- After the archive was replaced by an older copy, the last id of a client can be higher than the newest one. It gets a 400 and has to start again without an id.
+- A stream started with `since=` holds back messages that carry an earlier time, as before. If the clock of the computer was set back, that includes new ones. Resume by id to miss nothing.
+- After the archive was replaced by an older copy, ids are given out again and an old id means nothing. Start again with `since=`. Only an id above the newest one is noticed, with a 400.
+- The delivered mark is written after the message was sent. A connection that breaks between the two leaves a message that was received but is not marked, and resuming after its id does not add the mark.

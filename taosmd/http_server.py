@@ -3279,7 +3279,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             The position is a message id, so nothing is skipped or capped. It
             starts from the ``Last-Event-ID`` header, else ``after_id=``, else
             ``since=``, else now. With a remote server configured there are no
-            ids to resume from: that server is polled once a second.
+            ids to resume from: that server is polled once a second. Started
+            by ``since=``, messages that do not carry a later time are held
+            back for as long as the stream is open.
 
             When the subscriber's identity is known (authenticated proxy
             path, ``sub`` claim present in the Bearer token) a delivered
@@ -3294,6 +3296,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             since = _parse_since((qs.get("since") or [None])[0])
             after_raw = (qs.get("after_id") or [None])[0]
             remote = service._get_remote(data_dir) is not None
+            not_before = None
             if remote:
                 if after_raw is not None:
                     raise _BadRequest(
@@ -3312,6 +3315,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 elif after_id is not None:
                     position = after_id
                 elif since is not None:
+                    not_before = since
                     position = runner.run(
                         service.a2a_stream_start(since=since, data_dir=data_dir)
                     )
@@ -3326,7 +3330,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             self.send_header("Connection", "keep-alive")
             self.end_headers()
 
-            def send(messages: list[dict]) -> None:
+            def send(messages: list[dict]) -> bool:
                 # Channel ACL read filter: the ACL map is resolved once per
                 # read, so a changed ACL takes effect on the next one. The
                 # position moves past DENIED rows too, they are never re-read.
@@ -3347,8 +3351,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                                 data_dir=data_dir,
                             )
                         )
-                if not readable:
-                    self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+                return bool(readable)
+
+            def keepalive() -> None:
+                self.wfile.write(b": keepalive\n\n")
                 self.wfile.flush()
 
             try:
@@ -3364,9 +3371,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     # Keep only messages strictly newer than the position to
                     # avoid re-sending the boundary row on subsequent polls.
                     new_msgs = [m for m in msgs if m["ts"] > position]
-                    send(new_msgs)
+                    if not send(new_msgs):
+                        keepalive()
                     position = max([position, *(m["ts"] for m in new_msgs)])
                     time.sleep(1.0)
+                quiet_until = time.monotonic()
                 while True:
                     # Asked for every time: a store can be closed and reopened.
                     signal = runner.run(service.a2a_write_signal(data_dir=data_dir))
@@ -3380,10 +3389,21 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                             after_id=position, thread=thread, data_dir=data_dir
                         )
                     )
-                    send(page["messages"])
+                    msgs = page["messages"]
+                    if not_before is not None:
+                        msgs = [m for m in msgs if m["ts"] > not_before]
+                    sent = send(msgs)
+                    # By the clock, not by the wake: a keepalive must not tell
+                    # that something was written to a channel this client may
+                    # not read.
+                    if not sent and time.monotonic() >= quiet_until:
+                        keepalive()
+                        sent = True
+                    if sent:
+                        quiet_until = time.monotonic() + _STREAM_CHECK_SECONDS
                     position = page["position"]
                     if not page["more"]:
-                        signal.wait(seen, _STREAM_CHECK_SECONDS)
+                        signal.wait(seen, max(0.0, quiet_until - time.monotonic()))
             except (BrokenPipeError, ConnectionResetError, OSError):
                 # Client disconnected; exit the thread cleanly.
                 return

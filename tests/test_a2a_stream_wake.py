@@ -80,6 +80,11 @@ class Stream:
         assert self._until(lambda: self._keepalives, timeout), self.status
         return self
 
+    def answer(self, timeout=10.0):
+        """The HTTP status, as soon as it is there."""
+        self._until(lambda: self.status, timeout)
+        return self.status
+
     def got(self, body, timeout=5.0):
         return self._until(lambda: body in self.arrived, timeout)
 
@@ -124,7 +129,9 @@ def bus(tmp_path, monkeypatch):
         for stream in streams:
             stream.close()
         # A waiting stream sees that its client is gone at its next write. Wake
-        # them all, so that none is left to run into the next test.
+        # them all, so that none is left to run into the next test. A wake with
+        # nothing to send writes only when a keepalive is due: with 0 s, always.
+        monkeypatch.setattr(http_server, "_STREAM_CHECK_SECONDS", 0.0, raising=False)
         archive = httpd.service_loop.run(
             taosmd_api._ensure_stores(str(srv.data_dir))
         )["archive"]
@@ -222,6 +229,16 @@ def test_second_message_with_the_same_timestamp_arrives(bus, monkeypatch):
     assert len({f["ts"] for f in stream.frames}) == 1
 
 
+def test_since_in_the_future_holds_messages_back(bus, monkeypatch):
+    since = time.time() + 3600
+    stream = bus.stream(thread="general", since=since).idle()
+    bus.send("agentA", "general", body="too early")
+    monkeypatch.setattr(archive_mod, "time", _module_time(time=lambda: since + 1))
+    bus.send("agentA", "general", body="later")
+    assert stream.got("later")
+    assert stream.bodies == ["later"]
+
+
 # d. Cut in the middle of a page.
 
 def test_resume_in_the_middle_of_a_page(bus):
@@ -267,8 +284,7 @@ def test_bad_id_is_a_400(bus, bad, how):
         stream = bus.stream(after_id=bad)
     else:
         stream = bus.stream(last_event_id=bad.replace("%2B", "+"))
-    stream.count(1, timeout=0.3)
-    assert stream.status == 400
+    assert stream.answer() == 400
 
 
 def test_newest_id_is_accepted(bus):
@@ -279,8 +295,7 @@ def test_newest_id_is_accepted(bus):
 @pytest.mark.parametrize("bad", [{"after_id": "abc"}, {"since": "1444"}])
 def test_bad_query_is_a_400_beside_a_good_header(bus, bad):
     stream = bus.stream(last_event_id=0, **bad)
-    stream.count(1, timeout=0.3)
-    assert stream.status == 400
+    assert stream.answer() == 400
 
 
 def test_order_of_header_after_id_and_since(bus):
@@ -321,6 +336,24 @@ def test_only_bus_messages_wake_the_stream(bus, monkeypatch):
     assert stream.got("now")
 
 
+def test_keepalive_does_not_tell_of_messages_the_client_may_not_read(bus):
+    _restrict(bus, read=("bob",))
+    stream = bus.stream(token=_token(ALICE)).idle()
+    for i in range(3):
+        bus.send(ALICE, CHAN, body=f"secret {i}", token=_token(ALICE))
+        time.sleep(0.2)
+    bus.send("agentA", "general", body="open")
+    assert stream.got("open")
+    assert stream.bodies == ["open"]
+    assert stream._keepalives == 1, "a message in a closed channel caused a keepalive"
+
+
+def test_keepalives_come_by_the_clock(bus, monkeypatch):
+    monkeypatch.setattr(http_server, "_STREAM_CHECK_SECONDS", 0.2)
+    stream = bus.stream(thread="general")
+    assert stream._until(lambda: stream._keepalives >= 4, 5)
+
+
 def test_message_of_another_process_is_found(bus, monkeypatch):
     monkeypatch.setattr(http_server, "_STREAM_CHECK_SECONDS", 0.2)
     stream = bus.stream(thread="general").idle()
@@ -348,6 +381,29 @@ def test_renamed_channel_has_both_names_and_loses_nothing(bus):
     stream = bus.stream(thread="new", after_id=0)
     assert stream.got("new-0")
     assert stream.ids == old + new
+
+
+# With a remote server there are no ids to resume from.
+
+def test_forwarding_server_polls_and_has_no_ids(bus, monkeypatch):
+    asked = []
+
+    class Remote:
+        async def a2a_feed(self, *, thread, since, limit):
+            asked.append(since)
+            return [{"id": 7, "ts": since + 1, "from": "a", "body": f"remote-{len(asked)}",
+                     "thread": "general"}]
+
+    since = float(int(time.time()) - 60)
+    with monkeypatch.context() as patch:
+        patch.setattr(http_server, "time", _module_time(sleep=lambda s: time.sleep(0.05)))
+        patch.setattr(service, "_get_remote", lambda data_dir=None: Remote())
+        stream = bus.stream(since=since, last_event_id="not an id")
+        assert stream.got("remote-3")
+        assert stream.id_lines == []
+        assert asked[:3] == [since, since + 1, since + 2]
+        assert bus.stream(after_id=0).answer() == 400
+        stream.close()
 
 
 # i. The id line.
