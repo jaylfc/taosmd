@@ -2192,16 +2192,16 @@ class VectorMemory:
         ``attempt`` is the rebuild that ends here, None for one begun by 0.5.152
         or older. False, and nothing is written, when another rebuild began since
         and is not finished: it cleared the rows again. True when it is finished,
-        by this call or by another process.
+        by this call or by another process. Ending it again only ever raises
+        ``last_span``: reconcile may have ended it after reading fewer turns.
         """
         self._begin()
         try:
             state = json.loads(self._read_meta(f"reindex:{agent}") or '{"pending": true}')
             ours = state.get("attempt") == attempt
-            if state["pending"] and ours:
-                self._write_meta(
-                    f"reindex:{agent}", json.dumps({"pending": False, "upto": last_span})
-                )
+            if ours or not state["pending"]:
+                upto = max(last_span, state.get("upto", last_span))
+                self._write_meta(f"reindex:{agent}", json.dumps({"pending": False, "upto": upto}))
             self._conn.commit()
         except BaseException:
             self._conn.rollback()

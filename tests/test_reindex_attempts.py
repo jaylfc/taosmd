@@ -57,6 +57,21 @@ def test_a_late_end_leaves_the_newer_attempt_unfinished(two_turns, other):  # no
     assert _state(first) == {"pending": False, "upto": 5}
 
 
+def test_the_end_of_a_reindex_covers_its_turns_after_reconcile_ended_it(two_turns, other):  # noqa: F811
+    """Reconcile read an older archive, so its end covers fewer turns."""
+    owner, reconcile, late = two_turns.vmem(), other(), other()
+    attempt = run(owner.begin_reindex("a"))[2]
+    assert reconcile.finish_reindex("a", 1, attempt) is True
+    turn = {"agent": "a", "archive_span_id": 2}
+    row = run(owner.add("turn two", turn))
+    assert owner.finish_reindex("a", 2, attempt) is True
+    assert _state(owner) == {"pending": False, "upto": 2}
+    owner._conn.execute("UPDATE vector_memory SET valid_to = 1 WHERE id = ?", (row,))
+    owner._conn.commit()
+    # An older run that was still embedding the turn must not show it again.
+    assert run(late.add("turn two", turn)) == row
+
+
 def test_a_reindex_overtaken_by_one_that_was_cut_short_says_so(
     two_turns, other, monkeypatch, caplog  # noqa: F811
 ):
@@ -74,6 +89,27 @@ def test_a_reindex_overtaken_by_one_that_was_cut_short_says_so(
     assert out["reindexed_ok"] is True and "overtaken" not in out
     assert not _unfinished(two_turns)
     assert set(two_turns.rows()) == {"turn one", "turn two"}
+
+
+@pytest.mark.parametrize("overtaken", [True, False])
+def test_a_reindex_with_a_failed_turn_also_says_it_was_overtaken(
+    two_turns, other, monkeypatch, overtaken  # noqa: F811
+):
+    second, real, left = other(), api._add_vector, [1]
+
+    async def _add(vmem, text, meta, *since):
+        if text != "turn two":
+            return await real(vmem, text, meta, *since)
+        if overtaken and left:
+            left.pop()
+            await second.begin_reindex("a")
+        return -1
+
+    monkeypatch.setattr(api, "_add_vector", _add)
+    out = two_turns.reindex()
+    assert (out["failed"], out["reindexed_ok"]) == (1, False)
+    assert out.get("overtaken", False) is overtaken
+    assert _unfinished(two_turns)  # a failed run never ends the rebuild
 
 
 @pytest.mark.parametrize("unclear", [0, 1])

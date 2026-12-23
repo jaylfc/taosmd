@@ -6,7 +6,7 @@
 
   WHAT: every reindex has its own id in that note, and only the run with that id, or a `reconcile` that saw it, can end it. If another reindex began meanwhile and is not finished, the reply has `overtaken: true` and `reindexed_ok: false`, and a warning is logged.
 
-  EXAMPLE: two terminals run `taosmd reindex --agent maya`, and the second is stopped with Ctrl+C. Before, the first ended with `ok`. Now it ends with `MISMATCH`, says that another reindex of this agent began meanwhile, and exits with 1. `GET /stats` keeps saying `rebuild_unfinished` until a reindex runs to its end.
+  EXAMPLE: two terminals run `taosmd reindex --agent maya`, and the second is stopped with Ctrl+C. Before, the first ended with `ok`. Now it ends with `MISMATCH`, says that another reindex of this agent began meanwhile, and exits with 1. A server started after that says `rebuild_unfinished` in `GET /stats` until a reindex runs to its end. One that was already running may keep its older answer until it is restarted.
 
   HOW: nothing to switch on. When you see the message, wait until no other reindex of that agent runs and run `taosmd reindex --agent NAME` again. Nothing is lost: the archive has every turn.
 
@@ -17,9 +17,8 @@
 ### Upgrade and rollback
 
 - Nothing to convert, no new setting. A reindex that was cut short under an earlier version is finished as before by `reindex` or `reconcile`.
-- The earlier release reads the new note without error, so going back works.
+- The earlier release reads the new note without error, so going back works. Stop all taOSmd processes first, for an upgrade and for going back: one of the earlier version still marks any reindex as done when its own ends.
 
 ### Known limitations
 
 - Two runs at the same time are still allowed and do the work twice. Only the report is fixed.
-- A process of an earlier version still marks any reindex as done when its own ends. Stop all taOSmd processes before you upgrade.

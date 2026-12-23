@@ -2738,9 +2738,13 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         else:
             readded += 1
 
-    overtaken = not failed and not vmem.finish_reindex(
-        agent, _last_span([row for _, row in archive_turns]), attempt
-    )
+    if failed:  # the rebuild stays unfinished, whoever began the last one
+        last = vmem.reindex_needed(agent)
+        overtaken = last["unfinished"] and last["attempt"] != attempt
+    else:
+        overtaken = not vmem.finish_reindex(
+            agent, _last_span([row for _, row in archive_turns]), attempt
+        )
     if overtaken:
         logger.warning(
             "taosmd reindex: another reindex of agent %s began meanwhile and is not "
