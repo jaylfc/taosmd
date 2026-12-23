@@ -29,4 +29,5 @@
 - When the same words were said twice in one project and one of the two was hidden, an old visible row gets no archive id, because which turn it was is not known. Checks that use the archive id, such as the claims filter in search, do not apply to that row, as before.
 - `reconcile` can report another number of unclear turns than `reindex`, because it does not look up missing projects.
 - When an old row with the words records no project, the turns of every project with those words are counted together, so a turn of another project can be left out too.
+- A hidden old row that never had an archived turn (it was written straight to the vector store) cannot be told from one that had. In rare cases a visible old row with the same words then gets the name of the wrong project.
 - Restoring and hiding do not change the number by themselves; the next `reindex` or `reconcile` does.

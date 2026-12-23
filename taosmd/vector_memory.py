@@ -2102,6 +2102,7 @@ class VectorMemory:
             self._conn.rollback()
             raise
         self._bm25_dirty = True
+        self._spans.clear()
         return len(drop)
 
     def rows_after_settling(
@@ -2141,12 +2142,12 @@ class VectorMemory:
                 r["project"] = project_of.get(r["span"])
             else:
                 possible = list(+left[r["text"]])
-                if len(possible) > 1 and (r["text"], None) in hidden:
-                    continue
                 if len(possible) != 1:
-                    drop.add(r["id"])
+                    if (r["text"], None) not in hidden:
+                        drop.add(r["id"])
                     continue
                 r["project"] = possible[0]
+                left[r["text"]][possible[0]] -= 1
             if r["project"] is not None:
                 label.append((r["project"], r["id"]))
         # The turns :func:`taosmd.api._hidden_turns` will not hold back.
@@ -2154,7 +2155,7 @@ class VectorMemory:
         together = {r["text"] for r in old if r["project"] is None}
         drop |= {
             r["id"] for r in old
-            if not r["hidden"] and r["text"] in texts - together
+            if not r["hidden"] and r["text"] in texts and r["text"] not in together
             and (r["text"], r["project"]) not in hidden
         }
         return label, drop

@@ -982,6 +982,35 @@ def test_a_dry_run_tells_what_the_reindex_will_leave_out(install, case):
     assert _same(install) == before
 
 
+@pytest.mark.parametrize("projects", [(), ("p1",)], ids=str)
+def test_a_visible_row_that_never_had_a_turn_stays(install, projects):
+    """Nothing in the archive could bring it back, and the hidden row records no
+    project, so nothing says it need not stay."""
+    _build(install, projects)
+    vmem = install.vmem()
+    for n in (7, 8):
+        run(vmem.add(_X, {"agent": "a", "timestamp": _T0 + n}))
+    newest = vmem._conn.execute("SELECT max(id) FROM vector_memory").fetchone()[0]
+    vmem._conn.execute("UPDATE vector_memory SET valid_to = 1 WHERE id = ?", (newest,))
+    vmem._conn.commit()
+    before = _same(install)
+    assert [ts for ts, *_ in before] == [*range(len(projects)), 7, 8]
+    for _ in range(2):
+        out = install.reindex()
+        assert _same(install) == before
+        assert (out["unclear_hidden"], out["reindexed_ok"]) == (0, True)
+
+
+def test_one_turn_does_not_give_its_project_to_two_rows(install):
+    """Two visible rows, but only one turn is left that they can belong to."""
+    _build(install, _P, old=[0, 1], hide=[1], noproject=[0])
+    run(install.vmem().add(_X, {"agent": "a", "timestamp": _T0 + 7}))
+    for _ in range(2):
+        out = install.reindex()
+        assert _same(install) == [(0, "p1", False), (1, "p1", True)]
+        assert (out["unclear_hidden"], out["reindexed_ok"]) == (0, True)
+
+
 def test_a_project_does_not_see_the_rebuilt_row_of_another(install):
     edits = _UNLABELLED["other-project"][1]
     _build(install, ("p1", "p2"), **edits)
