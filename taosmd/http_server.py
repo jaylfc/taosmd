@@ -1607,7 +1607,8 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                             # Yes or no: a secret was blanked for good since start.
                             "sealing_redacted": keywrap.process_redacted(),
                             # Can vector search see every memory (on, unknown,
-                            # reindex_needed, rebuild_unfinished, off)?
+                            # hidden_unclear, reindex_needed, rebuild_unfinished,
+                            # off)?
                             "vectors": process_vector_state(),
                         },
                     )

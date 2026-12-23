@@ -1686,6 +1686,24 @@ async def store_stats(*, stores: dict, data_dir: str, arc_stats: dict | None = N
     }
 
 
+def _vector_stats(vmem, agent: str | None) -> dict:
+    """The ``vectors`` block of :func:`dashboard_stats`."""
+    agents = {
+        name: n for name, n in vmem.unclear_hidden().items() if agent in (None, name)
+    }
+    total = sum(agents.values())
+    return {
+        "state": vmem.vector_state,
+        "unclear_hidden": total,
+        "agents": agents,
+        "message": (
+            f"{total} turn(s) have the same words as a memory hidden by an early version "
+            "and were left out of vector search; see `taosmd supersede --list-hidden`, "
+            "restore the hidden row, then run `taosmd reindex` again."
+        ) if total else "",
+    }
+
+
 async def dashboard_stats(*, scope: str | None = None, data_dir=None) -> dict:
     """Aggregate read-only dashboard stats over the existing stores.
 
@@ -1762,6 +1780,7 @@ async def dashboard_stats(*, scope: str | None = None, data_dir=None) -> dict:
         "categories": categories,
         # Whole store, whatever the scope: counts and times only.
         "sealing": arc.sealing_summary(),
+        "vectors": _vector_stats(stores["vector"], agent),
         "top_agents": top_agents,
         "top_projects": top_projects,
         "recent_activity": recent,
@@ -1936,6 +1955,72 @@ async def resolve_pending_decision(
         await store.close()
 
 
+def _stored_text(data: dict) -> str:
+    """An archived turn's words as its vector row stores them."""
+    from taosmd.secret_filter import redact_secrets  # noqa: PLC0415
+
+    return redact_secrets(str(data.get("content", "")).strip())[0]
+
+
+def _settling(turns: list[tuple[dict, dict]]) -> list[tuple[int, str, str | None]]:
+    """Archived turns as :meth:`VectorMemory.settle_visible` takes them."""
+    return [
+        (row["id"], _stored_text(data), row.get("project") or None)
+        for data, row in turns
+    ]
+
+
+def _hidden_turns(
+    turns: list[tuple[dict, dict]], rows: list[dict]
+) -> tuple[set[int], int]:
+    """Which archived turns must not be added, because of old hidden rows.
+
+    A hidden row without an archive id belongs to one of its candidates: the
+    turns with its stored text (and its project, when it records one) that have
+    no row with their archive id. A visible row without an id takes one
+    candidate too. With more candidates than such rows it cannot be told which
+    turn was hidden. When an old row of a text records no project, all turns of
+    that text are solved together (as :meth:`VectorMemory._rows_that_stay`
+    keeps them), but a row that records one still covers only a turn of it.
+
+    ``turns`` are the agent's archived turns as ``(data, index row)`` and
+    ``rows`` its vector rows (``VectorMemory._rows_of``).
+
+    Returns ``(blocked, unclear)``: the archive ids that must not be added, and
+    how many of them no old row can stand for.
+    """
+    from collections import Counter  # noqa: PLC0415
+
+    blocked: set[int] = set()
+    unclear = 0
+    old = [r for r in rows if r["span"] is None]
+    hidden = {(r["text"], r["project"]) for r in old if r["hidden"]}
+    if not hidden:
+        return blocked, unclear
+    hidden_texts = {text for text, _ in hidden}
+    together = {r["text"] for r in old if r["project"] is None} & hidden_texts
+    known = {r["span"] for r in rows}
+    left: Counter = Counter()  # blocked turns per text and project
+    for data, row in turns:
+        if row["id"] in known:
+            continue
+        text = _stored_text(data)
+        key = (text, row.get("project") or None)
+        if text in together or key in hidden:
+            blocked.add(row["id"])
+            left[key] += 1
+    have = Counter((r["text"], r["project"]) for r in old)
+    spare: Counter = Counter()  # turns per text that only a row without project fits
+    for (text, project), n in left.items():
+        over = n if project is None else max(0, n - have[text, project])
+        if text in together:
+            spare[text] += over
+        else:
+            unclear += over
+    unclear += sum(max(0, n - have[text, None]) for text, n in spare.items())
+    return blocked, unclear
+
+
 async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
     """Detect archive turns missing from the vector store and optionally re-add them.
 
@@ -1959,6 +2044,11 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
     correction is counted as *present* and is not re-added. Corrected/stale
     content is therefore never resurrected by reconcile.
 
+    A hidden row of an early version records no archive id. When more turns
+    have its words than there are rows for them, none of those turns is added
+    and the surplus is reported as ``unclear_hidden`` (see
+    :func:`_hidden_turns`).
+
     **Chunking**
 
     ``add()`` stores each turn as one row (no splitting). The comparison is done
@@ -1979,18 +2069,21 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
             "agent": str,
             "archive_turns": int,   # non-empty conversation turns in the archive
             "vector_entries": int,  # entries in the vector store (incl. superseded)
-            "missing": int,         # archive turns absent from the vector store
+            "missing": int,         # archive turns absent from the vector store,
+                                    # not counting unclear ones
             "readded": int,         # entries re-added (0 when repair=False)
-            "checked_ok": bool,     # True when missing == 0
+            "checked_ok": bool,     # True when missing and unclear_hidden are 0
+            "unclear_hidden": int,  # turns left out because they cannot be told
+                                    # from a memory hidden by an early version
             "other_length": int,    # the agent's vectors from another embedder
             "unfinished": bool,     # True when a reindex of it was cut short
         }``
 
         ``other_length`` rows are not found by vector search; :func:`reindex`
         repairs them, reconcile does not. ``unfinished`` stays True after a
-        repair when a row without an archive id has the text of a turn that has
-        no row with its id, also when it is that turn's own old row: run :func:`reindex` again. ``missing`` may not count
-        such a turn.
+        repair when a row without an archive id (hidden, or a visible one) has
+        the text of a turn that has no row with its id: run :func:`reindex`
+        again. ``missing`` may not count such a turn.
     """
     import json as _json
     from collections import Counter
@@ -2040,7 +2133,33 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
     # Discard zero or negative counts (present or over-represented in vector)
     missing: dict[str, int] = {t: c for t, c in missing_counter.items() if c > 0}
 
-    total_missing = sum(missing.values())
+    # Texts with an old hidden row are counted turn by turn, not by text.
+    old_rows = vmem._rows_of(agent, "TRUE")
+    hidden_texts = {r["text"] for r in old_rows if r["span"] is None and r["hidden"]}
+    blocked, unclear = _hidden_turns(
+        [(data, row) for _, data, row in archive_texts], old_rows
+    )
+    extra: dict[tuple, list[tuple[str, dict, dict]]] = {}
+    if hidden_texts:
+        from taosmd.secret_filter import redact_secrets  # noqa: PLC0415
+
+        spans = {r["span"] for r in old_rows}
+        for text, data, row in archive_texts:
+            stored = redact_secrets(text)[0]
+            if stored in hidden_texts:
+                missing.pop(text, None)
+                if row["id"] not in spans and row["id"] not in blocked:
+                    key = (stored, row.get("project") or None)
+                    extra.setdefault(key, []).append((text, data, row))
+        visible = Counter(
+            (r["text"], r["project"])
+            for r in old_rows
+            if r["span"] is None and not r["hidden"]
+        )
+        for key, turns in extra.items():
+            del turns[:visible[key]]
+
+    total_missing = sum(missing.values()) + sum(map(len, extra.values()))
     readded = 0
     needed = vmem.reindex_needed(agent)
 
@@ -2054,7 +2173,7 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
         unsure = {r["text"] for r in vmem._rows_of(agent, "TRUE") if r["span"] is None}
         unsure &= {text for text, _, row in archive_texts if row.get("id") not in have}
 
-    if repair and missing:
+    if repair and total_missing:
         # Build a lookup of text → [(archive data, index row), ...] keeping
         # every archive row per text, oldest first (archive_texts was built
         # from reversed newest-first query results). Each repaired copy must
@@ -2072,54 +2191,66 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
             if row.get("id") not in have:
                 text_to_rows.setdefault(text, []).append((data, row))
 
-        for text, count in missing.items():
-            if text in unsure:
-                continue
-            for data, row in text_to_rows.get(text, [])[-count:]:
-                meta: dict = {"agent": agent}
-                # Propagate role and timestamp from the archive entry where available.
-                if "role" in data:
-                    meta["role"] = data["role"]
-                if "timestamp" in data:
-                    meta["timestamp"] = data["timestamp"]
-                meta.update(_session_meta(data))
-                if "timestamp" not in meta and isinstance(
-                    row.get("timestamp"), (int, float)
-                ):
-                    meta["timestamp"] = row["timestamp"]
-                # Carry the archive row's nested user metadata (source_id,
-                # forget_after, ...). Without it a repaired batch row loses its
-                # source_id, so existing_source_ids() no longer sees it and a
-                # re-POST of the same batch duplicates every repaired item.
-                if isinstance(data.get("metadata"), dict) and data["metadata"]:
-                    meta["metadata"] = data["metadata"]
-                # Repair must carry the same provenance the hot ingest path
-                # writes: the project scope (so the row stays visible to
-                # project-scoped search) and the archive_span_id (so the claims
-                # gate can look up the verification status of its backing span).
-                if row.get("project"):
-                    meta["project"] = row["project"]
-                span_id = row.get("id")
-                if isinstance(span_id, int) and span_id >= 0:
-                    meta["archive_span_id"] = span_id
-                added_id = await _add_vector(vmem, text, meta)
-                if added_id != -1 and added_id not in known:
-                    known.add(added_id)
-                    readded += 1
+        to_add = [
+            (text, data, row)
+            for text, count in missing.items()
+            if text not in unsure
+            for data, row in text_to_rows.get(text, [])[-count:]
+        ]
+        to_add += [
+            turn
+            for (stored, _), turns in extra.items()
+            if stored not in unsure
+            for turn in turns
+        ]
+        for text, data, row in to_add:
+            meta: dict = {"agent": agent}
+            # Propagate role and timestamp from the archive entry where available.
+            if "role" in data:
+                meta["role"] = data["role"]
+            if "timestamp" in data:
+                meta["timestamp"] = data["timestamp"]
+            meta.update(_session_meta(data))
+            if "timestamp" not in meta and isinstance(
+                row.get("timestamp"), (int, float)
+            ):
+                meta["timestamp"] = row["timestamp"]
+            # Carry the archive row's nested user metadata (source_id,
+            # forget_after, ...). Without it a repaired batch row loses its
+            # source_id, so existing_source_ids() no longer sees it and a
+            # re-POST of the same batch duplicates every repaired item.
+            if isinstance(data.get("metadata"), dict) and data["metadata"]:
+                meta["metadata"] = data["metadata"]
+            # Repair must carry the same provenance the hot ingest path
+            # writes: the project scope (so the row stays visible to
+            # project-scoped search) and the archive_span_id (so the claims
+            # gate can look up the verification status of its backing span).
+            if row.get("project"):
+                meta["project"] = row["project"]
+            span_id = row.get("id")
+            if isinstance(span_id, int) and span_id >= 0:
+                meta["archive_span_id"] = span_id
+            added_id = await _add_vector(vmem, text, meta)
+            if added_id != -1 and added_id not in known:
+                known.add(added_id)
+                readded += 1
 
     vector_total = sum(vector_counter.values())
     if repair and needed["unfinished"] and readded == total_missing and not unsure:
         # Every archived turn has a vector again: the cut-short reindex is done.
         vmem.finish_reindex(agent, _last_span(rows))
         needed["unfinished"] = False
+    if repair:
+        vmem.set_unclear_hidden(agent, unclear)
     return {
         "agent": agent,
         "archive_turns": sum(archive_counter.values()),
         "vector_entries": vector_total,
         "missing": total_missing,
         "readded": readded,
-        "checked_ok": total_missing == 0,
+        "checked_ok": total_missing == 0 and not unclear,
         **needed,
+        "unclear_hidden": unclear,
     }
 
 
@@ -2140,6 +2271,12 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
     Hidden rows (superseded, archived shelves, retired collection chunks) stay
     hidden: they are re-embedded where they are and their turns are not added
     again. Rows with no archived turn behind them are not rebuilt.
+
+    A hidden row of an early version records no archive id. When more turns
+    have its words than there are rows for them, none of those turns is added,
+    and visible rows with the words stay where they are, except one without a
+    project when the hidden row has one and several are possible. The surplus
+    is reported as ``unclear_hidden`` and the reindex counts as finished.
 
     If it is cut short, the store remembers that; run it again to finish. Stop
     other taosmd processes first: one that still runs the old embedder keeps
@@ -2163,6 +2300,9 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
             "cleared": int,         # rows deleted (0 when check=True)
             "readded": int,         # rows re-embedded and re-added (0 when check=True)
             "kept_hidden": int,     # rows that were hidden and still are
+            "failed": int,          # turns that could not be embedded
+            "unclear_hidden": int,  # turns left out because they cannot be told
+                                    # from a memory hidden by an early version
             "reindexed_ok": bool,   # True when every archived turn has a visible
                                     # row or a hidden one
         }``
@@ -2172,9 +2312,6 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
             the configured embedder did not load. Nothing was cleared.
     """
     import json as _json
-    from collections import Counter
-
-    from taosmd.secret_filter import redact_secrets
 
     if not agent:
         raise ValueError("agent name is required")
@@ -2213,6 +2350,9 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         vector_before += 1
 
     if check:
+        _, unclear = _hidden_turns(
+            archive_turns, vmem.rows_after_settling(agent, _settling(archive_turns))
+        )
         return {
             "agent": agent,
             "archive_turns": len(archive_turns),
@@ -2220,10 +2360,13 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
             "cleared": 0,
             "readded": 0,
             "kept_hidden": len(vmem._rows_of(agent, "valid_to IS NOT NULL")),
-            "reindexed_ok": vector_before == len(archive_turns),
+            "failed": 0,
+            "unclear_hidden": unclear,
+            "reindexed_ok": vector_before == len(archive_turns) and not unclear,
         }
 
     if not vector_before and not archive_turns:
+        vmem.set_unclear_hidden(agent, 0)
         return {
             "agent": agent,
             "archive_turns": 0,
@@ -2231,6 +2374,8 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
             "cleared": 0,
             "readded": 0,
             "kept_hidden": 0,
+            "failed": 0,
+            "unclear_hidden": 0,
             "reindexed_ok": True,
         }
 
@@ -2240,23 +2385,17 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
     # in between lost its vector to the clear and must be in this list. One it
     # stores from here on is matched by its archive id, so it is not doubled.
     archive_turns = await _archive_turns()
-    # Rows older than archive ids are matched to a turn by their text and
-    # project, or by text alone when the row records no project.
-    kept_texts = Counter((r["text"], r["project"]) for r in kept if r["span"] is None)
+    # Visible rows with the words of an old hidden row were not cleared, so the
+    # turns they belong to are still known. Now look up the missing projects.
+    cleared += vmem.settle_visible(agent, _settling(archive_turns))
+    blocked, unclear = _hidden_turns(archive_turns, vmem._rows_of(agent, "TRUE"))
+    vmem.set_unclear_hidden(agent, unclear)
 
     readded = failed = 0
     for data, row in reversed(archive_turns):  # oldest first, as ingested
-        if row.get("id") in vmem.archived_rows(agent):
+        if row.get("id") in blocked or row.get("id") in vmem.archived_rows(agent):
             continue
         text = str(data.get("content", "")).strip()
-        if kept_texts:
-            stored_text = redact_secrets(text)[0]
-            key = (stored_text, row.get("project") or None)
-            if kept_texts[key] <= 0:
-                key = (stored_text, None)
-            if kept_texts[key] > 0:
-                kept_texts[key] -= 1
-                continue
         meta: dict = {"agent": agent}
         # Propagate role and timestamp from the archive entry where available,
         # mirroring the metadata reconstruction used by reconcile().
@@ -2300,7 +2439,9 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         "cleared": cleared,
         "readded": readded,
         "kept_hidden": sum(r["hidden"] for r in kept),
-        "reindexed_ok": failed == 0,
+        "failed": failed,
+        "unclear_hidden": unclear,
+        "reindexed_ok": failed == 0 and not unclear,
     }
 
 

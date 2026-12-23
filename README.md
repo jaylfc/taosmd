@@ -806,7 +806,7 @@ The environment variable and config key reach every stage that resolves its URL 
 
 | Method | Path | Request | Response |
 |--------|------|---------|----------|
-| `GET` | `/health` | (none) | `{"status": "ok", "version": <str>, "capabilities": [<str>], "sealing": <str>, "sealing_redacted": <bool>, "vectors": <str>}`; `vectors` is `on`, `reindex_needed`, `rebuild_unfinished`, `off` (vectors are disabled, or the last one could not be made or was refused) or `unknown` (no store open yet, or a remote embedder that was not asked yet) |
+| `GET` | `/health` | (none) | `{"status": "ok", "version": <str>, "capabilities": [<str>], "sealing": <str>, "sealing_redacted": <bool>, "vectors": <str>}`; `vectors` is `on`, `hidden_unclear` (turns were left out of vector search because they have the words of a memory hidden by an early version, see `GET /stats`), `reindex_needed`, `rebuild_unfinished`, `off` (vectors are disabled, or the last one could not be made or was refused) or `unknown` (no store open yet, or a remote embedder that was not asked yet) |
 | `GET` | `/version` | (none) | `{"version", "commit", "commit_source", "built_at", "built_at_source", "capabilities"}` |
 | `POST` | `/ingest` | `{"text": str, "agent": str, "project"?: str, "timestamp"?: number\|str, "role"?: str, "source_id"?: str, "session_id"?: str, "turn_index"?: int, "session_date"?: str}` | `{"archived": int, "agent": str, "project": str\|null, "data_dir": str, ...}` (adds `"vector_failures": int` and `"degraded": true` when the embedder fails). A `timestamp` that is not a number or an offset-aware ISO-8601 string is a `400`. A `session_id` over 200 characters or with control characters is left out of the stored turn, so session expansion cannot find it. A retried `source_id` on the same shelf reports a duplicate and writes nothing new. |
 | `POST` | `/ingest/batch` | `{"items": [{"text": str, "id"?: str, "metadata"?: obj}], "agent": str, "project"?: str}` | `{"ingested": int, "skipped": int, ...}` |
@@ -819,7 +819,7 @@ The environment variable and config key reach every stage that resolves its URL 
 | `POST` | `/pending/resolve` | `{"id": str, "decision": "accept"\|"reject"\|"modify", "note"?: str}` | `{"ok": bool, "applied_kg": bool, "resolution": str}` |
 | `GET` / `POST` | `/controls` | GET: (none); POST `{"preset": id}` or `{"values": {control: value}}` | GET `{"settings", "schema"}`; POST `{"settings", "errors"}`. Any rejected value makes the POST a `400` with the same body, and the valid values in it are still saved; an unknown preset or empty body is a `400` with `{"error"}` |
 | `GET` / `POST` | `/generator-profile` | `GET ?agent=`; `POST {"profile_id": str, "agent"?: str}` | `{"profiles", "active", "scope"}` |
-| `GET` | `/stats` | `?scope=` | dashboard overview counts plus a `stores` block with per-store counts (`kg`, `vector`, `archive`, `catalog`, `crystals`), and `sealing`: secrets blanked for good, when last, keys waiting for a re-wrap |
+| `GET` | `/stats` | `?scope=` | dashboard overview counts plus a `stores` block with per-store counts (`kg`, `vector`, `archive`, `catalog`, `crystals`), and `sealing`: secrets blanked for good, when last, keys waiting for a re-wrap, and `vectors`: `{"state", "unclear_hidden", "agents": {name: count}, "message"}`, the turns left out of vector search because they cannot be told from a memory hidden by an early version (number and agents follow `?scope=`; `message` says what to do and is empty at 0) |
 | `GET` | `/memories` | `?scope=&limit=` | `{"memories": [...]}` (recent memories) |
 | `GET` | `/graph` | `?limit=&as_of=` | knowledge-graph nodes and edges, optionally as of a past time |
 | `GET` | `/graph/activations` | `?since=&window=&limit=` | recently touched graph entities |
@@ -938,6 +938,8 @@ taosmd reconcile --check          # dry-run: report missing counts without modif
 ```
 
 `--check` exits non-zero when any turn is missing, so you can run it from a cron health-check. The repair path re-adds only turns that are genuinely absent; it never resurrects turns that were intentionally superseded by a correction. Safe to run after a crash or periodically via cron.
+
+A memory hidden by an early version does not record which archived turn it came from. If several turns have its words and there are not rows for all of them, `reconcile` and `reindex` add none of them and print how many were left out (`unclear_hidden`). They stay in the archive. To bring them back, find the hidden row with `taosmd supersede --list-hidden`, restore it, then run `taosmd reindex` again.
 
 ### Review pending decisions
 

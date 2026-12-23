@@ -67,14 +67,17 @@ _AGENT_SQL = (
 #: Stores open in this process, for :func:`process_vector_state`.
 _OPEN_STORES: weakref.WeakSet = weakref.WeakSet()
 _OPEN_STORES_LOCK = threading.Lock()
-_VECTOR_STATES = ("on", "unknown", "reindex_needed", "rebuild_unfinished", "off")
+_VECTOR_STATES = (
+    "on", "unknown", "hidden_unclear", "reindex_needed", "rebuild_unfinished", "off",
+)
 
 
 def process_vector_state() -> str:
     """Worst vector state of any store open in this process, or ``unknown``.
 
     One of ``on``, ``unknown`` (a remote embedder that was not asked yet),
-    ``reindex_needed`` (some rows are from another embedder),
+    ``hidden_unclear`` (turns were left out because they cannot be told from a
+    hidden memory), ``reindex_needed`` (some rows are from another embedder),
     ``rebuild_unfinished`` (a reindex was interrupted) and ``off`` (vectors are
     disabled, or the last one could not be made or was refused). The word
     only, because it feeds the unauthenticated ``GET /health``.
@@ -1434,7 +1437,9 @@ class VectorMemory:
             )
             if json.loads(r["value"])["pending"]
         ]
-        if agents or untagged:
+        if self.unclear_hidden():
+            self._repair_state = "hidden_unclear"
+        if agents or untagged or self._filled_under is not None:
             self._repair_state = "reindex_needed"
         if pending:
             self._repair_state = "rebuild_unfinished"
@@ -1804,13 +1809,37 @@ class VectorMemory:
     def reindex_needed(self, agent: str) -> dict:
         """What :func:`taosmd.api.reindex` would repair for ``agent``.
 
-        ``{"other_length": rows from another embedder, "unfinished": bool}``.
+        ``{"other_length": rows from another embedder, "unfinished": bool,
+        "unclear_hidden": turns the last writing run left out as unclear}``.
         """
         state = self._read_meta(f"reindex:{agent}")
         return {
             "other_length": self._other_length_agents()[0].get(agent, 0),
             "unfinished": bool(state and json.loads(state)["pending"]),
+            "unclear_hidden": self.unclear_hidden().get(agent, 0),
         }
+
+    def unclear_hidden(self) -> dict[str, int]:
+        """``{agent: turns left out of vector search as unclear}``."""
+        return {
+            r["key"].partition(":")[2]: int(r["value"])
+            for r in self._conn.execute(
+                "SELECT key, value FROM store_meta WHERE key LIKE 'unclear:%'"
+            )
+        }
+
+    def set_unclear_hidden(self, agent: str, count: int) -> None:
+        """Remember how many of ``agent``'s turns are left out as unclear."""
+        if count == self.unclear_hidden().get(agent, 0):
+            return
+        if count:
+            self._write_meta(f"unclear:{agent}", str(count))
+        else:
+            self._conn.execute("DELETE FROM store_meta WHERE key = ?", (f"unclear:{agent}",))
+        self._conn.commit()
+        if self._repair_state == "hidden_unclear":
+            self._repair_state = "on"
+        self._report_unfinished(announce=False)
 
     def _row_lengths(self, skip_agent: str | None = None):
         """Yield the length of each readable stored vector, oldest first.
@@ -2016,19 +2045,120 @@ class VectorMemory:
 
     def _rows_that_stay(self, agent: str) -> list[dict]:
         """The rows a reindex embeds where they are: every hidden one, and
-        visible ones with the text of a hidden row that records neither archive
-        id nor project. Which archived turn such a row belongs to cannot be
-        told, so clearing its twin could bring the wrong one back.
+        visible ones with the text (and project, when it records one) of a
+        hidden row that has no archive id. Which archived turn such a hidden row
+        belongs to cannot be told from it, so a visible twin is never cleared.
+        When an old row of that text records no project, every visible row with
+        the text stays, whatever its project. So does a visible row that records
+        none; :meth:`settle_visible` then looks up its project.
         """
         rows = self._rows_of(agent, "valid_to IS NOT NULL")
-        unclear = {r["text"] for r in rows if r["span"] is None and r["project"] is None}
-        if unclear:
-            rows += self._rows_of(
+        old = {(r["text"], r["project"]) for r in rows if r["span"] is None}
+        if old:
+            visible = self._rows_of(
                 agent,
                 "valid_to IS NULL AND text IN (SELECT value FROM json_each(?))",
-                json.dumps(sorted(unclear)),
+                json.dumps(sorted({text for text, _ in old})),
             )
+            any_project = {text for text, project in old if project is None}
+            any_project |= {r["text"] for r in visible if r["project"] is None}
+            rows += [
+                r for r in visible
+                if r["text"] in any_project or (r["text"], r["project"]) in old
+            ]
         return rows
+
+    def settle_visible(self, agent: str, turns: list[tuple[int, str, str | None]]) -> int:
+        """Give visible rows without a project theirs back, after a reindex
+        cleared the others. Without one, a row is found from every project.
+
+        ``turns`` are the agent's archived turns as ``(archive id, stored text,
+        project)``. A row with an archive id gets the project of that turn. One
+        without gets a project only when a single one still has a turn of its
+        text that no other row stands for. Otherwise nothing says whose it is
+        and it is deleted: the caller adds the turns that were certainly not
+        hidden again and reports the others. When the hidden row records no
+        project either, no turn is certain, and the row stays as it is.
+
+        With the projects known, a visible row whose turn was certainly not
+        hidden need not stay either. It is deleted, and the caller adds the turn
+        again with its archive id.
+
+        Returns how many rows were deleted.
+        """
+        self._begin()
+        try:
+            label, drop = self._settle(self._rows_of(agent, "TRUE"), turns)
+            self._conn.executemany(
+                "UPDATE vector_memory SET metadata_json = "
+                "json_set(metadata_json, '$.project', ?) WHERE id = ?",
+                label,
+            )
+            self._conn.executemany(
+                "DELETE FROM vector_memory WHERE id = ?", [(i,) for i in sorted(drop)]
+            )
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+        self._bm25_dirty = True
+        self._spans.clear()
+        return len(drop)
+
+    def rows_after_settling(
+        self, agent: str, turns: list[tuple[int, str, str | None]]
+    ) -> list[dict]:
+        """The rows a reindex would keep, for a dry run. Changes nothing."""
+        rows = self._rows_that_stay(agent)
+        _, drop = self._settle(rows, turns)
+        return [r for r in rows if r["id"] not in drop]
+
+    @staticmethod
+    def _settle(
+        rows: list[dict], turns: list[tuple[int, str, str | None]]
+    ) -> tuple[list[tuple[str, int]], set[int]]:
+        """What :meth:`settle_visible` does to ``rows``: ``(project, row id)``
+        pairs to write, and the ids to delete. Sets the projects in ``rows``.
+        """
+        old = [r for r in rows if r["span"] is None]
+        hidden = {(r["text"], r["project"]) for r in old if r["hidden"]}
+        texts = {text for text, _ in hidden}
+        known = {r["span"] for r in rows}
+        project_of = {span: project for span, _, project in turns}
+        # Turns per text and project that no labelled row stands for.
+        left: dict[str, Counter] = {text: Counter() for text in texts}
+        for span, text, project in turns:
+            if text in texts and span not in known:
+                left[text][project] += 1
+        for r in old:
+            if r["text"] in texts and r["project"] is not None:
+                left[r["text"]][r["project"]] -= 1
+        label: list[tuple[str, int]] = []
+        drop: set[int] = set()
+        for r in rows:
+            if r["hidden"] or r["project"] is not None or r["text"] not in texts:
+                continue
+            if r["span"] is not None:
+                r["project"] = project_of.get(r["span"])
+            else:
+                possible = list(+left[r["text"]])
+                if len(possible) != 1:
+                    if (r["text"], None) not in hidden:
+                        drop.add(r["id"])
+                    continue
+                r["project"] = possible[0]
+                left[r["text"]][possible[0]] -= 1
+            if r["project"] is not None:
+                label.append((r["project"], r["id"]))
+        # The turns :func:`taosmd.api._hidden_turns` will not hold back.
+        old = [r for r in old if r["id"] not in drop]
+        together = {r["text"] for r in old if r["project"] is None}
+        drop |= {
+            r["id"] for r in old
+            if not r["hidden"] and r["text"] in texts and r["text"] not in together
+            and (r["text"], r["project"]) not in hidden
+        }
+        return label, drop
 
     def _rows_of(self, agent: str, where: str, *params) -> list[dict]:
         out = []
