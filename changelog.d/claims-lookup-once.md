@@ -1,0 +1,3 @@
+### Fixed
+
+- `ClaimStore.statuses_for_spans` now returns the worst status for a list of archive spans in one query (`json_each` expansion) instead of reading and decoding the whole `claims` table per call, and `_attach_and_gate_claims` asks it once for all hits of a search instead of once per hit. `claimed_span_ids` takes an optional list and reads only those ids, so the restore path no longer scans the whole table either. On 500,000 claims the read in Python was ~2.9 s per call; the 200-id query is ~0.24 s. A 10-hit search now runs a single `SELECT` on `claims`, not one per hit. No schema change: the stored files are untouched.

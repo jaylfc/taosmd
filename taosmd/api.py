@@ -675,7 +675,7 @@ async def _unchecked_spans(claims, span_ids: list[int], call: str) -> set[int] |
     from taosmd.claims.extract import regex_extractor_id  # noqa: PLC0415
 
     try:
-        left = set(span_ids) - await claims.claimed_span_ids()
+        left = set(span_ids) - await claims.claimed_span_ids(list(span_ids))
         return left - await claims.covered_span_ids(
             regex_extractor_id(), "claims", sorted(left)
         )
@@ -1318,10 +1318,18 @@ async def _attach_and_gate_claims(
         return hits
     from taosmd.claims.gate import apply_claims_gate  # noqa: PLC0415
 
-    for h in hits:
-        span = (h.get("metadata") or {}).get("archive_span_id")
-        spans = [span] if isinstance(span, int) else []
-        h["claim_status"] = await claim_store.status_for_spans(spans)
+    span_lists = [
+        [(h.get("metadata") or {}).get("archive_span_id")]
+        if isinstance((h.get("metadata") or {}).get("archive_span_id"), int)
+        else []
+        for h in hits
+    ]
+    all_spans = sorted({s for spans in span_lists for s in spans})
+    status_by_span: dict[int, str] = {}
+    if all_spans:
+        status_by_span = await claim_store.statuses_for_spans(all_spans)
+    for h, spans in zip(hits, span_lists):
+        h["claim_status"] = status_by_span.get(spans[0]) if spans else None
         h["score"] = h.get("confidence", 0.0)
     gated = apply_claims_gate(hits, mode=mode)
     for h in gated:
