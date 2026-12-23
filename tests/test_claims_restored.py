@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sqlite3
@@ -743,3 +744,88 @@ def test_an_error_in_the_pass_does_not_stop_the_stores_opening(install, monkeypa
     install.open()
     assert _stats(install) == 1
     assert len(_warnings(caplog, "open: the claims store cannot be read")) == 1
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_a_turn_sent_again_while_it_is_embedded_gets_one_vector(install, monkeypatch, batch):
+    """The second one comes from another process: own connections, own locks."""
+
+    async def _send():
+        if batch:
+            items = [{"id": "s1", "text": _FACT}]
+            return await api.ingest_batch(items, agent="a", data_dir=install.data)
+        turn = {"role": "user", "content": _FACT, "source_id": "s1"}
+        return await api.ingest(turn, agent="a", data_dir=install.data)
+
+    async def _both():
+        first = await api._ensure_stores(install.data)
+        started, go = asyncio.Event(), asyncio.Event()
+        embed = first["vector"]._embed_row
+
+        async def _slow(text):
+            started.set()
+            await go.wait()
+            return await embed(text)
+
+        monkeypatch.setattr(first["vector"], "_embed_row", _slow)
+        task = asyncio.create_task(_send())
+        await started.wait()
+        monkeypatch.setattr(api, "_stores_cache", {})
+        monkeypatch.setattr(api, "_ingest_locks", {})
+        try:
+            await asyncio.wait_for(_send(), 30)
+            seen_early = _spans_of(first)
+        finally:
+            go.set()
+            await task
+        after = _spans_of(first)
+        for stores in (first, *api._stores_cache.values()):
+            await stores["vector"].close()
+            await stores["archive"].close()
+        api._stores_cache.clear()
+        return seen_early, after
+
+    seen_early, after = run(_both())
+    assert len(seen_early) == 1, "the second one did not repair the turn"
+    assert after == seen_early
+    assert (_archived(install), _claims(install)) == (1, 1)
+
+
+def _spans_of(stores):
+    rows = stores["vector"]._conn.execute("SELECT metadata_json FROM vector_memory")
+    return [json.loads(r["metadata_json"])["archive_span_id"] for r in rows]
+
+
+def test_a_turn_that_has_its_claims_is_no_failure_later_in_the_call(install, monkeypatch):
+    first = {"role": "user", "content": _FACT, "source_id": "s1"}
+    tries = []
+    write = ClaimStore.add_turn
+
+    async def _second_fails(self, *args, **kwargs):
+        tries.append(args)
+        if len(tries) > 1:
+            raise sqlite3.OperationalError("database is locked")
+        return await write(self, *args, **kwargs)
+
+    async def _no_vector(text):
+        return []
+
+    monkeypatch.setattr(ClaimStore, "add_turn", _second_fails)
+    monkeypatch.setattr(install.vmem(), "_embed_row", _no_vector)
+    result = install.ingest([first, "Bob uses Rust.", first])
+    assert result["claim_failures"] == 1
+    assert _stats(install) == 1
+
+
+def test_reindex_counts_turns_whose_claims_cannot_be_looked_up(install, monkeypatch):
+    install.ingest(_FACT)
+    install.ingest(_NO_FACT)
+
+    async def _broken(self, *args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(ClaimStore, "claimed_span_ids", _broken)
+    monkeypatch.setattr(ClaimStore, "add_turn", _broken)
+    result = install.reindex()
+    assert (result["claim_failures"], result["reindexed_ok"]) == (2, True)
+    assert _stats(install) == 2

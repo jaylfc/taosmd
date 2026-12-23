@@ -455,7 +455,7 @@ async def close_stores(data_dir=None) -> int:
     return len({stores["real_dir"] for _, stores in entries})
 
 
-async def _add_vector(vmem, text: str, meta: dict) -> int:
+async def _add_vector(vmem, text: str, meta: dict, since=None) -> int:
     """``vmem.add``, with a refused vector reported as -1.
 
     The archive row is already written by now, so the caller carries on.
@@ -463,7 +463,7 @@ async def _add_vector(vmem, text: str, meta: dict) -> int:
     from taosmd.vector_memory import StoreModeMismatch  # noqa: PLC0415
 
     try:
-        return await vmem.add(text, metadata=meta)
+        return await vmem.add(text, metadata=meta, since=since)
     except StoreModeMismatch as exc:
         logger.warning("taosmd: vector not written: %s", exc)
         return -1
@@ -747,6 +747,8 @@ class _ClaimsStep:
         claims = self.stores.get("claims")
         if claims is None or not isinstance(span_id, int) or span_id < 0:
             return True
+        if span_id in self.done:  # a retry of a turn from this same call
+            return True
         if not self.failures:
             try:
                 self.restored += await _write_turn_claims(claims, span_id, text, self.call)
@@ -848,6 +850,7 @@ async def _retry_turn(
     vmem = stores["vector"]
     if vmem.vectors_disabled or vmem._write_refused:
         return None
+    since = vmem.rows_from_now(agent)
     if span_id in vmem.archived_rows(agent, fresh=True):
         return None
     row = stores["archive"]._conn.execute(
@@ -861,7 +864,7 @@ async def _retry_turn(
     if not _may_add_vector(vmem, agent, data):
         return None
     meta = _turn_meta(data, agent, row["project"], source_id, span_id)
-    return await _add_vector(vmem, text, meta)
+    return await _add_vector(vmem, text, meta, since)
 
 
 @_holds_stores
@@ -1022,6 +1025,7 @@ async def ingest(
                         duplicate_vector_id = existing.get("id")  # vector row
                 continue
 
+            since = stores["vector"].rows_from_now(agent)
             span_id = await stores["archive"].record(
                 "conversation",
                 item,
@@ -1040,7 +1044,7 @@ async def ingest(
             # archive span. Stored unverified; the verify-pass checks them async.
             # Before the vector, as in ingest_batch.
             await claims_step.add(span_id, text)
-            if await _add_vector(stores["vector"], text, meta) == -1:
+            if await _add_vector(stores["vector"], text, meta, since) == -1:
                 vector_failures += 1
 
     await claims_step.restore_pending()
@@ -1150,6 +1154,7 @@ async def ingest_batch(
     skipped = 0
     vector_failures = 0
     claims_step = _ClaimsStep(stores, agent, "ingest_batch")
+    since = stores["vector"].rows_from_now(agent)
     for item in items:
         raw_text = item["text"]
         sid = item.get("id")
@@ -1223,7 +1228,7 @@ async def ingest_batch(
             seen.add(sid)
             skipped += 1
             continue
-        stored = await _add_vector(stores["vector"], text, meta) != -1
+        stored = await _add_vector(stores["vector"], text, meta, since) != -1
         if not stored:
             vector_failures += 1
         if earlier is not None:
@@ -2645,9 +2650,10 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
     vmem.set_unclear_hidden(agent, unclear)
 
     claims_step = _ClaimsStep(stores, agent, "reindex")
-    unchecked = await _unchecked_spans(
-        stores.get("claims"), [row["id"] for _, row in archive_turns], "reindex"
-    ) or set()
+    spans = [row["id"] for _, row in archive_turns]
+    unchecked = await _unchecked_spans(stores.get("claims"), spans, "reindex")
+    if unchecked is None:  # try them all, so that a failure is counted
+        unchecked = set(spans)
 
     readded = failed = 0
     for data, row in reversed(archive_turns):  # oldest first, as ingested

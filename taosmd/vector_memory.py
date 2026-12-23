@@ -451,6 +451,27 @@ def _onnx_declared_output_dim(model_dir: str) -> int | None:
     return dim or None
 
 
+class _RowsFromNow:
+    """The rows an agent got since this was made, read a few at a time."""
+
+    def __init__(self, conn, agent: str):
+        self._conn, self._agent = conn, agent
+        self._last = conn.execute("SELECT MAX(id) FROM vector_memory").fetchone()[0] or 0
+        self._spans: dict[int, int] = {}
+
+    def row_of(self, span: int | None) -> int | None:
+        """The new row of the archived turn ``span``, hidden or not."""
+        for row_id, new in self._conn.execute(
+            "SELECT id, json_extract(metadata_json, '$.archive_span_id') "
+            f"FROM vector_memory WHERE id > ? AND {_AGENT_SQL} = ? ORDER BY id",
+            (self._last, self._agent),
+        ):
+            self._last = row_id
+            if new is not None:
+                self._spans[new] = row_id
+        return self._spans.get(span)
+
+
 class VectorMemory:
     """SQLite-backed vector store with pluggable embeddings.
 
@@ -2267,6 +2288,10 @@ class VectorMemory:
         self._spans[agent] = (last, spans)
         return spans
 
+    def rows_from_now(self, agent: str) -> _RowsFromNow:
+        """What is added for ``agent`` from now on; see :meth:`add`."""
+        return _RowsFromNow(self._conn, agent)
+
     def _row_of_rebuilt_turn(self, metadata: dict) -> int | None:
         """The row that already holds this archived turn, if a reindex added it.
 
@@ -2324,7 +2349,9 @@ class VectorMemory:
         arr = np.asarray(vector, dtype="<f4")
         return base64.b64encode(arr.tobytes()).decode("ascii"), len(vector)
 
-    async def add(self, text: str, metadata: dict | None = None) -> int:
+    async def add(
+        self, text: str, metadata: dict | None = None, *, since: _RowsFromNow | None = None
+    ) -> int:
         """Add a text passage with its embedding. Returns row ID.
 
         Raises StoreModeMismatch, writing nothing, if the vector's length
@@ -2334,6 +2361,11 @@ class VectorMemory:
         ``degrade_on_mismatch`` that turns vectors off instead). Returns -1
         while vectors are disabled or the text could not be embedded, and the
         existing row's id for an archived turn that a reindex already added.
+
+        Embedding takes time, and another process may add the same archived turn
+        meanwhile. Pass ``since`` (:meth:`rows_from_now`, taken before the turn
+        was archived or was found without a row) and that row's id is returned
+        instead of adding a second one.
         """
         if self.vectors_disabled:
             return -1
@@ -2355,6 +2387,8 @@ class VectorMemory:
                 self._refuse_moved()
                 return -1
             existing = self._row_of_rebuilt_turn(metadata)
+            if existing is None and since is not None:
+                existing = since.row_of(metadata.get("archive_span_id"))
             if existing is not None:
                 self._conn.rollback()
                 return existing

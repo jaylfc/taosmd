@@ -159,6 +159,7 @@ def test_covered_span_ids_with_more_ids_than_one_statement_takes(tmp_path):
         "extracted_at": 1.0, "claims_found": 0, "claims_new": 0,
         "claims_matched": 0, "target": "claims",
     }))
-    s._conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+    if hasattr(s._conn, "setlimit"):  # Python 3.11
+        s._conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
     assert asyncio.run(s.covered_span_ids("regex@1", "claims", list(range(2000)))) == {1500}
     asyncio.run(s.close())
