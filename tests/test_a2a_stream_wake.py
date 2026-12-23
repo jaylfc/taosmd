@@ -143,10 +143,15 @@ def bus(tmp_path, monkeypatch):
             if hasattr(archive, "a2a_written"):
                 archive.a2a_written.bump()
             time.sleep(0.02)
+        left = [
+            t for t in set(threading.enumerate()) - before
+            if t.is_alive() and "process_request" in t.name
+        ]
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=5)
         httpd.service_loop.close()
+    assert not left, "a stream did not end after its client left"
 
 
 def _module_time(**changes):

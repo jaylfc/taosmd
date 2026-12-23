@@ -3375,7 +3375,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                         keepalive()
                     position = max([position, *(m["ts"] for m in new_msgs)])
                     time.sleep(1.0)
-                quiet_until = time.monotonic()
+                last_write = float("-inf")
                 while True:
                     # Asked for every time: a store can be closed and reopened.
                     signal = runner.run(service.a2a_write_signal(data_dir=data_dir))
@@ -3396,14 +3396,15 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     # By the clock, not by the wake: a keepalive must not tell
                     # that something was written to a channel this client may
                     # not read.
-                    if not sent and time.monotonic() >= quiet_until:
+                    if not sent and time.monotonic() - last_write >= _STREAM_CHECK_SECONDS:
                         keepalive()
                         sent = True
                     if sent:
-                        quiet_until = time.monotonic() + _STREAM_CHECK_SECONDS
+                        last_write = time.monotonic()
                     position = page["position"]
                     if not page["more"]:
-                        signal.wait(seen, max(0.0, quiet_until - time.monotonic()))
+                        quiet = time.monotonic() - last_write
+                        signal.wait(seen, max(0.0, _STREAM_CHECK_SECONDS - quiet))
             except (BrokenPipeError, ConnectionResetError, OSError):
                 # Client disconnected; exit the thread cleanly.
                 return
