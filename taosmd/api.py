@@ -2217,7 +2217,7 @@ def _settling(turns: list[tuple[dict, dict]]) -> list[tuple[int, str, str | None
 
 
 def _hidden_turns(
-    turns: list[tuple[dict, dict]], rows: list[dict]
+    turns: list[tuple[dict, dict]], rows: list[dict], texts: dict[int, str] | None = None
 ) -> tuple[set[int], int]:
     """Which archived turns must not be added, because of old hidden rows.
 
@@ -2230,13 +2230,16 @@ def _hidden_turns(
     keeps them), but a row that records one still covers only a turn of it.
 
     ``turns`` are the agent's archived turns as ``(data, index row)`` and
-    ``rows`` its vector rows (``VectorMemory._rows_of``).
+    ``rows`` its vector rows (``VectorMemory._rows_of``). ``texts`` keeps the
+    stored words per archive id from one call to the next: working them out for
+    many turns takes seconds.
 
     Returns ``(blocked, unclear)``: the archive ids that must not be added, and
     how many of them no old row can stand for.
     """
     from collections import Counter  # noqa: PLC0415
 
+    texts = {} if texts is None else texts
     blocked: set[int] = set()
     unclear = 0
     old = [r for r in rows if r["span"] is None]
@@ -2250,7 +2253,9 @@ def _hidden_turns(
     for data, row in turns:
         if row["id"] in known:
             continue
-        text = _stored_text(data)
+        text = texts.get(row["id"])
+        if text is None:
+            text = texts[row["id"]] = _stored_text(data)
         key = (text, row.get("project") or None)
         if text in together or key in hidden:
             blocked.add(row["id"])
@@ -2285,15 +2290,22 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
 
     **Supersede guard**
 
-    ``iter_entries(include_superseded=True)`` includes intentionally superseded
-    rows in the vector multiset, so a turn whose vector copy was soft-hidden by a
-    correction is counted as *present* and is not re-added. Corrected/stale
-    content is therefore never resurrected by reconcile.
+    The vector multiset includes intentionally superseded rows, so a turn whose
+    vector copy was soft-hidden by a correction is counted as *present* and is
+    not re-added. Corrected/stale content is therefore never resurrected by
+    reconcile.
 
     A hidden row of an early version records no archive id. When more turns
     have its words than there are rows for them, none of those turns is added
     and the surplus is reported as ``unclear_hidden`` (see
     :func:`_hidden_turns`).
+
+    **Others writing at the same time**
+
+    Adding takes time, and another process may store, hide or restore memories
+    meanwhile. Before each write the store is looked at again: a turn that has
+    its row by now, or whose words have an old row that changed since, is left
+    for the next run. ``unclear_hidden`` is counted again at the end.
 
     **Claims**
 
@@ -2324,7 +2336,8 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
             "vector_entries": int,  # entries in the vector store (incl. superseded)
             "missing": int,         # archive turns absent from the vector store,
                                     # not counting unclear ones
-            "readded": int,         # entries re-added (0 when repair=False)
+            "readded": int,         # entries this run re-added (0 when
+                                    # repair=False)
             "checked_ok": bool,     # True when missing and unclear_hidden are 0
             "unclear_hidden": int,  # turns left out because they cannot be told
                                     # from a memory hidden by an early version
@@ -2355,8 +2368,6 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
 
     from taosmd.archive import EVENT_CONVERSATION
 
-    since = _rows_from_now(vmem, agent)
-
     # --- Build archive multiset -----------------------------------------
     # Use a large limit; the archive index is an SQLite table so this is fast.
     rows = await archive.query(
@@ -2383,9 +2394,16 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
         archive_texts.append((text, data, row))
 
     # --- Build vector multiset (including superseded) -------------------
-    vector_counter: Counter[str] = Counter()
-    async for text, _meta in vmem.iter_entries(agent=agent, include_superseded=True):
-        vector_counter[text] += 1
+    # One read for everything below, and after the archive: ``add`` checks under
+    # the write lock that what was worked out from it still holds.
+    # Whether a reindex is unfinished comes first: one that begins after this read
+    # clears rows seen below, and must not be marked as done here.
+    needed = vmem.reindex_needed(agent)
+    attempt = needed.pop("attempt")
+    old_rows = vmem._rows_of(agent, "TRUE")
+    since = vmem.rows_from_now(agent, old_rows)
+    vector_counter: Counter[str] = Counter(r["text"] for r in old_rows)
+    have = {r["span"] for r in old_rows}
 
     # --- Compute missing (count-aware subtraction) ----------------------
     missing_counter: Counter[str] = archive_counter.copy()
@@ -2394,21 +2412,19 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
     missing: dict[str, int] = {t: c for t, c in missing_counter.items() if c > 0}
 
     # Texts with an old hidden row are counted turn by turn, not by text.
-    old_rows = vmem._rows_of(agent, "TRUE")
     hidden_texts = {r["text"] for r in old_rows if r["span"] is None and r["hidden"]}
-    blocked, unclear = _hidden_turns(
-        [(data, row) for _, data, row in archive_texts], old_rows
-    )
+    turns_of_agent = [(data, row) for _, data, row in archive_texts]
+    stored_texts: dict[int, str] = {}
+    blocked, unclear = _hidden_turns(turns_of_agent, old_rows, stored_texts)
     extra: dict[tuple, list[tuple[str, dict, dict]]] = {}
     if hidden_texts:
         from taosmd.secret_filter import redact_secrets  # noqa: PLC0415
 
-        spans = {r["span"] for r in old_rows}
         for text, data, row in archive_texts:
             stored = redact_secrets(text)[0]
             if stored in hidden_texts:
                 missing.pop(text, None)
-                if row["id"] not in spans and row["id"] not in blocked:
+                if row["id"] not in have and row["id"] not in blocked:
                     key = (stored, row.get("project") or None)
                     extra.setdefault(key, []).append((text, data, row))
         visible = Counter(
@@ -2422,7 +2438,6 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
     total_missing = sum(missing.values()) + sum(map(len, extra.values()))
 
     readded = 0
-    needed = vmem.reindex_needed(agent)
 
     # A reindex that was cut short left the hidden rows and took the visible
     # ones. A row without an archive id may then belong to another turn with the
@@ -2430,8 +2445,7 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
     # the rebuild stays unfinished: guessing could show a hidden memory again.
     unsure: set[str] = set()
     if repair and needed["unfinished"]:
-        have = vmem.archived_rows(agent, fresh=True)
-        unsure = {r["text"] for r in vmem._rows_of(agent, "TRUE") if r["span"] is None}
+        unsure = {r["text"] for r in old_rows if r["span"] is None}
         unsure &= {text for text, _, row in archive_texts if row.get("id") not in have}
 
     if repair and total_missing:
@@ -2445,8 +2459,6 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
         # Only turns whose archive id has no vector row: a repeated text may
         # have one for some of its turns. Of those the newest are the missing
         # ones, because a vector row without an archive id is an old one.
-        have = vmem.archived_rows(agent, fresh=True)
-        known = set(have.values())
         text_to_rows: dict[str, list[tuple[dict, dict]]] = {}
         for text, data, row in archive_texts:
             if row.get("id") not in have:
@@ -2491,18 +2503,21 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
             span_id = row.get("id")
             if isinstance(span_id, int) and span_id >= 0:
                 meta["archive_span_id"] = span_id
-            added_id = await _add_vector(vmem, text, meta, since)
-            if added_id != -1 and added_id not in known:
-                known.add(added_id)
+            if await _add_vector(vmem, text, meta, since) != -1:
                 readded += 1
 
     vector_total = sum(vector_counter.values())
     if repair and needed["unfinished"] and readded == total_missing and not unsure:
         # Every archived turn has a vector again: the cut-short reindex is done.
-        vmem.finish_reindex(agent, _last_span(rows))
-        needed["unfinished"] = False
+        needed["unfinished"] = not vmem.finish_reindex(agent, _last_span(rows), attempt)
     if repair:
-        vmem.set_unclear_hidden(agent, unclear)
+        def _count(rows: list[dict]) -> int:
+            return _hidden_turns(turns_of_agent, rows, stored_texts)[1]
+
+        # Once before the write lock: a row hidden meanwhile can need the stored
+        # words of many turns, and nobody can write while those are worked out.
+        _count(vmem._rows_of(agent, "TRUE"))
+        unclear = vmem.recount_unclear_hidden(agent, _count)
 
     # Claims do not depend on the vectors: hidden and unclear turns get theirs
     # too. They come last: a first run can take long, and what was found missing
@@ -2587,6 +2602,8 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
                                     # from a memory hidden by an early version
             "reindexed_ok": bool,   # True when every archived turn has a visible
                                     # row or a hidden one
+            "overtaken": True,      # only when another reindex of the agent began
+                                    # meanwhile and is not finished: run it again
             "claim_failures": int,  # only when above 0: turns added whose
                                     # claims could not be written
         }``
@@ -2664,7 +2681,7 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         }
 
     # --- Clear the agent's visible rows, then rebuild from the archive ---
-    kept, cleared = await vmem.begin_reindex(agent)
+    kept, cleared, attempt = await vmem.begin_reindex(agent)
     # Read again now that the old rows are gone: a turn another process stored
     # in between lost its vector to the clear and must be in this list. One it
     # stores from here on is matched by its archive id, so it is not doubled.
@@ -2721,8 +2738,19 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         else:
             readded += 1
 
-    if not failed:
-        vmem.finish_reindex(agent, _last_span([row for _, row in archive_turns]))
+    if failed:  # the rebuild stays unfinished, whoever began the last one
+        last = vmem.reindex_needed(agent)
+        overtaken = last["unfinished"] and last["attempt"] != attempt
+    else:
+        overtaken = not vmem.finish_reindex(
+            agent, _last_span([row for _, row in archive_turns]), attempt
+        )
+    if overtaken:
+        logger.warning(
+            "taosmd reindex: another reindex of agent %s began meanwhile and is not "
+            "finished. When it no longer runs, run reindex again.",
+            agent,
+        )
     _clear_pending(vmem, agent, claims_step.done, "reindex")
 
     result = {
@@ -2734,8 +2762,10 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         "kept_hidden": sum(r["hidden"] for r in kept),
         "failed": failed,
         "unclear_hidden": unclear,
-        "reindexed_ok": failed == 0 and not unclear,
+        "reindexed_ok": failed == 0 and not unclear and not overtaken,
     }
+    if overtaken:
+        result["overtaken"] = True
     if claims_step.failures:
         result["claim_failures"] = claims_step.failures
     return result

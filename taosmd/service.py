@@ -305,7 +305,8 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
 
     Returns ``{"agent", "archive_turns", "vector_before", "cleared", "readded",
     "failed", "unclear_hidden", "reindexed_ok"}``, plus ``claim_failures`` when
-    above 0. When ``check=True`` this is a
+    above 0 and ``overtaken`` when another reindex of the agent began meanwhile
+    and is not finished. When ``check=True`` this is a
     dry-run: ``cleared`` and ``readded`` are 0 and nothing is modified.
     """
     return await _api.reindex(agent=agent, data_dir=data_dir, check=check)
