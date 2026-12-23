@@ -11,6 +11,7 @@ import sqlite3
 import pytest
 
 from taosmd import api, cli, config, store_probe, sync_merge
+from taosmd.claims.store import ClaimStore
 from taosmd.collections import CollectionStore, ingest_folder
 from taosmd.vector_memory import StoreModeMismatch, VectorMemory
 
@@ -313,3 +314,24 @@ def test_the_command_line_shows_claim_failures(install, monkeypatch, docs, capsy
     assert "chunks_ingested=1 claim_failures=1 " in capsys.readouterr().out
     assert cli.main(["collections", "list"]) == 0
     assert "chunks=1 claim_failures=1 " in capsys.readouterr().out
+
+
+# -- one pending key that cannot be written ends the tries ------------------------
+
+
+def test_after_one_key_that_cannot_be_written_no_other_is_tried(install, monkeypatch, caplog):
+    _break_claims(monkeypatch, install)
+    vmem = install.vmem()
+    real, tries = vmem._write_meta, []
+
+    def _locked(key, value):
+        if key.startswith("claims_pending:"):
+            tries.append(key)
+            raise sqlite3.OperationalError("database is locked")
+        real(key, value)
+
+    monkeypatch.setattr(vmem, "_write_meta", _locked)
+    out = _batch(install, _FACT, "Bob uses Rust.", "Carol uses Go.")
+    assert (out["ingested"], out["claim_failures"]) == (3, 3)
+    assert len(tries) == 1
+    assert len(_warnings(caplog, "could not be remembered")) == 1

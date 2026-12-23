@@ -632,7 +632,8 @@ class _ClaimsStep:
 
     After the first failure the claims store is not tried again in the call,
     because every try can wait for the busy timeout. Each turn left without
-    claims is counted in ``failures`` and remembered in the vector store.
+    claims is counted in ``failures`` and remembered in the vector store, until
+    that write fails once too: ``reconcile`` finds the turns not remembered.
     """
 
     def __init__(self, stores: dict, agent: str, call: str):
@@ -640,7 +641,7 @@ class _ClaimsStep:
         self.agent = agent
         self.call = call
         self.failures = 0
-        self._unremembered = False  # warned once
+        self._unremembered = False  # a key could not be written: try no more
 
     async def add(self, span_id, text: str) -> bool:
         """Store the claims of archive turn ``span_id``. False if that failed."""
@@ -667,13 +668,14 @@ class _ClaimsStep:
                     self.call, exc,
                 )
         self.failures += 1
-        try:
-            self.stores["vector"].set_claims_pending(span_id, self.agent)
-        except sqlite3.Error as exc:
-            if not self._unremembered:
+        if not self._unremembered:
+            try:
+                self.stores["vector"].set_claims_pending(span_id, self.agent)
+            except sqlite3.Error as exc:
                 self._unremembered = True
                 logger.warning(
-                    "taosmd %s: a turn without claims could not be remembered (%s)",
+                    "taosmd %s: a turn without claims could not be remembered (%s); "
+                    "`taosmd reconcile` finds such turns",
                     self.call, exc,
                 )
         return False
