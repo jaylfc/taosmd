@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 # Patterns that indicate relationships
 # Subject pattern: anchored more tightly, 1 to 5 words before the verb
-_S = r"((?:[\w\-]+\s+){0,4}[\w\-]+)"
+_S = r"(?<![\w\-])((?:[\w\-]+\s+){0,4}[\w\-]+)"
 # Object pattern: everything after the verb until sentence end
 _O = r"([\w][\w\s\-]{1,50}?)"
 # Optional article
