@@ -452,24 +452,63 @@ def _onnx_declared_output_dim(model_dir: str) -> int | None:
 
 
 class _RowsFromNow:
-    """The rows an agent got since this was made, read a few at a time."""
+    """The rows an agent got since this was made, read a few at a time.
 
-    def __init__(self, conn, agent: str):
+    With ``scanned``, all rows of the agent as the caller read them
+    (:meth:`VectorMemory._rows_of`), it means since that read, and
+    :meth:`changed` tells whether the read still holds for a text.
+    """
+
+    def __init__(self, conn, agent: str, scanned: list[dict] | None = None):
         self._conn, self._agent = conn, agent
-        self._last = conn.execute("SELECT MAX(id) FROM vector_memory").fetchone()[0] or 0
+        self.scanned = scanned is not None
         self._spans: dict[int, int] = {}
+        self._new_texts: set[str] = set()  # of new rows without an archive id
+        self._old: dict[str, dict[int, bool]] = {}  # text: {row id: hidden}
+        if scanned is None:
+            self._last = conn.execute("SELECT MAX(id) FROM vector_memory").fetchone()[0] or 0
+            return
+        self._last = max((r["id"] for r in scanned), default=0)
+        for row in scanned:
+            if row["span"] is None:
+                self._old.setdefault(row["text"], {})[row["id"]] = row["hidden"]
 
-    def row_of(self, span: int | None) -> int | None:
-        """The new row of the archived turn ``span``, hidden or not."""
-        for row_id, new in self._conn.execute(
-            "SELECT id, json_extract(metadata_json, '$.archive_span_id') "
+    def _read_new(self) -> None:
+        for row_id, new, text in self._conn.execute(
+            "SELECT id, json_extract(metadata_json, '$.archive_span_id'), text "
             f"FROM vector_memory WHERE id > ? AND {_AGENT_SQL} = ? ORDER BY id",
             (self._last, self._agent),
         ):
             self._last = row_id
             if new is not None:
                 self._spans[new] = row_id
+            elif self.scanned:
+                self._new_texts.add(text)
+
+    def row_of(self, span: int | None) -> int | None:
+        """The new row of the archived turn ``span``, hidden or not."""
+        self._read_new()
         return self._spans.get(span)
+
+    def changed(self, text: str) -> bool:
+        """Whether a row of ``text`` without an archive id was added, removed,
+        hidden or restored since the scan. Which archived turns have no row was
+        worked out from those rows. ``text`` is as stored, so redacted."""
+        self._read_new()
+        if text in self._new_texts:
+            return True
+        old = self._old.get(text)
+        if not old:
+            return False
+        # By id: there is no index on text.
+        return old != {
+            row_id: bool(hidden)
+            for row_id, hidden in self._conn.execute(
+                "SELECT id, valid_to IS NOT NULL FROM vector_memory "
+                "WHERE id IN (SELECT value FROM json_each(?))",
+                (json.dumps(list(old)),),
+            )
+        }
 
 
 class VectorMemory:
@@ -1931,6 +1970,22 @@ class VectorMemory:
             self._repair_state = "on"
         self._report_unfinished(announce=False)
 
+    def recount_unclear_hidden(self, agent: str, count) -> int:
+        """Set the number of unclear turns to ``count(rows)`` and return it.
+
+        ``rows`` are all rows of ``agent`` (:meth:`_rows_of`), read under the
+        write lock: a number worked out from an earlier read could replace the
+        newer one of another process.
+        """
+        self._begin()
+        try:
+            number = count(self._rows_of(agent, "TRUE"))
+            self.set_unclear_hidden(agent, number)
+        finally:
+            if self._conn.in_transaction:  # the number was right already
+                self._conn.rollback()
+        return number
+
     def _row_lengths(self, skip_agent: str | None = None):
         """Yield the length of each readable stored vector, oldest first.
 
@@ -2288,9 +2343,10 @@ class VectorMemory:
         self._spans[agent] = (last, spans)
         return spans
 
-    def rows_from_now(self, agent: str) -> _RowsFromNow:
-        """What is added for ``agent`` from now on; see :meth:`add`."""
-        return _RowsFromNow(self._conn, agent)
+    def rows_from_now(self, agent: str, scanned: list[dict] | None = None) -> _RowsFromNow:
+        """What is added for ``agent`` from now on, or since its rows were read
+        as ``scanned``; see :meth:`add`."""
+        return _RowsFromNow(self._conn, agent, scanned)
 
     def _row_of_rebuilt_turn(self, metadata: dict) -> int | None:
         """The row that already holds this archived turn, if a reindex added it.
@@ -2365,7 +2421,9 @@ class VectorMemory:
         Embedding takes time, and another process may add the same archived turn
         meanwhile. Pass ``since`` (:meth:`rows_from_now`, taken before the turn
         was archived or was found without a row) and that row's id is returned
-        instead of adding a second one.
+        instead of adding a second one. When ``since`` was made from a scan, -1
+        is returned instead, also when the scan no longer holds for this text:
+        any other result is then a row this call added.
         """
         if self.vectors_disabled:
             return -1
@@ -2389,9 +2447,11 @@ class VectorMemory:
             existing = self._row_of_rebuilt_turn(metadata)
             if existing is None and since is not None:
                 existing = since.row_of(metadata.get("archive_span_id"))
+                if existing is None and since.scanned and since.changed(text):
+                    existing = -1
             if existing is not None:
                 self._conn.rollback()
-                return existing
+                return -1 if since is not None and since.scanned else existing
             self._claim_store(0 if self.late_interaction else self._encode(vector)[1])
             cursor = self._conn.execute(
                 "INSERT INTO vector_memory (text, embedding, metadata_json, created_at) VALUES (?, ?, ?, ?)",
@@ -3424,11 +3484,8 @@ class VectorMemory:
     ):
         """Yield (text, metadata_dict) tuples for stored entries.
 
-        Used by :func:`taosmd.api.reconcile` to enumerate the current vector
-        corpus (including superseded rows when ``include_superseded=True``) so
-        the reconcile logic can distinguish "truly absent" from "intentionally
-        superseded". Superseded rows count as *present* in the multiset; their
-        content is not re-added, so corrected/stale entries are never resurrected.
+        Used by :func:`taosmd.api.reindex` to count the current vector corpus
+        (including superseded rows when ``include_superseded=True``).
 
         When ``agent`` is given, only rows whose stored metadata ``agent`` field
         matches are returned. This mirrors the per-agent scope used by

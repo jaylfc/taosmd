@@ -29,6 +29,7 @@ from .test_reindex_repair import (  # noqa: F401 - install is a fixture
     _archive_only,
     _Client,
     _model_arrives,
+    _second_process,
     _set_marker,
     install,
     run,
@@ -244,15 +245,20 @@ def test_reconcile_does_not_count_a_turn_that_was_not_inserted(install, monkeypa
         "INSERT OR REPLACE INTO store_meta VALUES ('reindex:a', ?)", (json.dumps({"pending": True}),)
     )
     conn.commit()
-    _archive_only(install, "two")
-    row = conn.execute("SELECT id FROM vector_memory").fetchone()[0]
+    meta = _archive_only(install, "two")
+    other = _second_process(install)
+    vmem = install.vmem()
+    embed = vmem._embed_row
 
-    async def _already_there(vmem, text, meta, since=None):
-        return row
+    async def _another_process_is_faster(text):
+        await other.add(text, meta)
+        return await embed(text)
 
-    monkeypatch.setattr(api, "_add_vector", _already_there)
+    monkeypatch.setattr(vmem, "_embed_row", _another_process_is_faster)
     out = install.reconcile("a", repair=True)
+    run(other.close())
     assert (out["missing"], out["readded"], out["unfinished"]) == (1, 0, True)
+    assert len(_raw(install)) == 2
 
 
 # -- N3: a batch sent again while vectors are off ------------------------------
