@@ -247,7 +247,7 @@ def test_reconcile_does_not_count_a_turn_that_was_not_inserted(install, monkeypa
     _archive_only(install, "two")
     row = conn.execute("SELECT id FROM vector_memory").fetchone()[0]
 
-    async def _already_there(vmem, text, meta):
+    async def _already_there(vmem, text, meta, since=None):
         return row
 
     monkeypatch.setattr(api, "_add_vector", _already_there)

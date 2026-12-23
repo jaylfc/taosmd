@@ -11,7 +11,7 @@ import sqlite3
 
 import pytest
 
-from taosmd import api, cli, config, store_probe, sync_merge
+from taosmd import api, cli, config, store_probe, sync_merge, vector_memory
 from taosmd.claims.store import ClaimStore
 from taosmd.collections import CollectionStore, ingest_folder
 from taosmd.vector_memory import StoreModeMismatch, VectorMemory
@@ -828,4 +828,61 @@ def test_reindex_counts_turns_whose_claims_cannot_be_looked_up(install, monkeypa
     monkeypatch.setattr(ClaimStore, "add_turn", _broken)
     result = install.reindex()
     assert (result["claim_failures"], result["reindexed_ok"]) == (2, True)
+    assert _stats(install) == 2
+
+
+def test_a_retry_adds_no_vector_beside_a_hidden_row_of_the_same_words(install, monkeypatch):
+    """The hidden row has its own archive id: a batch archived the turn again."""
+    _send_failing(install, monkeypatch)
+    items = [{"id": "s1", "text": _FACT}]
+    run(api.ingest_batch(items, agent="a", data_dir=install.data))
+    ((row_id, _, _),) = _vector_rows(install)
+    run(install.vmem().supersede(row_id))
+    assert _send(install)["vector_id"] is None
+    assert install.found() == [] and len(_vector_rows(install)) == 1
+
+
+def test_a_retry_that_raises_does_not_stop_the_later_turns(install):
+    turns = [
+        {"role": "user", "content": "broken \ud800 text", "source_id": "s1"},
+        {"role": "user", "content": _FACT, "source_id": "s2"},
+    ]
+    with pytest.raises(UnicodeEncodeError):
+        install.ingest(turns)
+    assert _archived(install) == 1
+    out = install.ingest(turns)
+    assert (out["archived"], out["vector_failures"]) == (1, 1)
+    assert _archived(install) == 2 and install.found() == [_FACT]
+
+
+def test_a_turn_is_archived_when_the_vector_file_cannot_be_read(install, monkeypatch):
+    def _unreadable(*args):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(vector_memory, "_RowsFromNow", _unreadable)
+    assert install.ingest(_FACT)["archived"] == 1
+    assert _archived(install) == 1
+
+
+def test_reconcile_adds_no_row_beside_the_one_a_retry_added(install, monkeypatch):
+    _send_failing(install, monkeypatch)
+    vmem = install.vmem()
+    embed, calls = vmem._embed_row, []
+
+    async def _retried_meanwhile(text):
+        calls.append(text)
+        if len(calls) == 1:
+            await api.ingest(_TURN, agent="a", data_dir=install.data)
+        return await embed(text)
+
+    monkeypatch.setattr(vmem, "_embed_row", _retried_meanwhile)
+    install.reconcile(repair=True)
+    assert len(calls) == 2
+    assert len(_vector_rows(install)) == 1
+
+
+def test_a_restore_pass_ends_after_a_few_seconds(install, monkeypatch):
+    _leave_pending(install, monkeypatch, _FACT, "Bob uses Rust.", "Carol uses Go.")
+    monkeypatch.setattr(api, "_RESTORE_SECONDS", 0, raising=False)
+    install.open()
     assert _stats(install) == 2

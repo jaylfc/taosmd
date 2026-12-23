@@ -455,6 +455,16 @@ async def close_stores(data_dir=None) -> int:
     return len({stores["real_dir"] for _, stores in entries})
 
 
+def _rows_from_now(vmem, agent: str):
+    """``vmem.rows_from_now``, or None: a turn is archived whatever the state of
+    the vector file."""
+    try:
+        return vmem.rows_from_now(agent)
+    except sqlite3.Error as exc:
+        logger.warning("taosmd: the vector rows cannot be read (%s)", exc)
+        return None
+
+
 async def _add_vector(vmem, text: str, meta: dict, since=None) -> int:
     """``vmem.add``, with a refused vector reported as -1.
 
@@ -633,6 +643,7 @@ def _coerce_event_ts(value) -> float:
 # try to restore.
 _RESTORE_PER_CALL = 20
 _RESTORE_AT_OPEN = 200
+_RESTORE_SECONDS = 5  # a pass ends after the turn that takes it past this
 
 
 async def _write_turn_claims(claims, span_id: int, text: str, call: str) -> int:
@@ -675,6 +686,7 @@ async def _restore_pending(stores: dict, limit: int, call: str) -> None:
     Claims only, never a vector. A turn that fails again stays pending and ends
     the pass. Never raises: the caller's own work is done already.
     """
+    end = time.monotonic() + _RESTORE_SECONDS
     try:
         vmem, claims = stores["vector"], stores.get("claims")
         ids = [span for span, _ in vmem.claims_pending()[:limit]]
@@ -704,7 +716,9 @@ async def _restore_pending(stores: dict, limit: int, call: str) -> None:
                         text = ""
                     await _write_turn_claims(claims, span, text, call)
                     done.append(span)
-                    await asyncio.sleep(0)  # 200 turns can take seconds
+                    if time.monotonic() >= end:
+                        break  # the rest stays pending
+                    await asyncio.sleep(0)
         finally:
             vmem.clear_claims_pending(done)
     except Exception as exc:
@@ -850,7 +864,7 @@ async def _retry_turn(
     vmem = stores["vector"]
     if vmem.vectors_disabled or vmem._write_refused:
         return None
-    since = vmem.rows_from_now(agent)
+    since = _rows_from_now(vmem, agent)
     if span_id in vmem.archived_rows(agent, fresh=True):
         return None
     row = stores["archive"]._conn.execute(
@@ -863,6 +877,11 @@ async def _retry_turn(
     await claims_step.add(span_id, text)
     if not _may_add_vector(vmem, agent, data):
         return None
+    # A batch archives such a turn again. If that row was hidden, a retry must
+    # not show its words again; sending the batch again still does, on purpose.
+    for words in {text, _stored_text(data)}:
+        if vmem._rows_of(agent, "text = ? AND valid_to IS NOT NULL", words):
+            return None
     meta = _turn_meta(data, agent, row["project"], source_id, span_id)
     return await _add_vector(vmem, text, meta, since)
 
@@ -1003,10 +1022,15 @@ async def ingest(
                     )
             if existing is not None:
                 duplicate = True
-                if "vector_id" in existing:  # no visible row has the source_id
-                    new_id = await _retry_turn(
-                        stores, claims_step, agent, source_id, existing["archive_span_id"]
-                    )
+                if "vector_id" in existing:  # matched on the archive row
+                    try:
+                        new_id = await _retry_turn(
+                            stores, claims_step, agent, source_id, existing["archive_span_id"]
+                        )
+                    except Exception as exc:
+                        # The turn is archived. The later ones must be, too.
+                        logger.warning("taosmd ingest: a retry failed (%s)", exc)
+                        new_id = -1
                     if new_id == -1:
                         vector_failures += 1
                     else:
@@ -1025,7 +1049,7 @@ async def ingest(
                         duplicate_vector_id = existing.get("id")  # vector row
                 continue
 
-            since = stores["vector"].rows_from_now(agent)
+            since = _rows_from_now(stores["vector"], agent)
             span_id = await stores["archive"].record(
                 "conversation",
                 item,
@@ -1154,7 +1178,7 @@ async def ingest_batch(
     skipped = 0
     vector_failures = 0
     claims_step = _ClaimsStep(stores, agent, "ingest_batch")
-    since = stores["vector"].rows_from_now(agent)
+    since = _rows_from_now(stores["vector"], agent)
     for item in items:
         raw_text = item["text"]
         sid = item.get("id")
@@ -2331,6 +2355,8 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
 
     from taosmd.archive import EVENT_CONVERSATION
 
+    since = _rows_from_now(vmem, agent)
+
     # --- Build archive multiset -----------------------------------------
     # Use a large limit; the archive index is an SQLite table so this is fast.
     rows = await archive.query(
@@ -2465,7 +2491,7 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
             span_id = row.get("id")
             if isinstance(span_id, int) and span_id >= 0:
                 meta["archive_span_id"] = span_id
-            added_id = await _add_vector(vmem, text, meta)
+            added_id = await _add_vector(vmem, text, meta, since)
             if added_id != -1 and added_id not in known:
                 known.add(added_id)
                 readded += 1
