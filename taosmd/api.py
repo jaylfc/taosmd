@@ -910,25 +910,26 @@ async def ingest(
     Returns:
         ``{"archived": int, "agent": str, "project": str|None, "data_dir": str}`` where ``archived``
         is the count of turns that were archived (including empty/whitespace
-        turns). When a turn is a duplicate of an already-stored source_id,
-        nothing is written and the result additionally carries
+        turns). When a turn is a duplicate of an already-stored source_id, no
+        new archive row is written and the result additionally carries
         ``"duplicate": True`` and ``"archive_id"`` of the existing row. When
         several duplicates exist, only the first one found -- first in the
         items' order -- is reported.
         ``"vector_id"`` is always present when ``duplicate`` is reported: it
         holds the existing vector row's real id when that row is still
         visible (a TTL-expired row is still on disk, so its real id is
-        reported), and ``None`` when the vector row is hidden by supersede
-        (or no vector row exists -- an empty turn or a degraded store), in
-        which case the retained archive row is the dedup source. A retried
-        turn reports ``duplicate`` and writes nothing new -- no new archive
-        row, no new vector row -- even when the original turn was superseded:
-        supersede hides a turn but never deletes it (zero-loss), so the
-        retained archive row still carries its archive id and retrying it does
-        not resurrect the turn. An archive row that originated from
-        ``/ingest/batch`` is treated the same: ``ingest_batch`` stamps
-        ``source_id`` on the row, so ``ingest``'s dedup finds it by source_id
-        and reports the identical keys. ``source_id`` is validated
+        reported). A turn that was archived but has no vector row, visible or
+        hidden, is finished by the retry: its claims and its vector are made
+        from the archived turn, and ``"vector_id"`` is the new row. It is
+        ``None`` when the vector row is hidden by supersede, when the turn is
+        empty, while vectors are off (the retry then changes nothing), when
+        the vector write fails again (counted in ``vector_failures``), and
+        when an old row without an archive id has the same words (the retry
+        then makes the claims only). Supersede hides a turn but never deletes
+        it (zero-loss), so retrying a superseded turn does not resurrect it.
+        An archive row that originated from ``/ingest/batch`` and has a vector
+        row is found the same way and reports the identical keys; one without a
+        vector row is not found by its id. ``source_id`` is validated
         before the agent registry or any store is touched, so an invalid
         ``source_id`` raises before anything is written: no registry entry for
         a new agent and no store files. When one or more vector writes fail
@@ -1107,9 +1108,11 @@ async def ingest_batch(
         writes fail (embedder down), ``"vector_failures": int`` and
         ``"degraded": True`` are added: the items are safe in the archive but
         not searchable until :func:`reconcile` repairs the gap. An item sent
-        again with the same id, text and project is not archived again: only its
-        vector is tried, and it counts as ``ingested`` if that works, else as
-        ``skipped`` and in ``vector_failures``. When the claims of one or more
+        again with the same id, text and project is not archived again: its
+        claims and vector are tried, and it counts as ``ingested`` if the vector
+        is stored, else as ``skipped`` and in ``vector_failures``. When an old
+        row without an archive id has the same words, no vector is added: the
+        item is ``skipped`` and not a failure. When the claims of one or more
         items could not be written, ``"claim_failures": int`` (the number of
         items) is added. It changes neither ``ingested`` nor ``degraded``.
 

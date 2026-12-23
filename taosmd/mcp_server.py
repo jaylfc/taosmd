@@ -230,8 +230,9 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         ``turn_index`` and ``session_date`` place the turn in its session so
         ``memory_answer_context`` can show it with its neighbours and date.
         A retried turn is idempotent: repeating it reports ``duplicate`` and
-        writes nothing new, and a superseded turn is never resurrected --
-        supersede hides a turn but never deletes it (zero-loss).
+        archives nothing new; a turn that never got its vector gets it then. A
+        superseded turn is never resurrected -- supersede hides a turn but
+        never deletes it (zero-loss).
         Returns ``{"archived", "agent", "project", "data_dir"}``, plus
         ``"claim_failures"`` when the claims of a turn could not be written.
         """
