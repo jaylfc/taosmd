@@ -181,7 +181,8 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
     were hidden says nothing about other machines: from the peer it neither hides
     a local row nor replaces its metadata. The hide it was made for travels with
     its own row. A local row of that kind stays marked as one, until a peer's own
-    hide arrives for it: from then on it is hidden by that one, and passes it on.
+    hide arrives for it: from then on it is hidden by that one, since the time of
+    that one, and passes it on.
     """
     # Open local read-write, peer read-only via URI
     local_conn = sqlite3.connect(local_db_path)
@@ -296,6 +297,9 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
                             new_valid_to = valid_to
                         hid_this = True
                         if local_copied is not None:
+                            # The peer's own hide takes over, with its own time:
+                            # an earlier one could lose to an older restore elsewhere.
+                            new_valid_to = valid_to
                             new_metadata_json = _with_hide_of(new_metadata_json, metadata_json)
                 # else: only local has it or neither -> keep local_valid_to (which may be None)
 

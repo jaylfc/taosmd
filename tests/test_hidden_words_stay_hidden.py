@@ -461,6 +461,27 @@ def test_a_hide_by_hand_travels_on_through_a_machine_with_a_copied_one(install, 
     assert _valid_to(c, "p2") != [None]
 
 
+def test_a_hide_by_hand_travels_on_with_its_own_time(install, tmp_path):  # noqa: F811
+    """C restored the row after the hide that A copied and before the one on B."""
+    a, b, c = _copied_on_a(install, tmp_path)
+    _hide(install, 1)
+    install.reconcile(repair=True)
+    install.close()
+    now = time.time()
+    with sqlite3.connect(c) as conn:
+        conn.execute(
+            "INSERT INTO supersede_audit (row_id, at, reason, ref, caller) "
+            "VALUES (2, ?, 'restored', '', '')", (now + 100,),
+        )
+    conn.close()
+    with sqlite3.connect(b) as conn:
+        conn.execute("UPDATE vector_memory SET valid_to = ? WHERE id = 2", (now + 200,))
+    conn.close()
+    merge_vectors(str(a), str(b), peer_id="b")
+    merge_vectors(str(c), str(a), peer_id="a")
+    assert _valid_to(a, "p2") == _valid_to(c, "p2") == [now + 200]
+
+
 @pytest.mark.parametrize("hidden_again", [True, False])
 def test_words_said_again_after_a_copied_hide_reach_a_machine_without_them(
     install, tmp_path, hidden_again  # noqa: F811
