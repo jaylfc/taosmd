@@ -3343,14 +3343,19 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                         frame = f"id: {msg['id']}\n{frame}"
                     self.wfile.write(frame.encode("utf-8"))
                     if subscriber_agent is not None:
-                        runner.run(
-                            service.a2a_record_delivered(
-                                msg["id"],
-                                subscriber_agent,
-                                ts=time.time(),
-                                data_dir=data_dir,
+                        try:
+                            runner.run(
+                                service.a2a_record_delivered(
+                                    msg["id"],
+                                    subscriber_agent,
+                                    ts=time.time(),
+                                    data_dir=data_dir,
+                                )
                             )
-                        )
+                        except Exception:  # noqa: BLE001 - the message was sent
+                            logger.exception(
+                                "a2a stream: no delivered mark for message %s", msg["id"]
+                            )
                 self.wfile.flush()
                 return bool(readable)
 

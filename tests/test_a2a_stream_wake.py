@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+import sqlite3
 import statistics
 import threading
 import time
@@ -76,12 +77,12 @@ class Stream:
             return self._news.wait_for(done, timeout)
 
     def idle(self, timeout=10.0):
-        """Wait for the first pass that had nothing to send: from here on it waits."""
+        """Wait for a keepalive: a pass had nothing to send, from here on it waits."""
         assert self._until(lambda: self._keepalives, timeout), self.status
         return self
 
     def answer(self, timeout=10.0):
-        """The HTTP status, as soon as it is there."""
+        """The HTTP status, as soon as it is there. For messages use got() or count()."""
         self._until(lambda: self.status, timeout)
         return self.status
 
@@ -339,6 +340,20 @@ def test_only_bus_messages_wake_the_stream(bus, monkeypatch):
     assert len(reads) == 1, "a memory or a receipt woke the stream"
     bus.send("agentA", "general", body="now")
     assert stream.got("now")
+
+
+def test_a_failed_delivered_mark_does_not_end_the_stream(bus, monkeypatch, caplog):
+    async def broken(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(service, "a2a_record_delivered", broken)
+    stream = bus.stream(thread="general", token=_token(ALICE)).idle()
+    bus.send("agentA", "general", body="first")
+    assert stream.got("first")
+    bus.send("agentA", "general", body="second")
+    assert stream.got("second"), "the stream ended after a failed delivered mark"
+    assert stream.bodies == ["first", "second"]
+    assert f"no delivered mark for message {stream.ids[0]}" in caplog.text
 
 
 def test_keepalive_does_not_tell_of_messages_the_client_may_not_read(bus):

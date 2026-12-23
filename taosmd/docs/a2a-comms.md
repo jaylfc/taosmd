@@ -194,6 +194,8 @@ Your ID: AGENT_NAME          (replace with this agent's own name/identifier)
    Live stream (Server-Sent Events):
    curl -N "SERVER_URL/a2a/stream?thread=CHANNEL"
    To resume after a gap, add -H "Last-Event-ID: ID" with the last id you read.
+   After a restore from an older copy, or if the frames have no id line, use
+   since=UNIX_TS instead.
 
 --- MCP tools (if the MCP server is configured) ---
 
@@ -831,7 +833,8 @@ token:
 For the single-receipt endpoint, a caller reading their own receipt on a missing message gets 404; any other verified caller gets 403, because an unknown sender cannot authorise a cross-agent read. For the listing endpoint an empty result is returned. Both read endpoints also
 apply the channel ACL and thread membership read gate to the message's channel
 (`403` when denied). Delivered marks are also written automatically for SSE
-subscribers whose Bearer token identifies them. Old receipt rows are removed with
+subscribers whose Bearer token identifies them; when a mark cannot be written the
+server logs it and the stream goes on without it. Old receipt rows are removed with
 `POST /a2a/admin/prune-receipts`.
 
 ### Strict query parameters

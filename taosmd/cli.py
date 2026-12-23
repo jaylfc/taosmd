@@ -381,7 +381,7 @@ def _a2a_stream(server_url: str, channel: str | None, exclude: str | None, since
     * **auto-reconnect** - on any read/connection error the connection is
       retried with a short backoff, resuming from ``last_ts`` rewound by one
       second (id-dedup absorbs the overlap). The bus emits ``: keepalive``
-      frames every second, so a dropped peer is detected promptly.
+      frames about every five seconds, so a dropped peer is detected.
 
     This is a generator: callers (``a2a-watch``, ``a2a-bridge``) decide what to
     do with each message. It runs until the caller stops consuming or the

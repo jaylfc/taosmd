@@ -24,4 +24,4 @@
 - A server that forwards to a remote taOSmd server still looks once a second and sends no `id:` lines. It ignores `Last-Event-ID` and answers `after_id=` with a 400. Connect to the other server directly.
 - A stream started with `since=` holds back messages that carry an earlier time, as before. If the clock of the computer was set back, that includes new ones. Resume by id to miss nothing.
 - After the archive was replaced by an older copy, ids are given out again and an old id means nothing. Start again with `since=`. Only an id above the newest one is noticed, with a 400.
-- The delivered mark is written after the message was sent. A connection that breaks between the two leaves a message that was received but is not marked, and resuming after its id does not add the mark.
+- The delivered mark is written after the message was sent. A connection that breaks between the two leaves a message that was received but is not marked, and resuming after its id does not add the mark. If the mark cannot be written, the server logs it and the stream goes on.
