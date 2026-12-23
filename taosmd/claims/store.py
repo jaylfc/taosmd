@@ -17,7 +17,7 @@ from taosmd import _db, migrations
 VALID_STATUSES = ("unverified", "supported", "partial", "unsupported", "contradicted")
 # What counts as a hallucination for the live rate (checked but not supported).
 _HALLUCINATED = ("unsupported", "partial", "contradicted")
-# Worst-wins order: a lower index is a stronger verdict.
+# Worst-wins order: a higher index is a worse verdict.
 _STATUS_ORDER = ("supported", "unverified", "partial", "contradicted", "unsupported")
 # SQLite limits the number of ``?`` in one statement.
 _IDS_PER_QUERY = 500
@@ -168,12 +168,16 @@ class ClaimStore:
         wanted = {int(s) for s in span_ids}
         if not wanted:
             return set()
-        rows = self._conn.execute(
-            "SELECT s.value FROM claims, json_each(claims.archive_span_ids) AS s "
-            "WHERE s.value IN (SELECT value FROM json_each(?))",
-            (json.dumps(sorted(wanted)),),
-        )
-        return {int(r[0]) for r in rows}
+        out: set[int] = set()
+        for i in range(0, len(wanted), _IDS_PER_QUERY):
+            chunk = sorted(wanted)[i:i + _IDS_PER_QUERY]
+            rows = self._conn.execute(
+                "SELECT s.value FROM claims, json_each(claims.archive_span_ids) AS s "
+                "WHERE s.value IN (SELECT value FROM json_each(?))",
+                (json.dumps(chunk),),
+            )
+            out.update(int(r[0]) for r in rows)
+        return out
 
     async def statuses_for_spans(self, span_ids: list[int]) -> dict[int, str]:
         """Worst status among claims backed by any of these archive spans.

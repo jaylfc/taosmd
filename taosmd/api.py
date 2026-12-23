@@ -1318,12 +1318,10 @@ async def _attach_and_gate_claims(
         return hits
     from taosmd.claims.gate import apply_claims_gate  # noqa: PLC0415
 
-    span_lists = [
-        [(h.get("metadata") or {}).get("archive_span_id")]
-        if isinstance((h.get("metadata") or {}).get("archive_span_id"), int)
-        else []
-        for h in hits
-    ]
+    span_lists = []
+    for h in hits:
+        span = (h.get("metadata") or {}).get("archive_span_id")
+        span_lists.append([span] if isinstance(span, int) else [])
     all_spans = sorted({s for spans in span_lists for s in spans})
     status_by_span: dict[int, str] = {}
     if all_spans:
