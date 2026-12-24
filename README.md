@@ -929,6 +929,19 @@ See [docs/serve-service.md](docs/serve-service.md) for platform-specific details
 
 ### Maintenance: reconcile the vector store
 
+| Command | Status | Meaning | Exit code |
+|---------|--------|---------|-----------|
+| `reconcile --check` | `MISSING` | Turns are missing from the vector store | 1 |
+| `reconcile --check` | `UNCLEAR` | Vectors from another embedder are off, unfinished reindex, or only unclear turns | 1 (if missing/other_length/unfinished), 0 (if only unclear) |
+| `reconcile --check` | `ok` | All turns present and vectors on | 0 |
+| `reconcile` (no `--check`) | - | Repairs missing turns; prints "N of M missing turn(s) came back" | 1 if `readded + added_hidden < missing` or vectors off, else 0 |
+| `reindex --check` | `MISMATCH` | Missing turns detected; does **not** look at vectors of another embedder | 1 |
+| `reindex --check` | `UNCLEAR` | Only unclear turns (missing == 0, unclear_hidden > 0) | 0 |
+| `reindex --check` | `ok` | All turns present, no missing, no unclear | 0 |
+| `reindex` (no `--check`) | - | Rebuilds vector store from archive | exit code from api result |
+
+`reindex --check` does **not** look at vectors of another embedder (`reconcile --check` does).
+
 A crash between the archive write and the vector-store write in `ingest()` can leave a conversation turn in the archive but absent from vector recall. The archive is the source of truth; `reconcile` detects and repairs that gap:
 
 ```bash

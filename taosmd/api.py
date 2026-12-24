@@ -2287,6 +2287,95 @@ def _hidden_turns(
     return blocked, unclear
 
 
+def _reindex_check_turns(archive_turns, vector_rows, blocked, unclear_turns):
+    """Determine per-turn presence for ``reindex --check``.
+
+    Implements steps (c)-(f) from the reindex dry-run spec:
+      (c) A turn is present when a row has its archive id (span).
+      (d) Leave out the turns in ``blocked``.
+      (e) Match the others one-to-one with visible rows without an archive id:
+          first all turns with a row of the same stored text and the same project,
+          then what is left with rows of that text that record no project.
+          Each row stands for one turn.
+      (f) ``missing`` is the number of turns left.
+          ``reindexed_ok`` is ``missing == 0 and not unclear``.
+
+    Returns ``(missing, reindexed_ok)``.
+    """
+    from taosmd.api import _stored_text  # noqa: PLC0415
+
+    # Build lookup structures from vector rows.
+    # - present_by_span: archive span ids that have a vector row (and are not blocked)
+    # - by_text_project: (text, project) -> list of vector rows with that text+project
+    # - by_text_no_project: list of vector rows with the text but no project
+    present_by_span = set()
+    by_text_project: dict[tuple[str, str | None], list[dict]] = {}
+    by_text_no_project: list[dict] = []
+
+    for row in vector_rows:
+        span = row.get("span")
+        text = row.get("text", "")
+        project = row.get("project")
+
+        if span is not None and span not in blocked:
+            present_by_span.add(span)
+        # Step (e) matches only with visible rows that have no archive id.
+        # A row that carries an archive id stands for its own turn (step (c));
+        # it never offsets another turn. Rows with an id are therefore not
+        # part of the text pools below.
+        if span is not None:
+            continue
+
+        key = (text, project)
+        if project is not None:
+            by_text_project.setdefault(key, []).append(row)
+        else:
+            by_text_no_project.append(row)
+
+    # Track which text+project and text-no-project rows have been consumed.
+    consumed_project: dict[tuple[str, str | None], list[dict]] = {
+        k: list(v) for k, v in by_text_project.items()
+    }
+    consumed_no_project: list[dict] = list(by_text_no_project)
+
+    missing = 0
+    for data, row in archive_turns:
+        span = row.get("id")
+        text = _stored_text(data)
+        project = row.get("project")
+
+        # (d) Skip blocked turns.
+        if row["id"] in blocked:
+            continue
+
+        # (c) A turn is present when a row has its archive id (span).
+        if span is not None and span in present_by_span:
+            continue
+
+        # (e) Try to match with a row of the same stored text and the same project.
+        proj_key = (text, project)
+        if proj_key in consumed_project and consumed_project[proj_key]:
+            consumed_project[proj_key].pop()
+            continue
+
+        # (e) Fall back to a row of the same text that records no project.
+        found = False
+        for i, vrow in enumerate(consumed_no_project):
+            if vrow["text"] == text:
+                consumed_no_project.pop(i)
+                found = True
+                break
+        if found:
+            continue
+
+        # Not matched -> missing.
+        missing += 1
+
+    # (f) reindexed_ok is missing == 0 and not unclear.
+    reindexed_ok = missing == 0 and not unclear_turns
+    return missing, reindexed_ok
+
+
 async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
     """Detect archive turns missing from the vector store and optionally re-add them.
 
@@ -2351,7 +2440,7 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
         repair: When True (default), re-add missing entries to the vector store.
             When False, only report without modifying (dry-run / ``--check``).
 
-    Returns:
+Returns:
         ``{
             "agent": str,
             "archive_turns": int,   # non-empty conversation turns in the archive
@@ -2365,20 +2454,26 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
             "checked_ok": bool,     # True when missing and unclear_hidden are 0
             "unclear_hidden": int,  # turns left out because they cannot be told
                                     # from a memory hidden by an early version
-            "other_length": int,    # the agent's vectors from another embedder
+            "other_length": int,    # the agent's vectors from another embedder;
+                                    # None when vectors are off (see "vectors")
             "unfinished": bool,     # True when a reindex of it was cut short
             "claims_unchecked": int,  # turns a repair looks at for claims; None
                                       # when the claims store cannot be read
             "claims_restored": int,   # claims added (0 when repair=False)
-            "claim_failures": int,    # only when above 0: turns whose claims
+            "claim_failures": int,  # only when above 0: turns whose claims
                                       # could not be written
+            "vectors": str,         # vector state: "on", "off", or "unknown"
+                                    # healthy states are "unknown" and "on"
         }``
 
         ``other_length`` rows are not found by vector search; :func:`reindex`
         repairs them, reconcile does not. ``unfinished`` stays True after a
         repair when a row without an archive id (hidden, or a visible one) has
         the text of a turn that has no row with its id: run :func:`reindex`
-        again. ``missing`` may not count such a turn.
+        again. ``missing`` may not count such a turn. The states `unknown` and
+        `on` are healthy. When it is `off`, ``other_length`` in the reply is
+        None, not 0, and the CLI prints that vectors are off and the vectors of
+        another embedder could not be counted, exit 1.
     """
     import json as _json
     from collections import Counter
@@ -2548,6 +2643,17 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
         _count(vmem._rows_of(agent, "TRUE"))
         unclear = vmem.recount_unclear_hidden(agent, _count)
 
+    # other_length and unfinished are read again after the repair, just before
+    # the reply is built. The early reindex_needed read above is kept: its
+    # attempt is needed by finish_reindex, and moving that read brings back a
+    # race fixed in PR #999.
+    needed_again = vmem.reindex_needed(agent)
+    other_length = needed_again["other_length"]
+    unfinished = needed_again["unfinished"]
+    if vmem.vector_state == "off":
+        # Vectors are off: the vectors of another embedder could not be counted.
+        other_length = None
+
     # Claims do not depend on the vectors: hidden and unclear turns get theirs
     # too. They come last: a first run can take long, and what was found missing
     # above must be repaired before others change the store.
@@ -2571,10 +2677,12 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
         "readded": readded,
         "added_hidden": added_hidden,
         "checked_ok": total_missing == 0 and not unclear,
-        **needed,
+        "other_length": other_length,
+        "unfinished": unfinished,
         "unclear_hidden": unclear,
         "claims_unchecked": None if unchecked is None else len(unchecked),
         "claims_restored": claims_step.restored,
+        "vectors": vmem.vector_state,
     }
     if claims_step.failures:
         result["claim_failures"] = claims_step.failures
@@ -2625,7 +2733,7 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         check: When True, a dry-run: report counts without modifying anything
             (``cleared`` and ``readded`` are 0).
 
-    Returns:
+Returns:
         ``{
             "agent": str,
             "archive_turns": int,   # non-empty conversation turns in the archive
@@ -2638,8 +2746,12 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
             "failed": int,          # turns that could not be embedded
             "unclear_hidden": int,  # turns left out because they cannot be told
                                     # from a memory hidden by an early version
-            "reindexed_ok": bool,   # True when every archived turn has a visible
-                                    # row or a hidden one
+            "missing": int,         # number of archived turns with no matching
+                                    # vector row after per-turn matching (check mode only)
+            "reindexed_ok": bool,   # True when missing == 0 and not
+                                    # unclear_hidden. In check mode also True when
+                                    # every archived turn has a visible row or a hidden
+                                    # one.
             "overtaken": True,      # only when another reindex of the agent began
                                     # meanwhile and is not finished: run it again
             "claim_failures": int,  # only when above 0: turns added whose
@@ -2689,8 +2801,15 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         vector_before += 1
 
     if check:
-        _, unclear = _hidden_turns(
-            archive_turns, vmem.rows_after_settling(agent, _settling(archive_turns))
+        settling = _settling(archive_turns)
+        blocked, unclear = _hidden_turns(
+            archive_turns, vmem.rows_after_settling(agent, settling)
+        )
+        # (b) Read vector rows separately: rows_after_settling leaves out ordinary
+        # visible rows, so every healthy turn would look missing.
+        vector_rows = vmem._rows_of(agent, "TRUE")
+        missing, reindexed_ok = _reindex_check_turns(
+            archive_turns, vector_rows, blocked, unclear
         )
         return {
             "agent": agent,
@@ -2702,7 +2821,8 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
             "kept_hidden": len(vmem._rows_of(agent, "valid_to IS NOT NULL")),
             "failed": 0,
             "unclear_hidden": unclear,
-            "reindexed_ok": vector_before == len(archive_turns) and not unclear,
+            "missing": missing,
+            "reindexed_ok": reindexed_ok,
         }
 
     if not vector_before and not archive_turns:
