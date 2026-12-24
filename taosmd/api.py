@@ -327,6 +327,12 @@ async def _open_stores(resolved: str) -> dict:
         "close_begun": False,
     }
     _stores_cache[resolved] = stores
+    from taosmd.a2a_delivery import Threads  # noqa: PLC0415
+
+    try:
+        await archive.a2a_fill_gap(Threads(str(path)))
+    except Exception as exc:  # noqa: BLE001 - the next message sent does it again
+        logger.warning("taosmd: could not make missing delivery rows on open (%s)", type(exc).__name__)
     # Uses these stores: _ensure_stores would wait for the lock held here.
     await _restore_pending(stores, _RESTORE_AT_OPEN, "open")
     return stores

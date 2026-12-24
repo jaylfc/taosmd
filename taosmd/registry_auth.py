@@ -285,6 +285,15 @@ class RegistryVerifier:
             self._pubkey = self._pubkey_loader()
         return self._pubkey
 
+    def public_key(self) -> str:
+        """The registry's Ed25519 public key (PEM), fetched once and cached."""
+        return self._get_pubkey()
+
+    @property
+    def bus_id(self) -> str | None:
+        """The id of this bus, which signed statements must name as ``aud``."""
+        return self._bus_id
+
     def _get_revoked(self) -> set[str]:
         now = self._clock()
         cache_age = (float("inf") if self._revoked_fetched_at is None

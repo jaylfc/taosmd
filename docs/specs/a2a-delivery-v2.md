@@ -61,6 +61,11 @@ forms would resurrect the ack-counted-as-work loop this contract kills.
 Backfill: a one-shot migration tags historical messages by the known
 prefixes.
 
+Built so far: direct addressing is the field `recipient`. Once the bus has a signed name list
+(`POST /a2a/names`), each message gets one delivery row per agent it is for, written in the same
+transaction; the rules are in `taosmd/docs/a2a-comms.md`, "Name list and delivery rows". Nothing
+reads the rows yet; the inbox below still works from mentions and cursors.
+
 ### 2. Server-side consumer cursors + inbox
 - `GET /a2a/inbox?consumer=<principal>&limit=` returns only messages past the
   consumer's cursor that are **addressed to it** (mention of its handle, its
