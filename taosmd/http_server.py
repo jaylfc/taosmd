@@ -3323,7 +3323,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
         # becomes its own status with the code and, when present, the count.
 
         @staticmethod
-        def _link_count(value: str, what: str) -> int:
+        def _link_count(value, what: str) -> int:
             """An int, not a bool, 0 or more and below 2**63, or a 400."""
             if isinstance(value, bool) or not isinstance(value, int):
                 raise _BadRequest(f"'{what}' must be an integer")

@@ -156,7 +156,8 @@ Refusal codes, each with its status:
   it never says whether the message exists.
 - `400 forwarding_server` (all three): this server forwards to another one.
 
-A link that gets a 409 stops and does not claim again. At most 20 messages are
+`start_after` counts only on the agent's first claim; a later claim ignores it
+and adds no old mail. A link that gets a 409 stops and does not claim again. At most 20 messages are
 open at a time (`MAX_OPEN`); `queued` ones count. A link connects to the bus
 server itself, never through a forwarding one: an ack or reply sent through a
 forwarding server counts for the token of that server, not of the agent.

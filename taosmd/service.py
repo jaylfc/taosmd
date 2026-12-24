@@ -1939,7 +1939,8 @@ async def a2a_link_claim(
 
     a. the agent must be in the name list, else ``not_in_list`` (the same
        answer with no list and for a human); b. old rows from before the
-       first name list when ``start_after`` is given; c. acks stored on the
+       first name list, only on the agent's first claim and when
+       ``start_after`` is given; c. acks stored on the
        message without a row; d. the readable set; e. ``a2a_link.claim``. A
        refusal rolls back everything. After the commit the write signal is
        bumped, so a waiting old stream ends at once.
@@ -1956,12 +1957,15 @@ async def a2a_link_claim(
             "SELECT 1 FROM a2a_name WHERE agent_id = ?", (agent_id,)
         ).fetchone() is None:
             raise a2a_link.LinkRefused(409, "not_in_list")
-        if start_after is not None:
+        if start_after is not None and conn.execute(
+            "SELECT 1 FROM a2a_link WHERE agent_id = ?", (agent_id,)
+        ).fetchone() is None:
             a2a_delivery.add_old_rows(conn, agent_id, start_after, threads)
         a2a_delivery.use_acks_without_rows(conn, agent_id, now)
         if readable_threads is None:
             readable = None
         else:
+            wanted = set(readable_threads)
             readable = [
                 r[0]
                 for r in conn.execute(
@@ -1970,7 +1974,7 @@ async def a2a_link_claim(
                        WHERE d.agent_id = ? AND d.state IN (?, ?)""",
                     (agent_id, a2a_delivery.WAITING, a2a_delivery.HANDED),
                 ).fetchall()
-                if r[1] in set(readable_threads)
+                if r[1] in wanted
             ]
         return a2a_link.claim(
             conn, agent_id, placement, now,

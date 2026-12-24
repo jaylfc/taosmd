@@ -252,28 +252,62 @@ def test_an_unknown_query_parameter_is_400(tmp_path, path, body):
         assert srv.post(path + "?bogus=1", body, token=_token(ANN))[0] == 400
 
 
-@pytest.mark.parametrize("path,body", ROUTES)
-def test_an_agent_id_in_the_body_is_never_read(tmp_path, path, body):
+def test_an_agent_id_in_the_body_is_never_read(tmp_path):
     """BEN's id in ANN's body: only ANN's rows and link change, BEN's stay the same."""
     with Server(tmp_path) as srv:
         _names(srv)
-        for who in (ANN, BEN):
-            srv.post("/a2a/send", {"from": who, "body": "hi", "thread": "t"}, token=_token(who))
-        claim = srv.post("/a2a/link/claim", {"placement": "p", "agent_id": BEN}, token=_token(ANN))
-        assert claim[0] == 200
-        gen = claim[1]["generation"]
-        ann_rows = srv.rows(ANN)
-        ben_rows = srv.rows(BEN)
-        assert srv.post("/a2a/link/heartbeat", {"generation": gen, "busy": True, "agent_id": BEN}, token=_token(ANN))[0] == 200
-        assert srv.rows(ANN) == ann_rows
-        assert srv.rows(BEN) == ben_rows
-        # ANN has no row for a message, so the state report is the same 404
-        # whether or not the body carries BEN's id; BEN's rows never change.
-        assert srv.post("/a2a/inbox/1/state",
-                        {"generation": gen, "attempt": 1, "state": "handled", "agent_id": BEN},
+        ids = {}
+        for who, name in ((ANN, "ann"), (BEN, "ben")):
+            ids[who] = srv.post("/a2a/send", {"from": CAT, "body": f"@{name} hi", "thread": "t"},
+                                token=_token(CAT))[1]["id"]
+        ben_gen = _claim(srv, _token(BEN), placement="ben-place")[1]["generation"]
+        _hand(srv, BEN, ben_gen, [ids[BEN]])
+        ben = (srv.rows(BEN), [x for x in srv.links() if x[0] == BEN])
+        assert ben == ([(ids[BEN], d.HANDED, 1)], [(BEN, ben_gen, "ben-place")])
+
+        status, answer = _claim(srv, _token(ANN), placement="p", agent_id=BEN)
+        assert status == 200
+        gen = answer["generation"]
+        assert (ANN, gen, "p") in srv.links()
+        _hand(srv, ANN, gen, [ids[ANN]])
+        beat = {"generation": gen, "busy": True, "agent_id": BEN}
+        assert srv.post("/a2a/link/heartbeat", beat, token=_token(ANN)) == (200, {"ok": True})
+        report = {"generation": gen, "attempt": 1, "state": "handled", "agent_id": BEN}
+        # BEN's message is handed out as attempt 1 too: still no row for ANN
+        assert srv.post(f"/a2a/inbox/{ids[BEN]}/state", report, token=_token(ANN)) == (404, {"error": "no_row"})
+        assert srv.post(f"/a2a/inbox/{ids[ANN]}/state", report, token=_token(ANN)) == (200, {"state": "handled"})
+        assert srv.rows(ANN) == [(ids[ANN], d.HANDLED, 1)]
+        assert (srv.rows(BEN), [x for x in srv.links() if x[0] == BEN]) == ben
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/a2a/link/claim", {}),
+    ("/a2a/link/claim", {"placement": "p", "takeover": 1}),
+    ("/a2a/link/claim", {"placement": "p", "allow_many": "yes"}),
+    ("/a2a/link/claim", {"placement": "p", "start_after": True}),
+    ("/a2a/link/claim", {"placement": "p", "start_after": -1}),
+    ("/a2a/link/heartbeat", {}),
+    ("/a2a/link/heartbeat", {"generation": 2 ** 63}),
+    ("/a2a/link/heartbeat", {"generation": 1, "busy": 1}),
+    ("/a2a/inbox/1/state", {"attempt": 1, "state": "handled"}),
+    ("/a2a/inbox/1/state", {"generation": 1, "state": "handled"}),
+    ("/a2a/inbox/1/state", {"generation": 1, "attempt": 1}),
+    ("/a2a/inbox/1/state", {"generation": 1, "attempt": 1, "state": "handled", "error": 5}),
+])
+def test_a_missing_or_wrong_field_is_400(tmp_path, path, body):
+    with Server(tmp_path) as srv:
+        _names(srv)
+        assert srv.post(path, body, token=_token(ANN))[0] == 400
+        assert srv.links() == []
+
+
+@pytest.mark.parametrize("message_id", ["x", "-1", "1x", "1" * 19, "%D9%A1", ""])
+def test_an_id_that_is_no_number_is_the_same_404(tmp_path, message_id):
+    with Server(tmp_path) as srv:
+        _names(srv)
+        gen = _claim(srv, _token(ANN), placement="p")[1]["generation"]
+        assert srv.post(f"/a2a/inbox/{message_id}/state", {"generation": gen, "attempt": 1, "state": "handled"},
                         token=_token(ANN)) == (404, {"error": "no_row"})
-        assert srv.rows(ANN) == ann_rows
-        assert srv.rows(BEN) == ben_rows
 
 
 # ---------------------------------------------------------------------------
@@ -363,11 +397,25 @@ def test_a_refused_old_mail_claim_writes_no_new_rows(tmp_path):
         assert srv.links() == []
 
 
+def test_only_the_first_claim_brings_in_old_mail(tmp_path):
+    """An agent that has a link gets no more old rows, whatever start_after says."""
+    with Server(tmp_path) as srv:
+        srv.httpd.service_loop.run(taosmd_api._ensure_stores(srv.dir))
+        old = _write_old(srv, 210)
+        _names(srv)
+        assert _claim(srv, _token(BEN), placement="p", start_after=old[-2])[0] == 200
+        before = srv.rows(BEN)
+        assert before == [(old[-1], d.WAITING, 0)]
+        status, answer = _claim(srv, _token(BEN), placement="p", start_after=0)
+        assert status == 200 and answer["unfinished"] == 1
+        assert srv.rows(BEN) == before
+
+
 def test_a_channel_the_agent_may_not_read_is_not_counted_and_not_named(tmp_path):
     with Server(tmp_path) as srv:
         _names(srv)
         cfg.set_acl("closed", read=[ANN], data_dir=srv.dir)
-        srv.post("/a2a/threads", {"thread": "members", "participants": [ANN]}, token=_token(ANN))[0] == 200
+        assert srv.post("/a2a/threads", {"thread": "members", "participants": [ANN]}, token=_token(ANN))[0] == 200
         for thread in ("closed", "members", "open"):
             assert srv.post("/a2a/send", {"from": ANN, "body": "@ben hi", "thread": thread}, token=_token(ANN))[0] == 200
         status, answer = srv.post("/a2a/link/claim", {"placement": "p"}, token=_token(BEN))
