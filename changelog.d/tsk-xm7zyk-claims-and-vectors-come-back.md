@@ -31,5 +31,3 @@
 - A turn retried through `ingest` while vectors are off is not changed; `reconcile` or `reindex` finishes it. A batch sent again then still makes missing claims and counts the item in `vector_failures`, as before.
 - Python clients in remote mode do not send `source_id` for a single turn, as before, so their retry is a new turn.
 - A batch item (`/ingest/batch`) without a vector, sent again through `ingest` with its id as `source_id`, is archived a second time, as before.
-- Python clients in remote mode do not send `source_id` for a single turn, as before, so their retry is a new turn.
-- A batch item (`/ingest/batch`) without a vector, sent again through `ingest` with its id as `source_id`, is archived a second time, as before.

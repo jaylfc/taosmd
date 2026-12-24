@@ -1310,7 +1310,7 @@ async def ingest_batch(
 
 
 async def _attach_and_gate_claims(
-    hits: list[dict], claim_store, mode: str, stores: dict | None = None
+    hits: list[dict], claim_store, mode: str, vmem=None
 ) -> list[dict]:
     """Attach each hit's backing-claim status (looked up by its source archive
     span) and apply the recall gate. ``mode`` "off" is a no-op passthrough.
@@ -1319,9 +1319,13 @@ async def _attach_and_gate_claims(
     by ``score``, so a transient ``score`` mirror of ``confidence`` is set for
     the gate and stripped afterward, leaving the hit contract clean. The store
     lookup runs only when the gate is on.
+
+    In mode "strict" a turn whose claims could not be written yet (``vmem`` knows
+    which) counts as unverified when its text has a fact, as it will once they are.
     """
     if mode == "off" or not hits:
         return hits
+    from taosmd.claims.extract import claims_from_text  # noqa: PLC0415
     from taosmd.claims.gate import apply_claims_gate  # noqa: PLC0415
 
     span_lists = []
@@ -1332,31 +1336,19 @@ async def _attach_and_gate_claims(
     status_by_span: dict[int, str] = {}
     if all_spans:
         status_by_span = await claim_store.statuses_for_spans(all_spans)
-    pending_span_ids: set[int] | None = None
-    if mode == "strict" and stores is not None:
+    pending: set[int] = set()
+    if mode == "strict" and vmem is not None:
         try:
-            vmem = stores.get("vector")
-            if vmem is not None:
-                pending_span_ids = {
-                    span for span, _ in list(vmem.claims_pending())
-                }
-        except Exception:
-            logger.warning(
-                "could not read pending claim ids; treating hits as today"
-            )
+            pending = {span for span, _ in vmem.claims_pending()}
+        except sqlite3.Error as exc:
+            logger.warning("cannot read which turns still lack claims, strict recall may show them: %s", exc)
     for h, spans in zip(hits, span_lists):
-        h["claim_status"] = status_by_span.get(spans[0]) if spans else None
+        span = spans[0] if spans else None
+        status = status_by_span.get(span)
+        if status is None and span in pending and claims_from_text(h.get("text") or "", span):
+            status = "unverified"
+        h["claim_status"] = status
         h["score"] = h.get("confidence", 0.0)
-    if mode == "strict" and pending_span_ids is not None:
-        from taosmd.claims.extract import claims_from_text
-        for h, spans in zip(hits, span_lists):
-            span = spans[0] if spans else None
-            if span is not None and span in pending_span_ids:
-                text = h.get("text", "") or ""
-                facts = claims_from_text(text, span)
-                if facts and h.get("claim_status") is None:
-                    h["claim_status"] = "unverified"
-                # else: pending turn without a fact stays as is
     gated = apply_claims_gate(hits, mode=mode)
     for h in gated:
         h.pop("score", None)
@@ -1715,7 +1707,7 @@ async def search(
                 )
             )
         return await _attach_and_gate_claims(
-            hits, stores.get("claims"), prefer_verified, stores
+            hits, stores.get("claims"), prefer_verified, stores["vector"]
         )
 
     # Resolve the active recipe (per-agent -> global default -> recommend()[0])
@@ -1788,7 +1780,7 @@ async def search(
     hits = [_format_hit(hit) for hit in raw]
     if degraded and hits:
         hits[0].setdefault("metadata", {})["recipe_degraded"] = degraded
-    return await _attach_and_gate_claims(hits, stores.get("claims"), prefer_verified, stores)
+    return await _attach_and_gate_claims(hits, stores.get("claims"), prefer_verified, stores["vector"])
 
 
 async def list_projects(*, data_dir=None) -> list[dict]:

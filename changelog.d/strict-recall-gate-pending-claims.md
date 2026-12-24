@@ -1,9 +1,15 @@
 ### Fixed
 
-- The strict recall gate now correctly handles pending claims: a turn whose claims write failed and is marked `claims_pending:<id>` in vector-memory.db is evaluated by `claims_from_text`; if a fact is found in its text, the hit receives `claim_status=unverified` and is excluded from strict search results. A pending turn without any fact in its text remains as-is and stays in strict search.
+- **`prefer_verified="strict"` no longer shows a turn whose facts are not stored yet.** When the facts (claims) of a turn cannot be written, the turn is kept and noted, and taOSmd adds them later. Until then a strict search showed the turn, because a turn without claims counts as plain text. Now it counts as unverified when its text has a fact, and a strict search leaves it out.
 
-  WHY: previously, pending turns without a claim in the claims table were always kept in strict search as "raw text", even when their text contained extractable facts. The new behavior checks for facts via `claims_from_text` and gates accordingly.
+  Example: "Alice uses Python." is stored while `claims.db` is locked. Before, `search("Alice", agent="a", prefer_verified="strict")` returned it. Now it does not, the same as after its claim is written, until `taosmd verify` has checked it.
 
-  HOW: `_attach_and_gate_claims` in `taosmd/api.py` reads the pending span ids from vector-memory.db once per search (strict mode only), then for each pending hit checks `claims_from_text(text, span)`. If facts are found, `claim_status` is set to `unverified`; otherwise the hit is left unchanged.
+  A turn without any fact in its text ("yes please do") stays in a strict search, as before. The default mode `prefer_verified` and a search with the gate off show the same as before.
 
-  WHAT: strict search no longer includes pending turns that have extractable facts in their text; pending turns without such facts are retained. The default `prefer_verified` mode is unaffected.
+### Upgrade and rollback
+
+- Nothing to switch on and nothing to convert. Going back to the previous release brings the old behaviour back.
+
+### Known limitations
+
+- When the list of waiting turns cannot be read, the search still answers: it shows such turns as before and logs a warning.
