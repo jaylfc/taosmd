@@ -1,25 +1,31 @@
 ### Fixed
 
-- dashboard A2A stream: show every live message by comparing message ids, not timestamps; a message already in the history is shown once even if it arrives again on the stream
+- Dashboard, messages view: a live message is no longer dropped when another message was stored at almost the same time.
 
-### What changed
+### What was wrong
 
-- since now uses the timestamp of the last history message instead of always Date.now() / 1000, so messages stored between history load and stream open are captured
-- afterId now takes the highest numeric id across all history entries instead of the last entry's id, since the list is in time order and the last entry need not have the highest id
+The view compared timestamps to decide if a message on the live stream was new. A message whose timestamp was equal to or lower than the last one shown was dropped, although it had never been shown. You only saw it after a reload.
+
+### What is different now
+
+- The view compares message ids. Every message with an id that is not on the page yet is shown, and a message that arrives twice is shown once.
+- The live stream asks the server for everything after the highest message id in the loaded history (`after_id`).
+- A server that forwards to another server refuses `after_id`. The view then opens the stream once more from the time of the last message in the history (`since`), so a message stored between loading the page and opening that second stream still arrives.
 
 ### Example
 
-Two messages stored at almost the same time: (id 11, ts 1001) then (id 10, ts 1002). Before the fix, afterId would be 10 (last in time order) and since would be Date.now() / 1000, so a message with id 12 and ts 1003 arriving after history load could be missed. After the fix, afterId is 11 (highest numeric id) and since is 1002 (last history ts), so the stream starts after the most recent history message and id 12 is captured.
+Message 11 is stored with time 1001 and message 10 with time 1002. If 10 reaches the page first, 11 was dropped before because its time is lower. Now both are shown.
 
 ### Upgrade
 
-Reload the page after pulling the updated branch.
+Update taOSmd, restart the server and reload the dashboard page. No data or settings change, and the HTTP API is the same.
 
 ### Rollback
 
-Revert the afterId and since calculations to the old inline values; the streamStart function is removed and highestId reverts to msgs[msgs.length - 1].id.
+Install the previous version and reload the page. Nothing is stored in a new format.
 
 ### Known limits
 
-- If history is empty, afterId is null and since is Date.now() / 1000 (behaviour unchanged from before)
-- A message that arrives twice is deduplicated by its id via shownIdsRef
+- Live messages are added at the bottom in the order they arrive, so two messages with almost the same time can be in a different order until you reload.
+- With an empty history the stream starts at the time the page was opened.
+- When a live stream that was already open breaks, the view shows "disconnected" and does not reconnect by itself. Reload the page or choose the channel again. This is unchanged.
