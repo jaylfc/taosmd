@@ -23,8 +23,8 @@ from ..test_claims_restored import (  # noqa: F401 - install is a fixture
 )
 
 
-def _found(install, query, mode):
-    hits = run(api.search(query, agent="a", data_dir=install.data, prefer_verified=mode))
+def _found(install, query, prefer, **kw):
+    hits = run(api.search(query, agent="a", data_dir=install.data, prefer_verified=prefer, **kw))
     return [h["text"] for h in hits]
 
 
@@ -47,6 +47,27 @@ def _claims_span(install):
 def test_a_pending_turn_with_a_fact_is_not_in_a_strict_search(install, monkeypatch):
     _pending_turn(install, monkeypatch, _FACT)
     assert _found(install, _FACT, "strict") == []
+
+
+def test_a_pending_turn_is_not_in_a_strict_bm25_search(install, monkeypatch):
+    _pending_turn(install, monkeypatch, _FACT)
+    assert _found(install, _FACT, "off", mode="bm25") == [_FACT]
+    assert _found(install, _FACT, "strict", mode="bm25") == []
+
+
+def test_claims_restored_during_a_strict_search_do_not_show_the_turn(install, monkeypatch):
+    _pending_turn(install, monkeypatch, _FACT)
+    stores = run(api._ensure_stores(install.data))
+    read = stores["claims"].statuses_for_spans
+
+    async def _restored_right_after(spans):
+        found = await read(spans)
+        await api._restore_pending(stores, 10, "test")
+        return found
+
+    monkeypatch.setattr(stores["claims"], "statuses_for_spans", _restored_right_after)
+    assert _found(install, _FACT, "strict") == []
+    assert _pending(install) == {}
 
 
 @pytest.mark.parametrize("mode", ["prefer_verified", "off"])

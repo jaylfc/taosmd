@@ -1333,15 +1333,16 @@ async def _attach_and_gate_claims(
         span = (h.get("metadata") or {}).get("archive_span_id")
         span_lists.append([span] if isinstance(span, int) else [])
     all_spans = sorted({s for spans in span_lists for s in spans})
-    status_by_span: dict[int, str] = {}
-    if all_spans:
-        status_by_span = await claim_store.statuses_for_spans(all_spans)
+    # The waiting turns first: a restore clears them only after it wrote the claims.
     pending: set[int] = set()
     if mode == "strict" and vmem is not None:
         try:
             pending = {span for span, _ in vmem.claims_pending()}
         except sqlite3.Error as exc:
             logger.warning("cannot read which turns still lack claims, strict recall may show them: %s", exc)
+    status_by_span: dict[int, str] = {}
+    if all_spans:
+        status_by_span = await claim_store.statuses_for_spans(all_spans)
     for h, spans in zip(hits, span_lists):
         span = spans[0] if spans else None
         status = status_by_span.get(span)

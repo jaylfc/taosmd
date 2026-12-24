@@ -13,3 +13,4 @@
 ### Known limitations
 
 - When the list of waiting turns cannot be read, the search still answers: it shows such turns as before and logs a warning.
+- A turn found only in the archive, because its vector could not be written either, is not checked and can still be in a strict search, as before. It is checked again once its vector is restored.
