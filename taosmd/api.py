@@ -1310,7 +1310,7 @@ async def ingest_batch(
 
 
 async def _attach_and_gate_claims(
-    hits: list[dict], claim_store, mode: str
+    hits: list[dict], claim_store, mode: str, stores: dict | None = None
 ) -> list[dict]:
     """Attach each hit's backing-claim status (looked up by its source archive
     span) and apply the recall gate. ``mode`` "off" is a no-op passthrough.
@@ -1332,9 +1332,31 @@ async def _attach_and_gate_claims(
     status_by_span: dict[int, str] = {}
     if all_spans:
         status_by_span = await claim_store.statuses_for_spans(all_spans)
+    pending_span_ids: set[int] | None = None
+    if mode == "strict" and stores is not None:
+        try:
+            vmem = stores.get("vector")
+            if vmem is not None:
+                pending_span_ids = {
+                    span for span, _ in vmem.claims_pending()[:]
+                }
+        except Exception:
+            logger.warning(
+                "could not read pending claim ids; treating hits as today"
+            )
     for h, spans in zip(hits, span_lists):
         h["claim_status"] = status_by_span.get(spans[0]) if spans else None
         h["score"] = h.get("confidence", 0.0)
+    if mode == "strict" and pending_span_ids is not None:
+        from taosmd.claims.extract import claims_from_text
+        for h, spans in zip(hits, span_lists):
+            span = spans[0] if spans else None
+            if span is not None and span in pending_span_ids:
+                text = h.get("text", "") or ""
+                facts = claims_from_text(text, span)
+                if facts:
+                    h["claim_status"] = "unverified"
+                # else: pending turn without a fact stays as is
     gated = apply_claims_gate(hits, mode=mode)
     for h in gated:
         h.pop("score", None)
@@ -1693,7 +1715,7 @@ async def search(
                 )
             )
         return await _attach_and_gate_claims(
-            hits, stores.get("claims"), prefer_verified
+            hits, stores.get("claims"), prefer_verified, stores
         )
 
     # Resolve the active recipe (per-agent -> global default -> recommend()[0])
@@ -1766,7 +1788,7 @@ async def search(
     hits = [_format_hit(hit) for hit in raw]
     if degraded and hits:
         hits[0].setdefault("metadata", {})["recipe_degraded"] = degraded
-    return await _attach_and_gate_claims(hits, stores.get("claims"), prefer_verified)
+    return await _attach_and_gate_claims(hits, stores.get("claims"), prefer_verified, stores)
 
 
 async def list_projects(*, data_dir=None) -> list[dict]:
