@@ -198,8 +198,9 @@ class Threads:
 
         return A2AAdminState(self._data_dir)
 
-    def is_hidden(self, thread: str, message_id: int) -> bool:
+    def is_hidden(self, thread: str, message_id: int | None = None) -> bool:
         """True when ``message_id`` is gone or cannot be read from ``thread``.
+        Without an id only the channel counts.
 
         That is a superseded message, or any message of a deleted channel. The old
         name of a renamed channel is not a deleted channel.
@@ -453,13 +454,13 @@ class MailHook:
             mark_handled(conn, mail.sender, replied, ts)
             _add_answered(conn, mail.sender, replied)
         _set(conn, SEEN_TO_KEY, message_id)
-        # A message that can no longer be read names nobody: the answer must not say who
-        # wrote it. The row is made all the same. A sender who may post but not read
-        # was left out for the same reason before.
+        # "reply" and "one_to_one" come from who wrote in the thread before. The answer
+        # must not tell that to a sender who may post there but not read, nor to anybody
+        # when that message or the channel can no longer be read. The row is made all the same.
         told = [
             a for a, reason in agents.items()
-            if not (reason == "reply" and self._threads.is_hidden(mail.thread, replied))
-            and (self._reads or reason not in ("reply", "one_to_one"))
+            if reason not in ("reply", "one_to_one")
+            or (self._reads and not self._threads.is_hidden(mail.thread, replied if reason == "reply" else None))
         ]
         self.answer = {"to": told, "unresolved": unknown}
 

@@ -581,6 +581,25 @@ async def test_deleted_channel_is_not_named_in_the_answer(bus):
     assert gone["delivery"]["to"] == []
 
 
+@bus_test
+async def test_plain_message_in_a_deleted_channel_names_nobody_from_before(bus):
+    await bus.names()
+    await bus.send(ANN, "hi", thread="gone")
+    before = await bus.send(BEN, "plain", thread="gone")
+    assert before["delivery"]["to"] == [ANN]
+    # A reply to his own hidden message: the channel can still be read, so ANN is named.
+    await service.admin_a2a_supersede_message(before["id"], data_dir=bus.dir)
+    own = await bus.send(BEN, "again", thread="gone", reply_to=str(before["id"]))
+    assert own["delivery"]["to"] == [ANN]
+    await service.admin_a2a_delete_channel("gone", data_dir=bus.dir)
+    after = await bus.send(BEN, "plain", thread="gone")
+    assert await bus.to(after["id"]) == {ANN: "one_to_one"}
+    assert after["delivery"]["to"] == []
+    # An @name is what the sender wrote himself, so it is still answered.
+    named = await bus.send(BEN, "@ann look", thread="gone")
+    assert named["delivery"]["to"] == [ANN]
+
+
 # ---------------------------------------------------------------------------
 # the list itself
 # ---------------------------------------------------------------------------
