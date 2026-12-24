@@ -272,7 +272,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import __version__, api as _api, capabilities, config as _config, keywrap, service
+from . import __version__, a2a_delivery, api as _api, capabilities, config as _config, keywrap, service
 
 # ---------------------------------------------------------------------------
 # Static webui helpers
@@ -906,6 +906,8 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 grants_token=_registry_admin_token,
             )
 
+    _names_refusals = a2a_delivery.RefusalLog(logger)
+
     # Paths that are always public regardless of the token setting.
     _PUBLIC_PATHS = frozenset({"/", "/ui", "/health", "/version"})
 
@@ -914,7 +916,8 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
 
         # ----- plumbing ----------------------------------------------------
         def log_message(self, fmt, *args):  # noqa: A002 - stdlib signature
-            logger.info("%s - %s", self.address_string(), fmt % args)
+            if not getattr(self, "_no_access_log", False):
+                logger.info("%s - %s", self.address_string(), fmt % args)
 
         def _send_json(self, status: int, payload: dict) -> None:
             body = json.dumps(payload).encode("utf-8")
@@ -1589,6 +1592,12 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             query = parse_qs(parts.query)
             self._raw_qs = parts.query
             self._cached_agent_id = _UNRESOLVED
+            self._no_access_log = False
+            # The one data route without the server token: the signature of the
+            # registry on the list is the credential.
+            if method == "POST" and path == "/a2a/names":
+                self._handle_a2a_names()
+                return
             # Token gate: check before routing so even unknown paths are
             # protected (prevents enumeration without a token). Admin write
             # routes are exempt here (#154): they enforce their own, stricter
@@ -2550,6 +2559,56 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             )
             self._send_json(200, {"members": members})
 
+        def _handle_a2a_names(self) -> None:
+            """POST /a2a/names -- the signed list of agents and their names.
+
+            Open without a token, so a bad call must stay cheap: the size counts
+            before the body is read, the store is not touched before the signature
+            is checked, and refusals share one log line a minute.
+            """
+            self._no_access_log = True
+            try:
+                raw = self._read_names_body()
+                bus_id = _registry_verifier.bus_id if _registry_verifier is not None else None
+                if not bus_id:
+                    raise a2a_delivery.NamesRefused(
+                        401, "this bus has no registry or no bus id, so it cannot check a name list"
+                    )
+                try:
+                    public_key = _registry_verifier.public_key()
+                except Exception as exc:  # noqa: BLE001 - registry down or a bad answer
+                    raise a2a_delivery.NamesRefused(503, "the registry key is not available") from exc
+                names = a2a_delivery.read_name_list(
+                    raw, public_key=public_key, bus_id=bus_id, is_human=_registry_verifier.is_human,
+                )
+                result = runner.run(service.a2a_accept_names(names, data_dir=data_dir))
+            except a2a_delivery.NamesRefused as exc:
+                _names_refusals.refused(str(exc))
+                answer: dict = {"error": str(exc)}
+                if exc.held is not None:
+                    answer["held_revision"] = exc.held
+                self._send_json(exc.status, answer)
+                return
+            except Exception as exc:  # noqa: BLE001 - surface as 500 JSON
+                logger.exception("taosmd http: a name list could not be stored")
+                self._send_json(500, {"error": type(exc).__name__})
+                return
+            self._no_access_log = False
+            self._send_json(200, result)
+
+        def _read_names_body(self) -> bytes:
+            length = self.headers.get("Content-Length") or ""
+            self.close_connection = True  # a refused body stays unread
+            if not re.fullmatch(r"[0-9]{1,9}", length) or not 0 < int(length) <= a2a_delivery.MAX_BODY_BYTES:
+                raise a2a_delivery.NamesRefused(
+                    400, f"Content-Length must be 1 to {a2a_delivery.MAX_BODY_BYTES}"
+                )
+            self.connection.settimeout(10)
+            try:
+                return self.rfile.read(int(length))
+            except OSError as exc:
+                raise a2a_delivery.NamesRefused(400, "the body did not arrive") from exc
+
         def _handle_a2a_send(self) -> None:
             body = self._read_json_body()
             from_ = body.get("from")
@@ -2570,6 +2629,14 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 intent = "request"
             alarm_key = body.get("alarm_key")
             alarm_fingerprint = body.get("alarm_fingerprint")
+            recipient = body.get("recipient")
+            if recipient is not None and (
+                not isinstance(recipient, str) or not 0 < len(recipient) <= a2a_delivery.MAX_NAME_CHARS
+            ):
+                raise _BadRequest(
+                    f"'recipient' must be a name of 1 to {a2a_delivery.MAX_NAME_CHARS} characters"
+                )
+            sender_verified = False
             if not isinstance(from_, str) or not from_:
                 raise _BadRequest("'from' (non-empty string) is required")
             if not isinstance(kind, str) or kind not in _A2A_KINDS:
@@ -2663,6 +2730,8 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 else:
                     try:
                         _send_claims = _registry_verifier.authorize(token, from_)
+                        # Proven also when the grant below is missing.
+                        sender_verified = True
                     except registry_auth.HumanAssertionError as exc:
                         logger.warning(
                             "human assertion for %r rejected: %s", from_, exc
@@ -2741,10 +2810,12 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                         reply_to=reply_to,
                         refs=refs,
                         blocks=blocks,
+                        recipient=recipient,
                         kind=kind,
                         intent=intent,
                         alarm_key=alarm_key,
                         alarm_fingerprint=alarm_fingerprint,
+                        sender_verified=sender_verified,
                         data_dir=data_dir,
                     ),
                     data_dir=data_dir,

@@ -590,7 +590,8 @@ senders and counts.
 
 | Method | Path | Parameters | Response |
 |--------|------|------------|----------|
-| `POST` | `/a2a/send` | body JSON `{"from", "body", "thread"?, "reply_to"?, "kind"?, "refs"?, "blocks"?, "alarm_key"?, "alarm_fingerprint"?}`; `thread` defaults to `general`; `kind` is one of `chat` (default), `alarm`, `ack`, `digest`, `receipt`, `review`, `system` (else `400`); `refs` is a list of at most 8 objects whose `kind` is `doc`, `report`, `spec` or `log`; `blocks` is a list of objects and needs a non-empty `body`; body, refs and blocks together are capped at 64 KB | `{"id", "from", "thread", "reply_to", "kind"}` plus `refs` / `blocks` when sent; a suppressed duplicate alarm returns `{"deduped": true, "kind": "alarm"}` |
+| `POST` | `/a2a/send` | body JSON `{"from", "body", "thread"?, "reply_to"?, "kind"?, "refs"?, "blocks"?, "alarm_key"?, "alarm_fingerprint"?, "recipient"?}`; `thread` defaults to `general`; `recipient` is the name of one agent (1 to 200 characters); `kind` is one of `chat` (default), `alarm`, `ack`, `digest`, `receipt`, `review`, `system` (else `400`); `refs` is a list of at most 8 objects whose `kind` is `doc`, `report`, `spec` or `log`; `blocks` is a list of objects and needs a non-empty `body`; body, refs and blocks together are capped at 64 KB | `{"id", "from", "thread", "reply_to", "kind"}` plus `refs` / `blocks` when sent; a suppressed duplicate alarm returns `{"deduped": true, "kind": "alarm"}`; on a bus with a name list also `delivery`, see "Name list and delivery rows" |
+| `POST` | `/a2a/names` | body JSON `{"v": 1, "payload", "signatures"}`, a signed list, at most 1.5 MB | `{"revision", "agents", "changed"}`; needs no token, the signature is the credential; see "Name list and delivery rows" |
 | `POST` | `/a2a/import` | body JSON `{"envelopes": [{"from", "body", "thread"?, "kind"?, "reply_to"?, "recipient"?, "refs"?, "blocks"?}]}`; at most 100 envelopes per batch, each at most 64 KB | `{"imported", "deduped", "total"}`; idempotent batch import with dedup; each envelope's `from` must match the verified registry token `sub`; grant check mirrors `/a2a/send`; a verified token is required in every mode (no token, or no registry verifier configured, returns `401`) |
 | `GET`  | `/a2a/messages` | `?thread=&since=&limit=&fields=&format=` | `{"messages": [...]}`; `since` is an epoch timestamp in seconds, not a message id (values below 1e9 are `400`); `fields=id,sender,body` projects each message down to those keys (unknown names are ignored); `format=ndjson` emits one message per line (`application/x-ndjson`; any other value is `400`) |
 
@@ -809,6 +810,51 @@ An id that reads as `human:` after Unicode NFKC normalisation and case folding b
 spelled exactly `human:<id>` (for example `HUMAN:jay` or a full-width form) is refused with
 `400` in `from`, `created_by` and token `sub`. The task edge `created_by` field is gated the
 same way as task create.
+
+### Name list and delivery rows
+
+taOS tells the bus which agents exist and what they are called. From the first list on, the bus
+stores one row per agent a message is for. Without a list there are no rows and nothing changes.
+
+`POST /a2a/names` takes a JWS with a list of signatures. `payload` and `protected` are base64url
+without padding, and a signature covers `protected + "." + payload`:
+
+```
+{"v": 1, "payload": "...", "signatures": [{"protected": "...", "signature": "..."}]}
+payload:   {"typ": "taos-a2a-names", "iss": "taos-registry", "aud": "<bus_id>", "revision": 41,
+            "agents": [{"agent_id": "ben-2026", "names": ["ben"]}]}
+protected: {"alg": "EdDSA"}
+```
+
+One valid EdDSA signature of the registry key is needed; other algorithms are ignored. The payload
+must not have a `sub`. A new list replaces the old one as a whole. The permanent id always counts as
+a name.
+
+| Status | When |
+|--------|------|
+| `200` | taken, or the same revision with the same names again (`"changed": false`) |
+| `400` | bad shape or size; one name for two agents; a name like a human id; over 10,000 agents; a revision more than 24 hours ahead of the clock of the bus and of the revision it holds |
+| `401` | not signed by the registry, not for this bus, or this bus has no registry or no `bus_id` |
+| `409` | the revision is not newer; `held_revision` says which one the bus holds |
+| `503` | the bus cannot get the registry key right now |
+
+A message is for an agent when one of these fits, and never for its own sender:
+
+1. `recipient` names the agent.
+2. Its `@name` starts in the first 300 characters of the first line that is not empty.
+3. `reply_to` is a message of that agent in the same thread.
+4. Only the sender and that agent ever wrote in the thread, and the thread is not in
+   `a2a_broadcast_threads` (a list in `config.json`, default `["general"]`).
+
+Kinds `ack`, `receipt` and `digest` are for nobody. For kind `review` only rules 1 and 2 count.
+Imported messages get no rows.
+
+`POST /a2a/send` answers with `"delivery": {"to": ["ben-2026"], "unresolved": ["newbie"]}`.
+`unresolved` are names nobody has; they wait 24 hours for a list that knows them. The answer does not
+say whether an agent may read the channel: a row is not a right to read.
+
+`POST /a2a/ack` marks the row of the caller as handled. So does a reply, but only when a token proved
+the sender. A post without a token never does.
 
 ### Read receipts
 

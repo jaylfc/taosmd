@@ -35,6 +35,7 @@ import re
 import time
 import weakref
 
+from . import a2a_delivery
 from . import api as _api
 from . import config as _config
 from .archive import EVENT_A2A
@@ -480,6 +481,7 @@ async def a2a_send(
     intent: str = "request",
     alarm_key: str | None = None,
     alarm_fingerprint: str | None = None,
+    sender_verified: bool = False,
     data_dir=None,
 ) -> dict:
     """Post a message onto the agent-to-agent bus.
@@ -518,7 +520,12 @@ async def a2a_send(
 
     Returns ``{"id", "from", "thread", "reply_to", "kind", "intent"}`` plus ``refs``
     and/or ``blocks`` when those were supplied. For deduped alarms returns
-    ``{"deduped": true, "kind": "alarm"}``.
+    ``{"deduped": true, "kind": "alarm"}``. On a bus that has a name list
+    (:func:`a2a_accept_names`) the receipt also has ``delivery``:
+    ``{"to": [permanent ids], "unresolved": [names nobody has]}``.
+
+    ``sender_verified`` says that a token proved ``sender``. Only then does a
+    reply mark the message it answers as handled for the sender.
 
     When a remote server URL is configured the call is forwarded to
     :class:`~taosmd.remote.RemoteClient` transparently.
@@ -584,12 +591,16 @@ async def a2a_send(
         fp = alarm_fingerprint if isinstance(alarm_fingerprint, str) and alarm_fingerprint else None
         if fp is not None:
             data["alarm_fingerprint"] = fp
+    hook = a2a_delivery.MailHook(
+        a2a_delivery.Threads(stores["data_dir"]), sender_verified=sender_verified,
+    )
     row_id = await archive.record(
         event_type=EVENT_A2A,
         data=data,
         agent_name=sender,
         app_id=thread,
         summary=safe_summary(body, 200),
+        a2a_hook=hook,
     )
     receipt = {"id": row_id, "from": sender, "thread": thread, "reply_to": reply_to, "kind": kind, "intent": intent}
     if recipient is not None:
@@ -598,6 +609,8 @@ async def a2a_send(
         receipt["refs"] = refs
     if blocks is not None:
         receipt["blocks"] = blocks
+    if hook.answer is not None:
+        receipt["delivery"] = hook.answer
     # Index @handle mentions for the A2A mention feed (#211).
     stored = await archive.get_event(row_id)
     ts = stored["timestamp"] if stored else time.time()
@@ -1826,6 +1839,9 @@ async def a2a_ack(message_id: int, by: str, *, data_dir=None) -> dict:
     The composed "unhandled for X" query (mentions past X's cursor minus
     acks) is deferred to slice 2c, which needs 2a's server-side cursor.
 
+    ``by`` must be the verified permanent id. If the message has a delivery
+    row for it, the row becomes ``handled`` in the same transaction.
+
     Returns ``{"id", "acked_by", "ok"}``.
 
     When a remote server URL is configured the call is forwarded to
@@ -1848,8 +1864,31 @@ async def a2a_ack(message_id: int, by: str, *, data_dir=None) -> dict:
     if by not in acked_by:
         acked_by = [*acked_by, by]
     data["acked_by"] = acked_by
-    await archive.update_event_data_json(message_id, data)
+    now = time.time()
+    await archive.update_event_data_json(
+        message_id, data, also=lambda conn: a2a_delivery.mark_handled(conn, by, message_id, now),
+    )
     return {"id": message_id, "acked_by": acked_by, "ok": True}
+
+
+async def a2a_accept_names(names: a2a_delivery.NameList, *, data_dir=None) -> dict:
+    """Use a checked name list (see :func:`taosmd.a2a_delivery.read_name_list`).
+
+    From the first list on, every message sent on this bus gets a delivery row
+    per agent it is for. Returns ``{"revision", "agents", "changed"}``; raises
+    :class:`~taosmd.a2a_delivery.NamesRefused` for an old revision or one from
+    far in the future, and the list in use stays.
+    """
+    if _get_remote(data_dir) is not None:
+        raise a2a_delivery.NamesRefused(
+            400, "this server forwards to another one; send the list there",
+        )
+    stores = await _api._ensure_stores(data_dir)
+    threads = a2a_delivery.Threads(stores["data_dir"])
+    now = time.time()
+    return await stores["archive"].a2a_transaction(
+        lambda conn: a2a_delivery.accept_name_list(conn, names, threads, now)
+    )
 
 
 async def task_create(
@@ -2668,7 +2707,7 @@ __all__ = ["ingest", "search", "pending_list", "pending_resolve", "reconcile", "
            "admin_a2a_delete_channel", "admin_a2a_rename_channel",
            "admin_a2a_supersede_message",
            "a2a_record_delivered", "a2a_record_seen", "a2a_get_receipts",
-           "a2a_get_receipt", "a2a_prune_receipts", "a2a_ack",
+           "a2a_get_receipt", "a2a_prune_receipts", "a2a_ack", "a2a_accept_names",
            "collections_create", "collections_list", "collections_get",
            "collections_index_start", "collections_index_run",
            "collections_index_background", "collections_link",

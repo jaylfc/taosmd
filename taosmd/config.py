@@ -474,6 +474,22 @@ def get_bus_id(data_dir=None) -> str | None:
     return None
 
 
+_A2A_BROADCAST_THREADS_KEY = "a2a_broadcast_threads"
+
+
+def get_a2a_broadcast_threads(data_dir=None) -> list[str]:
+    """Return the A2A threads that are never a talk between two agents.
+
+    In any other thread with exactly two senders, a message is for the other
+    one even without an @name. Read from the ``a2a_broadcast_threads`` list in
+    ``~/.taosmd/config.json``; default ``["general"]``.
+    """
+    val = _read(data_dir).get(_A2A_BROADCAST_THREADS_KEY)
+    if isinstance(val, list) and all(isinstance(name, str) for name in val):
+        return val
+    return ["general"]
+
+
 # ---------------------------------------------------------------------------
 # Agent registry URL (opt-in A2A bus authentication)
 # ---------------------------------------------------------------------------
@@ -1449,6 +1465,7 @@ __all__ = [
     "get_registry_staleness_bound",
     "set_registry_staleness_bound",
     "get_bus_id",
+    "get_a2a_broadcast_threads",
     "get_human_principal_ids",
     "set_human_principal_ids",
     "MANAGED_BY_STANDALONE",
