@@ -894,6 +894,17 @@ async def _retry_turn(
     meta = _turn_meta(data, agent, row["project"], source_id, span_id)
     left = hides.left
     new_id = await _add_vector(vmem, text, meta, since, hides, row["timestamp"])
+    # If the words were hidden since, a retry must not show them again; sending
+    # them again in a batch still does, on purpose. A row another process added
+    # hidden for this turn meanwhile would otherwise be reported as a new, findable
+    # one: check what the row was written with before it is handed back.
+    if new_id == -1:
+        return -1
+    valid_to = vmem._conn.execute(
+        "SELECT valid_to FROM vector_memory WHERE id = ?", (new_id,)
+    ).fetchone()[0]
+    if valid_to is not None:
+        return None
     return None if hides.left > left or new_id in hides.added else new_id
 
 
