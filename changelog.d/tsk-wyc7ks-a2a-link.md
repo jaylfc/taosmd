@@ -12,4 +12,4 @@ Nothing to install or enable. No route reads or writes these tables yet.
 
 ### Upgrade and rollback
 
-Nothing to convert: the new tables are made at the first start. There is no breaking change, and nothing to roll back since nothing uses the new module yet.
+Nothing to convert. The three new tables are only described in the module so far: no installation creates them until the routes arrive. There is no breaking change, and nothing to roll back since nothing uses the new module yet.
