@@ -874,7 +874,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
 
     If the server has ``server_token`` set in its own config (or the
     ``TAOSMD_TOKEN`` env var), every data/A2A JSON endpoint requires a
-    matching ``Authorization: Bearer *** header and returns ``401``
+    matching ``Authorization: Bearer <token>`` header and returns ``401``
     otherwise. ``GET /health``, ``GET /version``, ``GET /``, ``GET /ui``, and
     static assets are always open so monitoring probes, capability/drift probes,
     and the inspection UI keep working.
@@ -1068,10 +1068,15 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 claimed = unverified.get("sub", "") or ""
                 claims = _registry_verifier.authorize(token, claimed)
                 sub = claims.get("sub", "") or ""
+                # Cache the verified claims so the a2a_receive grant check
+                # (tsk-tsktju) can tell a human assertion from an agent.
+                self._cached_claims = claims if sub else None
                 return sub if sub else None
             except _ra.AuthError:
+                self._cached_claims = None
                 return None
             except Exception:  # noqa: BLE001
+                self._cached_claims = None
                 return None
 
         @staticmethod
@@ -1098,6 +1103,40 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             if path.rstrip("/") == "/a2a/inbox/stream":
                 return False
             return _under(path) or _under(unquote(path))
+
+        def _a2a_receive_grant(
+            self, sub: str, claims: dict | None
+        ) -> tuple[bool, int | None, str, str, bool]:
+            """The ``a2a_receive`` grant check, shared by the read gate and
+            the inbox stream (tsk-tsktju repair). One helper, no copy.
+
+            Returns ``(ok, status, msg, detail, fail_closed)``:
+
+            - no grants verifier configured: pass;
+            - a human assertion: pass (a human has no registry grant);
+            - no active ``a2a_receive`` grant: ``403`` with
+              ``a2a read: no a2a_receive grant``; the caller refuses in
+              enforce mode and logs and goes on in warn mode;
+            - the grant cannot be checked (``AuthError``): ``403``
+              ``a2a read: grants unavailable`` in BOTH modes (fail closed),
+              with ``fail_closed`` True.
+            """
+            from . import registry_auth  # noqa: PLC0415
+
+            if _grants_verifier is None or registry_auth.claims_are_human(claims or {}):
+                return True, None, "", "", False
+            try:
+                if not _grants_verifier.has_grant(sub, scope="a2a_receive"):
+                    return (
+                        False,
+                        403,
+                        "a2a read: no a2a_receive grant",
+                        f"no active a2a_receive grant for {sub!r}",
+                        False,
+                    )
+            except registry_auth.AuthError as exc:
+                return False, 403, "a2a read: grants unavailable", str(exc), True
+            return True, None, "", "", False
 
         def _require_a2a_reader(self, path: str) -> bool:
             """Gate for every ``GET /a2a/...`` read route (enforce-mode READ auth).
@@ -1182,18 +1221,14 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                         _grants_verifier is not None
                         and not registry_auth.claims_are_human(claims)
                     ):
-                        try:
-                            if not _grants_verifier.has_grant(sub, scope="a2a_receive"):
-                                status, msg = 403, "a2a read: no a2a_receive grant"
-                                detail = f"no active a2a_receive grant for {sub!r}"
-                        except registry_auth.AuthError as exc:
-                            # Fail closed: the grant could not be checked.
-                            status, msg, credential_failed = (
-                                403,
-                                "a2a read: grants unavailable",
-                                True,
-                            )
-                            detail = str(exc)
+                        ok, gstatus, gmsg, gdetail, _fail_closed = (
+                            self._a2a_receive_grant(sub, claims)
+                        )
+                        if not ok:
+                            status = gstatus if gstatus is not None else 403
+                            msg = gmsg
+                            credential_failed = _fail_closed
+                            detail = gdetail
                     if claims is not None and not msg:
                         self._cached_agent_id = sub
                         return True
@@ -1747,9 +1782,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 elif method == "GET" and path == "/a2a/inbox/unhandled":
                     self._handle_a2a_inbox_unhandled(query)
                 elif method == "GET" and path == "/a2a/inbox/stream":
-                    # Pre-200 refusals (401/400/409) return without sending, so
-                    # they fall through to _send_json below; the stream itself
-                    # sends its 200 and returns, skipping that path.
+                    # The handler answers every refusal itself (401/400/403/
+                    # 409) and the stream itself sends its 200, so it always
+                    # returns True here and the _send_json below is skipped.
                     if self._handle_a2a_inbox_stream(query):
                         return
                 elif method == "GET" and path == "/a2a/stream":
@@ -3546,6 +3581,23 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     401, {"error": "registry auth: Bearer token with sub claim required"}
                 )
                 return False
+            # The right to receive (tsk-tsktju repair): the route is exempt
+            # from the generic read gate, so the a2a_receive grant is checked
+            # here, after the 401, before the parameters and before anything
+            # goes in the dict. Enforce: 403. Warn: log and go on. The grant
+            # cannot be checked: 403 in both modes.
+            from . import config as _cfg  # noqa: PLC0415
+
+            ok, gstatus, gmsg, gdetail, _fail_closed = self._a2a_receive_grant(
+                agent, getattr(self, "_cached_claims", None)
+            )
+            if not ok:
+                logger.warning(
+                    "a2a inbox stream refused for %s: %s (%s)", agent, gmsg, gdetail or "-"
+                )
+                if _fail_closed or _cfg.get_a2a_auth_enforce(data_dir):
+                    self._send_json(gstatus if gstatus is not None else 403, {"error": gmsg})
+                    return False
             _validate_a2a_params(qs, frozenset({"generation"}), self._raw_qs)
             raw_gen = (qs.get("generation") or [None])[0]
             if raw_gen is None:
@@ -3596,11 +3648,22 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                         mine = inbox_streams.get(agent) is entry
                     if not mine:
                         return True
-                    # 2. Re-check the identity on the cadence, on this thread.
+                    # 2. Re-check the identity and the grant on the cadence,
+                    # on this thread. A refused grant ends the stream.
                     now = time.monotonic()
                     if now - last_token_check >= _LINK_TOKEN_CHECK_SECONDS:
                         if self._resolve_authenticated_agent_id() != agent:
                             return True
+                        g_ok, _gs, _gm, _gd, _gfc = self._a2a_receive_grant(
+                            agent, getattr(self, "_cached_claims", None)
+                        )
+                        if not g_ok:
+                            logger.warning(
+                                "a2a inbox stream ending for %s: %s (%s)",
+                                agent, _gm, _gd or "-",
+                            )
+                            if _gfc or _cfg.get_a2a_auth_enforce(data_dir):
+                                return True
                         last_token_check = now
                     # 3. The write count before the reads, as in _handle_a2a_stream.
                     seen = signal.count()
@@ -3614,18 +3677,20 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     sent = False
                     if ids:
                         # 5. Envelopes, then the read gate on this thread and
-                        # outside any transaction, then hand over.
+                        # outside any transaction, then hand over. The channel
+                        # aliases and the ACL cache are read once per batch,
+                        # not once per message (the R-ONCE pattern).
                         envelopes = runner.run(
                             service.a2a_link_envelopes(ids, data_dir=data_dir)
                         )
+                        aliases = self._channel_aliases()
+                        acl_map: dict = {}
                         readable = []
                         for mid in ids:
                             env = envelopes.get(mid)
                             if env is None:
                                 continue  # hidden or in a deleted channel
-                            kept = self._filter_readable(
-                                [env], {}, self._channel_aliases(), {}
-                            )
+                            kept = self._filter_readable([env], acl_map, aliases, {})
                             if kept:
                                 readable.append(mid)
                         unreadable = [mid for mid in ids if mid not in readable]
@@ -3669,6 +3734,14 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                         last_keepalive = time.monotonic()
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return True  # the client went away; end quietly
+            except Exception:  # noqa: BLE001 - the 200 is out: log and end
+                # Anything else (a locked store, a service fault) must not go
+                # up to the router, which would write a second answer into the
+                # open stream. Log it and end the stream.
+                logger.exception(
+                    "taosmd http: inbox stream error for %s", agent
+                )
+                return True
             finally:
                 # Take the entry out, but only when it is still mine.
                 with inbox_streams_lock:

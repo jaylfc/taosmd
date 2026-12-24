@@ -2063,19 +2063,11 @@ async def a2a_link_envelopes(ids, *, data_dir=None) -> dict[int, dict]:
     ids = list(ids)
     if not ids:
         return {}
-    # One bounded read over the id span, then filter to the exact ids: the ids
-    # come from one ``due`` batch, so the span is small.
-    lo, hi = min(ids), max(ids)
-    rows = await archive.query(
-        event_type=EVENT_A2A,
-        after_id=lo - 1,
-        before_id=hi + 1,
-        ascending=True,
-        order_by_id=True,
-        limit=hi - lo + 1,
-    )
-    wanted = set(ids)
-    rows = [r for r in rows if r["id"] in wanted]
+    # Read exactly these ids (tsk-tsktju repair): an agent that was away has
+    # one old and one new id, and a span read would load every message in
+    # between. ``query_by_ids`` reads only the ids asked for, in pieces of
+    # at most 200.
+    rows = await archive.query_by_ids(ids, event_type=EVENT_A2A)
     alias_sources, deleted, superseded = _a2a_admin_names(None, data_dir)
     messages = _a2a_rows_to_messages(rows, alias_sources, deleted, superseded)
     return {m["id"]: m for m in messages}

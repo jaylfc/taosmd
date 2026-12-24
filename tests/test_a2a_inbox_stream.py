@@ -70,6 +70,44 @@ class RevocableServer(Server):
         self.thread.start()
 
 
+class GrantServer(Server):
+    """A server whose grants feed a test can mutate while it runs.
+
+    ``grants`` is the live list the feed returns; the grants verifier
+    re-reads it on every check (refresh interval 0), so a test can add or
+    take a grant while the stream is open and have the next check see it.
+    ``enforce`` turns ``a2a_auth_enforce`` on; ``grants_down`` makes the
+    feed raise, so the grant cannot be checked.
+    """
+
+    def __init__(self, tmp_path, *, grants=None, enforce=False, grants_down=False):
+        self.dir = str(tmp_path / "srv")
+        (tmp_path / "srv").mkdir()
+        self.grants = [] if grants is None else list(grants)
+        self.grants_down = grants_down
+        if enforce:
+            cfg.set_a2a_auth_enforce(True, self.dir)
+        verifier = registry_auth.verifier_from_url(
+            "http://r", opener=lambda url, token=None: _opener(url), bus_id=BUS,
+        )
+
+        def grants_opener(url, token=None):
+            if self.grants_down:
+                raise OSError("grants feed boom")
+            return json.dumps({"grants": list(self.grants)})
+
+        grants_verifier = registry_auth.grants_verifier_from_url(
+            "http://r", opener=grants_opener, refresh_interval=0.0,
+        )
+        self.httpd = http_server.make_server(
+            "127.0.0.1", 0, data_dir=self.dir,
+            verifier=verifier, grants_verifier=grants_verifier,
+        )
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+
 class InboxStream:
     """An open GET /a2a/inbox/stream, read in a thread until it is closed."""
 
@@ -79,6 +117,7 @@ class InboxStream:
         self.arrived: dict[int, float] = {}
         self.status = 0
         self.ended = False
+        self.raw = b""
         self._news = threading.Condition()
         self._keepalives = 0
         host, port = "127.0.0.1", srv.port
@@ -95,14 +134,18 @@ class InboxStream:
     def _read(self):
         try:
             with self._sock.makefile("rb") as lines:
-                status = int(lines.readline().split()[1])
+                status_line = lines.readline()
+                self.raw += status_line
+                status = int(status_line.split()[1])
                 for line in lines:
+                    self.raw += line
                     if line == b"\r\n":
                         break
                 with self._news:
                     self.status = status
                     self._news.notify_all()
                 for line in lines:
+                    self.raw += line
                     with self._news:
                         if line.startswith(b"id: "):
                             self.id_lines.append(int(line[4:]))
@@ -683,3 +726,152 @@ def test_a2a_stream_gives_the_same_bytes(tmp_path, monkeypatch):
             assert msg["thread"] == "t"
         finally:
             sock.close()
+
+
+# ---------------------------------------------------------------------------
+# Repair points: the a2a_receive grant, the id read, the error after the 200
+# ---------------------------------------------------------------------------
+
+
+def test_enforce_with_only_a2a_send_is_403(tmp_path, monkeypatch):
+    # enforce on, an agent that only has a2a_send: the stream refuses before
+    # any byte, the dict is untouched, and a running stream is not ended.
+    _fast_check(monkeypatch)
+    with GrantServer(
+        tmp_path,
+        grants=[
+            {"canonical_id": ANN, "scope": "a2a_receive"},
+            {"canonical_id": CAT, "scope": "a2a_send"},
+        ],
+        enforce=True,
+    ) as srv:
+        _names(srv)
+        gen = _claim(srv, _token(ANN), placement="p")[1]["generation"]
+        # A granted stream of the same agent is running.
+        running = _open(srv, gen, token=_token(ANN))
+        assert running.answer() == 200
+        # ANN's a2a_receive grant is taken away, then a new (ungranted) call:
+        # it is refused 403 before any byte, the dict keeps the running entry,
+        # and the running stream is not ended by the refused call.
+        srv.grants[:] = [g for g in srv.grants if g["canonical_id"] != ANN]
+        assert srv.get(f"/a2a/inbox/stream?generation={gen}", token=_token(ANN)) == (
+            403, {"error": "a2a read: no a2a_receive grant"}
+        )
+        assert srv.httpd.inbox_streams.get(ANN) is not None
+        assert not running.ended, "the refused call ended the running stream"
+        # The running stream itself ends at its next check (grant gone).
+        assert running.ended_within(5.0), "the running stream did not end at the next check"
+        running.close()
+
+
+def test_warn_mode_with_no_grant_is_200(tmp_path, monkeypatch):
+    # warn mode (the default) and no grant: the stream opens (200), the grant
+    # is only logged.
+    with GrantServer(tmp_path, grants=[], enforce=False) as srv:
+        _names(srv)
+        gen = _claim(srv, _token(ANN), placement="p")[1]["generation"]
+        stream = _open(srv, gen, token=_token(ANN))
+        assert stream.answer() == 200
+        mid = _send(srv, CAT, "@ann warn", token=_token(CAT))
+        assert stream.got(mid, timeout=5)
+        stream.close()
+
+
+def test_grants_unavailable_is_403(tmp_path, monkeypatch):
+    # the grant cannot be checked (the feed is down): 403 in BOTH modes,
+    # before any stream byte and before the dict.
+    _fast_check(monkeypatch)
+    with GrantServer(tmp_path, grants_down=True, enforce=False) as srv:
+        _names(srv)
+        _claim(srv, _token(ANN), placement="p")
+        assert srv.get("/a2a/inbox/stream?generation=1", token=_token(ANN)) == (
+            403, {"error": "a2a read: grants unavailable"}
+        )
+        assert ANN not in srv.httpd.inbox_streams
+
+
+def test_grant_taken_away_while_open_ends_the_stream(tmp_path, monkeypatch):
+    # the grant is taken away while the stream is open: the next check ends
+    # it, and mail sent after that is not in what the client got. CAT keeps
+    # its a2a_send grant so the send after the end succeeds.
+    _fast_check(monkeypatch, 0.2)
+    with GrantServer(
+        tmp_path,
+        grants=[
+            {"canonical_id": ANN, "scope": "a2a_receive"},
+            {"canonical_id": CAT, "scope": "a2a_send"},
+        ],
+        enforce=True,
+    ) as srv:
+        _names(srv)
+        gen = _claim(srv, _token(ANN), placement="p")[1]["generation"]
+        stream = _open(srv, gen, token=_token(ANN))
+        assert stream.answer() == 200
+        # ANN's grant goes away (CAT's stays); the next 0.2 s check ends it.
+        srv.grants[:] = [g for g in srv.grants if g["canonical_id"] != ANN]
+        assert stream.ended_within(5.0), "the stream did not end after the grant went"
+        mid = _send(srv, CAT, "@ann after", token=_token(CAT))
+        time.sleep(0.3)
+        assert mid not in stream.arrived
+        stream.close()
+
+
+def test_envelopes_read_only_the_ids(tmp_path, monkeypatch):
+    # an agent away a long time has one old and one new id; the envelope read
+    # must pull only those two archive rows, not the whole span between them.
+    with Server(tmp_path) as srv:
+        _names(srv)
+        _claim(srv, _token(ANN), placement="p", allow_many=True)
+        ids = _bulk_rows(srv, ANN, 1002)
+        keep = [ids[0], ids[-1]]  # two ids, 1000 messages apart
+        from taosmd import archive as archive_mod
+
+        counted: list[tuple[str, int]] = []
+        real_query = archive_mod.ArchiveStore.query
+
+        async def spy_query(self, *a, **k):
+            rows = await real_query(self, *a, **k)
+            counted.append(("query", len(rows)))
+            return rows
+
+        monkeypatch.setattr(archive_mod.ArchiveStore, "query", spy_query)
+        if hasattr(archive_mod.ArchiveStore, "query_by_ids"):
+            real_by_ids = archive_mod.ArchiveStore.query_by_ids
+
+            async def spy_by_ids(self, id_list, *a, **k):
+                rows = await real_by_ids(self, id_list, *a, **k)
+                counted.append(("by_ids", len(rows)))
+                return rows
+
+            monkeypatch.setattr(archive_mod.ArchiveStore, "query_by_ids", spy_by_ids)
+        result = srv.httpd.service_loop.run(
+            service.a2a_link_envelopes(keep, data_dir=srv.dir)
+        )
+        assert sorted(result) == sorted(keep)
+        total = sum(n for _, n in counted)
+        assert total == 2, f"the envelope read pulled {total} archive rows, want 2"
+
+
+def test_a_service_error_after_the_200_ends_the_stream(tmp_path, monkeypatch):
+    # a failure that is not an OSError (here: the second due raises) must not
+    # write a second answer into the open stream: log and end, no HTTP/1.1
+    # after the first head.
+    with Server(tmp_path) as srv:
+        _names(srv)
+        gen = _claim(srv, _token(ANN), placement="p")[1]["generation"]
+        calls = {"n": 0}
+        real_due = service.a2a_link_due
+
+        async def flaky_due(agent_id, generation, *, data_dir=None):
+            calls["n"] += 1
+            if calls["n"] >= 2:  # the second due (the loop's first) fails
+                raise RuntimeError("locked store")
+            return await real_due(agent_id, generation, data_dir=data_dir)
+
+        monkeypatch.setattr(service, "a2a_link_due", flaky_due)
+        stream = _open(srv, gen, token=_token(ANN))
+        assert stream.answer() == 200
+        assert stream.ended_within(5.0), "the stream did not end after the service error"
+        after_head = stream.raw.split(b"\r\n\r\n", 1)[-1]
+        assert b"HTTP/" not in after_head, "a second answer went into the stream"
+        stream.close()

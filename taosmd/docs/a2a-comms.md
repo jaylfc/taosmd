@@ -509,7 +509,7 @@ one answers `400 forwarding_server`: a link connects to the bus server itself.
 After a `claim`, open the stream with the generation the claim returned:
 
 ```
-curl -N -H "Authorization: Bearer ***" \
+curl -N -H "Authorization: Bearer <token>" \
   "SERVER_URL/a2a/inbox/stream?generation=1766..."
 ```
 

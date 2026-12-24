@@ -2235,6 +2235,33 @@ class ArchiveStore:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    async def query_by_ids(
+        self, ids: list[int], event_type: str | None = None
+    ) -> list[dict]:
+        """Read exactly the rows with these ids (tsk-tsktju repair).
+
+        ``id IN (...)`` in pieces of at most 200 ids (the SQLite parameter
+        limit comfort zone), so a caller with two ids far apart reads two
+        rows, not the whole span between them. Returns rows in id order.
+        """
+        rows: list[dict] = []
+        ids = sorted(set(ids))
+        for start in range(0, len(ids), 200):
+            chunk = ids[start : start + 200]
+            placeholders = ",".join("?" for _ in chunk)
+            conditions = [f"id IN ({placeholders})"]
+            params: list = list(chunk)
+            if event_type:
+                conditions.append("event_type = ?")
+                params.append(event_type)
+            where = " AND ".join(conditions)
+            found = self._conn.execute(
+                f"SELECT * FROM archive_index WHERE {where} ORDER BY id ASC",
+                params,
+            ).fetchall()
+            rows.extend(dict(r) for r in found)
+        return rows
+
     async def highest_id(self) -> int:
         """The highest archive id of any event type, 0 when the archive is empty."""
         row = self._conn.execute("SELECT MAX(id) FROM archive_index").fetchone()
