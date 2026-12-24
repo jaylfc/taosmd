@@ -510,19 +510,30 @@ def test_30_streams_leave_one_entry_and_one_thread(tmp_path, monkeypatch):
     with Server(tmp_path) as srv:
         _names(srv)
         gen = _claim(srv, _token(ANN), placement="p")[1]["generation"]
-        before = threading.active_count()
+        before = set(threading.enumerate())
         streams = []
+
+        def server_threads():
+            """Threads the streams started in the server: not the client readers,
+            not the event loop's workers, nothing left by an earlier test."""
+            ours = {s._thread for s in streams}
+            return [
+                t for t in threading.enumerate()
+                if t not in before and t not in ours
+                and not t.name.startswith("asyncio_")
+            ]
+
         for _ in range(30):
             streams.append(_open(srv, gen, token=_token(ANN)))
         # Let the replaced streams see the wake and end.
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            if threading.active_count() <= before + 1:
+            if len(server_threads()) <= 1:
                 break
             time.sleep(0.05)
         # One entry in the dict for this agent (the last stream's own).
         assert ANN in srv.httpd.inbox_streams
-        assert threading.active_count() <= before + 1
+        assert len(server_threads()) == 1, server_threads()
         for s in streams:
             s.close()
         _wake(srv)
@@ -717,7 +728,8 @@ def test_a2a_stream_gives_the_same_bytes(tmp_path, monkeypatch):
                 if not chunk:
                     break
                 data += chunk
-                if b"data: " in data:
+                # The whole frame: one read can end in the middle of the JSON.
+                if b"\n\n" in data[data.find(b"data: "):] and b"data: " in data:
                     break
             line = [l for l in data.split(b"\n") if l.startswith(b"data: ")][0]
             msg = json.loads(line[6:])
