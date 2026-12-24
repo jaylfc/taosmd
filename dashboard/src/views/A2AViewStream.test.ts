@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { handleStreamMessage } from "./A2AView";
+import { A2AMessage } from "../types";
+import { handleStreamMessage, streamStart } from "./A2AView";
 
 const T = 1000;
 
@@ -8,6 +9,22 @@ function streamMessage(id: string | number, ts: number): MessageEvent {
     data: JSON.stringify({ id, ts, from: "agent-a", body: "body-" + id, thread: "t-1" }),
   } as unknown as MessageEvent;
 }
+
+describe("streamStart", () => {
+  it("entries (id 11, ts 1001) and then (id 10, ts 1002) with now 5000 give afterId 11 and since 1002", () => {
+    const msgs = [{ id: 11, ts: 1001, from: "agent-a", body: "body-11", thread: "t-1" }, { id: 10, ts: 1002, from: "agent-a", body: "body-10", thread: "t-1" }];
+    const result = streamStart(msgs, 5000);
+    expect(result.afterId).toBe(11);
+    expect(result.since).toBe(1002);
+  });
+
+  it("an empty list with now 5000 gives afterId null and since 5000", () => {
+    const msgs: A2AMessage[] = [];
+    const result = streamStart(msgs, 5000);
+    expect(result.afterId).toBeNull();
+    expect(result.since).toBe(5000);
+  });
+});
 
 describe("handleStreamMessage", () => {
   it("shows both live messages when ids arrive out of timestamp order", () => {
