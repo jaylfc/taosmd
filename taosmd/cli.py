@@ -1570,16 +1570,17 @@ def _reindex_cmd(args: argparse.Namespace) -> int:
         unclear = result["unclear_hidden"]
         overtaken = result.get("overtaken", False)
         only_unclear = bool(unclear) and not result["failed"] and not overtaken and (
-            not check or result["vector_before"] + unclear == result["archive_turns"]
+            not check or (result["missing"] == 0 and result["unclear_hidden"] > 0)
         )
         status = "ok" if result["reindexed_ok"] else "UNCLEAR" if only_unclear else "MISMATCH"
+        missing_col = f"  missing={result['missing']}" if check else ""
         print(
             f"[{mode}] {result['agent']:<24} "
             f"archive={result['archive_turns']}  "
             f"vector={result['vector_before']}  "
             f"cleared={result['cleared']}  "
             f"re-added={result['readded']}  "
-            f"hidden={result.get('kept_hidden', 0)}  "
+            f"hidden={result.get('kept_hidden', 0)}{missing_col}  "
             f"{status}"
         )
         if result.get("claim_failures"):

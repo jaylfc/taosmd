@@ -25,7 +25,7 @@ def _add_unrelated_row(install, text="unrelated vector-only row"):
     conn.execute(
         "INSERT INTO vector_memory (text, embedding, metadata_json, created_at, valid_to) "
         "VALUES (?, ?, ?, ?, NULL)",
-        (text, embedding, "{}", 1000000.0),
+        (text, embedding, '{"agent": "a"}', 1000000.0),
     )
     conn.commit()
 
@@ -200,6 +200,35 @@ def test_reindex_check_healthy_gives_exit_0(install, monkeypatch):
         "--data-dir", install.data, "reindex", "--agent", "a", "--check",
     ])
     assert rc == 0, f"expected exit 0 for healthy store, got {rc}"
+
+
+def test_reindex_check_unrelated_row_of_agent_exits_0(
+    install, monkeypatch, capsys,
+):
+    """An unrelated row of the same agent beside an unclear turn: missing 0, exit 0.
+
+    The unrelated row records the agent, so it balances nothing; the single
+    unclear turn leaves missing 0 and unclear_hidden 1, hence exit 0. On the
+    base branch the totals-based check (3 vector rows + 1 unclear vs 3 archive
+    turns) reports MISMATCH and exits 1.
+    """
+    _build(install, (None, "p", None), gone=[0], old=[1, 2], hide=[1])
+    conn = install.vmem()._conn
+    conn.execute(
+        "INSERT INTO vector_memory (text, embedding, metadata_json, created_at) "
+        "VALUES ('unrelated', '', '{\"agent\": \"a\"}', 1.0)",
+    )
+    conn.commit()
+    install.open()
+
+    out = run(taosmd_api.reindex(check=True, agent="a", data_dir=install.data))
+    assert out["missing"] == 0
+    assert out["unclear_hidden"] == 1
+
+    rc = _run_cli([
+        "--data-dir", install.data, "reindex", "--agent", "a", "--check",
+    ])
+    assert rc == 0, f"expected exit 0 for unclear-only with an unrelated row of the agent, got {rc}"
 
 
 def test_reindex_check_two_turns_same_words_one_row_gives_missing_1(

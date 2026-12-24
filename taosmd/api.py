@@ -2302,15 +2302,15 @@ def _reindex_check_turns(archive_turns, vector_rows, blocked, unclear_turns):
 
     Returns ``(missing, reindexed_ok)``.
     """
-    from taosmd.api import _stored_text  # noqa: PLC0415
+    from collections import Counter  # noqa: PLC0415
 
     # Build lookup structures from vector rows.
     # - present_by_span: archive span ids that have a vector row (and are not blocked)
-    # - by_text_project: (text, project) -> list of vector rows with that text+project
-    # - by_text_no_project: list of vector rows with the text but no project
+    # - by_text_project: (text, project) -> count of visible rows without a span
+    # - by_text_no_project: text -> count of visible rows without a span or project
     present_by_span = set()
-    by_text_project: dict[tuple[str, str | None], list[dict]] = {}
-    by_text_no_project: list[dict] = []
+    by_text_project: Counter = Counter()
+    by_text_no_project: Counter = Counter()
 
     for row in vector_rows:
         span = row.get("span")
@@ -2320,25 +2320,16 @@ def _reindex_check_turns(archive_turns, vector_rows, blocked, unclear_turns):
         if span is not None and span not in blocked:
             present_by_span.add(span)
         # Step (e) matches only with visible rows that have no archive id.
-        # Hidden rows (valid_to set) never offset another turn, so they are
-        # kept out of the text-match pools below. A row that carries an archive
-        # id stands for its own turn (step (c)); it never offsets another turn.
-        if row.get("valid_to") is not None:
+        # Hidden rows never offset another turn; _rows_of reports the key
+        # ``hidden`` (not ``valid_to``, which is always None here).
+        if row["hidden"]:
             continue
         if span is not None:
             continue
-
-        key = (text, project)
         if project is not None:
-            by_text_project.setdefault(key, []).append(row)
+            by_text_project[(text, project)] += 1
         else:
-            by_text_no_project.append(row)
-
-    # Track which text+project and text-no-project rows have been consumed.
-    consumed_project: dict[tuple[str, str | None], list[dict]] = {
-        k: list(v) for k, v in by_text_project.items()
-    }
-    consumed_no_project: list[dict] = list(by_text_no_project)
+            by_text_no_project[text] += 1
 
     missing = 0
     for data, row in archive_turns:
@@ -2356,18 +2347,13 @@ def _reindex_check_turns(archive_turns, vector_rows, blocked, unclear_turns):
 
         # (e) Try to match with a row of the same stored text and the same project.
         proj_key = (text, project)
-        if proj_key in consumed_project and consumed_project[proj_key]:
-            consumed_project[proj_key].pop()
+        if by_text_project.get(proj_key, 0):
+            by_text_project[proj_key] -= 1
             continue
 
         # (e) Fall back to a row of the same text that records no project.
-        found = False
-        for i, vrow in enumerate(consumed_no_project):
-            if vrow["text"] == text:
-                consumed_no_project.pop(i)
-                found = True
-                break
-        if found:
+        if by_text_no_project.get(text, 0):
+            by_text_no_project[text] -= 1
             continue
 
         # Not matched -> missing.
