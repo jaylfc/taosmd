@@ -29,6 +29,5 @@
 - A claims write that fails waits for the SQLite busy timeout once per call, and once more in the call that opens the stores while turns are waiting.
 - If the pending note cannot be written either, the turn is found only by `taosmd reconcile`.
 - A turn retried through `ingest` while vectors are off is not changed; `reconcile` or `reindex` finishes it. A batch sent again then still makes missing claims and counts the item in `vector_failures`, as before.
-- Until the claims of a turn are restored, the optional `strict` recall gate treats it as a turn without claims.
 - Python clients in remote mode do not send `source_id` for a single turn, as before, so their retry is a new turn.
 - A batch item (`/ingest/batch`) without a vector, sent again through `ingest` with its id as `source_id`, is archived a second time, as before.
