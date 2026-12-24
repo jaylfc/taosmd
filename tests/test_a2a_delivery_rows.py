@@ -504,9 +504,11 @@ async def test_late_name_uses_the_sender_as_he_was_in_the_thread(bus):
     await bus.names({BEN: ["ben"], CAT: ["cat", ANN, "newbie"]}, revision=11)
     # The message was written by ANN (a permanent id). It is for CAT now, not ANN.
     assert await bus.to(sent["id"]) == {CAT: "late_name"}
-    # The other side: when ANN herself gets the name "newbie" there is no row for her.
-    sent2 = await bus.send(ANN, "@newbie look too", thread="t")
-    await bus.names({BEN: ["ben"], ANN: ["ann", "newbie"], CAT: ["cat"]}, revision=12)
+    # The other side: when ANN herself gets the unknown name there is no row for her.
+    await bus.names({BEN: ["ben"], ANN: ["ann"], CAT: ["cat", "newbie"]}, revision=12)
+    sent2 = await bus.send(ANN, "@later look too", thread="t")
+    assert sent2["delivery"]["unresolved"] == ["later"]
+    await bus.names({BEN: ["ben"], ANN: ["ann", "later"], CAT: ["cat", "newbie"]}, revision=13)
     assert await bus.to(sent2["id"]) == {}
     assert await bus.to(sent["id"]) == {CAT: "late_name"}
 
@@ -520,15 +522,23 @@ async def test_late_name_marks_the_row_handled_only_for_a_verified_reply(bus):
     # Then BEN gets the name "newbie": the row is handled.
     await bus.names({BEN: ["ben", "newbie"], CAT: ["cat"]}, revision=11)
     assert {r[0]: r[2] for r in await bus.rows(sent["id"])} == {BEN: d.HANDLED}
-    # Not verified: still waiting, and nothing answered for that message.
-    sent2 = await bus.send(CAT, "@newbie please two", thread="t")
-    await bus.send(BEN, "done", thread="t", reply_to=str(sent2["id"]))
-    await bus.names({BEN: ["ben", "newbie"], CAT: ["cat"], ANN: ["ann"]}, revision=12)
-    assert (await bus.rows(sent2["id"]))[0][2] == d.WAITING
+    # Not verified: nothing is remembered, and the row waits. A new thread each time:
+    # in a talk between two BEN has a row from the start.
     conn = await bus.conn()
-    assert conn.execute(
-        "SELECT COUNT(*) FROM a2a_answered WHERE message_id = ?", (sent2["id"],)).fetchone()[0] == 0
-    # After 24 hours and another list the answer row is gone with the unresolved.
+
+    def answered(message_id):
+        return [r[0] for r in conn.execute(
+            "SELECT agent_id FROM a2a_answered WHERE message_id = ?", (message_id,))]
+
+    sent2 = await bus.send(CAT, "@second please", thread="t2")
+    await bus.send(BEN, "done", thread="t2", reply_to=str(sent2["id"]))
+    assert answered(sent2["id"]) == []
+    await bus.names({BEN: ["ben", "newbie", "second"], CAT: ["cat"]}, revision=12)
+    assert {r[0]: r[2] for r in await bus.rows(sent2["id"])} == {BEN: d.WAITING}
+    # After 24 hours and another list the answer is gone with the unknown name.
+    sent3 = await bus.send(CAT, "@third please", thread="t3")
+    await bus.send(BEN, "done", thread="t3", reply_to=str(sent3["id"]), sender_verified=True)
+    assert answered(sent3["id"]) == [BEN]
     age = 24 * 3600 + 60
     conn.execute("UPDATE a2a_unresolved SET created_at = ?", (time.time() - age,))
     conn.commit()

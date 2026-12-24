@@ -13,11 +13,11 @@
 
   EXAMPLE: CAT writes `@newbie please`; BEN answers with a token; later BEN gets the name `newbie`. The row for BEN on CAT's message becomes handled instead of waiting. A second reply after the first message was superseded no longer lists its author in `delivery.to`.
 
-  HOW: no configuration. `MailHook.after` writes the `a2a_answered` line, `_resolve_waiting_names` marks the row from it, and `Threads.is_hidden` reads the admin state (superseded messages and deleted channels) once, cached, from the data dir. Nothing commits here; the caller owns the transaction.
+  HOW: no configuration. `MailHook.after` writes the `a2a_answered` line, `_resolve_waiting_names` marks the row from it, and `Threads.is_hidden` reads the superseded messages and the deleted channels from the data dir, only for a reply. Nothing commits here; the caller owns the transaction.
 
 ### Upgrade and rollback
 
-- Nothing to convert: `a2a_answered` is made at the first start with the other new tables. An older release ignores it and sees the old behaviour: a late name leaves the row waiting, and a reply after a hidden message can still name the author. Deleting the table is safe; the rows are rebuilt from the messages.
+- Nothing to convert: `a2a_answered` is made at the first start with the other new tables. An older release ignores it and sees the old behaviour: a late name leaves the row waiting, and a reply after a hidden message can still name the author. Deleting the table is safe: at most the answers of the last 24 hours to a name nobody had yet are forgotten, and such a row then stays waiting.
 - To roll back just this fix, the tables are new and unused by any older route, so an older build runs as before.
 
 ### Known limitations

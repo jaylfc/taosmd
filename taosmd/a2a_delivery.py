@@ -201,8 +201,8 @@ class Threads:
     def is_hidden(self, thread: str, message_id: int) -> bool:
         """True when ``message_id`` is gone or cannot be read from ``thread``.
 
-        A message a channel was superseded or deleted is no longer there, so no
-        answer may name its author. Old names still name the channel.
+        That is a superseded message, or any message of a deleted channel. The old
+        name of a renamed channel is not a deleted channel.
         """
         state = self._state
         if state is None:
@@ -362,14 +362,8 @@ def _drop_old_unresolved(conn, now: float) -> None:
         "DELETE FROM a2a_unresolved WHERE created_at < ? OR created_at > ?",
         (now - UNRESOLVED_SECONDS, now + UNRESOLVED_SECONDS),
     )
-    # A message that is gone from the unknown ones has its answer row with them.
-    live = [r[0] for r in conn.execute("SELECT message_id FROM a2a_unresolved")]
-    if live:
-        conn.execute(
-            f"DELETE FROM a2a_answered WHERE message_id NOT IN ({','.join('?' * len(live))})", live,
-        )
-    else:
-        conn.execute("DELETE FROM a2a_answered")
+    # An answer is only kept while its message still waits for a name.
+    conn.execute("DELETE FROM a2a_answered WHERE message_id NOT IN (SELECT message_id FROM a2a_unresolved)")
 
 
 def _add_person(conn, thread: str, sender: str) -> None:
