@@ -646,3 +646,166 @@ def test_an_old_visible_row_beside_an_old_hidden_one_of_another_project(install)
     _forget_id(install, 2)
     install.reindex()
     assert _state(install) == {None: True, 2: False}
+
+
+def _p2_rows(store, agent="a"):
+    """The rows of the p2 turn: ``[(id, hidden, metadata)]``, one per row."""
+    out = []
+    for row in store.vmem()._rows_of(agent, "TRUE"):
+        meta = json.loads(
+            store.vmem()._conn.execute(
+                "SELECT metadata_json FROM vector_memory WHERE id = ?", (row["id"],)
+            ).fetchone()[0]
+        )
+        if meta.get("project") == "p2":
+            out.append((row["id"], row["hidden"], meta))
+    return out
+
+
+def _say_again(peer, project="p2", when=None):
+    """Give the peer's visible row of ``project`` a time later than a hide."""
+    when = time.time() if when is None else when
+    with sqlite3.connect(peer) as conn:
+        conn.execute(
+            "UPDATE vector_memory SET metadata_json = json_set(metadata_json, '$.timestamp', ?) "
+            "WHERE json_extract(metadata_json, '$.project') = ?",
+            (when, project),
+        )
+
+
+def test_a_visible_peer_row_said_after_a_copied_hide_arrives_visible(
+    install, tmp_path,  # noqa: F811
+):
+    """A: only a copied hide for the p2 turn. B has it visible, said after the hide."""
+    a, b, _ = _copied_on_a(install, tmp_path)
+    _hide(install, 1)
+    install.reconcile(repair=True)
+    assert _state(install) == {1: True, 2: True}
+    _say_again(b)
+    install.close()
+    out = merge_vectors(str(a), str(b), peer_id="b")
+    assert out["added"] == 1 and out["deduped"] == 1
+    # one hidden row (the copied one, untouched) and one visible one beside it
+    p2 = _p2_rows(install)
+    assert len(p2) == 2
+    assert sorted(hidden for _, hidden, _ in p2) == [False, True]
+    assert install.found() == [X]
+    visible = [meta for _, hidden, meta in p2 if not hidden]
+    assert visible[0].get("hidden_with") is None
+    # the local copied row stays exactly as it was
+    copied = [meta for _, hidden, meta in p2 if hidden][0]
+    assert copied["hidden_with"]["row"] == 1
+    again = merge_vectors(str(a), str(b), peer_id="b")
+    assert again["added"] == 0 and again["deduped"] == 2
+
+
+def test_a_second_merge_of_the_same_two_stores_changes_nothing(
+    install, tmp_path,  # noqa: F811
+):
+    a, b, _ = _copied_on_a(install, tmp_path)
+    _hide(install, 1)
+    install.reconcile(repair=True)
+    _say_again(b)
+    install.close()
+    merge_vectors(str(a), str(b), peer_id="b")
+    first = {
+        r["id"]: (r["text"], r["metadata_json"], r["valid_to"], r["created_at"])
+        for r in install.vmem()._conn.execute("SELECT * FROM vector_memory")
+    }
+    out = merge_vectors(str(a), str(b), peer_id="b")
+    assert out["added"] == 0
+    after = {
+        r["id"]: (r["text"], r["metadata_json"], r["valid_to"], r["created_at"])
+        for r in install.vmem()._conn.execute("SELECT * FROM vector_memory")
+    }
+    assert first == after
+
+
+def test_a_peer_hide_takes_over_a_copied_one_with_an_older_created_at(
+    install, tmp_path,  # noqa: F811
+):
+    """A has the p2 turn as a copied hide. B hides it later but with an older created_at."""
+    a, b, _ = _copied_on_a(install, tmp_path)
+    _hide(install, 1)
+    install.reconcile(repair=True)
+    install.close()
+    now = time.time()
+    with sqlite3.connect(b) as conn:  # B hides it later, but its clock is older
+        conn.execute("UPDATE vector_memory SET valid_to = ? WHERE id = 2", (now + 200,))
+        conn.execute("UPDATE vector_memory SET created_at = created_at - 100000 WHERE id = 2")
+    conn.close()
+    out = merge_vectors(str(a), str(b), peer_id="b")
+    assert out["metadata_updated"] == 1
+    assert _valid_to(a, "p2") == [now + 200]
+
+
+def test_the_way_back_leaves_the_first_machines_visible_row_visible(
+    install, tmp_path,  # noqa: F811
+):
+    """A merges B's visible, later row in; then B merges A back and keeps its own visible."""
+    a, b, _ = _copied_on_a(install, tmp_path)
+    _hide(install, 1)
+    install.reconcile(repair=True)
+    _say_again(b)
+    install.close()
+    merge_vectors(str(a), str(b), peer_id="b")
+    assert sorted(hidden for _, hidden, _ in _p2_rows(install)) == [False, True]
+    merge_vectors(str(b), str(a), peer_id="a")
+    # B's own visible p2 row is still visible: nothing re-hid it
+    conn = sqlite3.connect(b)
+    try:
+        hidden = [
+            r[0]
+            for r in conn.execute(
+                "SELECT valid_to FROM vector_memory "
+                "WHERE json_extract(metadata_json, '$.project') = 'p2'"
+            )
+        ]
+    finally:
+        conn.close()
+    assert hidden == [None]
+
+
+@pytest.mark.parametrize("stamp", [None, "last week", True])
+def test_a_peer_row_without_a_usable_time_stays_hidden_beside_a_copied_hide(
+    install, tmp_path, stamp,  # noqa: F811
+):
+    """No number, a bool or a text: it cannot be told when the words were said."""
+    a, b, _ = _copied_on_a(install, tmp_path)
+    _hide(install, 1)
+    install.reconcile(repair=True)
+    with sqlite3.connect(b) as conn:
+        if stamp is None:
+            conn.execute(
+                "UPDATE vector_memory SET metadata_json = json_remove(metadata_json, '$.timestamp') "
+                "WHERE json_extract(metadata_json, '$.project') = 'p2'"
+            )
+        else:
+            conn.execute(
+                "UPDATE vector_memory SET metadata_json = json_set(metadata_json, '$.timestamp', ?) "
+                "WHERE json_extract(metadata_json, '$.project') = 'p2'",
+                (stamp,),
+            )
+    conn.close()
+    install.close()
+    out = merge_vectors(str(a), str(b), peer_id="b")
+    assert out["added"] == 0
+    assert [hidden for _, hidden, _ in _p2_rows(install)] == [True]
+
+
+def test_a_peers_own_later_hide_still_takes_over_a_copied_one(
+    install, tmp_path,  # noqa: F811
+):
+    """The peer hides it after the copied hide, with a newer time: it wins."""
+    a, b, _ = _copied_on_a(install, tmp_path)
+    _hide(install, 1)
+    install.reconcile(repair=True)
+    install.close()
+    now = time.time()
+    with sqlite3.connect(b) as conn:  # B hides it later, and its clock is newer
+        conn.execute("UPDATE vector_memory SET valid_to = ? WHERE id = 2", (now + 200,))
+        conn.execute("UPDATE vector_memory SET created_at = created_at + 100000 WHERE id = 2")
+    conn.close()
+    out = merge_vectors(str(a), str(b), peer_id="b")
+    assert out["metadata_updated"] == 1
+    assert _valid_to(a, "p2") == [now + 200]
