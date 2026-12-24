@@ -21,3 +21,5 @@
 ### Known limitations
 
 - A message stored with a custom, older time stays hidden, because the merge compares the peer's `timestamp` with the hide time and cannot tell an older stated time from an older word.
+- The peer's row is added only when both its `timestamp` and the time the peer stored it (`created_at`) are later than the hide time.
+- Known limitations, beside the line about the older time: a message stored before the hide with a time in the future stays hidden. A row whose stored time was made new after the hide (a rebuild with `taosmd reindex`) AND that has a time in the future cannot be told from words said again, and arrives visible.

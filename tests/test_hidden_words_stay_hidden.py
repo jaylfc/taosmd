@@ -663,13 +663,17 @@ def _p2_rows(store, agent="a"):
 
 
 def _say_again(peer, project="p2", when=None):
-    """Give the peer's visible row of ``project`` a time later than a hide."""
+    """Give the peer's visible row of ``project`` a time later than a hide.
+
+    The ``timestamp`` and the ``created_at`` of the p2 row both become ``when``,
+    since a row the peer stored at that time says so in both places.
+    """
     when = time.time() if when is None else when
     with sqlite3.connect(peer) as conn:
         conn.execute(
-            "UPDATE vector_memory SET metadata_json = json_set(metadata_json, '$.timestamp', ?) "
-            "WHERE json_extract(metadata_json, '$.project') = ?",
-            (when, project),
+            "UPDATE vector_memory SET metadata_json = json_set(metadata_json, '$.timestamp', ?), "
+            "created_at = ? WHERE json_extract(metadata_json, '$.project') = ?",
+            (when, when, project),
         )
 
 
@@ -697,6 +701,40 @@ def test_a_visible_peer_row_said_after_a_copied_hide_arrives_visible(
     assert copied["hidden_with"]["row"] == 1
     again = merge_vectors(str(a), str(b), peer_id="b")
     assert again["added"] == 0 and again["deduped"] == 2
+
+
+@pytest.mark.parametrize("stated, stored", [
+    (3600, -100000),
+    (3600, 0),
+    (3600, float("inf")),
+    (-100000, 3600),
+])
+def test_a_peer_row_needs_both_times_after_a_copied_hide(
+    install, tmp_path, stated, stored,  # noqa: F811
+):
+    """The peer's row only beats a copied hide when both its times say so.
+
+    ``stated`` is the time the peer says the words were said, ``stored`` the
+    time the peer stored its row, both as seconds from the hide. A stored time
+    that is not a finite number is not told: the row stays hidden.
+    """
+    a, b, _ = _copied_on_a(install, tmp_path)
+    _hide(install, 1)
+    install.reconcile(repair=True)
+    hidden_with = _p2_rows(install)[0][2]["hidden_with"]
+    hide_at = hidden_with["at"]
+    _say_again(b, when=hide_at + stated)
+    with sqlite3.connect(b) as conn:
+        conn.execute(
+            "UPDATE vector_memory SET created_at = ? "
+            "WHERE json_extract(metadata_json, '$.project') = 'p2'",
+            (hide_at + stored,),
+        )
+    conn.close()
+    install.close()
+    out = merge_vectors(str(a), str(b), peer_id="b")
+    assert out["added"] == 0
+    assert [hidden for _, hidden, _ in _p2_rows(install)] == [True]
 
 
 def test_a_second_merge_of_the_same_two_stores_changes_nothing(

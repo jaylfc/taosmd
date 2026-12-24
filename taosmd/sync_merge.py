@@ -76,18 +76,25 @@ def _peer_timestamp(metadata_json: str) -> float | None:
 
 
 def _peer_said_after_copied_hide(
-    peer_metadata_json: str, peer_valid_to, local_metadata_json: str
+    peer_metadata_json: str, peer_valid_to, peer_created_at, local_metadata_json: str
 ) -> bool:
     """The peer's row is visible and says the words later than the copied hide.
 
-    A missing, bool or text timestamp, or a hide time that is missing or not a
-    number, cannot be told, so it is not "after".
+    Both the time the peer says the words were said and the time the peer
+    stored its row must be later than the hide time. A row stored before the
+    hide is not "said again" just because it carries a future stated time, so
+    a missing, bool or text timestamp, a missing, bool or text created_at, or
+    a hide time that is missing or not a number cannot be told, and is not
+    "after".
     """
     if peer_valid_to is not None:
         return False
     peer_said_at = _peer_timestamp(peer_metadata_json)
+    peer_stored_at = _number(peer_created_at)
     local_hide_at = _copied_hide_at(local_metadata_json)
-    return peer_said_at is not None and local_hide_at is not None and peer_said_at > local_hide_at
+    if peer_said_at is None or peer_stored_at is None or local_hide_at is None:
+        return False
+    return peer_said_at > local_hide_at and peer_stored_at > local_hide_at
 
 
 def _with_hide_of(metadata_json: str, other_json: str) -> str:
@@ -229,7 +236,9 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
     that one, and passes it on. But when the peer has the same words visible and
     says them after the hide that made the local copy hidden, the words were not
     hidden on the peer, so the peer's visible row is added as a new local row
-    beside the copied one, which stays as it was.
+    beside the copied one, which stays as it was. That takes both the time the
+    peer says the words were said and the time it stored its row to be later
+    than the hide.
     """
     # Open local read-write, peer read-only via URI
     local_conn = sqlite3.connect(local_db_path)
@@ -298,14 +307,18 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
                                     "created_at": created_at, "valid_to": valid_to}
             elif copied is not None:
                 deduped += 1
-            elif _peer_said_after_copied_hide(metadata_json, valid_to,
+            elif _peer_said_after_copied_hide(metadata_json, valid_to, created_at,
                                               match_row["metadata_json"]):
                 # The peer says the words again, after the hide this local row
                 # was copied from: they were not hidden here. The local copied
                 # row stays exactly as it is and the peer's visible row is a new
-                # one of ours, beside it. A timestamp that is missing, a bool
-                # or a text, or a hide time that is missing or not a number,
-                # cannot be told: the row stays hidden as before.
+                # one of ours, beside it. Both the time the peer says the words
+                # were said and the time the peer stored its row must be later
+                # than the hide: a row stored before the hide, even with a future
+                # stated time, is not said again. A timestamp that is missing, a
+                # bool or a text, a created_at that is missing, a bool or a text
+                # or not a finite number, or a hide time that is missing or not a
+                # number, cannot be told: the row stays hidden as before.
                 last = _insert_peer_row(prow, metadata_json)
                 added += 1
                 local_index[key] = {"id": last, "text": text, "metadata_json": metadata_json,
