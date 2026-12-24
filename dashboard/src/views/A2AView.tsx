@@ -254,7 +254,8 @@ function MessageThread({
   const [error, setError] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const esRef = useRef<EventSource | null>(null);
-  const lastTsRef = useRef<number>(0);
+  const shownIdsRef = useRef<Set<string | number>>(new Set());
+  const openedRef = useRef<boolean>(false);
   const autoScroll = useRef(true);
 
   const senderIndex = useSenderIndex(messages);
@@ -275,56 +276,86 @@ function MessageThread({
     autoScroll.current = atBottom;
   };
 
+  const handleStreamMessage = useCallback((e: MessageEvent) => {
+    try {
+      const msg = JSON.parse(e.data as string) as A2AMessage;
+      if (shownIdsRef.current.has(msg.id)) return;
+      shownIdsRef.current.add(msg.id);
+      setMessages((prev) => [...prev, msg]);
+      setNewIds((prev) => new Set([...prev, msg.id]));
+      scrollToBottom();
+    } catch {}
+  }, [scrollToBottom]);
+
   const openStream = useCallback(
-    (thread: string, since: number) => {
+    (thread: string, afterId: string | number | null, since: number) => {
       if (esRef.current) {
         esRef.current.close();
         esRef.current = null;
       }
+      openedRef.current = false;
       onStatusChange("connecting");
-      const es = new EventSource(
-        `/a2a/stream?thread=${encodeURIComponent(thread)}&since=${since}`
-      );
+      const url =
+        afterId != null
+          ? `/a2a/stream?thread=${encodeURIComponent(thread)}&after_id=${encodeURIComponent(String(afterId))}`
+          : `/a2a/stream?thread=${encodeURIComponent(thread)}&since=${since}`;
+      const es = new EventSource(url);
       esRef.current = es;
-      es.onopen = () => onStatusChange("live");
-      es.onmessage = (e) => {
-        try {
-          const msg = JSON.parse(e.data as string) as A2AMessage;
-          if (msg.ts > lastTsRef.current) {
-            lastTsRef.current = msg.ts;
-            setMessages((prev) => [...prev, msg]);
-            setNewIds((prev) => new Set([...prev, msg.id]));
-            scrollToBottom();
-          }
-        } catch {}
+      es.onopen = () => {
+        openedRef.current = true;
+        onStatusChange("live");
       };
+      es.onmessage = handleStreamMessage;
       es.onerror = () => {
+        if (!openedRef.current && afterId != null) {
+          // EventSource does not expose the HTTP status. A forwarding server
+          // that rejects after_id with 400 fails before open: retry once with since=.
+          openedRef.current = true;
+          es.close();
+          onStatusChange("connecting");
+          const fallback = new EventSource(
+            `/a2a/stream?thread=${encodeURIComponent(thread)}&since=${since}`
+          );
+          esRef.current = fallback;
+          fallback.onopen = () => {
+            openedRef.current = true;
+            onStatusChange("live");
+          };
+          fallback.onmessage = handleStreamMessage;
+          fallback.onerror = () => {
+            onStatusChange("disconnected");
+            fallback.close();
+            esRef.current = null;
+          };
+          return;
+        }
         onStatusChange("disconnected");
         es.close();
         esRef.current = null;
       };
     },
-    [onStatusChange, scrollToBottom]
+    [handleStreamMessage, onStatusChange, scrollToBottom]
   );
 
   // Load history + open stream when channel changes
   useEffect(() => {
     setMessages([]);
     setNewIds(new Set());
+    shownIdsRef.current = new Set();
     setLoading(true);
     setError(null);
-    lastTsRef.current = 0;
     autoScroll.current = true;
 
     getMessages(channel.channel, 200)
       .then((msgs) => {
         setMessages(msgs);
-        const lastTs = msgs.length ? msgs[msgs.length - 1].ts : Date.now() / 1000;
-        lastTsRef.current = lastTs;
+        msgs.forEach((m) => shownIdsRef.current.add(m.id));
+        const highestId = msgs.length ? msgs[msgs.length - 1].id : null;
+        const since = Date.now() / 1000;
         setLoading(false);
         // Wait for DOM update then scroll
         requestAnimationFrame(() => scrollToBottom(true));
-        openStream(channel.channel, lastTs);
+        openStream(channel.channel, highestId, since);
       })
       .catch((e) => {
         setError(e instanceof Error ? e.message : String(e));
