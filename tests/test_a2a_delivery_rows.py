@@ -406,6 +406,28 @@ async def test_failure_in_the_decision_leaves_no_raw_line(bus):
 
 
 @bus_test
+async def test_ack_of_a_non_a2a_event_raises_and_changes_nothing(bus):
+    await bus.names()
+    await bus.send(ANN, "one", thread="t")
+    # A non-a2a event with an id a2a_ack is handed.
+    db = sqlite3.connect(f"{bus.dir}/archive-index.db")
+    with db:
+        cur = db.execute(
+            """INSERT INTO archive_index (timestamp, event_type, agent_name, app_id, summary, file_path,
+               line_number, data_json) VALUES (?, 'note', 'ann', 'general', '', 'x', 0, '{"acked_by": []}')""",
+            (time.time(),))
+        other = cur.lastrowid
+    db.close()
+    before = (await bus.conn()).execute(
+        "SELECT data_json FROM archive_index WHERE id = ?", (other,)).fetchone()[0]
+    with pytest.raises(ValueError):
+        await service.a2a_ack(other, BEN, data_dir=bus.dir)
+    after = (await bus.conn()).execute(
+        "SELECT data_json FROM archive_index WHERE id = ?", (other,)).fetchone()[0]
+    assert after == before
+
+
+@bus_test
 async def test_messages_of_an_older_version_get_rows_at_open(bus):
     await bus.names()
     await bus.send("ann", "first")
@@ -468,6 +490,85 @@ async def test_rebuild_keeps_rows_and_makes_no_new_mail(bus):
     await archive.rebuild()
     await bus.send("ann", "next")
     assert [r[:2] for r in await bus.rows()] == [(BEN, sent["id"])]
+
+
+# ---------------------------------------------------------------------------
+# late names and late answers
+# ---------------------------------------------------------------------------
+
+@bus_test
+async def test_late_name_uses_the_sender_as_he_was_in_the_thread(bus):
+    await bus.names()
+    sent = await bus.send(ANN, "@newbie look", thread="t")
+    # ANN leaves the list and CAT takes the name "newbie" and ANN's id.
+    await bus.names({BEN: ["ben"], CAT: ["cat", ANN, "newbie"]}, revision=11)
+    # The message was written by ANN (a permanent id). It is for CAT now, not ANN.
+    assert await bus.to(sent["id"]) == {CAT: "late_name"}
+    # The other side: when ANN herself gets the name "newbie" there is no row for her.
+    sent2 = await bus.send(ANN, "@newbie look too", thread="t")
+    await bus.names({BEN: ["ben"], ANN: ["ann", "newbie"], CAT: ["cat"]}, revision=12)
+    assert await bus.to(sent2["id"]) == {}
+    assert await bus.to(sent["id"]) == {CAT: "late_name"}
+
+
+@bus_test
+async def test_late_name_marks_the_row_handled_only_for_a_verified_reply(bus):
+    await bus.names()
+    sent = await bus.send(CAT, "@newbie please", thread="t")
+    # BEN answers. Verified: the answer is remembered even though BEN had no row.
+    await bus.send(BEN, "done", thread="t", reply_to=str(sent["id"]), sender_verified=True)
+    # Then BEN gets the name "newbie": the row is handled.
+    await bus.names({BEN: ["ben", "newbie"], CAT: ["cat"]}, revision=11)
+    assert {r[0]: r[2] for r in await bus.rows(sent["id"])} == {BEN: d.HANDLED}
+    # Not verified: still waiting, and nothing answered for that message.
+    sent2 = await bus.send(CAT, "@newbie please two", thread="t")
+    await bus.send(BEN, "done", thread="t", reply_to=str(sent2["id"]))
+    await bus.names({BEN: ["ben", "newbie"], CAT: ["cat"], ANN: ["ann"]}, revision=12)
+    assert (await bus.rows(sent2["id"]))[0][2] == d.WAITING
+    conn = await bus.conn()
+    assert conn.execute(
+        "SELECT COUNT(*) FROM a2a_answered WHERE message_id = ?", (sent2["id"],)).fetchone()[0] == 0
+    # After 24 hours and another list the answer row is gone with the unresolved.
+    age = 24 * 3600 + 60
+    conn.execute("UPDATE a2a_unresolved SET created_at = ?", (time.time() - age,))
+    conn.commit()
+    held = d.held_revision(conn)
+    await bus.names({BEN: ["ben", "newbie"], CAT: ["cat"], DAN: ["dan"]}, revision=held + 1)
+    assert conn.execute("SELECT COUNT(*) FROM a2a_answered").fetchone()[0] == 0
+
+
+@bus_test
+async def test_hidden_message_is_not_named_in_the_answer(bus):
+    await bus.names()
+    await bus.send(DAN, "third", thread="t")
+    first = await bus.send(ANN, "hi", thread="t")
+    sent = await bus.send(BEN, "answer", thread="t", reply_to=str(first["id"]))
+    # The reply carries the hidden author's row; it is kept.
+    assert {r[0]: (r[2], r[3]) for r in await bus.rows(sent["id"])}[ANN] == (d.WAITING, "reply")
+    await service.admin_a2a_supersede_message(first["id"], data_dir=bus.dir)
+    # A reply to the hidden message still writes the row but not in the answer.
+    again = await bus.send(BEN, "answer again", thread="t", reply_to=str(first["id"]))
+    assert {r[0]: (r[2], r[3]) for r in await bus.rows(again["id"])}[ANN] == (d.WAITING, "reply")
+    assert again["delivery"]["to"] == []
+    # A normal message still names the author.
+    ok = await bus.send(ANN, "plain", thread="t2")
+    reply = await bus.send(BEN, "answer", thread="t2", reply_to=str(ok["id"]))
+    assert reply["delivery"]["to"] == [ANN]
+
+
+@bus_test
+async def test_deleted_channel_is_not_named_in_the_answer(bus):
+    await bus.names()
+    await bus.send(DAN, "third", thread="gone")
+    first = await bus.send(ANN, "hi", thread="gone")
+    sent = await bus.send(BEN, "answer", thread="gone", reply_to=str(first["id"]))
+    assert {r[0]: (r[2], r[3]) for r in await bus.rows(sent["id"])}[ANN] == (d.WAITING, "reply")
+    # The channel is deleted: a2a_send still takes a message for it.
+    await service.admin_a2a_delete_channel("gone", data_dir=bus.dir)
+    gone = await bus.send(BEN, "answer again", thread="gone", reply_to=str(first["id"]))
+    # The row is there, but the answer of the new reply must not name the author.
+    assert {r[0]: (r[2], r[3]) for r in await bus.rows(gone["id"])}[ANN] == (d.WAITING, "reply")
+    assert gone["delivery"]["to"] == []
 
 
 # ---------------------------------------------------------------------------
