@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import _db, keywrap, migrations
+from . import _db, a2a_delivery, keywrap, migrations
 
 logger = logging.getLogger(__name__)
 
@@ -294,7 +294,7 @@ CREATE TABLE IF NOT EXISTS a2a_import_dedup (
 CREATE INDEX IF NOT EXISTS idx_a2a_import_dedup_key ON a2a_import_dedup(key);
 """
 
-INDEX_SCHEMA = INDEX_SCHEMA + A2A_ALARM_STATE_SCHEMA + A2A_IMPORT_DEDUP_SCHEMA
+INDEX_SCHEMA = INDEX_SCHEMA + A2A_ALARM_STATE_SCHEMA + A2A_IMPORT_DEDUP_SCHEMA + a2a_delivery.SCHEMA
 
 # Errnos for which opening or fsyncing a directory is unsupported and must be
 # skipped quietly (None, e.g. ENOTSUP on platforms without it, is filtered out).
@@ -815,6 +815,8 @@ class ArchiveStore:
         app_id: str | None = None,
         summary: str = "",
         project: str | None = None,
+        *,
+        a2a_hook=None,
     ) -> int:
         """Record an event to the archive. Returns the index row ID.
 
@@ -831,6 +833,10 @@ class ArchiveStore:
         next call works. A raw line may remain without an index row after a
         failure; that is acceptable (raw files are never rewritten) and a later
         ``rebuild()`` indexes it.
+
+        ``a2a_hook`` is for ``service.a2a_send`` only: the
+        :class:`~taosmd.a2a_delivery.MailHook` that writes who a bus message is for,
+        in the same transaction. A bus event recorded without it is not mail.
         """
         # Refuse values the index cannot store, before any write (redact_secrets
         # already refuses a summary that is not a string).
@@ -848,11 +854,11 @@ class ArchiveStore:
         self._check_record_args(data, summary)
         self._inflight += 1
         try:
-            return await self._record_checked(event_type, data, agent_name, app_id, summary, project)
+            return await self._record_checked(event_type, data, agent_name, app_id, summary, project, a2a_hook)
         finally:
             self._inflight -= 1
 
-    async def _record_checked(self, event_type, data, agent_name, app_id, summary, project) -> int:
+    async def _record_checked(self, event_type, data, agent_name, app_id, summary, project, a2a_hook) -> int:
         # Deep-copy caller's data so we never mutate it. A bare deepcopy can
         # raise on values that cannot be copied (e.g. threading.Lock() -> "cannot
         # pickle '_thread.lock' object"); on ANY Exception fall back to a
@@ -927,6 +933,15 @@ class ArchiveStore:
                     "data": line_data,
                 }
                 event.update(extra)
+
+                hook = None
+                if event_type == EVENT_A2A:
+                    # Before the raw line: an error here leaves nothing behind.
+                    hook = a2a_hook if a2a_hook is not None else a2a_delivery.OtherEventHook()
+                    hook.before(
+                        self._conn, data=plain, redacted=lambda: _redact_leaves(derived),
+                        sender=agent_name, thread=app_id, message_id=seq,
+                    )
 
                 # Write to JSONL
                 f, file_path = self._ensure_file(ts)
@@ -1008,6 +1023,9 @@ class ArchiveStore:
                         (seq, _escape_surrogates(summary), content_text),
                     )
 
+                if hook is not None:
+                    hook.after(self._conn, message_id=seq, ts=ts)
+
                 # Counter and legacy-map watermark move in the same transaction
                 # as the row, so they can never disagree with the index.
                 self._raise_setting_to("archive_seq_counter", seq)
@@ -1037,6 +1055,31 @@ class ArchiveStore:
         if hits:
             self._drain_if_due()
         return seq
+
+    async def a2a_transaction(self, work):
+        """Run ``work(conn)`` as one write transaction and return its result.
+
+        For the delivery tables of the bus. Takes the same lock as :meth:`record`;
+        on an exception nothing is written.
+        """
+        async with self._write_lock:
+            if self._conn is None:
+                raise RuntimeError("ArchiveStore is not initialised")
+            if self._conn.in_transaction:
+                self._conn.commit()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                result = work(self._conn)
+                self._conn.commit()
+                return result
+            except BaseException:
+                self._conn.rollback()
+                raise
+
+    async def a2a_fill_gap(self, threads) -> None:
+        """Make the delivery rows of messages an older taOSmd wrote without them."""
+        if a2a_delivery.held_revision(self._conn) is not None and a2a_delivery.has_gap(self._conn):
+            await self.a2a_transaction(lambda conn: a2a_delivery.fill_gap(conn, threads))
 
     @property
     def _write_lock(self) -> asyncio.Lock:
@@ -1951,6 +1994,7 @@ class ArchiveStore:
                     for _, record in parsed_lines(path):
                         top = max(top, _record_seq(record) or 0)
 
+                rows_complete = not a2a_delivery.has_gap(self._conn)
                 index_only = self._read_index_only_fields()
                 self._conn.execute("DELETE FROM archive_index")
                 self._conn.execute("DELETE FROM archive_fts")
@@ -2067,6 +2111,9 @@ class ArchiveStore:
                         "copy those files into the archive directory and run it again."
                     )
                 self._raise_setting_to("archive_seq_counter", max(top, fresh))
+                if rows_complete:
+                    # An old message that got a new id is not new mail.
+                    a2a_delivery.skip_to_newest(self._conn)
                 self._conn.commit()
             except BaseException:
                 try:

@@ -235,6 +235,8 @@ class RemoteClient:
         reply_to: str | None = None,
         refs: list | None = None,
         blocks: list | None = None,
+        recipient: str | None = None,
+        kind: str = "chat",
         intent: str = "request",
         alarm_key: str | None = None,
         alarm_fingerprint: str | None = None,
@@ -246,7 +248,9 @@ class RemoteClient:
         plus ``refs``/``blocks``/``alarm_key``/``alarm_fingerprint``
         when supplied.
         """
-        payload: dict = {"from": sender, "body": body, "thread": thread, "intent": intent}
+        payload: dict = {"from": sender, "body": body, "thread": thread, "kind": kind, "intent": intent}
+        if recipient is not None:
+            payload["recipient"] = recipient
         if reply_to is not None:
             payload["reply_to"] = reply_to
         if refs is not None:
