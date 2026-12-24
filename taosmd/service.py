@@ -2028,6 +2028,72 @@ async def a2a_link_report(
     return result
 
 
+def _require_not_forwarding(data_dir) -> None:
+    """Refuse a server that forwards to another one, like the link routes do."""
+    if _get_remote(data_dir) is not None:
+        raise a2a_link.LinkRefused(400, "forwarding_server")
+
+
+async def a2a_link_due(agent_id: str, generation: int, *, data_dir=None) -> list[int]:
+    """Message ids that could be handed to ``agent_id`` now (tsk-tsktju).
+
+    ``a2a_link.due`` in its own short write transaction: it steps on rows whose
+    hand-over was lost, so it is a write even though it looks like a read. The
+    caller checks the right to read each id outside the transaction and then
+    calls :func:`a2a_link_hand_over`. Refuses a forwarding server.
+    """
+    _require_not_forwarding(data_dir)
+    stores = await _api._ensure_stores(data_dir)
+    archive = stores["archive"]
+    now = time.time()
+    return await archive.a2a_transaction(
+        lambda conn: a2a_link.due(conn, agent_id, generation, now)
+    )
+
+
+async def a2a_link_envelopes(ids, *, data_dir=None) -> dict[int, dict]:
+    """The messages with these ids, in the form :func:`a2a_feed_page` gives them.
+
+    A message that is hidden (superseded) or in a deleted channel is missing
+    from the result. Reads only: no transaction, no write.
+    """
+    _require_not_forwarding(data_dir)
+    stores = await _api._ensure_stores(data_dir)
+    archive = stores["archive"]
+    ids = list(ids)
+    if not ids:
+        return {}
+    # Read exactly these ids (tsk-tsktju repair): an agent that was away has
+    # one old and one new id, and a span read would load every message in
+    # between. ``query_by_ids`` reads only the ids asked for, in pieces of
+    # at most 200.
+    rows = await archive.query_by_ids(ids, event_type=EVENT_A2A)
+    alias_sources, deleted, superseded = _a2a_admin_names(None, data_dir)
+    messages = _a2a_rows_to_messages(rows, alias_sources, deleted, superseded)
+    return {m["id"]: m for m in messages}
+
+
+async def a2a_link_hand_over(
+    agent_id: str, generation: int, readable, unreadable, *, data_dir=None
+) -> list[dict]:
+    """Hand out the due messages of ``agent_id`` in one transaction.
+
+    ``readable`` and ``unreadable`` are message ids from :func:`a2a_link_due`;
+    an id in both counts as unreadable. Returns, in order, the rows
+    ``a2a_link.hand_over`` handed out (``message_id``, ``attempt``,
+    ``possible_repeat``, ``generation``). Refuses a forwarding server.
+    """
+    _require_not_forwarding(data_dir)
+    stores = await _api._ensure_stores(data_dir)
+    archive = stores["archive"]
+    now = time.time()
+    return await archive.a2a_transaction(
+        lambda conn: a2a_link.hand_over(
+            conn, agent_id, generation, now, readable, unreadable
+        )
+    )
+
+
 async def task_create(
     title: str,
     *,
@@ -2846,6 +2912,7 @@ __all__ = ["ingest", "search", "pending_list", "pending_resolve", "reconcile", "
            "a2a_record_delivered", "a2a_record_seen", "a2a_get_receipts",
            "a2a_get_receipt", "a2a_prune_receipts", "a2a_ack", "a2a_accept_names",
            "a2a_link_threads", "a2a_link_claim", "a2a_link_heartbeat", "a2a_link_report",
+           "a2a_link_due", "a2a_link_envelopes", "a2a_link_hand_over",
            "collections_create", "collections_list", "collections_get",
            "collections_index_start", "collections_index_run",
            "collections_index_background", "collections_link",

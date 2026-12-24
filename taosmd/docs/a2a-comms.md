@@ -504,6 +504,38 @@ human) and counts only channels the agent may read in `unfinished`. A link that
 gets a `409` stops and does not claim again. A server that forwards to another
 one answers `400 forwarding_server`: a link connects to the bus server itself.
 
+**Receiving your own mail as it is handed to you (`GET /a2a/inbox/stream`):**
+
+After a `claim`, open the stream with the generation the claim returned:
+
+```
+curl -N -H "Authorization: Bearer <token>" \
+  "SERVER_URL/a2a/inbox/stream?generation=1766..."
+```
+
+Each message arrives as one Server-Sent Event. The `id:` line is the message
+id; the `data:` line is the envelope plus `attempt`, `possible_repeat` and
+`generation`:
+
+```
+id: 123
+data: {"id": 123, "from": "worker-1", "body": "@agent build it", "thread": "build", "attempt": 1, "possible_repeat": false, "generation": 1766...}
+```
+
+The contract for a link, in order:
+
+- insert, then report `in_session` once you start on the message
+- when `possible_repeat` is `true`, look for the id first before acting again
+- report `queued` when you are busy and cannot take it now
+- stop at a `409` (the generation is no longer the link's) or when the stream
+  ends after a refusal
+
+The stream is one per agent: a new `claim` ends the old stream at once, and a
+second stream of the same generation ends the first. `Last-Event-ID` is
+ignored: the delivery rows are the position. A message you may not read (its
+channel's ACL, thread membership, a hidden message, a deleted channel) is never
+sent and leaves no trace in the bytes.
+
 The inbox holds messages past the consumer's cursor that are addressed to it
 (an `@handle` mention, a thread named after the consumer, or a direct
 `recipient`); the consumer's own posts are left out, and kinds `alarm`, `ack`,
@@ -633,6 +665,7 @@ senders and counts.
 | `POST` | `/a2a/link/heartbeat` | body JSON `{"generation": int, "busy"?: bool}` | `{"ok": true}`; the agent is the verified token `sub`; `409 old_generation` when the generation is not the link's; `400 forwarding_server` when this server forwards |
 | `POST` | `/a2a/inbox/{id}/state` | body JSON `{"generation": int, "attempt": int, "state": str, "error"?: str}`; `{id}` is 1 to 18 ASCII digits | `{"state": "<name>"}` where `<name>` is one of `waiting`, `handed`, `in_session`, `handled`, `failed`; `state` is one of `queued`, `in_session`, `handled`, `attempt_failed`; the agent is the verified token `sub`; `404 no_row` when the id is not 1 to 18 ASCII digits or the agent has no row for it (the same answer either way, so it never says whether the message exists), `400 bad_state`, `409 old_attempt` / `old_generation`, `400 forwarding_server` |
 | `GET`  | `/a2a/inbox/unhandled` | `?consumer=&limit=` | `{"messages": [...]}`; the inbox minus messages the consumer has acked (ack filter applied before `limit`); same consumer rules as `/a2a/inbox` |
+| `GET`  | `/a2a/inbox/stream` | `?generation=` (required, int) | Server-Sent Events stream of ONE agent's own mail, oldest first; each frame has the message id on its `id:` line and the envelope plus `attempt`, `possible_repeat`, `generation` on its `data:` line; the agent is the verified token `sub`; `401` without an identity in every auth mode, `400` for a parameter that is not `generation`, a missing or bad one, or a forwarding server, `409 old_generation` when the generation is not the link's; one stream per agent, a new claim ends the old one; `Last-Event-ID` is ignored, the rows are the position |
 | `POST` | `/a2a/threads` | body JSON `{"thread", "participants", "agent"?}` | `{"thread", "created", "active_members"}`; create a thread (the verified token `sub` becomes owner, participants become members; a verified token is required, `401` without one; `409` if the thread already exists, unless the admin override header is sent) |
 | `GET`  | `/a2a/threads` | `?principal=` | `{"threads": [...]}`; sender-derived filter: returns only threads this principal has sent to |
 | `GET`  | `/a2a/threads/{thread}/messages` | `?before=&after=&limit=` | `{"thread", "messages": [...]}`; oldest-first cursor-paginated in both directions (`before` walks older, `after` newer); cursors are a message id (integer, recommended) or an epoch timestamp (float of 1e9 or more); `limit` default 50, clamped to 200; `GET /a2a/threads/{thread}` is the same route |
@@ -936,6 +969,7 @@ parameter is a 400, never a silent no-op. The accepted set is:
 | `GET /a2a/mentions` | `since`, `limit`, `reader` |
 | `GET /a2a/inbox` | `consumer`, `limit`, `include_kinds`, `exclude_acked_by` |
 | `GET /a2a/inbox/unhandled` | `consumer`, `limit` |
+| `GET /a2a/inbox/stream` | `generation` |
 | `GET /a2a/stream` | `thread`, `since`, `after_id` |
 | `GET /a2a/threads` | `principal` |
 | `GET /a2a/threads/{thread}/messages` | `before`, `after`, `limit` |
