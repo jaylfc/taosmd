@@ -1,6 +1,8 @@
 ### Fixed
 
-- `taosmd ingest` now reports a vector id only for a row that is actually stored: when another process added a hidden row for the same turn while the retry was writing, the retry used to return that hidden row's id, so the turn was reported as a stored, findable vector that was in fact hidden. It now returns None instead, and the row is left hidden (issue tsk-gaoqdp).
-- `taosmd shelf unarchive` now takes one write lock for its read of the hidden rows and its restore, so a row another process hides with the shelf (or a sync hides) between the read and the first write is no longer left hidden after the shelf is open again. A shelf with nothing to restore still commits, so no transaction is left open, and the search index is marked dirty only when a row was actually restored.
+- **A turn sent again no longer reports a hidden row as its vector.** `ingest` of a turn that is archived already, with the same `source_id`, adds its vector when that is missing. When another process added the row of that turn hidden at the same moment, the reply gave the id of the hidden row in `vector_id`, as if a search could find it. Now `vector_id` is `None`, as for a row this call wrote hidden itself. The row stays hidden.
+- **Opening an archived shelf again no longer misses a row that is hidden at the same moment.** `shelf_unarchive` read the hidden rows first and took the write lock only with its first change. A row that another process hid with the shelf in between stayed hidden, although the shelf was open. Now the lock is held from the read to the last change, and the other process waits until the shelf is open.
 
-Nothing needs to be done after the update; no migration and no re-run of a repair is required.
+### Upgrade and rollback
+
+- Nothing to do after the update, and nothing to convert. Going back to the previous release brings the old behaviour back.

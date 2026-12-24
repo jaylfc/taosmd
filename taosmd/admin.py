@@ -290,8 +290,8 @@ async def shelf_unarchive(
     archive = stores["archive"]
 
     # Find rows hidden by this shelf's archive operation(s) and restore them.
-    # One transaction from the read to the last write: a row another process
-    # hides with the shelf (or a sync hides) after the read stays hidden.
+    # The write lock is held from the read to the last write, so no other process
+    # can hide a row in between, which would be missed here.
     vmem._begin()
     try:
         rows_restored = 0
@@ -333,7 +333,6 @@ async def shelf_unarchive(
     except BaseException:
         vmem._conn.rollback()
         raise
-    # Only a restore means the index changed, so only that marks it dirty.
     if rows_restored:
         vmem._bm25_dirty = True
 

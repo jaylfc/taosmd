@@ -1017,16 +1017,22 @@ def test_a_retry_does_not_report_a_row_another_process_added_hidden(
     assert _state(install) == {1: True}
 
 
+def test_a_retry_during_an_unfinished_reindex_is_no_failed_vector(install):  # noqa: F811
+    """The turn is left for the reindex on purpose, so nothing failed."""
+    item = {"role": "user", "content": X, "source_id": "s2"}
+    _turns(install, X, item)
+    _hide(install, 1)
+    _cut_short(install)
+    out = install.ingest(item)
+    assert (out["duplicate"], out["vector_id"]) == (True, None)
+    assert "degraded" not in out
+    assert _state(install) == {1: True}
+
+
 def test_a_shelf_open_again_writes_against_a_row_hidden_while_it_reads(
     install, monkeypatch, other,  # noqa: F811
 ):
-    """A row hidden between the shelf's read and its write stays hidden.
-
-    The shelf reads the hidden rows without a lock on the cut point, so the
-    other connection's write succeeds and the row it hides stays hidden.
-    With the fix the read and the writes are one transaction, so the other
-    connection fails instead and the row is still there to be restored.
-    """
+    """No other process can hide a row between the shelf's read and its writes."""
     _turns(install, X)  # the turn the shelf archives
     _turns(install, "another turn", agent="b")  # not the shelf's, hidden after its read
     run(admin.shelf_archive("a", expect_empty=False, **install.admin_args()))
