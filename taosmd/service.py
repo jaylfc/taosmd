@@ -529,6 +529,7 @@ async def a2a_send(
     reply mark the message it answers as handled for the sender. ``sender_reads``
     False says that the sender may not read ``thread``: ``delivery`` then leaves out
     the agents found by who wrote there before. Their rows are made all the same.
+    A server that forwards leaves out ``delivery`` as a whole then.
 
     When a remote server URL is configured the call is forwarded to
     :class:`~taosmd.remote.RemoteClient` transparently.
@@ -547,12 +548,17 @@ async def a2a_send(
         )
     remote = _get_remote(data_dir)
     if remote is not None:
-        return await remote.a2a_send(
+        receipt = await remote.a2a_send(
             sender, body, thread=thread, reply_to=reply_to,
             refs=refs, blocks=blocks, recipient=recipient, kind=kind,
             intent=intent,
             alarm_key=alarm_key, alarm_fingerprint=alarm_fingerprint,
         )
+        if not sender_reads:
+            # The other server knows only this one, not the sender's read check here,
+            # and its answer does not say which agents were found by who wrote before.
+            receipt = {k: v for k, v in receipt.items() if k != "delivery"}
+        return receipt
     stores = await _api._ensure_stores(data_dir)
     archive = stores["archive"]
     # Redirect sends to renamed channels: if the target thread has been aliased

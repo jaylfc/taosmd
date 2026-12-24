@@ -854,7 +854,8 @@ Imported messages get no rows.
 `unresolved` are names nobody has; they wait 24 hours for a list that knows them. The answer does not
 say whether an agent may read the channel: a row is not a right to read. A sender who may post in the
 channel but not read it is not told about agents found by rule 3 or 4 only: that would say who wrote
-there. Those agents still get their row.
+there. Those agents still get their row. A server that forwards to another one leaves out
+`delivery` for such a sender.
 
 `POST /a2a/ack` marks the row of the caller as handled. So does a reply, but only when a token proved
 the sender. A post without a token never does.

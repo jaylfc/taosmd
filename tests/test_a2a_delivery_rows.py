@@ -679,6 +679,29 @@ def test_http_answer_does_not_say_who_wrote_in_a_channel_the_sender_cannot_read(
         assert srv.post("/a2a/send", mail, token=_token(BEN))[1]["delivery"]["to"] == [ANN]
 
 
+def test_http_ack_marks_the_row_handled(tmp_path):
+    with Server(tmp_path) as srv:
+        srv.post("/a2a/names", _posted(_payload()))
+        sent = srv.post("/a2a/send", {"from": ANN, "body": "@ben @cat hi", "thread": "t"}, token=_token(ANN))[1]
+        assert srv.post("/a2a/ack", {"message_id": sent["id"]}, token=_token(BEN))[0] == 200
+        assert srv.states(sent["id"]) == {BEN: d.HANDLED, CAT: d.WAITING}
+
+
+def test_http_a_forwarding_server_keeps_its_own_read_check(tmp_path, monkeypatch):
+    """The other server lets the sender read the channel, this one does not."""
+    class Remote:
+        async def a2a_send(self, sender, body, *, thread, **more):
+            return {"id": 7, "from": sender, "thread": thread, "delivery": {"to": [ANN], "unresolved": []}}
+
+    with Server(tmp_path) as srv:
+        cfg.set_acl("closed", read=[ANN], data_dir=srv.dir)
+        monkeypatch.setattr(service, "_get_remote", lambda data_dir: Remote())
+        for thread, told in (("closed", None), ("open", {"to": [ANN], "unresolved": []})):
+            mail = {"from": BEN, "body": "hello", "thread": thread}
+            status, sent = srv.post("/a2a/send", mail, token=_token(BEN))
+            assert (status, sent["id"], sent.get("delivery")) == (200, 7, told), thread
+
+
 def test_http_route_needs_no_server_token_but_a_registry_and_a_bus_id(tmp_path):
     for name, kw, status in (("a", {"token": "secret"}, 200), ("b", {"bus_id": None}, 401), ("c", {"verifier": False}, 401)):
         (tmp_path / name).mkdir()
