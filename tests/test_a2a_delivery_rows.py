@@ -331,6 +331,48 @@ async def test_ack_marks_handled_together_with_acked_by(bus):
 
 
 @bus_test
+async def test_two_acks_at_once_both_stay(bus):
+    await bus.names()
+    sent = await bus.send("cat", "@ben @ann please")
+    archive = (await taosmd_api._ensure_stores(bus.dir))["archive"]
+    async with archive._write_lock:
+        acks = [asyncio.create_task(service.a2a_ack(sent["id"], who, data_dir=bus.dir)) for who in (ANN, BEN)]
+        await asyncio.sleep(0.05)
+    await asyncio.gather(*acks)
+    assert sorted((await archive.get_event(sent["id"]))["data"]["acked_by"]) == [ANN, BEN]
+    assert {r[2] for r in await bus.rows(sent["id"])} == {d.HANDLED}
+
+
+@bus_test
+async def test_an_ack_from_before_the_row_counts(bus):
+    await bus.names()
+    late = await bus.send("cat", "@newbie please")
+    await service.a2a_ack(late["id"], BEN, data_dir=bus.dir)
+    await bus.names({**AGENTS, BEN: ["ben", "newbie"]}, revision=11)
+    assert await bus.rows(late["id"]) == [(BEN, late["id"], d.HANDLED, "late_name")]
+    old = await bus.old_version_writes("cat", "@ben @ann", acked_by=[ANN, 5])
+    assert {r[0]: r[2] for r in await bus.rows(old)} == {ANN: d.HANDLED, BEN: d.WAITING}
+
+
+@bus_test
+async def test_an_id_is_never_renamed(bus):
+    await bus.names()
+    await bus.send("ann", "one", thread="t")
+    await bus.send("ben", "two", thread="t")
+    # Ann left, and Cat has her id as a name.
+    await bus.names({BEN: ["ben"], CAT: ["cat", ANN]}, revision=11)
+    assert (await bus.send("ben", "three", thread="t"))["delivery"]["to"] == []
+
+
+@bus_test
+async def test_half_surrogates_do_not_stop_a_send(bus):
+    await bus.names()
+    assert (await bus.send("ag\ud800", "@ben hello \udfff"))["delivery"]["to"] == [BEN]
+    await bus.send("ben", "no name in here", thread="t\ud800")
+    assert (await bus.send("ag\ud800", "none here", thread="t\ud800"))["delivery"]["to"] == [BEN]
+
+
+@bus_test
 async def test_failure_in_a_row_leaves_no_message(bus):
     await bus.names()
     conn = await bus.conn()
@@ -583,7 +625,8 @@ def test_http_list_send_and_verified_reply(tmp_path):
 
         status, sent = srv.post("/a2a/send", {"from": "cat", "body": "please", "recipient": "ben", "thread": "t"})
         assert (status, sent["recipient"], sent["delivery"]["to"]) == (200, "ben", [BEN])
-        assert srv.post("/a2a/send", {"from": "cat", "body": "x", "recipient": 5})[0] == 400
+        for wrong in (5, "x" * 201, "x\ud800"):
+            assert srv.post("/a2a/send", {"from": "cat", "body": "x", "recipient": wrong})[0] == 400
         status, unnamed = srv.post("/a2a/send", {"from": "cat", "body": "x", "recipient": ""})
         assert status == 200 and "recipient" not in unnamed
         reply = {"from": BEN, "body": "done", "thread": "t", "reply_to": str(sent["id"])}
@@ -611,6 +654,13 @@ def test_http_route_needs_no_server_token_but_a_registry_and_a_bus_id(tmp_path):
             if "token" in kw:
                 for path in ("/a2a/send", "/a2a/names/x", "/a2a/namesx"):
                     assert srv.post(path, {"from": "a", "body": "b"})[0] == 401, path
+
+
+def test_an_unreadable_registry_key_is_503():
+    with pytest.raises(d.NamesRefused) as refused:
+        d.read_name_list(json.dumps(_posted(_payload())).encode(), bus_id=BUS,
+                         public_key="-----BEGIN PUBLIC KEY-----\nx\n-----END PUBLIC KEY-----")
+    assert refused.value.status == 503
 
 
 def _raw(srv, headers: str) -> bytes:

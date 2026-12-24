@@ -61,6 +61,8 @@ CREATE INDEX IF NOT EXISTS idx_a2a_unresolved_created ON a2a_unresolved(created_
 CREATE TABLE IF NOT EXISTS a2a_thread_people (
     thread TEXT NOT NULL,
     agent_id TEXT NOT NULL,
+    -- 1: a permanent id. 0: a spelling no list knew yet.
+    known INTEGER NOT NULL,
     PRIMARY KEY (thread, agent_id)
 );
 """
@@ -199,13 +201,16 @@ class _Mail:
 
 
 def _mail(data: dict, sender, thread) -> _Mail | None:
+    from .archive import _escape_surrogates  # noqa: PLC0415 - archive imports this module
+
     body, recipient, kind = data.get("body"), data.get("recipient"), data.get("kind")
     if not isinstance(sender, str) or not sender or not isinstance(thread, str):
         return None
+    # Escaped as in the index: sqlite takes no half surrogates.
     return _Mail(
-        sender=sender, thread=thread,
-        body=body if isinstance(body, str) else "",
-        recipient=recipient if isinstance(recipient, str) and recipient else None,
+        sender=_escape_surrogates(sender), thread=_escape_surrogates(thread),
+        body=_escape_surrogates(body) if isinstance(body, str) else "",
+        recipient=_escape_surrogates(recipient) if isinstance(recipient, str) and recipient else None,
         reply_to=data.get("reply_to"),
         kind=kind if isinstance(kind, str) else "chat",
     )
@@ -311,9 +316,15 @@ def _drop_old_unresolved(conn, now: float) -> None:
 
 
 def _add_person(conn, thread: str, sender: str) -> None:
+    agent = _agent(conn, sender)
+    _put_person(conn, thread, agent or _normalise_handle(sender), agent is not None)
+
+
+def _put_person(conn, thread: str, person: str, known: bool) -> None:
     conn.execute(
-        "INSERT OR IGNORE INTO a2a_thread_people (thread, agent_id) VALUES (?, ?)",
-        (thread, _person(conn, sender)),
+        """INSERT INTO a2a_thread_people (thread, agent_id, known) VALUES (?, ?, ?)
+           ON CONFLICT(thread, agent_id) DO UPDATE SET known = MAX(known, excluded.known)""",
+        (thread, person, int(known)),
     )
 
 
@@ -322,9 +333,9 @@ def fill_gap(conn, threads: Threads, before: int | None = None) -> int:
     messages were looked at.
 
     A taOSmd from before the delivery rows writes such messages (after going back a
-    version, or beside this one). The names of now count. Nothing is marked handled:
-    nobody knows whether the sender of such a message was verified. Imported messages
-    and admin events are no mail and get no row.
+    version, or beside this one). The names of now count. An ack that is stored with the
+    message counts too. A reply among them marks nothing: nobody knows whether its
+    sender was verified. Imported messages and admin events are no mail and get no row.
     """
     if held_revision(conn) is None:
         return 0
@@ -342,6 +353,7 @@ def fill_gap(conn, threads: Threads, before: int | None = None) -> int:
             continue
         if not imported:
             _write_rows(conn, message_id, ts, *_decide(conn, mail, mail, threads))
+            _use_stored_acks(conn, message_id, data, ts)
         _add_person(conn, mail.thread, mail.sender)
     if rows:
         _set(conn, SEEN_TO_KEY, rows[-1][0])
@@ -417,6 +429,37 @@ def mark_handled(conn, agent_id: str, message_id: int, ts: float) -> None:
     )
 
 
+def _use_stored_acks(conn, message_id: int, data: dict, ts: float) -> None:
+    """An agent may acknowledge a message before it has a row for it."""
+    acked_by = data.get("acked_by")
+    for agent_id in acked_by if isinstance(acked_by, list) else ():
+        if isinstance(agent_id, str):
+            mark_handled(conn, agent_id, message_id, ts)
+
+
+def acknowledge(conn, message_id: int, by: str, now: float) -> list | None:
+    """Add ``by`` to the ``acked_by`` of a message and mark its row handled.
+
+    Returns the new ``acked_by``, or None when there is no such message. Read and
+    written in one transaction, so that two acks at once both stay.
+    """
+    row = conn.execute("SELECT data_json FROM archive_index WHERE id = ?", (message_id,)).fetchone()
+    if row is None:
+        return None
+    data = _data(row[0])
+    acked_by = data.get("acked_by")
+    if not isinstance(acked_by, list):
+        acked_by = []
+    if by not in acked_by:
+        acked_by = [*acked_by, by]
+    data["acked_by"] = acked_by
+    conn.execute(
+        "UPDATE archive_index SET data_json = ? WHERE id = ?", (json.dumps(data, default=str), message_id),
+    )
+    mark_handled(conn, by, message_id, now)
+    return acked_by
+
+
 def skip_to_newest(conn) -> None:
     """Count every bus message as looked at (after a rebuild gave old ones new ids)."""
     if held_revision(conn) is not None:
@@ -487,11 +530,14 @@ def _signed(payload: str, signatures: list, public_key: str) -> bool:
     it is not signed. Unknown algorithms, and headers that demand something we do not
     know (``crit``), do not count.
     """
-    from cryptography.exceptions import InvalidSignature  # noqa: PLC0415
+    from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm  # noqa: PLC0415
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey  # noqa: PLC0415
     from cryptography.hazmat.primitives.serialization import load_pem_public_key  # noqa: PLC0415
 
-    key = load_pem_public_key(public_key.encode())
+    try:
+        key = load_pem_public_key(public_key.encode())
+    except (ValueError, UnsupportedAlgorithm) as exc:
+        raise NamesRefused(503, "the registry key cannot be read") from exc
     if not isinstance(key, Ed25519PublicKey):
         return False
     for entry in signatures:
@@ -624,25 +670,26 @@ def _rename_people(conn) -> None:
     """A spelling that is a known name now becomes the agent it belongs to."""
     rows = conn.execute(
         """SELECT p.thread, p.agent_id, n.agent_id FROM a2a_thread_people p
-           JOIN a2a_name n ON n.name = p.agent_id WHERE n.agent_id != p.agent_id"""
+           JOIN a2a_name n ON n.name = p.agent_id WHERE NOT p.known"""
     ).fetchall()
     for thread, spelling, agent in rows:
-        # An id of an agent that left the list stays that agent, also when somebody
-        # else has it as a name now.
+        # Only spellings. The id of an agent that left the list stays that agent, also
+        # when somebody else has it as a name now.
         conn.execute("DELETE FROM a2a_thread_people WHERE thread = ? AND agent_id = ?", (thread, spelling))
-        conn.execute("INSERT OR IGNORE INTO a2a_thread_people (thread, agent_id) VALUES (?, ?)", (thread, agent))
+        _put_person(conn, thread, agent, True)
 
 
 def _resolve_waiting_names(conn, now: float) -> None:
     _drop_old_unresolved(conn, now)
     rows = conn.execute(
-        """SELECT u.name, u.message_id, n.agent_id, i.agent_name FROM a2a_unresolved u
+        """SELECT u.name, u.message_id, n.agent_id, i.agent_name, i.data_json FROM a2a_unresolved u
            JOIN a2a_name n ON n.name = u.name
            JOIN archive_index i ON i.id = u.message_id"""
     ).fetchall()
-    for name, message_id, agent, sender in rows:
+    for name, message_id, agent, sender, text in rows:
         if not isinstance(sender, str) or _person(conn, sender) != agent:
             _write_rows(conn, message_id, now, {agent: "late_name"}, [])
+            _use_stored_acks(conn, message_id, _data(text), now)
         conn.execute("DELETE FROM a2a_unresolved WHERE name = ? AND message_id = ?", (name, message_id))
 
 

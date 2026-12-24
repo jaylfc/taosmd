@@ -2264,24 +2264,19 @@ class ArchiveStore:
             result["data"] = {}
         return result
 
-    async def update_event_data_json(self, event_id: int, data: dict, *, also=None) -> None:
+    async def update_event_data_json(self, event_id: int, data: dict) -> None:
         """Update the data_json for an existing index row.
 
         Used by one-shot migrations that backfill fields (e.g. message kind)
         onto historical archive events. The JSONL source files are never
         modified; only the derived index is updated. ``rebuild()`` carries
         over ``acked_by`` and ``kind`` of agent messages, and no other field.
-
-        ``also(conn)`` runs in the same transaction.
         """
-        text = json.dumps(data, default=str)
-
-        def work(conn):
-            conn.execute("UPDATE archive_index SET data_json = ? WHERE id = ?", (text, event_id))
-            if also is not None:
-                also(conn)
-
-        await self.a2a_transaction(work)
+        self._conn.execute(
+            "UPDATE archive_index SET data_json = ? WHERE id = ?",
+            (json.dumps(data, default=str), event_id),
+        )
+        self._conn.commit()
 
     async def count(
         self,

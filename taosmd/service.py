@@ -1854,20 +1854,12 @@ async def a2a_ack(message_id: int, by: str, *, data_dir=None) -> dict:
         raise ValueError("by must be a non-empty string")
     stores = await _api._ensure_stores(data_dir)
     archive = stores["archive"]
-    stored = await archive.get_event(message_id)
-    if stored is None:
-        raise ValueError(f"message {message_id} not found")
-    data = dict(stored.get("data") or {})
-    acked_by = data.get("acked_by")
-    if not isinstance(acked_by, list):
-        acked_by = []
-    if by not in acked_by:
-        acked_by = [*acked_by, by]
-    data["acked_by"] = acked_by
     now = time.time()
-    await archive.update_event_data_json(
-        message_id, data, also=lambda conn: a2a_delivery.mark_handled(conn, by, message_id, now),
+    acked_by = await archive.a2a_transaction(
+        lambda conn: a2a_delivery.acknowledge(conn, message_id, by, now)
     )
+    if acked_by is None:
+        raise ValueError(f"message {message_id} not found")
     return {"id": message_id, "acked_by": acked_by, "ok": True}
 
 
