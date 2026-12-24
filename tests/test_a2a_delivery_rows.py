@@ -985,6 +985,24 @@ async def test_add_old_rows_marks_acks_and_skips_import_and_admin(bus):
 
 
 @bus_test
+async def test_add_old_rows_changes_no_row_that_exists(bus):
+    await bus.send("ann", "x")
+    old = await bus.old_version_writes("cat", "@ben @ann old please")
+    await bus.names()
+    conn = await bus.conn()
+    threads = d.Threads()
+    assert d.add_old_rows(conn, ANN, 0, threads) == 1
+    conn.execute("UPDATE archive_index SET data_json = json_set(data_json, '$.acked_by', json(?)) WHERE id = ?",
+                 (json.dumps([ANN, BEN]), old))
+    conn.commit()
+    assert d.add_old_rows(conn, ANN, 0, threads) == 0
+    assert d.add_old_rows(conn, BEN, 0, threads) == 1
+    states = dict(conn.execute("SELECT agent_id, state FROM a2a_delivery WHERE message_id = ?", (old,)))
+    assert states == {ANN: d.WAITING, BEN: d.HANDLED}
+    assert d.add_old_rows(conn, "nobody-id", 0, threads) == 0
+
+
+@bus_test
 async def test_add_old_rows_needs_a_list_and_the_key(bus):
     await bus.send("ann", "x")
     await bus.old_version_writes("cat", "@ben hello")

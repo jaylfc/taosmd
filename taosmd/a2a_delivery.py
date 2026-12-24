@@ -421,8 +421,8 @@ def add_old_rows(conn, agent_id: str, start_after: int, threads: Threads) -> int
     and ``id <= a2a_delivery_rows_from``, in id order, the same way fill_gap
     does (no admin events, no imported line, _mail not None), calls _decide for
     each, and writes a row only for ``agent_id`` and only when _decide names it,
-    with its reason and the message's own timestamp. Then _use_stored_acks, so
-    an ack taken by an older taOSmd marks the new row. Returns how many rows are
+    with its reason and the message's own timestamp. An ack of this agent that is
+    stored with the message marks the new row handled. Returns how many rows are
     new. 0 when there is no name list or the key is missing. Never touches
     SEEN_TO_KEY, a2a_unresolved, a2a_thread_people or a row that exists.
     """
@@ -451,9 +451,12 @@ def add_old_rows(conn, agent_id: str, start_after: int, threads: Threads) -> int
             continue
         before = conn.total_changes
         _write_rows(conn, message_id, ts, {agent_id: reason}, [])
-        if conn.total_changes != before:
-            new += 1
-        _use_stored_acks(conn, message_id, data, ts)
+        if conn.total_changes == before:
+            continue
+        new += 1
+        acked_by = data.get("acked_by")
+        if isinstance(acked_by, list) and agent_id in acked_by:
+            mark_handled(conn, agent_id, message_id, ts)
     return new
 
 
