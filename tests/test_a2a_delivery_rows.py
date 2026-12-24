@@ -1043,8 +1043,8 @@ async def test_add_old_rows_with_five_thousand_old_messages(bus):
     db = sqlite3.connect(f"{bus.dir}/archive-index.db")
     with db:
         db.executemany(
-            """INSERT INTO archive_index (timestamp, event_type, agent_name, app_id, summary, file_path,
-               line_number, data_json) VALUES (?, 'a2a', 'cat', 'general', '', 'x', 0, ?)""",
+            """INSERT INTO archive_index (timestamp, event_type, agent_name, app_id, summary, file_path, line_number,
+               data_json) VALUES (?, 'a2a', 'cat', 'general', '', 'x', 0, ?)""",
             ((time.time(), json.dumps({"from": "cat", "body": f"@ben message {i}"})) for i in range(5_000)))
     db.close()
     await bus.names()
