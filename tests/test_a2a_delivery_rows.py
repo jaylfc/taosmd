@@ -1043,8 +1043,8 @@ async def test_add_old_rows_with_five_thousand_old_messages(bus):
     db = sqlite3.connect(f"{bus.dir}/archive-index.db")
     with db:
         db.executemany(
-            """INSERT INTO archive_index (timestamp, event_type, agent_name, app_id, summary, file_path, line_number,
-               data_json) VALUES (?, 'a2a', 'cat', 'general', '', 'x', 0, ?)""",
+            """INSERT INTO archive_index (timestamp, event_type, agent_name, app_id, summary, file_path,
+               line_number, data_json) VALUES (?, 'a2a', 'cat', 'general', '', 'x', 0, ?)""",
             ((time.time(), json.dumps({"from": "cat", "body": f"@ben message {i}"})) for i in range(5_000)))
     db.close()
     await bus.names()
@@ -1054,3 +1054,108 @@ async def test_add_old_rows_with_five_thousand_old_messages(bus):
     assert d.add_old_rows(conn, BEN, 0, threads) == 5_000
     assert time.perf_counter() - start < 5.0
     assert d.add_old_rows(conn, BEN, 0, threads) == 0
+
+
+# ---------------------------------------------------------------------------
+# delivery rows from before the first name list: one_to_one counts only who
+# wrote before
+# ---------------------------------------------------------------------------
+
+@bus_test
+async def test_add_old_rows_one_to_one_counts_only_writers_before(bus):
+    """a. ben, then cat, then ann write without a name; cat's message is for ben."""
+    await bus.send("ann", "x")
+    await bus.old_version_writes("ben", "hi", thread="talk")
+    cat_msg = await bus.old_version_writes("cat", "hi", thread="talk")
+    await bus.old_version_writes("ann", "hi", thread="talk")
+    await bus.names()
+    conn = await bus.conn()
+    threads = d.Threads()
+    assert d.add_old_rows(conn, BEN, 0, threads) == 1
+    assert await bus.to(cat_msg) == {BEN: "one_to_one"}
+
+
+@bus_test
+async def test_add_old_rows_one_to_one_excludes_joined_later(bus):
+    """b. cat writes, then ben writes; cat's message is from before ben -> 0 rows."""
+    await bus.send("ann", "x")
+    cat_msg = await bus.old_version_writes("cat", "hi", thread="talk")
+    await bus.old_version_writes("ben", "hi", thread="talk")
+    await bus.names()
+    conn = await bus.conn()
+    threads = d.Threads()
+    assert d.add_old_rows(conn, BEN, 0, threads) == 0
+    assert await bus.to(cat_msg) == {}
+
+
+@bus_test
+async def test_add_old_rows_start_after_counts_writers_before(bus):
+    """c. as a, with ben's message id as start_after: still 1, cat's message."""
+    await bus.send("ann", "x")
+    ben_msg = await bus.old_version_writes("ben", "hi", thread="talk")
+    cat_msg = await bus.old_version_writes("cat", "hi", thread="talk")
+    await bus.old_version_writes("ann", "hi", thread="talk")
+    await bus.names()
+    conn = await bus.conn()
+    threads = d.Threads()
+    assert d.add_old_rows(conn, BEN, ben_msg, threads) == 1
+    assert await bus.to(cat_msg) == {BEN: "one_to_one"}
+
+
+@bus_test
+async def test_add_old_rows_imported_writer_counts_before(bus):
+    """d. ben's imported line then cat writes: ben gets the row."""
+    await bus.send("ann", "x")
+    imported = await bus.old_version_writes("ben", "imported", thread="talk")
+    db = sqlite3.connect(f"{bus.dir}/archive-index.db")
+    with db:
+        db.execute("INSERT INTO a2a_import_dedup (key, row_id) VALUES ('k', ?)", (imported,))
+    db.close()
+    cat_msg = await bus.old_version_writes("cat", "hi", thread="talk")
+    await bus.names()
+    conn = await bus.conn()
+    threads = d.Threads()
+    assert d.add_old_rows(conn, BEN, 0, threads) == 1
+    assert await bus.to(cat_msg) == {BEN: "one_to_one"}
+
+
+@bus_test
+async def test_add_old_rows_admin_writer_does_not_count(bus):
+    """d. an admin event of ben instead: no row for cat's message."""
+    await bus.send("ann", "x")
+    await bus.old_version_writes("ben", "admin", thread="talk", admin_action="rename")
+    cat_msg = await bus.old_version_writes("cat", "hi", thread="talk")
+    await bus.names()
+    conn = await bus.conn()
+    threads = d.Threads()
+    assert d.add_old_rows(conn, BEN, 0, threads) == 0
+    assert await bus.to(cat_msg) == {}
+
+
+@bus_test
+async def test_add_old_rows_renamed_channel_is_one_thread(bus):
+    """e. ben writes in old-talk, cat in talk; a renamed channel is one thread."""
+    await bus.send("ann", "x")
+    await bus.old_version_writes("ben", "hi", thread="old-talk")
+    cat_msg = await bus.old_version_writes("cat", "hi", thread="talk")
+    await bus.names()
+
+    class TalkThreads(d.Threads):
+        _aliases = {"old-talk": "talk"}
+
+    conn = await bus.conn()
+    assert d.add_old_rows(conn, BEN, 0, TalkThreads()) == 1
+    assert await bus.to(cat_msg) == {BEN: "one_to_one"}
+
+
+@bus_test
+async def test_fill_gap_counts_only_writers_before(bus):
+    """f. fill_gap: names() first, then ben, cat, ann write in talk; cat's message is for ben, ben's has none."""
+    await bus.send("ann", "x")
+    await bus.names()
+    ben_msg = await bus.old_version_writes("ben", "hi", thread="talk")
+    cat_msg = await bus.old_version_writes("cat", "hi", thread="talk")
+    await bus.old_version_writes("ann", "hi", thread="talk")
+    await bus.send("dan", "x")
+    assert await bus.to(cat_msg) == {BEN: "one_to_one"}
+    assert await bus.to(ben_msg) == {}

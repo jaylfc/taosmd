@@ -287,7 +287,8 @@ def _message_id(value) -> int | None:
     return None
 
 
-def _decide(conn, mail: _Mail, redacted: _Mail, threads: Threads) -> tuple[dict, list[str]]:
+def _decide(conn, mail: _Mail, redacted: _Mail, threads: Threads,
+            people: set[str] | None = None) -> tuple[dict, list[str]]:
     """``({agent_id: reason}, [names nobody has])`` for one message."""
     agents: dict[str, str] = {}
     unknown: list[str] = []
@@ -331,10 +332,11 @@ def _decide(conn, mail: _Mail, redacted: _Mail, threads: Threads) -> tuple[dict,
                 if agent is not None:
                     agents.setdefault(agent, "reply")
         if not threads.is_broadcast(names):
-            people = {r[0] for r in conn.execute(
-                f"SELECT DISTINCT agent_id FROM a2a_thread_people WHERE thread IN ({marks}) LIMIT 3",
-                names,
-            )}
+            if people is None:
+                people = {r[0] for r in conn.execute(
+                    f"SELECT DISTINCT agent_id FROM a2a_thread_people WHERE thread IN ({marks}) LIMIT 3",
+                    names,
+                )}
             others = people - {sender}
             if len(others) == 1:
                 other = others.pop()
@@ -417,13 +419,15 @@ def add_old_rows(conn, agent_id: str, start_after: int, threads: Threads) -> int
     """Rows for one agent from before the first name list.
 
     A first claim can ask for mail older than the first list: nothing was
-    written for those messages. Looks at bus messages with ``id > start_after``
-    and ``id <= a2a_delivery_rows_from``, in id order, the same way fill_gap
-    does (no admin events, no imported line, _mail not None), calls _decide for
-    each, and writes a row only for ``agent_id`` and only when _decide names it,
-    with its reason and the message's own timestamp. An ack of this agent that is
-    stored with the message marks the new row handled. Returns how many rows are
-    new. 0 when there is no name list or the key is missing. Never touches
+    written for those messages. Only people who wrote before a message count
+    for one_to_one. Looks at bus messages with ``id <= a2a_delivery_rows_from``
+    from the first one on, in id order, in one pass (no admin events, no
+    imported line, _mail not None), calls _decide for each message after
+    ``start_after`` with the people of its thread so far, and writes a row only
+    for ``agent_id`` and only when _decide names it, with its reason and the
+    message's own timestamp. An ack of this agent that is stored with the
+    message marks the new row handled. Returns how many rows are new. 0 when
+    there is no name list or the key is missing. Never touches
     SEEN_TO_KEY, a2a_unresolved, a2a_thread_people or a row that exists.
     """
     if held_revision(conn) is None:
@@ -434,29 +438,44 @@ def add_old_rows(conn, agent_id: str, start_after: int, threads: Threads) -> int
     rows_from = int(rows_from)
     rows = conn.execute(
         """SELECT i.id, i.timestamp, i.agent_name, i.app_id, i.data_json,
-                  EXISTS(SELECT 1 FROM a2a_import_dedup d WHERE d.row_id = i.id)
-             FROM archive_index i
-             WHERE i.event_type = 'a2a' AND i.id > ? AND i.id <= ? ORDER BY i.id""",
-        (start_after, rows_from),
+              EXISTS(SELECT 1 FROM a2a_import_dedup d WHERE d.row_id = i.id)
+           FROM archive_index i
+           WHERE i.event_type = 'a2a' AND i.id <= ? ORDER BY i.id""",
+        (rows_from,),
     ).fetchall()
     new = 0
+    writers: dict[str, set[str]] = {}
+    thread_names: dict[str, str] = {}
+    persons: dict[str, str] = {}
     for message_id, ts, sender, thread, text, imported in rows:
         data = _data(text)
         mail = None if "admin_action" in data else _mail(data, sender, thread)
-        if mail is None or imported:
+        if mail is None:
             continue
-        agents, _unknown = _decide(conn, mail, mail, threads)
-        reason = agents.get(agent_id)
-        if reason is None:
-            continue
-        before = conn.total_changes
-        _write_rows(conn, message_id, ts, {agent_id: reason}, [])
-        if conn.total_changes == before:
-            continue
-        new += 1
-        acked_by = data.get("acked_by")
-        if isinstance(acked_by, list) and agent_id in acked_by:
-            mark_handled(conn, agent_id, message_id, ts)
+        thread_key = thread_names.get(thread)
+        if thread_key is None:
+            thread_key = threads.names(thread)[0]
+            thread_names[thread] = thread_key
+        people = writers.get(thread_key)
+        if people is None:
+            people = set()
+            writers[thread_key] = people
+        if message_id > start_after and not imported:
+            agents, _unknown = _decide(conn, mail, mail, threads, people)
+            reason = agents.get(agent_id)
+            if reason is not None:
+                before = conn.total_changes
+                _write_rows(conn, message_id, ts, {agent_id: reason}, [])
+                if conn.total_changes != before:
+                    new += 1
+                    acked_by = data.get("acked_by")
+                    if isinstance(acked_by, list) and agent_id in acked_by:
+                        mark_handled(conn, agent_id, message_id, ts)
+        person = persons.get(sender)
+        if person is None:
+            person = _person(conn, sender)
+            persons[sender] = person
+        people.add(person)
     return new
 
 
