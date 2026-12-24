@@ -932,3 +932,107 @@ async def test_send_stays_fast_with_a_large_store(bus):
     plain = await p95()
     await bus.names({f"a{i}-id": [f"a{i}"] for i in range(200)})
     assert await p95() - plain < 0.005
+
+
+# ---------------------------------------------------------------------------
+# delivery rows from before the first name list
+# ---------------------------------------------------------------------------
+
+@bus_test
+async def test_link_tables_exist_after_open(bus):
+    await bus.send("ann", "hello")
+    conn = await bus.conn()
+    for table in ("a2a_link", "a2a_link_replaced", "a2a_retry"):
+        assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+
+
+@bus_test
+async def test_add_old_rows_for_messages_before_the_first_list(bus):
+    await bus.send("ann", "x")
+    one = await bus.old_version_writes("cat", "@ben @ann one")
+    two = await bus.old_version_writes("cat", "@ben two")
+    three = await bus.old_version_writes("cat", "@ben three")
+    await bus.names()
+    four = (await bus.send("cat", "@ben four"))["id"]
+    assert await bus.to(four) == {BEN: "address"}
+    conn = await bus.conn()
+    threads = d.Threads()
+    assert d.add_old_rows(conn, BEN, one, threads) == 2
+    assert await bus.to(two) == {BEN: "address"}
+    assert await bus.to(three) == {BEN: "address"}
+    assert await bus.to(one) == {}
+    assert conn.execute("SELECT COUNT(*) FROM a2a_delivery WHERE agent_id = ?", (ANN,)).fetchone()[0] == 0
+    assert d.add_old_rows(conn, BEN, one, threads) == 0
+    row = conn.execute("SELECT value FROM archive_settings WHERE key = ?", (d.SEEN_TO_KEY,)).fetchone()
+    assert int(row[0]) == four
+
+
+@bus_test
+async def test_add_old_rows_marks_acks_and_skips_import_and_admin(bus):
+    await bus.send("ann", "x")
+    old = await bus.old_version_writes("cat", "@ben old please", acked_by=[BEN])
+    imported = await bus.old_version_writes("cat", "@ben imported")
+    admin = await bus.old_version_writes("cat", "@ben admin", admin_action="rename")
+    db = sqlite3.connect(f"{bus.dir}/archive-index.db")
+    with db:
+        db.execute("INSERT INTO a2a_import_dedup (key, row_id) VALUES ('k', ?)", (imported,))
+    db.close()
+    await bus.names()
+    conn = await bus.conn()
+    assert d.add_old_rows(conn, BEN, 0, d.Threads()) == 1
+    assert conn.execute("SELECT state FROM a2a_delivery WHERE message_id = ?", (old,)).fetchone()[0] == d.HANDLED
+    assert conn.execute("SELECT COUNT(*) FROM a2a_delivery WHERE message_id IN (?, ?)", (imported, admin)).fetchone()[0] == 0
+
+
+@bus_test
+async def test_add_old_rows_needs_a_list_and_the_key(bus):
+    await bus.send("ann", "x")
+    await bus.old_version_writes("cat", "@ben hello")
+    conn = await bus.conn()
+    assert d.add_old_rows(conn, BEN, 0, d.Threads()) == 0
+    await bus.names()
+    conn.execute("DELETE FROM archive_settings WHERE key = ?", (d.ROWS_FROM_KEY,))
+    conn.commit()
+    assert d.add_old_rows(conn, BEN, 0, d.Threads()) == 0
+
+
+@bus_test
+async def test_use_acks_without_rows(bus):
+    await bus.names()
+    sent = await bus.send("cat", "@ben @ann please")
+    conn = await bus.conn()
+    conn.execute("UPDATE archive_index SET data_json = ? WHERE id = ?",
+                 (json.dumps({"acked_by": [BEN]}), sent["id"]))
+    conn.commit()
+    assert d.use_acks_without_rows(conn, BEN, 1000.0) == 1
+    assert conn.execute("SELECT state FROM a2a_delivery WHERE agent_id = ? AND message_id = ?",
+                        (BEN, sent["id"])).fetchone()[0] == d.HANDLED
+    assert conn.execute("SELECT state FROM a2a_delivery WHERE agent_id = ? AND message_id = ?",
+                        (ANN, sent["id"])).fetchone()[0] == d.WAITING
+    assert d.use_acks_without_rows(conn, BEN, 1000.0) == 0
+    again = await bus.send("cat", "@ben @ann please")
+    conn.execute("UPDATE archive_index SET data_json = ? WHERE id = ?",
+                 (json.dumps({"acked_by": ["ben"]}), again["id"]))
+    conn.commit()
+    assert d.use_acks_without_rows(conn, BEN, 1000.0) == 0
+    assert conn.execute("SELECT state FROM a2a_delivery WHERE agent_id = ? AND message_id = ?",
+                        (BEN, again["id"])).fetchone()[0] == d.WAITING
+
+
+@bus_test
+async def test_add_old_rows_with_five_thousand_old_messages(bus):
+    await bus.send("ann", "x")
+    db = sqlite3.connect(f"{bus.dir}/archive-index.db")
+    with db:
+        db.executemany(
+            """INSERT INTO archive_index (timestamp, event_type, agent_name, app_id, summary, file_path, line_number,
+               data_json) VALUES (?, 'a2a', 'cat', 'general', '', 'x', 0, ?)""",
+            ((time.time(), json.dumps({"from": "cat", "body": f"@ben message {i}"})) for i in range(5_000)))
+    db.close()
+    await bus.names()
+    conn = await bus.conn()
+    threads = d.Threads()
+    start = time.perf_counter()
+    assert d.add_old_rows(conn, BEN, 0, threads) == 5_000
+    assert time.perf_counter() - start < 5.0
+    assert d.add_old_rows(conn, BEN, 0, threads) == 0

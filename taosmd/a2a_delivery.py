@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS a2a_answered (
 REVISION_KEY = "a2a_names_revision"
 SHA_KEY = "a2a_names_sha256"
 SEEN_TO_KEY = "a2a_delivery_seen_to"
+ROWS_FROM_KEY = "a2a_delivery_rows_from"
 
 # An @name counts when it starts within this many characters of the first line.
 ADDRESS_CHARS = 300
@@ -412,6 +413,71 @@ def fill_gap(conn, threads: Threads, before: int | None = None) -> int:
     return len(rows)
 
 
+def add_old_rows(conn, agent_id: str, start_after: int, threads: Threads) -> int:
+    """Rows for one agent from before the first name list.
+
+    A first claim can ask for mail older than the first list: nothing was
+    written for those messages. Looks at bus messages with ``id > start_after``
+    and ``id <= a2a_delivery_rows_from``, in id order, the same way fill_gap
+    does (no admin events, no imported line, _mail not None), calls _decide for
+    each, and writes a row only for ``agent_id`` and only when _decide names it,
+    with its reason and the message's own timestamp. Then _use_stored_acks, so
+    an ack taken by an older taOSmd marks the new row. Returns how many rows are
+    new. 0 when there is no name list or the key is missing. Never touches
+    SEEN_TO_KEY, a2a_unresolved, a2a_thread_people or a row that exists.
+    """
+    if held_revision(conn) is None:
+        return 0
+    rows_from = _setting(conn, ROWS_FROM_KEY)
+    if rows_from is None:
+        return 0
+    rows_from = int(rows_from)
+    rows = conn.execute(
+        """SELECT i.id, i.timestamp, i.agent_name, i.app_id, i.data_json,
+                  EXISTS(SELECT 1 FROM a2a_import_dedup d WHERE d.row_id = i.id)
+             FROM archive_index i
+             WHERE i.event_type = 'a2a' AND i.id > ? AND i.id <= ? ORDER BY i.id""",
+        (start_after, rows_from),
+    ).fetchall()
+    new = 0
+    for message_id, ts, sender, thread, text, imported in rows:
+        data = _data(text)
+        mail = None if "admin_action" in data else _mail(data, sender, thread)
+        if mail is None or imported:
+            continue
+        agents, _unknown = _decide(conn, mail, mail, threads)
+        reason = agents.get(agent_id)
+        if reason is None:
+            continue
+        before = conn.total_changes
+        _write_rows(conn, message_id, ts, {agent_id: reason}, [])
+        if conn.total_changes != before:
+            new += 1
+        _use_stored_acks(conn, message_id, data, ts)
+    return new
+
+
+def use_acks_without_rows(conn, agent_id: str, now: float) -> int:
+    """Mark the agent's waiting, handed or failed rows handled when the message
+    has the agent's id in ``acked_by`` (exactly equal, in data_json). An ack
+    taken by an older taOSmd is written only on the message, that is why.
+
+    One SELECT with a JOIN. Returns how many rows were marked.
+    """
+    rows = conn.execute(
+        """SELECT d.message_id, i.data_json FROM a2a_delivery d
+           JOIN archive_index i ON i.id = d.message_id
+           WHERE d.agent_id = ? AND d.state IN (?, ?, ?) AND i.event_type = 'a2a'""",
+        (agent_id, WAITING, HANDED, FAILED),
+    ).fetchall()
+    marked = 0
+    for message_id, text in rows:
+        acked_by = _data(text).get("acked_by")
+        if isinstance(acked_by, list) and agent_id in acked_by:
+            marked += mark_handled(conn, agent_id, message_id, now)
+    return marked
+
+
 # ---------------------------------------------------------------------------
 # Hooks of ArchiveStore.record()
 # ---------------------------------------------------------------------------
@@ -481,14 +547,18 @@ class OtherEventHook:
             _set(conn, SEEN_TO_KEY, message_id)
 
 
-def mark_handled(conn, agent_id: str, message_id: int, ts: float) -> None:
+def mark_handled(conn, agent_id: str, message_id: int, ts: float) -> int:
     """The agent acknowledged or answered. ``agent_id`` is a verified permanent id,
-    compared as it is: a name or another spelling proves nothing."""
-    conn.execute(
+    compared as it is: a name or another spelling proves nothing.
+
+    Returns how many rows were actually moved to HANDLED.
+    """
+    cur = conn.execute(
         """UPDATE a2a_delivery SET state = ?, handled_at = ?, next_try_at = NULL
            WHERE agent_id = ? AND message_id = ? AND state != ?""",
         (HANDLED, ts, agent_id, message_id, HANDLED),
     )
+    return cur.rowcount
 
 
 def _add_answered(conn, agent_id: str, message_id: int) -> None:
@@ -732,8 +802,11 @@ def accept_name_list(conn, names: NameList, threads: Threads, now: float) -> dic
     conn.executemany("INSERT INTO a2a_name (name, agent_id) VALUES (?, ?)", names.names.items())
     if held is None:
         _fill_people(conn)
-        # Old messages get no rows.
-        _set(conn, SEEN_TO_KEY, _newest(conn))
+        # Old messages get no rows. Everything written after the list gets its
+        # rows by itself; add_old_rows back-fills what came before it.
+        newest = _newest(conn)
+        _set(conn, SEEN_TO_KEY, newest)
+        _set(conn, ROWS_FROM_KEY, newest)
     else:
         _rename_people(conn)
         _resolve_waiting_names(conn, now, threads)
