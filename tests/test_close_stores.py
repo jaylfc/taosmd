@@ -490,3 +490,46 @@ def test_a_relative_data_dir_is_closed_after_a_chdir(tmp_path, monkeypatch, ask_
         assert _locked_files(data) == []
 
     asyncio.run(run())
+
+
+def test_a_wrong_thread_is_refused_while_a_close_waits(tmp_path, monkeypatch):
+    """A close call on a thread that did not open the stores does not wait.
+
+    It gets the same RuntimeError as one that finds nothing open, and the
+    operation on the opening thread still closes the stores when it ends.
+    """
+
+    async def _open_and_start():
+        await _ingest(tmp_path)
+        started, release = _gate_embedder(monkeypatch)
+        running = asyncio.create_task(_search(tmp_path))
+        await started.wait()
+        closing = asyncio.create_task(taosmd.close_stores(tmp_path))
+        await asyncio.sleep(0.05)
+        assert not closing.done()
+        return running, closing, release
+
+    errors: list[BaseException] = []
+
+    def _call_elsewhere():
+        try:
+            asyncio.run(taosmd.close_stores(tmp_path))
+        except BaseException as exc:
+            errors.append(exc)
+
+    async def _main():
+        running, closing, release = await _open_and_start()
+        wrong = threading.Thread(target=_call_elsewhere, daemon=True)
+        wrong.start()
+        await asyncio.sleep(0.1)
+        assert not wrong.is_alive()
+        # The wrong thread returned on its own: nothing it owns waited, and
+        # the opening thread's close still finishes when the search does.
+        assert not closing.done()
+        release.set()
+        assert await asyncio.wait_for(closing, _STUCK_S) == 1
+        assert _locked_files(tmp_path) == []
+
+    asyncio.run(_main())
+    assert [type(e) for e in errors] == [RuntimeError]
+    assert "must run on the thread that opened" in str(errors[0])

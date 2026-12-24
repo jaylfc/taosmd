@@ -249,6 +249,29 @@ def _closing_for(resolved: str) -> dict | None:
     return None
 
 
+def _closing_for_thread(
+    resolved: str | None, thread: int | None = None
+) -> dict | None:
+    """The stores of this data dir that :func:`close_stores` is closing, if
+    the caller is on the thread that opened them.
+
+    ``None`` when nothing of that data dir is being closed. A close that is
+    running but belongs to a thread other than ``thread`` means the caller is
+    the wrong thread and must not wait for it; the caller checks that itself.
+    """
+    if not _closing:
+        return None
+    real = None if resolved is None else os.path.realpath(resolved)
+    for key, stores in _closing:
+        if resolved is None or key == resolved or stores["real_dir"] == real:
+            if thread is not None and stores["thread"] != thread:
+                raise RuntimeError(
+                    "close_stores() must run on the thread that opened the stores"
+                )
+            return stores
+    return None
+
+
 async def _open_stores(resolved: str) -> dict:
     """Open and cache the stores of a data dir. Call with ``_stores_lock`` held."""
     from taosmd.archive import ArchiveStore
@@ -400,26 +423,32 @@ async def close_stores(data_dir=None) -> int:
 
     Raises:
         RuntimeError: Called from a thread other than the one that opened the
-            stores; nothing is closed.
+            stores, whether or not a close is already running; nothing is
+            closed and the call does not wait.
         Exception: The first error from a store's ``close``, raised after the
             other stores were closed and the entry dropped from the cache.
     """
     resolved = None if data_dir is None else _resolve_data_dir(data_dir)
+
     real = None if resolved is None else os.path.realpath(resolved)
 
     def _wanted(key: str, stores: dict) -> bool:
         return resolved is None or key == resolved or stores["real_dir"] == real
 
+    me = threading.get_ident()
     while True:
+        # A close that is running on another thread has to be refused before
+        # it is waited for: waiting would find nothing left and return 0, and
+        # the RuntimeError says nothing is closed. The same text the check on
+        # the entries below gives, in one helper for both.
+        _closing_for_thread(resolved, me)
         # The files are free only when a close that is already running is done.
         while any(_wanted(key, stores) for key, stores in _closing):
             await asyncio.sleep(_CLOSE_POLL_S)
         # The lock waits for a first open that is under way.
         async with _stores_lock:
-            if any(_wanted(key, stores) for key, stores in _closing):
-                continue
+            _closing_for_thread(resolved, me)
             entries = [(k, v) for k, v in _stores_cache.items() if _wanted(k, v)]
-            me = threading.get_ident()
             if any(stores["thread"] != me for _, stores in entries):
                 raise RuntimeError(
                     "close_stores() must run on the thread that opened the stores"
