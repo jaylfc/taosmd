@@ -681,7 +681,7 @@ class _TurnsWithoutRow(set):
         if super().__contains__(item):
             return True
         if self._plain:
-            # a note written by an older build: only its list counts
+            # only the list counts: an older build wrote it, or no rebuild is open
             return False
         if item <= self._upto:
             return False
@@ -2478,7 +2478,7 @@ class VectorMemory:
         """
         state = json.loads(self._read_meta(f"reindex:{agent}") or '{"pending": false}')
         if not state["pending"]:
-            return _TurnsWithoutRow(set())
+            return _TurnsWithoutRow(plain=True)
         note = self._read_turns_without_row(agent)
         if not state.get("attempt") or note is None:
             return None  # a note may be left of a rebuild before that one
