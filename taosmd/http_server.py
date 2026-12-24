@@ -1782,9 +1782,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 elif method == "GET" and path == "/a2a/inbox/unhandled":
                     self._handle_a2a_inbox_unhandled(query)
                 elif method == "GET" and path == "/a2a/inbox/stream":
-                    # The handler answers every refusal itself (401/400/403/
-                    # 409) and the stream itself sends its 200, so it always
-                    # returns True here and the _send_json below is skipped.
+                    # The handler writes 401/403/409 itself and raises for a
+                    # bad parameter (400, answered by the router); the stream
+                    # sends its own 200. Nothing is left to send here.
                     if self._handle_a2a_inbox_stream(query):
                         return
                 elif method == "GET" and path == "/a2a/stream":
@@ -3592,10 +3592,12 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 agent, getattr(self, "_cached_claims", None)
             )
             if not ok:
+                refuse = _fail_closed or _cfg.get_a2a_auth_enforce(data_dir)
                 logger.warning(
-                    "a2a inbox stream refused for %s: %s (%s)", agent, gmsg, gdetail or "-"
+                    "a2a inbox stream %s for %s: %s (%s)",
+                    "refused" if refuse else "allowed (warn mode)", agent, gmsg, gdetail or "-",
                 )
-                if _fail_closed or _cfg.get_a2a_auth_enforce(data_dir):
+                if refuse:
                     self._send_json(gstatus if gstatus is not None else 403, {"error": gmsg})
                     return False
             _validate_a2a_params(qs, frozenset({"generation"}), self._raw_qs)
