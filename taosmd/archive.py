@@ -1840,6 +1840,28 @@ class ArchiveStore:
                             loose.add(self._record_digest(record))
         return ids, outside, loose
 
+    def _read_index_only_fields(self) -> dict[int, tuple[float, dict]]:
+        """``{row id: (timestamp, fields)}`` of agent messages: what
+        :meth:`update_event_data_json` wrote and no raw line has to have."""
+        found = {}
+        for row_id, timestamp, data_json in self._conn.execute(
+            "SELECT id, timestamp, data_json FROM archive_index WHERE event_type = ?", (EVENT_A2A,)
+        ):
+            try:
+                data = json.loads(data_json)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            fields = {}
+            if isinstance(data.get("acked_by"), list) and data["acked_by"]:
+                fields["acked_by"] = data["acked_by"]
+            if isinstance(data.get("kind"), str) and data["kind"]:
+                fields["kind"] = data["kind"]
+            if fields:
+                found[row_id] = (timestamp, fields)
+        return found
+
     async def rebuild(self) -> dict[str, int]:
         """Rebuild ``archive_index`` and ``archive_fts`` from the raw files.
 
@@ -1863,6 +1885,10 @@ class ArchiveStore:
         symlink). Such a row keeps its id when the same line is in a scanned
         file. If any of their records would not come back, rebuild refuses,
         names the count and leaves the index as it was.
+
+        Who acknowledged an agent message, and a ``kind`` a migration gave an
+        old one, are only in the index. They are carried over to the same
+        message (same id and time), unless the raw line has a value of its own.
 
         Returns ``{"indexed": N, "legacy": M}``; ``legacy`` counts lines that
         carry no seq.
@@ -1925,6 +1951,7 @@ class ArchiveStore:
                     for _, record in parsed_lines(path):
                         top = max(top, _record_seq(record) or 0)
 
+                index_only = self._read_index_only_fields()
                 self._conn.execute("DELETE FROM archive_index")
                 self._conn.execute("DELETE FROM archive_fts")
 
@@ -1954,6 +1981,9 @@ class ArchiveStore:
                         )
                         if not isinstance(derived, dict):
                             derived = {}
+                        kept_time, kept = index_only.get(row_id, (None, {}))
+                        if header[:2] == (kept_time, EVENT_A2A):
+                            derived.update({k: v for k, v in kept.items() if not derived.get(k)})
                         data_json = json.dumps(derived, default=str)
                         digest = self._record_digest(record) if row_id in outside or loose else None
                     except (_NotIndexable, RecursionError):
@@ -2192,7 +2222,8 @@ class ArchiveStore:
 
         Used by one-shot migrations that backfill fields (e.g. message kind)
         onto historical archive events. The JSONL source files are never
-        modified; only the derived index is updated.
+        modified; only the derived index is updated. ``rebuild()`` carries
+        over ``acked_by`` and ``kind`` of agent messages, and no other field.
         """
         self._conn.execute(
             "UPDATE archive_index SET data_json = ? WHERE id = ?",
