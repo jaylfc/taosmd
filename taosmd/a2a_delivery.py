@@ -65,6 +65,11 @@ CREATE TABLE IF NOT EXISTS a2a_thread_people (
     known INTEGER NOT NULL,
     PRIMARY KEY (thread, agent_id)
 );
+CREATE TABLE IF NOT EXISTS a2a_answered (
+    agent_id TEXT NOT NULL,
+    message_id INTEGER NOT NULL,
+    PRIMARY KEY (agent_id, message_id)
+);
 """
 
 REVISION_KEY = "a2a_names_revision"
@@ -184,6 +189,30 @@ class Threads:
 
     def is_broadcast(self, names: list[str]) -> bool:
         return not self._broadcast.isdisjoint(names)
+
+    @cached_property
+    def _state(self):
+        if self._data_dir is None:
+            return None
+        from .admin import A2AAdminState  # noqa: PLC0415
+
+        return A2AAdminState(self._data_dir)
+
+    def is_hidden(self, thread: str, message_id: int | None = None) -> bool:
+        """True when ``message_id`` is gone or cannot be read from ``thread``.
+        Without an id only the channel counts.
+
+        That is a superseded message, or any message of a deleted channel. The old
+        name of a renamed channel is not a deleted channel.
+        """
+        state = self._state
+        if state is None:
+            return False
+        if message_id in state.superseded_messages():
+            return True
+        if thread not in state.deleted_channels():
+            return False
+        return thread not in state.channel_aliases()
 
 
 # ---------------------------------------------------------------------------
@@ -334,6 +363,8 @@ def _drop_old_unresolved(conn, now: float) -> None:
         "DELETE FROM a2a_unresolved WHERE created_at < ? OR created_at > ?",
         (now - UNRESOLVED_SECONDS, now + UNRESOLVED_SECONDS),
     )
+    # An answer is only kept while its message still waits for a name.
+    conn.execute("DELETE FROM a2a_answered WHERE message_id NOT IN (SELECT message_id FROM a2a_unresolved)")
 
 
 def _add_person(conn, thread: str, sender: str) -> None:
@@ -421,10 +452,16 @@ class MailHook:
         replied = _message_id(mail.reply_to)
         if self._verified and replied is not None and mail.kind not in NOT_AN_ANSWER_KINDS:
             mark_handled(conn, mail.sender, replied, ts)
+            _add_answered(conn, mail.sender, replied)
         _set(conn, SEEN_TO_KEY, message_id)
-        # These two reasons come from who wrote in the thread before. A sender who may
-        # post there but not read must not learn that from the answer.
-        told = [a for a, reason in agents.items() if self._reads or reason not in ("reply", "one_to_one")]
+        # "reply" and "one_to_one" come from who wrote in the thread before. The answer
+        # must not tell that to a sender who may post there but not read, nor to anybody
+        # when that message or the channel can no longer be read. The row is made all the same.
+        told = [
+            a for a, reason in agents.items()
+            if reason not in ("reply", "one_to_one")
+            or (self._reads and not self._threads.is_hidden(mail.thread, replied if reason == "reply" else None))
+        ]
         self.answer = {"to": told, "unresolved": unknown}
 
 
@@ -454,6 +491,25 @@ def mark_handled(conn, agent_id: str, message_id: int, ts: float) -> None:
     )
 
 
+def _add_answered(conn, agent_id: str, message_id: int) -> None:
+    """Remember an answered message that had no row for that agent yet.
+
+    When the name list knows it later, the row can be marked handled.
+    """
+    unresolved = conn.execute(
+        "SELECT 1 FROM a2a_unresolved WHERE message_id = ? LIMIT 1", (message_id,)
+    ).fetchone()
+    if unresolved is None:
+        return
+    if conn.execute(
+        "SELECT 1 FROM a2a_delivery WHERE agent_id = ? AND message_id = ? LIMIT 1",
+        (agent_id, message_id),
+    ).fetchone() is not None:
+        return
+    conn.execute("INSERT OR IGNORE INTO a2a_answered (agent_id, message_id) VALUES (?, ?)",
+                 (agent_id, message_id))
+
+
 def _use_stored_acks(conn, message_id: int, data: dict, ts: float) -> None:
     """An agent may acknowledge a message before it has a row for it."""
     acked_by = data.get("acked_by")
@@ -468,7 +524,9 @@ def acknowledge(conn, message_id: int, by: str, now: float) -> list | None:
     Returns the new ``acked_by``, or None when there is no such message. Read and
     written in one transaction, so that two acks at once both stay.
     """
-    row = conn.execute("SELECT data_json FROM archive_index WHERE id = ?", (message_id,)).fetchone()
+    row = conn.execute(
+        "SELECT data_json FROM archive_index WHERE id = ? AND event_type = 'a2a'", (message_id,)
+    ).fetchone()
     if row is None:
         return None
     data = _data(row[0])
@@ -678,7 +736,7 @@ def accept_name_list(conn, names: NameList, threads: Threads, now: float) -> dic
         _set(conn, SEEN_TO_KEY, _newest(conn))
     else:
         _rename_people(conn)
-        _resolve_waiting_names(conn, now)
+        _resolve_waiting_names(conn, now, threads)
     _set(conn, REVISION_KEY, names.revision)
     _set(conn, SHA_KEY, names.sha256)
     return {"revision": names.revision, "agents": names.agents, "changed": True}
@@ -710,16 +768,30 @@ def _rename_people(conn) -> None:
         _put_person(conn, thread, agent, True)
 
 
-def _resolve_waiting_names(conn, now: float) -> None:
+def _resolve_waiting_names(conn, now: float, threads: Threads | None = None) -> None:
     _drop_old_unresolved(conn, now)
+    threads = threads or Threads()
     rows = conn.execute(
-        """SELECT u.name, u.message_id, n.agent_id, i.agent_name, i.data_json FROM a2a_unresolved u
+        """SELECT u.name, u.message_id, n.agent_id, i.agent_name, i.app_id, i.data_json FROM a2a_unresolved u
            JOIN a2a_name n ON n.name = u.name
            JOIN archive_index i ON i.id = u.message_id"""
     ).fetchall()
-    for name, message_id, agent, sender, text in rows:
-        if not isinstance(sender, str) or _person(conn, sender) != agent:
+    for name, message_id, agent, sender, app_id, text in rows:
+        if not isinstance(sender, str):
+            author = _person(conn, sender)
+        elif isinstance(app_id, str):
+            # Use the sender as he was in that thread, not the current name of the id.
+            author = _author(conn, sender, threads.names(app_id))
+        else:
+            author = _person(conn, sender)
+        if author != agent:
             _write_rows(conn, message_id, now, {agent: "late_name"}, [])
+            answered = conn.execute(
+                "SELECT 1 FROM a2a_answered WHERE agent_id = ? AND message_id = ? LIMIT 1",
+                (agent, message_id),
+            ).fetchone()
+            if answered is not None:
+                mark_handled(conn, agent, message_id, now)
             _use_stored_acks(conn, message_id, _data(text), now)
         conn.execute("DELETE FROM a2a_unresolved WHERE name = ? AND message_id = ?", (name, message_id))
 
