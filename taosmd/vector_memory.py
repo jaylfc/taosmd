@@ -656,6 +656,28 @@ class _HiddenWords:
         self._state = self._now()
 
 
+class _TurnsWithoutRow:
+    """Answers ``archive id in ...``: had this turn no row before the clear?
+
+    ``missing``: the turns read before the clear that had none. ``upto``: the highest
+    archive id that was read. A turn above it was archived later, so it had no row
+    either, unless it is in ``later``. ``upto`` None: nothing is known above ``missing``.
+    """
+
+    def __init__(self, missing=(), upto: int | None = None, later=()) -> None:
+        self.missing = frozenset(missing)
+        self.upto = upto
+        self.later = frozenset(later)
+
+    def __contains__(self, span: object) -> bool:
+        if span in self.missing:
+            return True
+        return (
+            self.upto is not None and isinstance(span, int)
+            and span > self.upto and span not in self.later
+        )
+
+
 class VectorMemory:
     """SQLite-backed vector store with pluggable embeddings.
 
@@ -2342,16 +2364,26 @@ class VectorMemory:
     ) -> None:
         """Note which ``turns`` have no row, before a reindex clears the rows.
 
-        After an interruption the first note stays, less the turns that have a
-        row by now: the clear took the rows of all others. Without one (an older
-        version was interrupted) null is noted: nobody can tell.
+        Also noted: how far ``turns`` goes, and which later turns have a row now,
+        because this clear may take it (see :class:`_TurnsWithoutRow`).
+
+        After an interruption the first note stays, with the turns archived since,
+        less the turns that have a row by now: the clear took the rows of all others.
+        Without one (an older version was interrupted) null is noted: nobody can tell.
         """
         rows = self._rows_of(agent, "TRUE")
-        have = {r["span"] for r in rows}
-        note: list[int] | None = []
+        have = {r["span"] for r in rows if r["span"] is not None}
+        upto = max((t[0] for t in turns), default=0)
+        later: set[int] = set()
+        missing: set[int] | None = set()
         if self._rebuild_pending(agent):
             earlier = self.turns_without_row(agent)
-            note = None if earlier is None else sorted(earlier - have)
+            if earlier is None:
+                missing = None
+            else:
+                missing = (earlier.missing | {t[0] for t in turns if t[0] in earlier}) - have
+                upto = max(upto, earlier.upto or 0)
+                later = set(earlier.later)
         else:
             # A visible row without an archive id stands for one turn of its
             # words, the oldest: such rows are old ones (as in api.reconcile).
@@ -2367,7 +2399,12 @@ class VectorMemory:
                 if old[key] > 0:
                     old[key] -= 1
                 else:
-                    note.append(span)
+                    missing.add(span)
+        note = None if missing is None else {
+            "missing": sorted(missing),
+            "upto": upto,
+            "later": sorted(span for span in have | later if isinstance(span, int) and span > upto),
+        }
         # Not in the marker: that one is read on every add.
         self._write_meta(f"reindex_missing:{agent}", json.dumps(note))
 
@@ -2375,18 +2412,22 @@ class VectorMemory:
         state = self._read_meta(f"reindex:{agent}")
         return state is not None and json.loads(state)["pending"]
 
-    def turns_without_row(self, agent: str) -> set[int] | None:
+    def turns_without_row(self, agent: str) -> _TurnsWithoutRow | None:
         """The archived turns that had no row when the unfinished reindex of
         ``agent`` cleared the others. None: that is not known, because an older
         version began it."""
         state = json.loads(self._read_meta(f"reindex:{agent}") or '{"pending": false}')
         note = self._read_meta(f"reindex_missing:{agent}")
         if not state["pending"]:
-            return set()
+            return _TurnsWithoutRow()
         if not state.get("attempt") or note is None:
             return None  # a note may be left of a rebuild before that one
         note = json.loads(note)
-        return None if note is None else set(note)
+        if note is None:
+            return None
+        if isinstance(note, list):  # as a build between two releases wrote it
+            return _TurnsWithoutRow(note)
+        return _TurnsWithoutRow(**note)
 
     def hidden_words(
         self, agent: str, *, caller: str, rebuild: bool = False, known: bool = True
