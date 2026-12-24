@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 import urllib.error
 import urllib.request
@@ -163,7 +164,11 @@ def test_unknown_non_api_path_still_serves_spa(live_server):
 
 
 def test_static_asset_still_served(live_server):
-    status, ctype, body = _get_raw(f"{live_server}/assets/index-8aMTjROE.js")
+    # The file name holds a hash that changes with every dashboard build.
+    _, _, html = _get_raw(f"{live_server}/")
+    script = re.search(r'src="\./(assets/index-[^"]+\.js)"', html)
+    assert script, "index.html names no built script"
+    status, ctype, body = _get_raw(f"{live_server}/{script.group(1)}")
     assert status == 200
     assert "javascript" in ctype
 
