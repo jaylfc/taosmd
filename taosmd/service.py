@@ -285,11 +285,15 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
     whose words were hidden after it was archived is added as a hidden row.
 
     Returns ``{"agent", "archive_turns", "vector_entries", "missing", "readded",
-    "added_hidden", "checked_ok", "unclear_hidden"}``. ``unclear_hidden`` counts turns left out
-    because they cannot be told from a memory hidden by an early version. When
-    ``repair=False`` this is a dry-run: ``readded`` is always 0. The reply also
-    has ``claims_unchecked`` and ``claims_restored``, and ``claim_failures``
-    when above 0 (see the underlying API).
+    "added_hidden", "checked_ok", "unclear_hidden", "other_length",
+    "unfinished", "claims_unchecked", "claims_restored", "claim_failures",
+    "vectors"}``. ``vectors`` is the value of ``vmem.vector_state`` at the end:
+    "on" and "unknown" are healthy, "off" means the vectors of another embedder
+    could not be counted. When ``repair=False`` this is a dry-run: ``readded``
+    is always 0. The reply also has ``other_length`` and ``unfinished``, read
+    again after the repair just before the reply is built. ``other_length`` is
+    None (not 0) when vectors are off. ``checked_ok`` is True when ``missing``
+    and ``unclear_hidden`` are both 0.
     """
     return await _api.reconcile(agent=agent, data_dir=data_dir, repair=repair)
 

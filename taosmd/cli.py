@@ -1291,6 +1291,7 @@ def _reconcile_cmd(args: argparse.Namespace) -> int:
             return 0
 
     any_missing = False
+    exit_code = 0
     for agent in agent_names:
         result = asyncio.run(service.reconcile(agent=agent, data_dir=data_dir, repair=repair))
         mode = "check" if not repair else "repair"
@@ -1311,12 +1312,18 @@ def _reconcile_cmd(args: argparse.Namespace) -> int:
         )
         if result.get("claim_failures"):
             print(f"  claim_failures={result['claim_failures']}")
-        if result.get("other_length") or result.get("unfinished"):
+        other_length = result.get("other_length")
+        vectors_off = result.get("vectors") == "off"
+        if vectors_off:
+            print(
+                f"  {result['agent']} vectors are off; the vectors of another embedder could not be counted."
+            )
+        elif result.get("other_length") or result.get("unfinished"):
             print(
                 f"  {result['agent']} needs `taosmd reindex --agent {result['agent']}`: "
                 + (
-                    f"{result['other_length']} vector(s) are from another embedder"
-                    if result.get("other_length")
+                    f"{other_length} vector(s) are from another embedder"
+                    if other_length
                     else "an earlier reindex did not finish"
                 )
             )
@@ -1326,13 +1333,34 @@ def _reconcile_cmd(args: argparse.Namespace) -> int:
             print("  " + _UNCLEAR_HIDDEN.format(result["unclear_hidden"]))
         if result["missing"]:
             any_missing = True
+        if not repair:
+            # --check: exit 1 when missing > 0, other_length > 0, unfinished,
+            # or vectors are off. Only unclear turns: exit 0.
+            agent_bad = (
+                result["missing"] > 0
+                or (other_length is not None and other_length > 0)
+                or result.get("unfinished")
+                or vectors_off
+            )
+            if agent_bad:
+                exit_code = 1
+        else:
+            # without --check: exit 1 when readded + added_hidden < missing,
+            # or vectors are off. Hidden rows count as repaired.
+            came_back = result.get("readded", 0) + result.get("added_hidden", 0)
+            if came_back < result["missing"]:
+                print(
+                    f"  {came_back} of {result['missing']} missing turn(s) came back; run it again."
+                )
+            if came_back < result["missing"] or vectors_off:
+                exit_code = 1
 
     if any_missing and not repair:
         print(
             "\nhint: run without --check to repair, "
             "or `taosmd reconcile` to re-add missing entries."
         )
-    return 0
+    return exit_code
 
 
 def _migrate_probe(data_dir, as_json: bool) -> int:
@@ -1526,6 +1554,7 @@ def _reindex_cmd(args: argparse.Namespace) -> int:
 
     from .vector_memory import StoreModeMismatch  # noqa: PLC0415
 
+    exit_code = 0
     any_mismatch = False
     for agent in agent_names:
         try:
@@ -1541,16 +1570,17 @@ def _reindex_cmd(args: argparse.Namespace) -> int:
         unclear = result["unclear_hidden"]
         overtaken = result.get("overtaken", False)
         only_unclear = bool(unclear) and not result["failed"] and not overtaken and (
-            not check or result["vector_before"] + unclear == result["archive_turns"]
+            not check or (result["missing"] == 0 and result["unclear_hidden"] > 0)
         )
         status = "ok" if result["reindexed_ok"] else "UNCLEAR" if only_unclear else "MISMATCH"
+        missing_col = f"  missing={result['missing']}" if check else ""
         print(
             f"[{mode}] {result['agent']:<24} "
             f"archive={result['archive_turns']}  "
             f"vector={result['vector_before']}  "
             f"cleared={result['cleared']}  "
             f"re-added={result['readded']}  "
-            f"hidden={result.get('kept_hidden', 0)}  "
+            f"hidden={result.get('kept_hidden', 0)}{missing_col}  "
             f"{status}"
         )
         if result.get("claim_failures"):
@@ -1566,10 +1596,13 @@ def _reindex_cmd(args: argparse.Namespace) -> int:
             )
         if not result["reindexed_ok"] and not only_unclear:
             any_mismatch = True
+        if check and status == "MISMATCH":
+            exit_code = 1
 
     if check:
         print("\nhint: run without --check to clear and rebuild the vector store.")
-    return 1 if any_mismatch and not check else 0
+        return exit_code
+    return 1 if any_mismatch else 0
 
 
 def _claims_cmd(args: argparse.Namespace) -> int:
