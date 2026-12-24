@@ -162,6 +162,31 @@ open at a time (`MAX_OPEN`); `queued` ones count. A link connects to the bus
 server itself, never through a forwarding one: an ack or reply sent through a
 forwarding server counts for the token of that server, not of the agent.
 
+### 8. The inbox stream: receiving your own mail (tsk-tsktju)
+`GET /a2a/inbox/stream?generation=` is the read side of the link. After a
+claim, the agent opens it with the generation the claim returned and receives
+its own mail as Server-Sent Events, oldest first. Each frame carries the
+message id on its `id:` line and the envelope plus `attempt`,
+`possible_repeat` and `generation` on its `data:` line. The agent is the
+verified token `sub`; the stream answers 401 without an identity in every auth
+mode, 400 for a parameter that is not `generation` (missing, bad, or a
+forwarding server) and 409 `old_generation` when the generation is not the
+link's. `Last-Event-ID` is ignored: the delivery rows are the position.
+
+One stream per agent. A new stream puts its own entry in the server's dict and
+bumps the write signal, so the old stream ends at once; a refused call (401,
+409) never changes the dict and never ends a running stream. The identity is
+re-checked on a cadence (`_LINK_TOKEN_CHECK_SECONDS`), so a withdrawn or
+expired token ends the stream at the next check.
+
+A message the agent may not read (its channel's ACL, thread membership, a
+hidden message, a deleted channel) is never sent and leaves no trace in the
+bytes; the keepalive is by the clock only, so it cannot show that something
+was written that this agent may not read. The stream writes no `delivered`
+receipt. The link contract applies: insert, then report `in_session`; look for
+the id first when `possible_repeat` is true; report `queued` when busy; stop at
+a 409 or when the stream ends after a refusal.
+
 ## Deployment order
 1. Deploy current master to the Pi first (already queued: 139 commits behind;
    carries the 400-guard and thread pagination).

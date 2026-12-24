@@ -163,6 +163,7 @@ Endpoints
 ``POST /a2a/link/heartbeat`` ``{"generation": int, "busy"?}``           -> ``{"ok": true}`` (the agent is the verified token ``sub``; 409 ``old_generation`` when the generation is not the link's)
 ``POST /a2a/inbox/{id}/state`` ``{"generation": int, "attempt": int, "state": str, "error"?}`` -> ``{"state": "<name>"}`` (``state`` is one of ``queued``, ``in_session``, ``handled``, ``attempt_failed``; the agent is the verified token ``sub``; 404 ``no_row`` when the id is not 1 to 18 ASCII digits or the agent has no row, 400 ``bad_state``, 409 ``old_attempt``/``old_generation``)
 ``GET  /a2a/inbox/unhandled`` ``?consumer=&limit=``                     -> ``{"messages": [...]}`` (composed query: mentions past cursor minus acks; never lists inform or done mail, which needs no answer)
+``GET  /a2a/inbox/stream`` ``?generation=<int>``                       -> SSE stream (text/event-stream) of ONE agent's own mail, oldest first: each frame has the message id on its ``id:`` line and the envelope plus ``attempt``, ``possible_repeat``, ``generation`` on its ``data:`` line. The agent is the verified token ``sub``; 401 without an identity, 400 for a parameter that is not ``generation``, a missing or bad one, or a forwarding server; 409 ``old_generation`` when the generation is not the link's. One stream per agent: a new claim ends the old one. ``Last-Event-ID`` is ignored; the rows are the position.
 ``GET  /a2a/stream``       ``?thread=&since=&after_id=``   -> SSE stream (text/event-stream), sent as messages are written; each frame has the message id on its ``id:`` line; resume with ``after_id=`` or the ``Last-Event-ID`` header; ``since`` is an epoch timestamp in seconds, not a message id; values below 1e9 return 400
 ``GET  /a2a/threads``      ``?principal=``                  -> ``{"threads": [...]}`` thread list for the principal, ordered by latest activity desc; each entry has ``thread``, ``kind``, ``participants``, ``last_message: {id, ts, from, body_preview}`` (see notes below)
 ``GET  /a2a/threads/{thread}/messages`` ``?before=&after=&limit=`` -> ``{"thread", "messages": [...]}`` cursor-paginated message envelope, oldest-first
@@ -403,6 +404,12 @@ _CURSOR_MAX_DIGITS = 4300
 # How long an open /a2a/stream waits before it looks for itself. Messages of
 # this process wake it at once; this is for messages another process wrote.
 _STREAM_CHECK_SECONDS = 5.0
+
+# How long an open /a2a/inbox/stream waits between re-checks of the caller's
+# identity (tsk-tsktju). The stream re-resolves the token on its own request
+# thread at this cadence; a token withdrawn or run out ends the stream at the
+# next check, not before.
+_LINK_TOKEN_CHECK_SECONDS = 15.0
 
 
 def _parse_stream_id(name: str, raw: str, head: int) -> int:
@@ -853,19 +860,29 @@ _API_ROOTS = frozenset({
 })
 
 
-def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier=None):
+def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier=None,
+                  inbox_streams=None, inbox_streams_lock=None):
     """Build a handler class bound to a fixed ``data_dir``.
 
     ThreadingHTTPServer instantiates the handler per request, so the data dir
     is closed over here rather than threaded through every call site.
+    ``inbox_streams`` and ``inbox_streams_lock`` are the per-server
+    one-stream-per-agent state (tsk-tsktju), shared by every handler instance;
+    :func:`make_server` always passes them. When omitted (a test builds the
+    handler directly) they default to a private dict and lock, so the inbox
+    stream still works.
 
     If the server has ``server_token`` set in its own config (or the
     ``TAOSMD_TOKEN`` env var), every data/A2A JSON endpoint requires a
-    matching ``Authorization: Bearer <token>`` header and returns ``401``
+    matching ``Authorization: Bearer *** header and returns ``401``
     otherwise. ``GET /health``, ``GET /version``, ``GET /``, ``GET /ui``, and
     static assets are always open so monitoring probes, capability/drift probes,
     and the inspection UI keep working.
     """
+    if inbox_streams is None:
+        inbox_streams = {}
+    if inbox_streams_lock is None:
+        inbox_streams_lock = threading.Lock()
     # Read the server-side expected token once at handler-class creation time.
     # This is the token the *server* checks (not the client's outbound token).
     _server_token: str | None = _config.get_server_token(data_dir)
@@ -1065,12 +1082,20 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             own gate). The check runs on the raw path and on its URL-decoded
             form, so an encoded variant is gated even when the router would
             not match it; only a raw ``/a2a/admin/`` prefix is exempt.
+
+            ``/a2a/inbox/stream`` is exempt too (tsk-tsktju): it is the read
+            side of an agent's link, like the POST link routes (claim,
+            heartbeat, state), which the read gate never covered. Its own
+            handler answers 401 without an identity in every auth mode, which
+            the generic gate's 403 for a bad token would pre-empt.
             """
 
             def _under(p: str) -> bool:
                 return p == "/a2a" or p.startswith("/a2a/")
 
             if path == "/a2a/admin" or path.startswith("/a2a/admin/"):
+                return False
+            if path.rstrip("/") == "/a2a/inbox/stream":
                 return False
             return _under(path) or _under(unquote(path))
 
@@ -1721,6 +1746,12 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     )
                 elif method == "GET" and path == "/a2a/inbox/unhandled":
                     self._handle_a2a_inbox_unhandled(query)
+                elif method == "GET" and path == "/a2a/inbox/stream":
+                    # Pre-200 refusals (401/400/409) return without sending, so
+                    # they fall through to _send_json below; the stream itself
+                    # sends its 200 and returns, skipping that path.
+                    if self._handle_a2a_inbox_stream(query):
+                        return
                 elif method == "GET" and path == "/a2a/stream":
                     self._handle_a2a_stream(query)
                     return  # SSE response already sent; skip _send_json error path
@@ -3485,6 +3516,166 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             messages = self._filter_readable(messages, {}, self._channel_aliases(), {})
             self._send_json(200, {"messages": messages})
 
+        def _handle_a2a_inbox_stream(self, qs: dict) -> bool:
+            """GET /a2a/inbox/stream -- one agent's own mail, handed out (tsk-tsktju).
+
+            Returns True when the SSE response was sent (the caller must skip
+            its own _send_json), False when a refusal was written or raised.
+            The refusals here are 401 without an identity, 400 for a parameter
+            that is not ``generation``, a missing or bad one, or a forwarding
+            server, and 409 ``old_generation`` when the generation is not the
+            link's. ``Last-Event-ID`` is ignored: the rows are the position.
+
+            One stream per agent: a dict ``{agent_id: entry}`` on the server.
+            A new stream puts its own entry in and bumps the write signal, so
+            the old stream ends at once. The identity and the generation are
+            checked before anything is put in the dict or opened, so a refused
+            call never touches it and never ends a running stream.
+
+            The loop runs on this request thread, never on the service loop.
+            A write error ends it quietly, as in ``_handle_a2a_stream``. It
+            writes no ``delivered`` receipt.
+
+            ``_validate_a2a_params`` runs after the identity: the card answers
+            401 without an identity in every auth mode, so the identity gate is
+            first, as on the POST link routes.
+            """
+            agent = self._get_authenticated_agent_id()
+            if agent is None:
+                self._send_json(
+                    401, {"error": "registry auth: Bearer token with sub claim required"}
+                )
+                return False
+            _validate_a2a_params(qs, frozenset({"generation"}), self._raw_qs)
+            raw_gen = (qs.get("generation") or [None])[0]
+            if raw_gen is None:
+                raise _BadRequest("'generation' is required")
+            try:
+                generation = int(raw_gen)
+            except (TypeError, ValueError) as exc:
+                raise _BadRequest("'generation' must be an integer") from exc
+            generation = self._link_count(generation, "generation")
+            # The first due tells: a forwarding server is 400, an old generation
+            # is 409. Both are raised before anything is put in the dict.
+            try:
+                runner.run(
+                    service.a2a_link_due(agent, generation, data_dir=data_dir)
+                )
+            except a2a_link.LinkRefused as exc:
+                self._send_json(exc.status, {"error": exc.code})
+                return False
+
+            entry = object()
+            with inbox_streams_lock:
+                inbox_streams[agent] = entry
+            signal = runner.run(service.a2a_write_signal(data_dir=data_dir))
+            if signal is None:
+                # The forwarding gate above already passed, so this cannot
+                # happen; end defensively rather than run without a signal.
+                with inbox_streams_lock:
+                    if inbox_streams.get(agent) is entry:
+                        del inbox_streams[agent]
+                return True
+            signal.bump()  # wake an old stream of this agent at once
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            # The stream ends by closing the connection, so the request thread
+            # must not loop back for another request on it.
+            self.close_connection = True
+
+            last_token_check = time.monotonic()
+            last_keepalive = time.monotonic()
+            try:
+                while True:
+                    # 1. End when the entry in the dict is not mine.
+                    with inbox_streams_lock:
+                        mine = inbox_streams.get(agent) is entry
+                    if not mine:
+                        return True
+                    # 2. Re-check the identity on the cadence, on this thread.
+                    now = time.monotonic()
+                    if now - last_token_check >= _LINK_TOKEN_CHECK_SECONDS:
+                        if self._resolve_authenticated_agent_id() != agent:
+                            return True
+                        last_token_check = now
+                    # 3. The write count before the reads, as in _handle_a2a_stream.
+                    seen = signal.count()
+                    # 4. The ids that could be handed out now.
+                    try:
+                        ids = runner.run(
+                            service.a2a_link_due(agent, generation, data_dir=data_dir)
+                        )
+                    except a2a_link.LinkRefused:
+                        return True
+                    sent = False
+                    if ids:
+                        # 5. Envelopes, then the read gate on this thread and
+                        # outside any transaction, then hand over.
+                        envelopes = runner.run(
+                            service.a2a_link_envelopes(ids, data_dir=data_dir)
+                        )
+                        readable = []
+                        for mid in ids:
+                            env = envelopes.get(mid)
+                            if env is None:
+                                continue  # hidden or in a deleted channel
+                            kept = self._filter_readable(
+                                [env], {}, self._channel_aliases(), {}
+                            )
+                            if kept:
+                                readable.append(mid)
+                        unreadable = [mid for mid in ids if mid not in readable]
+                        try:
+                            handed = runner.run(
+                                service.a2a_link_hand_over(
+                                    agent, generation, readable, unreadable,
+                                    data_dir=data_dir,
+                                )
+                            )
+                        except a2a_link.LinkRefused:
+                            return True
+                        # 6. One frame per handed row, in its order. The row is
+                        # handed before the bytes go out.
+                        for row in handed:
+                            env = envelopes[row["message_id"]]
+                            frame = dict(env)
+                            frame["attempt"] = row["attempt"]
+                            frame["possible_repeat"] = row["possible_repeat"]
+                            frame["generation"] = row["generation"]
+                            self.wfile.write(
+                                f"id: {row['message_id']}\n".encode("utf-8")
+                            )
+                            self.wfile.write(
+                                f"data: {json.dumps(frame)}\n\n".encode("utf-8")
+                            )
+                            self.wfile.flush()
+                            sent = True
+                    # 7. Keepalive by the clock only, as in _handle_a2a_stream.
+                    if not sent and time.monotonic() - last_keepalive >= _STREAM_CHECK_SECONDS:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        sent = True
+                    # 8. When nothing was sent, wait for a write or the clock.
+                    if not sent:
+                        quiet = time.monotonic() - last_keepalive
+                        wait = max(0.0, _STREAM_CHECK_SECONDS - quiet)
+                        wait = min(wait, _LINK_TOKEN_CHECK_SECONDS - (time.monotonic() - last_token_check))
+                        signal.wait(seen, max(0.0, wait))
+                    else:
+                        last_keepalive = time.monotonic()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return True  # the client went away; end quietly
+            finally:
+                # Take the entry out, but only when it is still mine.
+                with inbox_streams_lock:
+                    if inbox_streams.get(agent) is entry:
+                        del inbox_streams[agent]
+            return True
+
         def _handle_a2a_stream(self, qs: dict) -> None:
             """Server-Sent Events stream for the A2A bus.
 
@@ -4729,11 +4920,20 @@ def make_server(
             "verifier -- A2A sends will be identity-checked but NOT grant-checked"
         )
     runner = _ServiceLoop()
+    # One stream per agent (tsk-tsktju): {agent_id: entry object}. A new stream
+    # for an agent replaces the entry and bumps the write signal, so the old
+    # stream ends at once. The lock guards the dict only, never a store call.
+    inbox_streams: dict = {}
+    inbox_streams_lock = threading.Lock()
     httpd = ThreadingHTTPServer(
         (host, port),
-        _make_handler(data_dir, runner, verifier, grants_verifier),
+        _make_handler(data_dir, runner, verifier, grants_verifier,
+                      inbox_streams, inbox_streams_lock),
     )
     httpd.service_loop = runner
+    # Exposed for tests and ops: the live per-agent stream entries.
+    httpd.inbox_streams = inbox_streams
+    httpd.inbox_streams_lock = inbox_streams_lock
     return httpd
 
 
