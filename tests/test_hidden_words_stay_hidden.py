@@ -975,3 +975,11 @@ def test_a_note_that_is_a_plain_list_counts_for_its_ids_alone(lost):
     _hide(lost, 3)
     assert lost.reindex()["reindexed_ok"]
     assert _state(lost) == {1: True, 2: True, 3: True, 4: False}
+
+
+def test_outside_an_unfinished_rebuild_no_turn_counts_as_missing(install):  # noqa: F811
+    """Another process may finish the rebuild just before this one asks."""
+    _turns(install, X, "other words")
+    assert install.reindex()["reindexed_ok"]
+    without_row = install.vmem().turns_without_row("a")
+    assert [i for i in (1, 2, 3) if i in without_row] == []
