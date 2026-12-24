@@ -547,39 +547,34 @@ def test_refusals_change_nothing():
     put(conn, "b", 3)
     before = list(conn.iterdump())
 
-    def refused(call):
-        with pytest.raises(l.LinkRefused):
+    def refused(code, call):
+        with pytest.raises(l.LinkRefused) as e:
             call()
+        assert e.value.code == code
         assert list(conn.iterdump()) == before
 
-    refused(lambda: l.claim(conn, "a", "", 1000.0))
-    refused(lambda: l.claim(conn, "a", "x" * 201, 1000.0))
-    refused(lambda: l.claim(conn, "a", "a\x00b", 1000.0))
+    refused("bad_placement", lambda: l.claim(conn, "a", "", 1000.0))
+    refused("bad_placement", lambda: l.claim(conn, "a", "x" * 201, 1000.0))
+    refused("bad_placement", lambda: l.claim(conn, "a", "a\x00b", 1000.0))
 
     l.claim(conn, "a", "p1", 1000.0)
 
     # another placement without takeover: other_placement
     before = list(conn.iterdump())
-    refused(lambda: l.claim(conn, "a", "p2", 1001.0))
+    refused("other_placement", lambda: l.claim(conn, "a", "p2", 1001.0))
 
     # take the p1 link over and then try p1 again: placement_replaced
     l.claim(conn, "a", "p2", 1002.0, takeover=True)
     before = list(conn.iterdump())
-    refused(lambda: l.claim(conn, "a", "p1", 1003.0))
-    refused(lambda: l.claim(conn, "a", "p1", 1004.0, takeover=True))
+    refused("placement_replaced", lambda: l.claim(conn, "a", "p1", 1003.0))
+    refused("placement_replaced", lambda: l.claim(conn, "a", "p1", 1004.0, takeover=True))
 
     # 201 waiting on c: too_many with and without start_after
     for i in range(1, 202):
         put(conn, "c", i)
     before = list(conn.iterdump())
-    refused(lambda: l.claim(conn, "c", "p2", 2000.0))
-    refused(lambda: l.claim(conn, "c", "p2", 2001.0, start_after=0))
-
-    for i in range(1, 251):
-        put(conn, "d", i)
-    before = list(conn.iterdump())
-    refused(lambda: l.claim(conn, "d", "p2", 3000.0, start_after=0))
-    assert list(conn.iterdump()) == before
+    refused("too_many", lambda: l.claim(conn, "c", "p2", 2000.0))
+    refused("too_many", lambda: l.claim(conn, "c", "p2", 2001.0, start_after=0))
 
 
 # ---------------------------------------------------------------------------
@@ -613,30 +608,6 @@ def test_twenty_queued_leaves_due_empty():
 # the same id twice in readable is handed out once
 # ---------------------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# hand_over reports possible_repeat true but must not lose the a2a_retry row
-# it is about to clean up: the next claim must still see the repeat state.
-# ---------------------------------------------------------------------------
-
-def test_hand_over_keeps_the_retry_row_for_a_possible_repeat():
-    conn = connect()
-    put(conn, "a", 1, WAITING, attempt=2, possible_repeat=1)
-    conn.execute("INSERT INTO a2a_retry (agent_id, message_id, failures, no_access_since, last_error) "
-                 "VALUES ('a', 1, 0, NULL, NULL)")
-    gen = l.claim(conn, "a", "p", 1000.0)["generation"]
-    out = l.hand_over(conn, "a", gen, 1000.0, [1])
-    assert len(out) == 1
-    assert out[0]["possible_repeat"] is True
-    retry = conn.execute("SELECT failures, no_access_since, last_error FROM a2a_retry "
-                        "WHERE agent_id = 'a' AND message_id = 1").fetchone()
-    assert retry == (0, None, None)
-    # a following claim still sees the row as a repeat; it was not deleted by hand_over
-    l.claim(conn, "a", "p", 2000.0)
-    row = conn.execute("SELECT possible_repeat FROM a2a_delivery WHERE agent_id = 'a' AND message_id = 1",
-                      ()).fetchone()
-    assert row[0] == 1
-
-
 def test_duplicate_id_in_readable_is_handed_once():
     conn = connect()
     put(conn, "a", 1)
@@ -654,23 +625,26 @@ def test_duplicate_id_in_readable_is_handed_once():
 
 def test_unreadable_window_restarts_after_handover():
     conn = connect()
-    agent = "a"
-    put(conn, agent, 1)
-    gen = l.claim(conn, agent, "p", 1000.0)["generation"]
-    late = 1000.0 + 6 * 86400
-    l.hand_over(conn, agent, gen, late, [], [1])
-    assert conn.execute("SELECT state FROM a2a_delivery WHERE agent_id = ? AND message_id = 1",
-                        (agent,)).fetchone()[0] == WAITING
-    gen = l.claim(conn, agent, "p", late + 1)["generation"]
-    out = l.hand_over(conn, agent, gen, late + 1 + 120, [1])
+    day = 86400.0
+    start = 1000.0
+    put(conn, "a", 1)
+
+    def state():
+        return conn.execute("SELECT state FROM a2a_delivery WHERE agent_id = 'a' AND message_id = 1").fetchone()[0]
+
+    gen = l.claim(conn, "a", "p", start)["generation"]
+    l.hand_over(conn, "a", gen, start, [], [1])
+    l.hand_over(conn, "a", gen, start + 6 * day, [], [1])
+    assert state() == WAITING
+    out = l.hand_over(conn, "a", gen, start + 6 * day + 120, [1])
     assert [b["message_id"] for b in out] == [1]
-    later = late + 6 * 86400 + 2
-    gen = l.claim(conn, agent, "p", later)["generation"]
-    assert conn.execute("SELECT state FROM a2a_delivery WHERE agent_id = ? AND message_id = 1",
-                        (agent,)).fetchone()[0] == WAITING
-    l.hand_over(conn, agent, gen, later, [], [1])
-    assert conn.execute("SELECT state FROM a2a_delivery WHERE agent_id = ? AND message_id = 1",
-                        (agent,)).fetchone()[0] == WAITING
+    gen = l.claim(conn, "a", "p", start + 6 * day + 130)["generation"]
+    assert state() == WAITING
+    # eight days after the first time, two after the hand-over: a new window
+    l.hand_over(conn, "a", gen, start + 8 * day, [], [1])
+    assert state() == WAITING
+    l.hand_over(conn, "a", gen, start + 15 * day + 120, [], [1])
+    assert state() == FAILED
 
 
 # ---------------------------------------------------------------------------

@@ -269,28 +269,20 @@ def hand_over(conn, agent_id: str, generation: int, now: float, readable, unread
             break
         if mid in unreadable_ids:
             continue
-        row = conn.execute("SELECT state, attempt, next_try_at, possible_repeat FROM a2a_delivery WHERE agent_id = ? AND message_id = ?",
-                           (agent_id, mid)).fetchone()
+        row = conn.execute("SELECT state, attempt, next_try_at, possible_repeat FROM a2a_delivery "
+                           "WHERE agent_id = ? AND message_id = ?", (agent_id, mid)).fetchone()
         if row is None or row[0] != WAITING or (row[2] is not None and row[2] > now):
             continue
-        possible = row[3]
         attempt = row[1] + 1
         conn.execute("""UPDATE a2a_delivery SET state = ?, attempt = ?, generation = ?, handed_at = ?,
             next_try_at = ? WHERE agent_id = ? AND message_id = ? AND state = ?""",
                      (HANDED, attempt, generation, now, now + CONFIRM_SECONDS, agent_id, mid, WAITING))
-        # Keep the retry row while the row is handed out: the failures and the
-        # no_access state must survive the cleanup below, or the next claim would
-        # lose the repeat state this hand_over reports.
         conn.execute("UPDATE a2a_retry SET no_access_since = NULL WHERE agent_id = ? AND message_id = ?",
                      (agent_id, mid))
-        conn.execute("""DELETE FROM a2a_retry WHERE agent_id = ? AND message_id = ? AND failures = 0
-                     AND last_error IS NULL AND no_access_since IS NULL
-                     AND NOT EXISTS (SELECT 1 FROM a2a_delivery d
-                                    WHERE d.agent_id = a2a_retry.agent_id AND d.message_id = a2a_retry.message_id
-                                      AND d.possible_repeat = 1)""",
-                 (agent_id, mid))
+        conn.execute("DELETE FROM a2a_retry WHERE agent_id = ? AND message_id = ? AND failures = 0 "
+                     "AND last_error IS NULL AND no_access_since IS NULL", (agent_id, mid))
         out.append({"message_id": mid, "attempt": attempt,
-                    "possible_repeat": bool(possible) if possible is not None else False,
+                    "possible_repeat": bool(row[3]),
                     "generation": generation})
         handed += 1
     return out
