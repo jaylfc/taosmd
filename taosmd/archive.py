@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import _db, a2a_delivery, keywrap, migrations
+from . import _db, a2a_delivery, a2a_link, keywrap, migrations
 
 logger = logging.getLogger(__name__)
 
@@ -294,7 +294,7 @@ CREATE TABLE IF NOT EXISTS a2a_import_dedup (
 CREATE INDEX IF NOT EXISTS idx_a2a_import_dedup_key ON a2a_import_dedup(key);
 """
 
-INDEX_SCHEMA = INDEX_SCHEMA + A2A_ALARM_STATE_SCHEMA + A2A_IMPORT_DEDUP_SCHEMA + a2a_delivery.SCHEMA
+INDEX_SCHEMA = INDEX_SCHEMA + A2A_ALARM_STATE_SCHEMA + A2A_IMPORT_DEDUP_SCHEMA + a2a_delivery.SCHEMA + a2a_link.SCHEMA
 
 # Errnos for which opening or fsyncing a directory is unsupported and must be
 # skipped quietly (None, e.g. ENOTSUP on platforms without it, is filtered out).
