@@ -400,7 +400,8 @@ async def close_stores(data_dir=None) -> int:
 
     Raises:
         RuntimeError: Called from a thread other than the one that opened the
-            stores; nothing is closed.
+            stores, whether or not a close is already running; nothing is
+            closed and the call does not wait.
         Exception: The first error from a store's ``close``, raised after the
             other stores were closed and the entry dropped from the cache.
     """
@@ -410,20 +411,32 @@ async def close_stores(data_dir=None) -> int:
     def _wanted(key: str, stores: dict) -> bool:
         return resolved is None or key == resolved or stores["real_dir"] == real
 
+    me = threading.get_ident()
+
+    def _refuse_other_thread(entries: list[tuple[str, dict]]) -> None:
+        if any(stores["thread"] != me for _, stores in entries):
+            raise RuntimeError(
+                "close_stores() must run on the thread that opened the stores"
+            )
+
+    def _close_running() -> bool:
+        """Whether these stores are being closed. One that runs on another
+        thread is refused, not waited for: the wait would end in a 0."""
+        running = [(k, v) for k, v in _closing if _wanted(k, v)]
+        _refuse_other_thread(running)
+        return bool(running)
+
     while True:
         # The files are free only when a close that is already running is done.
-        while any(_wanted(key, stores) for key, stores in _closing):
+        while _close_running():
             await asyncio.sleep(_CLOSE_POLL_S)
         # The lock waits for a first open that is under way.
         async with _stores_lock:
-            if any(_wanted(key, stores) for key, stores in _closing):
+            # Another close can have started while this call waited for the lock.
+            if _close_running():
                 continue
             entries = [(k, v) for k, v in _stores_cache.items() if _wanted(k, v)]
-            me = threading.get_ident()
-            if any(stores["thread"] != me for _, stores in entries):
-                raise RuntimeError(
-                    "close_stores() must run on the thread that opened the stores"
-                )
+            _refuse_other_thread(entries)
             # Out of the cache in the same step: _ensure_stores must never see
             # a half-closed entry there.
             for entry in entries:
