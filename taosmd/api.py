@@ -332,7 +332,7 @@ async def _open_stores(resolved: str) -> dict:
     try:
         await archive.a2a_fill_gap(Threads(str(path)))
     except Exception as exc:  # noqa: BLE001 - the next message sent does it again
-        logger.warning("taosmd: could not make missing delivery rows on open (%s)", type(exc).__name__)
+        logger.warning("taosmd: could not make missing delivery rows on open (%s): %s", type(exc).__name__, str(path))
     # Uses these stores: _ensure_stores would wait for the lock held here.
     await _restore_pending(stores, _RESTORE_AT_OPEN, "open")
     return stores
