@@ -887,3 +887,71 @@ def test_a_service_error_after_the_200_ends_the_stream(tmp_path, monkeypatch):
         after_head = stream.raw.split(b"\r\n\r\n", 1)[-1]
         assert b"HTTP/" not in after_head, "a second answer went into the stream"
         stream.close()
+
+
+def test_rename_then_delete_message_arrives(tmp_path, monkeypatch):
+    """Send to `old`, rename `old`->`new`, delete `old`, message arrives."""
+    with Server(tmp_path) as srv:
+        _names(srv)
+        gen = _claim(srv, _token(ANN), placement="p")[1]["generation"]
+        mid = _send(srv, CAT, "@ann rename", thread="old", token=_token(CAT))
+        assert _admin_post(srv, "/a2a/admin/rename-channel", {"from": "old", "to": "new"})[0] == 200
+        assert _admin_post(srv, "/a2a/admin/delete-channel", {"channel": "old"})[0] == 200
+        stream = _open(srv, gen, token=_token(ANN))
+        assert stream.answer() == 200
+        assert stream.got(mid, timeout=5), "message sent to old should arrive after rename+delete"
+        stream.close()
+
+
+def test_rename_both_names_deleted_message_missing(tmp_path, monkeypatch):
+    """renamed and then BOTH names deleted: the message does not arrive."""
+    with Server(tmp_path) as srv:
+        _names(srv)
+        gen = _claim(srv, _token(ANN), placement="p")[1]["generation"]
+        mid = _send(srv, CAT, "@ann both-deleted", thread="old", token=_token(CAT))
+        assert _admin_post(srv, "/a2a/admin/rename-channel", {"from": "old", "to": "new"})[0] == 200
+        assert _admin_post(srv, "/a2a/admin/delete-channel", {"channel": "old"})[0] == 200
+        assert _admin_post(srv, "/a2a/admin/delete-channel", {"channel": "new"})[0] == 200
+        visible = _send(srv, CAT, "@ann visible", token=_token(CAT))
+        stream = _open(srv, gen, token=_token(ANN))
+        assert stream.answer() == 200
+        assert stream.got(visible, timeout=5)
+        time.sleep(0.5)
+        assert mid not in stream.arrived, "message should not arrive when both names deleted"
+        stream.close()
+
+
+def test_rename_delete_supersede_hidden_message_missing(tmp_path, monkeypatch):
+    """renamed, old name deleted, and the message hidden with supersede-message: does not arrive."""
+    with Server(tmp_path) as srv:
+        _names(srv)
+        gen = _claim(srv, _token(ANN), placement="p")[1]["generation"]
+        mid = _send(srv, CAT, "@ann supersede", thread="old", token=_token(CAT))
+        assert _admin_post(srv, "/a2a/admin/supersede-message", {"id": mid})[0] == 200
+        assert _admin_post(srv, "/a2a/admin/rename-channel", {"from": "old", "to": "new"})[0] == 200
+        assert _admin_post(srv, "/a2a/admin/delete-channel", {"channel": "old"})[0] == 200
+        visible = _send(srv, CAT, "@ann visible", token=_token(CAT))
+        stream = _open(srv, gen, token=_token(ANN))
+        assert stream.answer() == 200
+        assert stream.got(visible, timeout=5)
+        time.sleep(0.5)
+        assert mid not in stream.arrived, "superseded message should not arrive after rename+delete"
+        stream.close()
+
+
+def test_rename_delete_acl_no_right_message_missing(tmp_path, monkeypatch):
+    """renamed, old name deleted, and the reader has no right to read `new`: does not arrive."""
+    with Server(tmp_path) as srv:
+        _names(srv)
+        gen = _claim(srv, _token(ANN), placement="p")[1]["generation"]
+        cfg.set_acl("new", read=[], data_dir=srv.dir)
+        mid = _send(srv, CAT, "@ann acl-test", thread="old", token=_token(CAT))
+        assert _admin_post(srv, "/a2a/admin/rename-channel", {"from": "old", "to": "new"})[0] == 200
+        assert _admin_post(srv, "/a2a/admin/delete-channel", {"channel": "old"})[0] == 200
+        visible = _send(srv, CAT, "@ann visible", token=_token(CAT))
+        stream = _open(srv, gen, token=_token(ANN))
+        assert stream.answer() == 200
+        assert stream.got(visible, timeout=5)
+        time.sleep(0.5)
+        assert mid not in stream.arrived, "message should not arrive when reader lacks right to new"
+        stream.close()
