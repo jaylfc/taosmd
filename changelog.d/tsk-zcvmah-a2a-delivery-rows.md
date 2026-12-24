@@ -14,7 +14,7 @@
 
 ### Upgrade and rollback
 
-- Nothing to convert: the new tables are made at the first start. Without a name list no rows are written and every answer stays as it was, except that `recipient` counts and a `recipient` that is not a text of 1 to 200 characters is a `400`.
+- Nothing to convert: the new tables are made at the first start. Without a name list no rows are written and every answer stays as it was, except that `recipient` counts and a `recipient` that is not a text, or is over 200 characters, is a `400`. An empty one counts as none.
 - An older release ignores the tables. Messages it writes get their rows when this release starts again.
 
 ### Known limitations

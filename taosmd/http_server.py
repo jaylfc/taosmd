@@ -2630,11 +2630,13 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             alarm_key = body.get("alarm_key")
             alarm_fingerprint = body.get("alarm_fingerprint")
             recipient = body.get("recipient")
+            if recipient == "":
+                recipient = None  # an empty field names nobody
             if recipient is not None and (
                 not isinstance(recipient, str) or not 0 < len(recipient) <= a2a_delivery.MAX_NAME_CHARS
             ):
                 raise _BadRequest(
-                    f"'recipient' must be a name of 1 to {a2a_delivery.MAX_NAME_CHARS} characters"
+                    f"'recipient' must be a name of at most {a2a_delivery.MAX_NAME_CHARS} characters"
                 )
             sender_verified = False
             if not isinstance(from_, str) or not from_:

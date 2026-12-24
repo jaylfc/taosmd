@@ -584,6 +584,8 @@ def test_http_list_send_and_verified_reply(tmp_path):
         status, sent = srv.post("/a2a/send", {"from": "cat", "body": "please", "recipient": "ben", "thread": "t"})
         assert (status, sent["recipient"], sent["delivery"]["to"]) == (200, "ben", [BEN])
         assert srv.post("/a2a/send", {"from": "cat", "body": "x", "recipient": 5})[0] == 400
+        status, unnamed = srv.post("/a2a/send", {"from": "cat", "body": "x", "recipient": ""})
+        assert status == 200 and "recipient" not in unnamed
         reply = {"from": BEN, "body": "done", "thread": "t", "reply_to": str(sent["id"])}
         assert srv.post("/a2a/send", reply)[0] == 200  # "as ben", in warn mode
         assert srv.states(sent["id"]) == {BEN: d.WAITING}
