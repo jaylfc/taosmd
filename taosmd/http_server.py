@@ -3362,7 +3362,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 raise _BadRequest("'placement' is required")
             placement = body["placement"]
             if not isinstance(placement, str) or not 1 <= len(placement) <= 200 or not placement.isprintable():
-                raise _BadRequest("'placement' must be a printable string of 1 to 200 characters")
+                raise a2a_link.LinkRefused(400, "bad_placement")
             takeover = self._link_flag(body, "takeover")
             allow_many = self._link_flag(body, "allow_many")
             start_after = None
@@ -3374,9 +3374,10 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 service.a2a_link_threads(agent, start_after=start_after, data_dir=data_dir)
             )
             readable = [
-                t
-                for t in threads
-                if self._filter_readable([{"thread": t}], {}, self._channel_aliases(), {})
+                m["thread"]
+                for m in self._filter_readable(
+                    [{"thread": t} for t in threads], {}, self._channel_aliases(), {}
+                )
             ]
             result = runner.run(
                 service.a2a_link_claim(

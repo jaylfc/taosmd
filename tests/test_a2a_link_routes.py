@@ -361,6 +361,16 @@ def test_the_old_generation_after_a_new_claim_is_409(tmp_path):
         assert second["generation"] > first["generation"]
         status, answer = srv.post("/a2a/link/heartbeat", {"generation": first["generation"]}, token=_token(ANN))
         assert (status, answer) == (409, {"error": "old_generation"})
+        assert srv.post("/a2a/inbox/1/state", {"generation": first["generation"], "attempt": 1, "state": "handled"},
+                        token=_token(ANN)) == (409, {"error": "old_generation"})
+
+
+@pytest.mark.parametrize("placement", ["", "x" * 201, "a\nb", 5, None])
+def test_a_bad_placement_has_its_own_code(tmp_path, placement):
+    with Server(tmp_path) as srv:
+        _names(srv)
+        assert _claim(srv, _token(ANN), placement=placement) == (400, {"error": "bad_placement"})
+        assert srv.links() == []
 
 
 def test_too_many_is_400_with_the_count_and_allow_many_gives_200(tmp_path):

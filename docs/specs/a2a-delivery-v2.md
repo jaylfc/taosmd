@@ -144,8 +144,8 @@ Refusal codes, each with its status:
   old placement is gone for good, also with `takeover`.
 - `400 bad_placement` (claim): the placement is not a printable string of 1 to
   200 characters.
-- `400 too_many` with `count` (claim): more than 20 messages would be open at
-  once and `allow_many` was not sent. `queued` ones count.
+- `400 too_many` with `count` (claim): on the agent's first claim more than 200
+  messages it may read are waiting (`MAX_FIRST`) and `allow_many` was not sent.
 - `409 old_generation` (heartbeat, state): the generation is not the link's; a
   new claim replaced it.
 - `409 old_attempt` (state): the attempt is older than the row's.
