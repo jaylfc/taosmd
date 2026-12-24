@@ -239,6 +239,31 @@ function LiveBadge({ status }: { status: StreamStatus }) {
   );
 }
 
+// Handles one SSE message: show it when its id hasn't been shown yet, keyed
+// by id (not timestamp) so out-of-order timestamps never drop a live message.
+export function handleStreamMessage(
+  e: MessageEvent,
+  shownIdsRef: React.MutableRefObject<Set<string | number>>,
+  setMessages: React.Dispatch<React.SetStateAction<A2AMessage[]>>,
+  setNewIds: React.Dispatch<React.SetStateAction<Set<string | number>>>,
+  scrollToBottom: () => void,
+) {
+  try {
+    const msg = JSON.parse(e.data as string) as A2AMessage;
+    if (shownIdsRef.current.has(msg.id)) return;
+    shownIdsRef.current.add(msg.id);
+    setMessages((prev) => [...prev, msg]);
+    setNewIds((prev) => new Set([...prev, msg.id]));
+    scrollToBottom();
+  } catch {}
+}
+
+export function streamStart(msgs: A2AMessage[], nowSeconds: number): { afterId: number | null; since: number } {
+  const afterId = msgs.length ? Math.max(...msgs.map((m) => Number(m.id))) : null;
+  const since = msgs.length ? msgs[msgs.length - 1].ts : nowSeconds;
+  return { afterId, since };
+}
+
 // ---- Message thread panel ----
 
 function MessageThread({
@@ -254,7 +279,8 @@ function MessageThread({
   const [error, setError] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const esRef = useRef<EventSource | null>(null);
-  const lastTsRef = useRef<number>(0);
+  const shownIdsRef = useRef<Set<string | number>>(new Set());
+  const openedRef = useRef<boolean>(false);
   const autoScroll = useRef(true);
 
   const senderIndex = useSenderIndex(messages);
@@ -275,56 +301,80 @@ function MessageThread({
     autoScroll.current = atBottom;
   };
 
+  const handleStreamMessageCb = useCallback(
+    (e: MessageEvent) =>
+      handleStreamMessage(e, shownIdsRef, setMessages, setNewIds, scrollToBottom),
+    [scrollToBottom]
+  );
+
   const openStream = useCallback(
-    (thread: string, since: number) => {
+    (thread: string, afterId: string | number | null, since: number) => {
       if (esRef.current) {
         esRef.current.close();
         esRef.current = null;
       }
+      openedRef.current = false;
       onStatusChange("connecting");
-      const es = new EventSource(
-        `/a2a/stream?thread=${encodeURIComponent(thread)}&since=${since}`
-      );
+      const url =
+        afterId != null
+          ? `/a2a/stream?thread=${encodeURIComponent(thread)}&after_id=${encodeURIComponent(String(afterId))}`
+          : `/a2a/stream?thread=${encodeURIComponent(thread)}&since=${since}`;
+      const es = new EventSource(url);
       esRef.current = es;
-      es.onopen = () => onStatusChange("live");
-      es.onmessage = (e) => {
-        try {
-          const msg = JSON.parse(e.data as string) as A2AMessage;
-          if (msg.ts > lastTsRef.current) {
-            lastTsRef.current = msg.ts;
-            setMessages((prev) => [...prev, msg]);
-            setNewIds((prev) => new Set([...prev, msg.id]));
-            scrollToBottom();
-          }
-        } catch {}
+      es.onopen = () => {
+        openedRef.current = true;
+        onStatusChange("live");
       };
+      es.onmessage = handleStreamMessageCb;
       es.onerror = () => {
+        if (!openedRef.current && afterId != null) {
+          // EventSource does not expose the HTTP status. A forwarding server
+          // that rejects after_id with 400 fails before open: retry once with since=.
+          openedRef.current = true;
+          es.close();
+          onStatusChange("connecting");
+          const fallback = new EventSource(
+            `/a2a/stream?thread=${encodeURIComponent(thread)}&since=${since}`
+          );
+          esRef.current = fallback;
+          fallback.onopen = () => {
+            openedRef.current = true;
+            onStatusChange("live");
+          };
+          fallback.onmessage = handleStreamMessageCb;
+          fallback.onerror = () => {
+            onStatusChange("disconnected");
+            fallback.close();
+            esRef.current = null;
+          };
+          return;
+        }
         onStatusChange("disconnected");
         es.close();
         esRef.current = null;
       };
     },
-    [onStatusChange, scrollToBottom]
+    [handleStreamMessageCb, onStatusChange]
   );
 
   // Load history + open stream when channel changes
   useEffect(() => {
     setMessages([]);
     setNewIds(new Set());
+    shownIdsRef.current = new Set();
     setLoading(true);
     setError(null);
-    lastTsRef.current = 0;
     autoScroll.current = true;
 
     getMessages(channel.channel, 200)
       .then((msgs) => {
         setMessages(msgs);
-        const lastTs = msgs.length ? msgs[msgs.length - 1].ts : Date.now() / 1000;
-        lastTsRef.current = lastTs;
+        msgs.forEach((m) => shownIdsRef.current.add(m.id));
+        const { afterId, since } = streamStart(msgs, Date.now() / 1000);
         setLoading(false);
         // Wait for DOM update then scroll
         requestAnimationFrame(() => scrollToBottom(true));
-        openStream(channel.channel, lastTs);
+        openStream(channel.channel, afterId, since);
       })
       .catch((e) => {
         setError(e instanceof Error ? e.message : String(e));
