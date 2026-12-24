@@ -231,6 +231,29 @@ def test_reindex_check_unrelated_row_of_agent_exits_0(
     assert rc == 0, f"expected exit 0 for unclear-only with an unrelated row of the agent, got {rc}"
 
 
+def test_reindex_check_missing_turn_beside_unclear_and_unrelated_exits_1(install, capsys):
+    """A turn really missing, one unclear and one unrelated row: exit 1.
+
+    The totals balance here (3 vector rows + 1 unclear = 4 archive turns), so a check
+    of totals calls it UNCLEAR and exits 0.
+    """
+    install.ingest("quite other words", timestamp=5)
+    conn = install.vmem()._conn
+    conn.execute("DELETE FROM vector_memory WHERE text = 'quite other words'")
+    conn.commit()
+    install.open()
+    _build(install, (None, "p", None), gone=[0], old=[1, 2], hide=[1])
+    _add_unrelated_row(install)
+    install.open()
+
+    out = run(taosmd_api.reindex(check=True, agent="a", data_dir=install.data))
+    assert (out["missing"], out["unclear_hidden"]) == (1, 1)
+    rc = _run_cli(["--data-dir", install.data, "reindex", "--agent", "a", "--check"])
+    printed = capsys.readouterr().out
+    assert rc == 1
+    assert "missing=1" in printed and "MISMATCH" in printed
+
+
 def test_reindex_check_two_turns_same_words_one_row_gives_missing_1(
     install, monkeypatch, capsys,
 ):
