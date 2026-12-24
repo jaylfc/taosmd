@@ -847,3 +847,93 @@ def test_a_peers_own_later_hide_still_takes_over_a_copied_one(
     out = merge_vectors(str(a), str(b), peer_id="b")
     assert out["metadata_updated"] == 1
     assert _valid_to(a, "p2") == [now + 200]
+
+
+def test_a_turn_archived_while_a_reindex_was_stopped_is_added_hidden(lost):
+    """A: a reindex was interrupted, then turn 4 is archived with no row while
+    its words are hidden. The next reindex must add it hidden."""
+    Y = "the ferry left at six in the morning"
+    _turns(lost, Y)  # turn 3
+    _cut_short(lost)
+    lost.reconcile(repair=True)  # brings turn 3 back; "unfinished" stays True
+    _turns(lost, Y)
+    _lose(lost, 4)  # turn 4, archived without a row
+    _hide(lost, 3)
+    lost.reindex()
+    assert _state(lost) == {1: True, 2: True, 3: True, 4: True}
+    assert _meta(lost, 4).get("hidden_with") is not None
+    assert lost.found() == []
+
+
+def test_a_turn_archived_twice_between_stops_still_survives_the_last_reindex(lost):
+    """A, with two interruptions after the turn was archived."""
+    Y = "the ferry left at six in the morning"
+    _turns(lost, Y)
+    _cut_short(lost)
+    lost.reconcile(repair=True)
+    _turns(lost, Y)
+    _lose(lost, 4)
+    _hide(lost, 3)
+    _cut_short(lost)  # another interruption, after the turn was archived
+    lost.reconcile(repair=True)  # leaves turn 4 alone
+    lost.reindex()
+    assert _state(lost) == {1: True, 2: True, 3: True, 4: True}
+    assert _meta(lost, 4).get("hidden_with") is not None
+    assert lost.found() == []
+
+
+def test_a_turn_archived_between_the_two_reads_of_one_run_is_added_hidden(lost, monkeypatch):  # noqa: F811
+    """B: the turn is archived after the first read and before the second, and
+    its words are hidden before the rebuild gets to it."""
+    Y = "the ferry left at six in the morning"
+    _turns(lost, Y)
+    real_begin = vector_memory.VectorMemory.begin_reindex
+    state = {"turn": None}
+
+    async def _begin(self, agent, turns=()):
+        if state["turn"] is None:
+            # after the first read of the archive, before the clear and before
+            # the second read: turn 4 has no row and its words are hidden
+            stores = await api._ensure_stores(lost.data)
+            vmem = stores["vector"]
+            await api.ingest(Y, agent="a", data_dir=lost.data)
+            row_id = vmem.archived_rows("a")[4]
+            vmem._conn.execute("DELETE FROM vector_memory WHERE id = ?", (row_id,))
+            vmem._conn.commit()
+            stores["archive"]._conn.execute(
+                "UPDATE archive_index SET timestamp = timestamp - 100 WHERE id = ?", (4,)
+            )
+            stores["archive"]._conn.commit()
+            await vmem.supersede(vmem.archived_rows("a")[3], agent="a")
+            state["turn"] = "ingested"
+        return await real_begin(self, agent, turns)
+
+    monkeypatch.setattr(vector_memory.VectorMemory, "begin_reindex", _begin)
+    out = lost.reindex()
+    assert state["turn"] == "ingested"
+    assert _state(lost) == {1: True, 2: True, 3: True, 4: True}
+    assert _meta(lost, 4).get("hidden_with") is not None
+    assert out["added_hidden"] >= 1
+    assert lost.found() == []
+
+
+def test_a_note_that_is_a_plain_list_does_not_raise(install):  # noqa: F811
+    _turns(install, X)
+    _hide(install, 1)
+    _turns(install, "other words")
+    _lose(install, 2)  # no row before the rebuild
+    conn = install.vmem()._conn
+    conn.execute(
+        "UPDATE store_meta SET value = ? WHERE key = 'reindex:a'",
+        ('{"pending": true, "attempt": "abc"}',),
+    )
+    conn.execute(
+        "UPDATE store_meta SET value = ? WHERE key = 'reindex_missing:a'",
+        (json.dumps([2]),),  # a note written by a build before this change
+    )
+    conn.commit()
+    install.open()
+    out = install.reindex()
+    assert out["reindexed_ok"]
+    # turn 2's words were not hidden: it comes back visible
+    assert _state(install) == {1: True, 2: False}

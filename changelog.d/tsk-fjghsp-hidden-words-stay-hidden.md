@@ -29,5 +29,5 @@
 ### Known limitations
 
 - The time of the hide is compared with the time the turn was archived. If the clock of the computer was set back between the two, the turn can be added visibly.
-- After a `reindex` was stopped, the next one still knows which turns had no entry before it began. It does not know about entries that were hidden and lost after that.
+- After a `reindex` was stopped, the next one still knows which turns had no entry before it began. A turn that was archived after that stop is checked too now, so it comes back hidden when its words were hidden. Entries that were hidden and lost after the stop are still not known.
 - After you restore the archive from an older copy, run `taosmd reindex` for every agent. Archive ids are then used again, and only a new `reindex` drops the old notes.
