@@ -46,6 +46,57 @@ def _copied_hide(metadata_json: str) -> dict | None:
     return note if isinstance(note, dict) else None
 
 
+def _number(value) -> float | None:
+    """A finite number, or None. Bools are not numbers here."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if out == out and abs(out) != float("inf") else None
+
+
+def _copied_hide_at(metadata_json: str) -> float | None:
+    """The time a copied hide was made, from its note, or None."""
+    note = _copied_hide(metadata_json)
+    if note is None:
+        return None
+    return _number(note.get("at"))
+
+
+def _peer_timestamp(metadata_json: str) -> float | None:
+    """The time the peer says the words were said, from its metadata, or None."""
+    try:
+        meta = json.loads(metadata_json)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    value = meta.get("timestamp") if isinstance(meta, dict) else None
+    return _number(value)
+
+
+def _peer_said_after_copied_hide(
+    peer_metadata_json: str, peer_valid_to, peer_created_at, local_metadata_json: str
+) -> bool:
+    """The peer's row is visible and says the words later than the copied hide.
+
+    Both the time the peer says the words were said and the time the peer
+    stored its row must be later than the hide time. A row stored before the
+    hide is not "said again" just because it carries a future stated time, so
+    a missing, bool or text timestamp, a missing, bool or text created_at, or
+    a hide time that is missing or not a number cannot be told, and is not
+    "after".
+    """
+    if peer_valid_to is not None:
+        return False
+    peer_said_at = _peer_timestamp(peer_metadata_json)
+    peer_stored_at = _number(peer_created_at)
+    local_hide_at = _copied_hide_at(local_metadata_json)
+    if peer_said_at is None or peer_stored_at is None or local_hide_at is None:
+        return False
+    return peer_said_at > local_hide_at and peer_stored_at > local_hide_at
+
+
 def _with_hide_of(metadata_json: str, other_json: str) -> str:
     """The metadata, with what ``other_json`` says about who hid the row."""
     meta, other = json.loads(metadata_json), json.loads(other_json)
@@ -182,7 +233,12 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
     a local row nor replaces its metadata. The hide it was made for travels with
     its own row. A local row of that kind stays marked as one, until a peer's own
     hide arrives for it: from then on it is hidden by that one, since the time of
-    that one, and passes it on.
+    that one, and passes it on. But when the peer has the same words visible and
+    says them after the hide that made the local copy hidden, the words were not
+    hidden on the peer, so the peer's visible row is added as a new local row
+    beside the copied one, which stays as it was. That takes both the time the
+    peer says the words were said and the time it stored its row to be later
+    than the hide.
     """
     # Open local read-write, peer read-only via URI
     local_conn = sqlite3.connect(local_db_path)
@@ -214,9 +270,21 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
         # Rows with a copied hide last: one is only for a key without another row.
         peer_rows.sort(key=lambda r: _copied_hide(r["metadata_json"]) is not None)
 
+        def _insert_peer_row(peer: sqlite3.Row, peer_metadata_json: str) -> int:
+            """INSERT a peer row as a new local row (fresh autoincrement id).
+
+            The id is returned so the caller can put it in the key index. The
+            local row stays as it was; this one is added beside it.
+            """
+            cur = local_conn.execute("""
+                INSERT INTO vector_memory (text, embedding, metadata_json, created_at, valid_to)
+                VALUES (?, ?, ?, ?, ?)
+            """, (peer["text"], peer["embedding"], peer_metadata_json,
+                  peer["created_at"], peer["valid_to"]))
+            return cur.lastrowid
+
         for prow in peer_rows:
             text = prow["text"]
-            embedding = prow["embedding"]
             metadata_json = prow["metadata_json"]
             created_at = prow["created_at"]
             valid_to = prow["valid_to"]
@@ -232,16 +300,29 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
                         {**json.loads(metadata_json), _COPIED_HIDE: {**copied, "row": None}}
                     )
                 # Key absent locally -> INSERT as new row (no id column, fresh autoincrement)
-                cur = local_conn.execute("""
-                    INSERT INTO vector_memory (text, embedding, metadata_json, created_at, valid_to)
-                    VALUES (?, ?, ?, ?, ?)
-                """, (text, embedding, metadata_json, created_at, valid_to))
+                last = _insert_peer_row(prow, metadata_json)
                 added += 1
                 # Later peer rows with the same key (the words said twice) see it
-                local_index[key] = {"id": cur.lastrowid, "text": text, "metadata_json": metadata_json,
+                local_index[key] = {"id": last, "text": text, "metadata_json": metadata_json,
                                     "created_at": created_at, "valid_to": valid_to}
             elif copied is not None:
                 deduped += 1
+            elif _peer_said_after_copied_hide(metadata_json, valid_to, created_at,
+                                              match_row["metadata_json"]):
+                # The peer says the words again, after the hide this local row
+                # was copied from: they were not hidden here. The local copied
+                # row stays exactly as it is and the peer's visible row is a new
+                # one of ours, beside it. Both the time the peer says the words
+                # were said and the time the peer stored its row must be later
+                # than the hide: a row stored before the hide, even with a future
+                # stated time, is not said again. A timestamp that is missing, a
+                # bool or a text, a created_at that is missing, a bool or a text
+                # or not a finite number, or a hide time that is missing or not a
+                # number, cannot be told: the row stays hidden as before.
+                last = _insert_peer_row(prow, metadata_json)
+                added += 1
+                local_index[key] = {"id": last, "text": text, "metadata_json": metadata_json,
+                                    "created_at": created_at, "valid_to": valid_to}
             else:
                 # Key present -> keep local row, maybe update metadata/valid_to
                 deduped += 1
@@ -310,7 +391,7 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
                         SET metadata_json = ?, valid_to = ?
                         WHERE id = ?
                     """, (new_metadata_json, new_valid_to, match_row["id"]))
-                    if update_metadata and new_metadata_json != local_metadata_json:
+                    if new_metadata_json != local_metadata_json:
                         metadata_updated += 1
                     if hid_this and (local_valid_to is None or own_hide):
                         # Every hide a merge applies is audited with reason 'sync'
