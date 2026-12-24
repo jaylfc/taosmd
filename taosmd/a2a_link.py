@@ -31,7 +31,7 @@ RETRY_AFTER = (0, 30, 120, 600)
 
 _STATE_NAMES = {WAITING: "waiting", HANDED: "handed", IN_SESSION: "in_session", HANDLED: "handled", FAILED: "failed"}
 
-_SCHEMA = """
+SCHEMA = """
 CREATE TABLE IF NOT EXISTS a2a_link (
     agent_id TEXT PRIMARY KEY,
     generation INTEGER NOT NULL,
@@ -54,8 +54,6 @@ CREATE TABLE IF NOT EXISTS a2a_retry (
     PRIMARY KEY (agent_id, message_id)
 );
 """
-
-SCHEMA = _SCHEMA
 
 
 class LinkRefused(Exception):
