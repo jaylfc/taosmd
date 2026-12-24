@@ -678,7 +678,7 @@ class _TurnsWithoutRow(set):
     def __contains__(self, item: object) -> bool:
         if not isinstance(item, int):
             return False
-        if item in set(self):
+        if super().__contains__(item):
             return True
         if self._plain:
             # a note written by an older build: only its list counts
