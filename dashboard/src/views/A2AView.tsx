@@ -258,6 +258,12 @@ export function handleStreamMessage(
   } catch {}
 }
 
+export function streamStart(msgs: A2AMessage[], nowSeconds: number): { afterId: number | null; since: number } {
+  const afterId = msgs.length ? Math.max(...msgs.map((m) => Number(m.id))) : null;
+  const since = msgs.length ? msgs[msgs.length - 1].ts : nowSeconds;
+  return { afterId, since };
+}
+
 // ---- Message thread panel ----
 
 function MessageThread({
@@ -364,12 +370,11 @@ function MessageThread({
       .then((msgs) => {
         setMessages(msgs);
         msgs.forEach((m) => shownIdsRef.current.add(m.id));
-        const highestId = msgs.length ? msgs[msgs.length - 1].id : null;
-        const since = Date.now() / 1000;
+        const { afterId, since } = streamStart(msgs, Date.now() / 1000);
         setLoading(false);
         // Wait for DOM update then scroll
         requestAnimationFrame(() => scrollToBottom(true));
-        openStream(channel.channel, highestId, since);
+        openStream(channel.channel, afterId, since);
       })
       .catch((e) => {
         setError(e instanceof Error ? e.message : String(e));
