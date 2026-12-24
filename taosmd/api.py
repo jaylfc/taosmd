@@ -1338,7 +1338,7 @@ async def _attach_and_gate_claims(
             vmem = stores.get("vector")
             if vmem is not None:
                 pending_span_ids = {
-                    span for span, _ in vmem.claims_pending()[:]
+                    span for span, _ in list(vmem.claims_pending())
                 }
         except Exception:
             logger.warning(
@@ -1354,7 +1354,7 @@ async def _attach_and_gate_claims(
             if span is not None and span in pending_span_ids:
                 text = h.get("text", "") or ""
                 facts = claims_from_text(text, span)
-                if facts:
+                if facts and h.get("claim_status") is None:
                     h["claim_status"] = "unverified"
                 # else: pending turn without a fact stays as is
     gated = apply_claims_gate(hits, mode=mode)

@@ -27,6 +27,12 @@ def _claim(cs, spans, status):
     return cid
 
 
+class MockVectorPendingNoFact:
+    """Vector memory that reports span 1 as pending, no claim row for it."""
+    def claims_pending(self, agent=None):
+        return [(1, {})]
+
+
 class MockVectorPendingFact:
     """Vector memory that reports one span as claims_pending."""
     def claims_pending(self, agent=None):
@@ -70,6 +76,26 @@ def cs_and_stores(tmp_path):
     return cs, MockStores()
 
 
+class MockStoresWithPendingNoFact:
+    """Minimal stores dict with pending claim for span 1, no claim row."""
+    def __getitem__(self, key):
+        if key == "vector":
+            return MockVectorPendingNoFact()
+        if key == "claims":
+            return self.cs
+        raise KeyError(key)
+    def get(self, key):
+        return self[key]
+
+
+@pytest.fixture
+def cs_and_stores_pending_no_fact(tmp_path):
+    """Fixture with stores that report span 1 as pending, no claim row."""
+    cs = _store(tmp_path)
+    # Note: we do NOT add a claim for span 1, so the hit has no claim row
+    return cs, MockStoresWithPendingNoFact()
+
+
 @pytest.fixture
 def cs_and_stores_no_pending(tmp_path):
     cs = _store(tmp_path)
@@ -80,10 +106,10 @@ def cs_and_stores_no_pending(tmp_path):
 class TestStrictGatePending:
     """Strict mode with pending claims."""
 
-    def test_pending_turn_with_fact_is_excluded_from_strict(self, cs_and_stores):
+    def test_pending_turn_with_fact_is_excluded_from_strict(self, cs_and_stores_pending_no_fact):
         """A pending turn whose text contains an extractable fact gets
         claim_status=unverified and is dropped by the strict gate."""
-        cs, stores = cs_and_stores
+        cs, stores = cs_and_stores_pending_no_fact
         hits = [
             {
                 "text": "user prefers dark mode",
@@ -95,10 +121,10 @@ class TestStrictGatePending:
         # The strict gate drops unverified hits, so count should be 0
         assert len(result) == 0
 
-    def test_pending_turn_without_fact_stays_in_strict(self, cs_and_stores_no_pending):
+    def test_pending_turn_without_fact_stays_in_strict(self, cs_and_stores_pending_no_fact):
         """A pending turn without an extractable fact stays as-is and
         remains in strict search results."""
-        cs, stores = cs_and_stores_no_pending
+        cs, stores = cs_and_stores_pending_no_fact
         hits = [
             {"text": "some random text", "confidence": 0.5,
              "metadata": {"archive_span_id": 1}},
@@ -131,13 +157,14 @@ class TestStrictGatePending:
 class TestStrictGateDefaultBehavior:
     """Verify default/prefer_verified modes are unaffected."""
 
-    def test_prefer_verified_with_pending_no_fact(self, cs_and_stores_no_pending):
-        cs, stores = cs_and_stores_no_pending
+    def test_prefer_verified_with_pending_no_fact(self, cs_and_stores_pending_no_fact):
+        cs, stores = cs_and_stores_pending_no_fact
         hits = [
             {"text": "some random text", "confidence": 0.5,
              "metadata": {"archive_span_id": 1}},
         ]
         result = asyncio.run(a._attach_and_gate_claims(hits, cs, "prefer_verified", stores))
+        # A pending hit with no fact stays in default search
         assert len(result) == 1
 
     def test_strict_with_supported_no_pending(self, cs_and_stores_no_pending):
