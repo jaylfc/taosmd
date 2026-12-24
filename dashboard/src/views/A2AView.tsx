@@ -239,6 +239,25 @@ function LiveBadge({ status }: { status: StreamStatus }) {
   );
 }
 
+// Handles one SSE message: show it when its id hasn't been shown yet, keyed
+// by id (not timestamp) so out-of-order timestamps never drop a live message.
+export function handleStreamMessage(
+  e: MessageEvent,
+  shownIdsRef: React.MutableRefObject<Set<string | number>>,
+  setMessages: React.Dispatch<React.SetStateAction<A2AMessage[]>>,
+  setNewIds: React.Dispatch<React.SetStateAction<Set<string | number>>>,
+  scrollToBottom: () => void,
+) {
+  try {
+    const msg = JSON.parse(e.data as string) as A2AMessage;
+    if (shownIdsRef.current.has(msg.id)) return;
+    shownIdsRef.current.add(msg.id);
+    setMessages((prev) => [...prev, msg]);
+    setNewIds((prev) => new Set([...prev, msg.id]));
+    scrollToBottom();
+  } catch {}
+}
+
 // ---- Message thread panel ----
 
 function MessageThread({
@@ -276,16 +295,11 @@ function MessageThread({
     autoScroll.current = atBottom;
   };
 
-  const handleStreamMessage = useCallback((e: MessageEvent) => {
-    try {
-      const msg = JSON.parse(e.data as string) as A2AMessage;
-      if (shownIdsRef.current.has(msg.id)) return;
-      shownIdsRef.current.add(msg.id);
-      setMessages((prev) => [...prev, msg]);
-      setNewIds((prev) => new Set([...prev, msg.id]));
-      scrollToBottom();
-    } catch {}
-  }, [scrollToBottom]);
+  const handleStreamMessageCb = useCallback(
+    (e: MessageEvent) =>
+      handleStreamMessage(e, shownIdsRef, setMessages, setNewIds, scrollToBottom),
+    [scrollToBottom]
+  );
 
   const openStream = useCallback(
     (thread: string, afterId: string | number | null, since: number) => {
@@ -305,7 +319,7 @@ function MessageThread({
         openedRef.current = true;
         onStatusChange("live");
       };
-      es.onmessage = handleStreamMessage;
+      es.onmessage = handleStreamMessageCb;
       es.onerror = () => {
         if (!openedRef.current && afterId != null) {
           // EventSource does not expose the HTTP status. A forwarding server
@@ -321,7 +335,7 @@ function MessageThread({
             openedRef.current = true;
             onStatusChange("live");
           };
-          fallback.onmessage = handleStreamMessage;
+          fallback.onmessage = handleStreamMessageCb;
           fallback.onerror = () => {
             onStatusChange("disconnected");
             fallback.close();
@@ -334,7 +348,7 @@ function MessageThread({
         esRef.current = null;
       };
     },
-    [handleStreamMessage, onStatusChange, scrollToBottom]
+    [handleStreamMessageCb, onStatusChange]
   );
 
   // Load history + open stream when channel changes
