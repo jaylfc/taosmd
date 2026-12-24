@@ -558,6 +558,16 @@ def test_refusals_change_nothing():
 
     l.claim(conn, "a", "p1", 1000.0)
 
+    # another placement without takeover: other_placement
+    before = list(conn.iterdump())
+    refused(lambda: l.claim(conn, "a", "p2", 1001.0))
+
+    # take the p1 link over and then try p1 again: placement_replaced
+    l.claim(conn, "a", "p2", 1002.0, takeover=True)
+    before = list(conn.iterdump())
+    refused(lambda: l.claim(conn, "a", "p1", 1003.0))
+    refused(lambda: l.claim(conn, "a", "p1", 1004.0, takeover=True))
+
     # 201 waiting on c: too_many with and without start_after
     for i in range(1, 202):
         put(conn, "c", i)
@@ -570,7 +580,6 @@ def test_refusals_change_nothing():
     before = list(conn.iterdump())
     refused(lambda: l.claim(conn, "d", "p2", 3000.0, start_after=0))
     assert list(conn.iterdump()) == before
-    assert list(conn.iterdump()) == before
 
 
 # ---------------------------------------------------------------------------
@@ -580,18 +589,53 @@ def test_refusals_change_nothing():
 def test_twenty_queued_leaves_due_empty():
     conn = connect()
     agent = "a"
-    for i in range(1, 21):
+    # 30 waiting: the first 20 get handed out and reported queued, the rest stay waiting
+    for i in range(1, 31):
         put(conn, agent, i)
     gen = l.claim(conn, agent, "p", 1000.0, allow_many=True)["generation"]
     for mid in range(1, 21):
         l.hand_over(conn, agent, gen, 1000.0, [mid])
         l.report(conn, agent, gen, mid, 1, "queued", 1000.0)
     assert l.due(conn, agent, gen, 1000.0) == []
+    # the 20 reported queued are still handed, just not due
+    handed = conn.execute("SELECT COUNT(*), SUM(next_try_at IS NULL) FROM a2a_delivery WHERE agent_id = ? AND state = ?",
+                         (agent, HANDED)).fetchone()
+    assert handed == (20, 20)
+    # the other 10 are still waiting: due is empty only because 20 are handed
+    # (MAX_OPEN), not because the queued rows were lost
+    waiting = conn.execute("SELECT message_id FROM a2a_delivery WHERE agent_id = ? AND state = ? ORDER BY message_id",
+                          (agent, WAITING)).fetchall()
+    assert [m for (m,) in waiting] == list(range(21, 31))
+    assert l.due(conn, agent, gen, 1000.0) == []
 
 
 # ---------------------------------------------------------------------------
 # the same id twice in readable is handed out once
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# hand_over reports possible_repeat true but must not lose the a2a_retry row
+# it is about to clean up: the next claim must still see the repeat state.
+# ---------------------------------------------------------------------------
+
+def test_hand_over_keeps_the_retry_row_for_a_possible_repeat():
+    conn = connect()
+    put(conn, "a", 1, WAITING, attempt=2, possible_repeat=1)
+    conn.execute("INSERT INTO a2a_retry (agent_id, message_id, failures, no_access_since, last_error) "
+                 "VALUES ('a', 1, 0, NULL, NULL)")
+    gen = l.claim(conn, "a", "p", 1000.0)["generation"]
+    out = l.hand_over(conn, "a", gen, 1000.0, [1])
+    assert len(out) == 1
+    assert out[0]["possible_repeat"] is True
+    retry = conn.execute("SELECT failures, no_access_since, last_error FROM a2a_retry "
+                        "WHERE agent_id = 'a' AND message_id = 1").fetchone()
+    assert retry == (0, None, None)
+    # a following claim still sees the row as a repeat; it was not deleted by hand_over
+    l.claim(conn, "a", "p", 2000.0)
+    row = conn.execute("SELECT possible_repeat FROM a2a_delivery WHERE agent_id = 'a' AND message_id = 1",
+                      ()).fetchone()
+    assert row[0] == 1
+
 
 def test_duplicate_id_in_readable_is_handed_once():
     conn = connect()
