@@ -894,7 +894,15 @@ async def _retry_turn(
     meta = _turn_meta(data, agent, row["project"], source_id, span_id)
     left = hides.left
     new_id = await _add_vector(vmem, text, meta, since, hides, row["timestamp"])
-    return None if hides.left > left or new_id in hides.added else new_id
+    if hides.left > left or new_id in hides.added:
+        return None
+    if new_id == -1:
+        return -1
+    # Another process may have added this turn hidden meanwhile: add() gives its id.
+    stored = vmem._conn.execute(
+        "SELECT valid_to FROM vector_memory WHERE id = ?", (new_id,)
+    ).fetchone()
+    return None if stored is None or stored[0] is not None else new_id
 
 
 @_holds_stores

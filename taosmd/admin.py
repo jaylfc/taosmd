@@ -289,45 +289,51 @@ async def shelf_unarchive(
     vmem = stores["vector"]
     archive = stores["archive"]
 
-    # Find rows hidden by this shelf's archive operation(s) and restore them
-    rows_restored = 0
-    prefix = f"{_SHELF_ARCHIVE_MARKER}:"
-    hidden_rows = vmem._conn.execute(
-        "SELECT id, metadata_json FROM vector_memory WHERE valid_to IS NOT NULL"
-    ).fetchall()
+    # Find rows hidden by this shelf's archive operation(s) and restore them.
+    # The write lock is held from the read to the last write, so no other process
+    # can hide a row in between, which would be missed here.
+    vmem._begin()
+    try:
+        rows_restored = 0
+        prefix = f"{_SHELF_ARCHIVE_MARKER}:"
+        hidden_rows = vmem._conn.execute(
+            "SELECT id, metadata_json FROM vector_memory WHERE valid_to IS NOT NULL"
+        ).fetchall()
 
-    for row in hidden_rows:
-        try:
-            meta = json.loads(row["metadata_json"])
-        except (json.JSONDecodeError, TypeError):
-            meta = {}
-        hidden_by = meta.get("hidden_by", "")
-        if not isinstance(hidden_by, str):
-            continue
-        # Check the marker belongs to this shelf
-        # Format: "shelf-archive:<ts>" -- we only restore rows hidden by *this* shelf's
-        # archive operations. We check that they match the agent's known archived_at
-        # or any prior archived_at for this shelf.
-        # Simpler: match rows where hidden_by starts with "shelf-archive:" AND the
-        # row's agent metadata matches shelf_id.
-        if not hidden_by.startswith(prefix):
-            continue
-        # Verify agent association
-        row_agent = meta.get("agent")
-        if row_agent is not None and row_agent != shelf_id:
-            continue
+        for row in hidden_rows:
+            try:
+                meta = json.loads(row["metadata_json"])
+            except (json.JSONDecodeError, TypeError):
+                meta = {}
+            hidden_by = meta.get("hidden_by", "")
+            if not isinstance(hidden_by, str):
+                continue
+            # Check the marker belongs to this shelf
+            # Format: "shelf-archive:<ts>" -- we only restore rows hidden by *this* shelf's
+            # archive operations. We check that they match the agent's known archived_at
+            # or any prior archived_at for this shelf.
+            # Simpler: match rows where hidden_by starts with "shelf-archive:" AND the
+            # row's agent metadata matches shelf_id.
+            if not hidden_by.startswith(prefix):
+                continue
+            # Verify agent association
+            row_agent = meta.get("agent")
+            if row_agent is not None and row_agent != shelf_id:
+                continue
 
-        # Clear the hidden_by marker and restore the row
-        del meta["hidden_by"]
-        meta.pop(_COPIED_HIDE, None)
-        vmem._conn.execute(
-            "UPDATE vector_memory SET valid_to = NULL, metadata_json = ? WHERE id = ?",
-            (json.dumps(meta), row["id"]),
-        )
-        rows_restored += 1
-
-    if rows_restored:
+            # Clear the hidden_by marker and restore the row
+            del meta["hidden_by"]
+            meta.pop(_COPIED_HIDE, None)
+            vmem._conn.execute(
+                "UPDATE vector_memory SET valid_to = NULL, metadata_json = ? WHERE id = ?",
+                (json.dumps(meta), row["id"]),
+            )
+            rows_restored += 1
         vmem._conn.commit()
+    except BaseException:
+        vmem._conn.rollback()
+        raise
+    if rows_restored:
         vmem._bm25_dirty = True
 
     # Clear archived_at on the agent record

@@ -983,3 +983,124 @@ def test_outside_an_unfinished_rebuild_no_turn_counts_as_missing(install):  # no
     assert install.reindex()["reindexed_ok"]
     without_row = install.vmem().turns_without_row("a")
     assert [i for i in (1, 2, 3) if i in without_row] == []
+
+
+def test_a_retry_does_not_report_a_row_another_process_added_hidden(
+    install, monkeypatch, other,  # noqa: F811
+):
+    """The reply names the row it wrote, not a hidden twin another process added."""
+    item = {"role": "user", "content": X, "source_id": "retry-1"}
+    _turns(install, item)
+    _lose(install, 1)
+    second = other()
+
+    real_add = install.vmem().add
+    span = 1
+
+    async def _add(text, *args, **kwargs):
+        second._conn.execute(
+            "INSERT INTO vector_memory "
+            "(text, embedding, metadata_json, created_at, valid_to) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (text, b"\x00" * 4, json.dumps({"agent": "a", "archive_span_id": span}),
+             0.0, time.time()),
+        )
+        second._conn.commit()
+        return await real_add(text, *args, **kwargs)
+
+    monkeypatch.setattr(install.vmem(), "add", _add)
+    out = install.ingest(item)
+    assert out["duplicate"] is True
+    assert out["vector_id"] != second._conn.execute(
+        "SELECT id FROM vector_memory WHERE valid_to IS NOT NULL"
+    ).fetchone()[0]
+    assert _state(install) == {1: True}
+
+
+def test_a_retry_during_an_unfinished_reindex_is_no_failed_vector(install):  # noqa: F811
+    """The turn is left for the reindex on purpose, so nothing failed."""
+    item = {"role": "user", "content": X, "source_id": "s2"}
+    _turns(install, X, item)
+    _hide(install, 1)
+    _cut_short(install)
+    out = install.ingest(item)
+    assert (out["duplicate"], out["vector_id"]) == (True, None)
+    assert "degraded" not in out
+    assert _state(install) == {1: True}
+
+
+def test_a_shelf_open_again_writes_against_a_row_hidden_while_it_reads(
+    install, monkeypatch, other,  # noqa: F811
+):
+    """No other process can hide a row between the shelf's read and its writes."""
+    _turns(install, X)  # the turn the shelf archives
+    _turns(install, "another turn", agent="b")  # not the shelf's, hidden after its read
+    run(admin.shelf_archive("a", expect_empty=False, **install.admin_args()))
+    vmem = install.vmem()
+    second = other()
+    second._conn.execute("PRAGMA busy_timeout=0")
+    hidden = {"happened": False}
+
+    class _Conn:
+        """Passes everything on; intercepts the shelf's read of hidden rows."""
+
+        def __init__(self, conn):
+            self._conn = conn
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+        def execute(self, sql, *params):
+            if "SELECT id, metadata_json FROM vector_memory WHERE valid_to IS NOT NULL" in sql:
+                # The shelf reads its hidden rows. Right after that read -- and
+                # before it uses the rows -- the other connection hides the
+                # second turn, as the shelf would. With the fix the shelf holds
+                # the write lock, so this is refused; without it the shelf
+                # already read the rows and the turn comes back hidden.
+                cur = self._conn.execute(sql, *params)
+
+                class _Cursor:
+                    def __getattr__(self, name):
+                        return getattr(cur, name)
+
+                    def fetchall(self):
+                        if not hidden["happened"]:
+                            hidden["happened"] = True
+                            with pytest.raises(sqlite3.OperationalError):
+                                second._conn.execute(
+                                    "UPDATE vector_memory SET valid_to = ?, "
+                                    "metadata_json = json_set(metadata_json, "
+                                    "'$.hidden_by', 'shelf-archive:0') "
+                                    "WHERE text = ?",
+                                    (time.time(), "another turn"),
+                                )
+                        return cur.fetchall()
+
+                return _Cursor()
+            return self._conn.execute(sql, *params)
+
+    monkeypatch.setattr(vmem, "_conn", _Conn(vmem._conn))
+    out = run(admin.shelf_unarchive("a", **install.admin_args()))
+    assert out["rows_restored"] == 1  # the turn the shelf had archived
+    assert _state(install) == {1: False}  # the shelf turn is back
+    assert _state(install, "b") == {2: False}  # the turn hidden mid-read is back
+
+
+def test_a_shelf_open_again_without_hidden_rows_leaves_no_transaction(
+    install, other,  # noqa: F811
+):
+    """A shelf unarchive that restores nothing leaves no open transaction."""
+    _turns(install, X, "another turn")
+    run(admin.shelf_archive("a", expect_empty=False, **install.admin_args()))
+    run(admin.shelf_unarchive("a", **install.admin_args()))  # both come back
+    assert not install.vmem()._conn.in_transaction
+    vmem = install.vmem()
+    second = other()
+    second._conn.execute("PRAGMA busy_timeout=0")
+    out = run(admin.shelf_unarchive("a", **install.admin_args()))
+    assert out["rows_restored"] == 0
+    assert not vmem._conn.in_transaction
+    # A second connection can write right afterwards, so nothing is held open.
+    second._conn.execute("UPDATE vector_memory SET valid_to = valid_to WHERE id = 1")
+    second._conn.commit()
+    assert _state(install) == {1: False, 2: False}
