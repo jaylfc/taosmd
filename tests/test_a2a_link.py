@@ -16,8 +16,10 @@ from taosmd import a2a_link as l
 WAITING, HANDED, IN_SESSION, HANDLED, FAILED, HISTORY = d.WAITING, d.HANDED, d.IN_SESSION, d.HANDLED, d.FAILED, d.HISTORY
 
 
-def connect():
+def connect(row_factory=None):
     conn = sqlite3.connect(":memory:")
+    if row_factory is not None:
+        conn.row_factory = row_factory
     conn.executescript(d.SCHEMA + l.SCHEMA)
     return conn
 
@@ -28,11 +30,6 @@ def put(conn, agent_id, message_id, state=WAITING, attempt=0, next_try_at=None, 
         "INSERT INTO a2a_delivery (agent_id, message_id, state, reason, attempt, possible_repeat, generation,"
         " next_try_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (agent_id, message_id, state, reason, attempt, possible_repeat, generation, next_try_at, created_at))
-
-
-def states_of(conn, agent_id):
-    return {r[0]: r[1] for r in conn.execute(
-        "SELECT message_id, state FROM a2a_delivery WHERE agent_id = ? ORDER BY message_id", (agent_id,))}
 
 
 # ---------------------------------------------------------------------------
@@ -53,11 +50,11 @@ def test_nine_hundred_ninety_in_order_never_more_than_twenty_handed():
             break
         batch = l.hand_over(conn, agent, gen, t, ids)
         handed_out.extend(b["message_id"] for b in batch)
-        for b in batch:
-            l.report(conn, agent, gen, b["message_id"], b["attempt"], "handled", t)
         n = conn.execute("SELECT COUNT(*) FROM a2a_delivery WHERE agent_id = ? AND state = ?",
                          (agent, HANDED)).fetchone()[0]
         assert n <= 20
+        for b in batch:
+            l.report(conn, agent, gen, b["message_id"], b["attempt"], "handled", t)
         t += 1.0
     assert handed_out == list(range(1, 991))
 
@@ -504,3 +501,193 @@ def test_works_without_row_factory():
     assert out[0]["possible_repeat"] is False
     assert out[0]["generation"] == gen
     assert l.unfinished(conn, "a") == 1
+
+
+# ---------------------------------------------------------------------------
+# claim counts the readable set once, so a generator works
+# ---------------------------------------------------------------------------
+
+def test_claim_readable_generator_is_read_once():
+    conn = connect()
+    put(conn, "a", 1)
+    put(conn, "a", 2)
+    r = l.claim(conn, "a", "p", 1000.0, readable=(i for i in [1]))
+    assert r["unfinished"] == 1
+
+
+# ---------------------------------------------------------------------------
+# a message whose time ran out and was counted by due is in_session
+# ---------------------------------------------------------------------------
+
+def test_in_session_after_due_counts_its_attempt():
+    conn = connect()
+    put(conn, "a", 1)
+    gen = l.claim(conn, "a", "p", 1000.0)["generation"]
+    l.hand_over(conn, "a", gen, 1000.0, [1])
+    assert l.due(conn, "a", gen, 1060.0) == [1]
+    assert l.report(conn, "a", gen, 1, 1, "in_session", 1060.0) == "in_session"
+    state = conn.execute("SELECT state FROM a2a_delivery WHERE agent_id = ? AND message_id = 1",
+                        ("a",)).fetchone()[0]
+    assert state == IN_SESSION
+    assert l.due(conn, "a", gen, 1060.0) == []
+    gen2 = l.claim(conn, "a", "p", 1100.0)["generation"]
+    assert l.due(conn, "a", gen2, 1100.0) == []
+    assert l.hand_over(conn, "a", gen2, 1100.0, [1]) == []
+    assert l.report(conn, "a", gen2, 1, 1, "in_session", 1100.0) == "in_session"
+
+
+# ---------------------------------------------------------------------------
+# every refusal leaves the database unchanged
+# ---------------------------------------------------------------------------
+
+def test_refusals_change_nothing():
+    conn = connect()
+    put(conn, "a", 1)
+    put(conn, "a", 2)
+    put(conn, "b", 3)
+    before = list(conn.iterdump())
+
+    def refused(code, call):
+        with pytest.raises(l.LinkRefused) as e:
+            call()
+        assert e.value.code == code
+        assert list(conn.iterdump()) == before
+
+    refused("bad_placement", lambda: l.claim(conn, "a", "", 1000.0))
+    refused("bad_placement", lambda: l.claim(conn, "a", "x" * 201, 1000.0))
+    refused("bad_placement", lambda: l.claim(conn, "a", "a\x00b", 1000.0))
+
+    l.claim(conn, "a", "p1", 1000.0)
+
+    # another placement without takeover: other_placement
+    before = list(conn.iterdump())
+    refused("other_placement", lambda: l.claim(conn, "a", "p2", 1001.0))
+
+    # take the p1 link over and then try p1 again: placement_replaced
+    l.claim(conn, "a", "p2", 1002.0, takeover=True)
+    before = list(conn.iterdump())
+    refused("placement_replaced", lambda: l.claim(conn, "a", "p1", 1003.0))
+    refused("placement_replaced", lambda: l.claim(conn, "a", "p1", 1004.0, takeover=True))
+
+    # 201 waiting on c: too_many with and without start_after
+    for i in range(1, 202):
+        put(conn, "c", i)
+    before = list(conn.iterdump())
+    refused("too_many", lambda: l.claim(conn, "c", "p2", 2000.0))
+    refused("too_many", lambda: l.claim(conn, "c", "p2", 2001.0, start_after=0))
+
+
+# ---------------------------------------------------------------------------
+# 20 handed out as queued: due reports nothing although rows are waiting
+# ---------------------------------------------------------------------------
+
+def test_twenty_queued_leaves_due_empty():
+    conn = connect()
+    agent = "a"
+    # 30 waiting: the first 20 get handed out and reported queued, the rest stay waiting
+    for i in range(1, 31):
+        put(conn, agent, i)
+    gen = l.claim(conn, agent, "p", 1000.0, allow_many=True)["generation"]
+    for mid in range(1, 21):
+        l.hand_over(conn, agent, gen, 1000.0, [mid])
+        l.report(conn, agent, gen, mid, 1, "queued", 1000.0)
+    assert l.due(conn, agent, gen, 1000.0) == []
+    # the 20 reported queued are still handed, just not due
+    handed = conn.execute("SELECT COUNT(*), SUM(next_try_at IS NULL) FROM a2a_delivery WHERE agent_id = ? AND state = ?",
+                         (agent, HANDED)).fetchone()
+    assert handed == (20, 20)
+    # the other 10 are still waiting: due is empty only because 20 are handed
+    # (MAX_OPEN), not because the queued rows were lost
+    waiting = conn.execute("SELECT message_id FROM a2a_delivery WHERE agent_id = ? AND state = ? ORDER BY message_id",
+                          (agent, WAITING)).fetchall()
+    assert [m for (m,) in waiting] == list(range(21, 31))
+    assert l.due(conn, agent, gen, 1000.0) == []
+
+
+# ---------------------------------------------------------------------------
+# the same id twice in readable is handed out once
+# ---------------------------------------------------------------------------
+
+def test_duplicate_id_in_readable_is_handed_once():
+    conn = connect()
+    put(conn, "a", 1)
+    gen = l.claim(conn, "a", "p", 1000.0)["generation"]
+    out = l.hand_over(conn, "a", gen, 1000.0, [1, 1])
+    assert [b["message_id"] for b in out] == [1]
+    assert conn.execute("SELECT COUNT(*) FROM a2a_delivery WHERE agent_id = ? AND message_id = 1 AND state = ?",
+                       ("a", HANDED)).fetchone()[0] == 1
+
+
+# ---------------------------------------------------------------------------
+# unreadable for 6 days, then readable and handed, then unreadable again:
+# the 7 days start again
+# ---------------------------------------------------------------------------
+
+def test_unreadable_window_restarts_after_handover():
+    conn = connect()
+    day = 86400.0
+    start = 1000.0
+    put(conn, "a", 1)
+
+    def state():
+        return conn.execute("SELECT state FROM a2a_delivery WHERE agent_id = 'a' AND message_id = 1").fetchone()[0]
+
+    gen = l.claim(conn, "a", "p", start)["generation"]
+    l.hand_over(conn, "a", gen, start, [], [1])
+    l.hand_over(conn, "a", gen, start + 6 * day, [], [1])
+    assert state() == WAITING
+    out = l.hand_over(conn, "a", gen, start + 6 * day + 120, [1])
+    assert [b["message_id"] for b in out] == [1]
+    gen = l.claim(conn, "a", "p", start + 6 * day + 130)["generation"]
+    assert state() == WAITING
+    # eight days after the first time, two after the hand-over: a new window
+    l.hand_over(conn, "a", gen, start + 8 * day, [], [1])
+    assert state() == WAITING
+    l.hand_over(conn, "a", gen, start + 15 * day + 120, [], [1])
+    assert state() == FAILED
+
+
+# ---------------------------------------------------------------------------
+# agent A's claim, heartbeat and due leave agent B's handed row alone
+# ---------------------------------------------------------------------------
+
+def test_does_not_touch_other_agents_row():
+    conn = connect()
+    put(conn, "a", 1)
+    put(conn, "b", 2)
+    gen_b = l.claim(conn, "b", "p", 1000.0)["generation"]
+    l.hand_over(conn, "b", gen_b, 1000.0, [2])
+    row = conn.execute("SELECT state, next_try_at FROM a2a_delivery WHERE agent_id = ? AND message_id = 2",
+                       ("b",)).fetchone()
+    gen_a = l.claim(conn, "a", "p", 2000.0)["generation"]
+    l.heartbeat(conn, "a", gen_a, True, 2000.0)
+    l.due(conn, "a", gen_a, 2000.0)
+    now = conn.execute("SELECT state, next_try_at FROM a2a_delivery WHERE agent_id = ? AND message_id = 2",
+                       ("b",)).fetchone()
+    assert now == row
+
+
+# ---------------------------------------------------------------------------
+# claim, hand_over and report work with a connection that returns Row objects
+# ---------------------------------------------------------------------------
+
+@pytest.fixture(params=[None, sqlite3.Row])
+def row_conn(request):
+    return connect(row_factory=request.param)
+
+
+def test_claim_hand_over_report_with_row_factory(row_conn):
+    conn = row_conn
+    put(conn, "a", 1)
+    put(conn, "a", 2)
+    r = l.claim(conn, "a", "p", 1000.0, allow_many=True)
+    assert r["unfinished"] == 2
+    assert r["generation"] == 1000
+    out = l.hand_over(conn, "a", r["generation"], 1000.0, [1, 2])
+    assert [b["message_id"] for b in out] == [1, 2]
+    assert out[0]["possible_repeat"] is False
+    assert l.report(conn, "a", r["generation"], 1, 1, "handled", 1000.0) == "handled"
+    assert l.due(conn, "a", r["generation"], 1000.0) == []
+    state, nxt = conn.execute("SELECT state, next_try_at FROM a2a_delivery WHERE agent_id = ? AND message_id = 2",
+                             ("a",)).fetchone()
+    assert (state, nxt) == (HANDED, 1030.0)

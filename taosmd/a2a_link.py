@@ -22,6 +22,7 @@ CONFIRM_SECONDS = 30
 HEARTBEAT_SECONDS = 15
 BUSY_SECONDS = 45
 MAX_OPEN = 20
+PAUSE_AFTER_ATTEMPTS = 5
 MAX_FIRST = 200
 NO_ACCESS_RECHECK = 60
 NO_ACCESS_SECONDS = 7 * 86400
@@ -96,10 +97,10 @@ def claim(conn, agent_id: str, placement: str, now: float, *, takeover: bool = F
                 raise LinkRefused(409, "other_placement")
             conn.execute("INSERT OR IGNORE INTO a2a_link_replaced (agent_id, placement) VALUES (?, ?)",
                          (agent_id, old_placement))
+    readable_set = None if readable is None else set(readable)
     if first:
         waiting = [r[0] for r in conn.execute(
             "SELECT message_id FROM a2a_delivery WHERE agent_id = ? AND state = ?", (agent_id, WAITING))]
-        readable_set = None if readable is None else set(readable)
         left = [mid for mid in waiting
                 if (start_after is None or mid > start_after)
                 and (readable_set is None or mid in readable_set)]
@@ -113,8 +114,9 @@ def claim(conn, agent_id: str, placement: str, now: float, *, takeover: bool = F
         generation = max(old_generation + 1, int(now))
     pause = now + REPEAT_PAUSE_SECONDS
     conn.execute("""UPDATE a2a_delivery SET state = ?, possible_repeat = 1,
-        next_try_at = CASE WHEN attempt < 5 THEN NULL ELSE ? END
-        WHERE agent_id = ? AND state = ?""", (WAITING, pause, agent_id, HANDED))
+        next_try_at = CASE WHEN attempt < ? THEN NULL ELSE ? END
+        WHERE agent_id = ? AND state = ?""",
+                 (WAITING, PAUSE_AFTER_ATTEMPTS, pause, agent_id, HANDED))
     conn.execute("""DELETE FROM a2a_retry WHERE agent_id = ? AND (
         NOT EXISTS (SELECT 1 FROM a2a_delivery d
                     WHERE d.agent_id = a2a_retry.agent_id AND d.message_id = a2a_retry.message_id)
@@ -127,7 +129,7 @@ def claim(conn, agent_id: str, placement: str, now: float, *, takeover: bool = F
         ON CONFLICT(agent_id) DO UPDATE SET generation = excluded.generation, placement = excluded.placement,
             claimed_at = excluded.claimed_at, heartbeat_at = excluded.heartbeat_at, busy = 0""",
         (agent_id, generation, placement, now, now))
-    return {"generation": generation, "unfinished": unfinished(conn, agent_id, readable),
+    return {"generation": generation, "unfinished": unfinished(conn, agent_id, readable_set),
             "heartbeat_s": HEARTBEAT_SECONDS, "confirm_s": CONFIRM_SECONDS}
 
 
@@ -267,8 +269,8 @@ def hand_over(conn, agent_id: str, generation: int, now: float, readable, unread
             break
         if mid in unreadable_ids:
             continue
-        row = conn.execute("SELECT state, attempt, next_try_at FROM a2a_delivery WHERE agent_id = ? AND message_id = ?",
-                           (agent_id, mid)).fetchone()
+        row = conn.execute("SELECT state, attempt, next_try_at, possible_repeat FROM a2a_delivery "
+                           "WHERE agent_id = ? AND message_id = ?", (agent_id, mid)).fetchone()
         if row is None or row[0] != WAITING or (row[2] is not None and row[2] > now):
             continue
         attempt = row[1] + 1
@@ -279,10 +281,8 @@ def hand_over(conn, agent_id: str, generation: int, now: float, readable, unread
                      (agent_id, mid))
         conn.execute("DELETE FROM a2a_retry WHERE agent_id = ? AND message_id = ? AND failures = 0 "
                      "AND last_error IS NULL AND no_access_since IS NULL", (agent_id, mid))
-        possible = conn.execute("SELECT possible_repeat FROM a2a_delivery WHERE agent_id = ? AND message_id = ?",
-                                (agent_id, mid)).fetchone()
         out.append({"message_id": mid, "attempt": attempt,
-                    "possible_repeat": bool(possible[0]) if possible is not None else False,
+                    "possible_repeat": bool(row[3]),
                     "generation": generation})
         handed += 1
     return out
