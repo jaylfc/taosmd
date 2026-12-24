@@ -35,7 +35,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from weakref import WeakValueDictionary
 
-from .archive import EVENT_CONVERSATION
 from .secret_filter import safe_summary
 
 logger = logging.getLogger(__name__)
@@ -333,7 +332,7 @@ async def _open_stores(resolved: str) -> dict:
     try:
         await archive.a2a_fill_gap(Threads(str(path)))
     except Exception as exc:  # noqa: BLE001 - the next message sent does it again
-        logger.warning("taosmd: could not make missing delivery rows on open (%s)", type(exc).__name__)
+        logger.warning("taosmd: could not make missing delivery rows on open (%s): %s", type(exc).__name__, str(path))
     # Uses these stores: _ensure_stores would wait for the lock held here.
     await _restore_pending(stores, _RESTORE_AT_OPEN, "open")
     return stores
@@ -2230,27 +2229,6 @@ def _stored_text(data: dict) -> str:
     return redact_secrets(str(data.get("content", "")).strip())[0]
 
 
-async def _archive_turns(archive, agent: str) -> list[tuple[dict, dict]]:
-    """The agent's archive turns (source of truth) as (data, row)."""
-    rows = await archive.query(
-        event_type=EVENT_CONVERSATION,
-        agent_name=agent,
-        limit=1_000_000,
-    )
-    turns = []
-    for row in rows:
-        try:
-            data = json.loads(row.get("data_json", "{}"))
-        except (json.JSONDecodeError, TypeError):
-            data = {}
-        # Keep the index row alongside the parsed data: the project scope
-        # and archive span id live on the row, not in data_json, and both
-        # must be carried onto the rebuilt vector row (mirrors reconcile()).
-        if str(data.get("content", "")).strip():
-            turns.append((data, row))
-    return turns
-
-
 def _settling(turns: list[tuple[dict, dict]]) -> list[tuple[int, str, str | None]]:
     """Archived turns as :meth:`VectorMemory.settle_visible` takes them."""
     return [
@@ -2500,6 +2478,8 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
     stores = await _ensure_stores(data_dir)
     archive = stores["archive"]
     vmem = stores["vector"]
+
+    from taosmd.archive import EVENT_CONVERSATION
 
     # --- Build archive multiset -----------------------------------------
     # Use a large limit; the archive index is an SQLite table so this is fast.
@@ -2776,6 +2756,8 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         StoreModeMismatch: The rows cannot be rebuilt now, for example because
             the configured embedder did not load. Nothing was cleared.
     """
+    import json as _json
+
     if not agent:
         raise ValueError("agent name is required")
 
@@ -2783,7 +2765,29 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
     archive = stores["archive"]
     vmem = stores["vector"]
 
-    archive_turns = await _archive_turns(archive, agent)
+    from taosmd.archive import EVENT_CONVERSATION
+
+    async def _archive_turns() -> list[tuple[dict, dict]]:
+        """The agent's archive turns (source of truth) as (data, row)."""
+        rows = await archive.query(
+            event_type=EVENT_CONVERSATION,
+            agent_name=agent,
+            limit=1_000_000,
+        )
+        turns = []
+        for row in rows:
+            try:
+                data = _json.loads(row.get("data_json", "{}"))
+            except (_json.JSONDecodeError, TypeError):
+                data = {}
+            # Keep the index row alongside the parsed data: the project scope
+            # and archive span id live on the row, not in data_json, and both
+            # must be carried onto the rebuilt vector row (mirrors reconcile()).
+            if str(data.get("content", "")).strip():
+                turns.append((data, row))
+        return turns
+
+    archive_turns = await _archive_turns()
 
     # --- Count the agent's current vector entries (incl. superseded) ----
     vector_before = 0
@@ -2841,7 +2845,7 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
     # Read again now that the old rows are gone: a turn another process stored
     # in between lost its vector to the clear and must be in this list. One it
     # stores from here on is matched by its archive id, so it is not doubled.
-    archive_turns = await _archive_turns(archive, agent)
+    archive_turns = await _archive_turns()
     # Visible rows with the words of an old hidden row were not cleared, so the
     # turns they belong to are still known. Now look up the missing projects.
     cleared += vmem.settle_visible(agent, _settling(archive_turns))

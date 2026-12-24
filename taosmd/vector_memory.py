@@ -656,36 +656,26 @@ class _HiddenWords:
         self._state = self._now()
 
 
-class _TurnsWithoutRow(set):
-    """The archive ids that had no row before the clear of an unfinished reindex.
+class _TurnsWithoutRow:
+    """Answers ``archive id in ...``: had this turn no row before the clear?
 
-    It answers ``id in ...`` as "this id had no row before the clear", which is
-    what :meth:`VectorMemory.turns_without_row` promises. A note is an object:
-    ``missing`` are the ids without a row, ``upto`` the highest id it read and
-    ``later`` the ids above it that had their own row. An id above ``upto``
-    counts as missing unless it is in ``later``.
+    ``missing``: the turns read before the clear that had none. ``upto``: the highest
+    archive id that was read. A turn above it was archived later, so it had no row
+    either, unless it is in ``later``. ``upto`` None: nothing is known above ``missing``.
     """
 
-    def __init__(
-        self, missing: set[int] = (), upto: int = 0, later: set[int] | None = None,
-        plain: bool = False,
-    ) -> None:
-        super().__init__(missing)
-        self._upto = upto
-        self._later = later or set()
-        self._plain = plain
+    def __init__(self, missing=(), upto: int | None = None, later=()) -> None:
+        self.missing = frozenset(missing)
+        self.upto = upto
+        self.later = frozenset(later)
 
-    def __contains__(self, item: object) -> bool:
-        if not isinstance(item, int):
-            return False
-        if super().__contains__(item):
+    def __contains__(self, span: object) -> bool:
+        if span in self.missing:
             return True
-        if self._plain:
-            # a note written by an older build: only its list counts
-            return False
-        if item <= self._upto:
-            return False
-        return item not in self._later
+        return (
+            self.upto is not None and isinstance(span, int)
+            and span > self.upto and span not in self.later
+        )
 
 
 class VectorMemory:
@@ -2374,41 +2364,26 @@ class VectorMemory:
     ) -> None:
         """Note which ``turns`` have no row, before a reindex clears the rows.
 
-        The note is an object: ``missing`` the ids of ``turns`` without a row
-        (less ``have``, the rows that stay), ``upto`` the highest archive id in
-        ``turns`` (0 without turns, never lower than the earlier ``upto``) and
-        ``later`` the ids above ``upto`` that have a row now (those the clear
-        may take) plus the ids of the earlier note's ``later`` above the new
-        ``upto``. Such a turn had its own row.
+        Also noted: how far ``turns`` goes, and which later turns have a row now,
+        because this clear may take it (see :class:`_TurnsWithoutRow`).
 
-        After an interruption the earlier note stays, less the turns that have a
-        row by now: the clear took the rows of all others. Without one (an older
-        version was interrupted) null is noted: nobody can tell.
+        After an interruption the first note stays, with the turns archived since,
+        less the turns that have a row by now: the clear took the rows of all others.
+        Without one (an older version was interrupted) null is noted: nobody can tell.
         """
         rows = self._rows_of(agent, "TRUE")
-        have = {r["span"] for r in rows}
-        earlier = self.turns_without_row(agent)
+        have = {r["span"] for r in rows if r["span"] is not None}
         upto = max((t[0] for t in turns), default=0)
+        later: set[int] = set()
+        missing: set[int] | None = set()
         if self._rebuild_pending(agent):
-            # An older version may have begun this rebuild without a note.
+            earlier = self.turns_without_row(agent)
             if earlier is None:
-                note = {"missing": None, "upto": upto, "later": []}
+                missing = None
             else:
-                upto = max(upto, earlier._upto)
-                if earlier._plain:
-                    # A plain list from an older build says nothing above it.
-                    missing = sorted(set(earlier) - have)
-                    later = sorted(
-                        (have & {t[0] for t in turns if t[0] > upto})
-                    )
-                else:
-                    missing = sorted(set(earlier) | {
-                        t[0] for t in turns
-                        if t[0] > earlier._upto and t[0] not in earlier._later
-                    } - have)
-                    above = {t[0] for t in turns if t[0] > upto}
-                    later = sorted((have & above) | set(earlier._later))
-                note = {"missing": missing, "upto": upto, "later": later}
+                missing = (earlier.missing | {t[0] for t in turns if t[0] in earlier}) - have
+                upto = max(upto, earlier.upto or 0)
+                later = set(earlier.later)
         else:
             # A visible row without an archive id stands for one turn of its
             # words, the oldest: such rows are old ones (as in api.reconcile).
@@ -2417,7 +2392,6 @@ class VectorMemory:
                 (r["text"], r["project"])
                 for r in rows if r["span"] is None and not r["hidden"]
             )
-            missing = []
             for span, text, project in sorted(turns, key=lambda t: t[0]):
                 if span in have:
                     continue
@@ -2425,69 +2399,35 @@ class VectorMemory:
                 if old[key] > 0:
                     old[key] -= 1
                 else:
-                    missing.append(span)
-            note = {"missing": sorted(missing), "upto": upto, "later": []}
+                    missing.add(span)
+        note = None if missing is None else {
+            "missing": sorted(missing),
+            "upto": upto,
+            "later": sorted(span for span in have | later if isinstance(span, int) and span > upto),
+        }
         # Not in the marker: that one is read on every add.
         self._write_meta(f"reindex_missing:{agent}", json.dumps(note))
-
-    def _read_turns_without_row(self, agent: str) -> dict | None:
-        """The note as written, or None when there is none (or it is not an object).
-
-        A note written by a build before this change is a plain list: it is read
-        as ``missing`` alone, nothing above it counts.
-        """
-        raw = self._read_meta(f"reindex_missing:{agent}")
-        if raw is None:
-            return None
-        note = json.loads(raw)
-        if isinstance(note, list):
-            # A plain list: the ids without a row alone, nothing above it counts.
-            return {"missing": sorted(note), "upto": 0, "later": [], "plain": True}
-        if not isinstance(note, dict):
-            return None
-        missing = note.get("missing")
-        if not isinstance(missing, list):
-            # null: nobody can tell which turns had a row
-            missing = None
-        else:
-            missing = sorted(missing)
-        later = note.get("later")
-        if not isinstance(later, list):
-            later = []
-        return {
-            "missing": missing,
-            "upto": int(note.get("upto") or 0),
-            "later": sorted(i for i in later if isinstance(i, int)),
-            "plain": False,
-        }
 
     def _rebuild_pending(self, agent: str) -> bool:
         state = self._read_meta(f"reindex:{agent}")
         return state is not None and json.loads(state)["pending"]
 
-    def turns_without_row(self, agent: str) -> set[int] | None:
+    def turns_without_row(self, agent: str) -> _TurnsWithoutRow | None:
         """The archived turns that had no row when the unfinished reindex of
         ``agent`` cleared the others. None: that is not known, because an older
-        version began it.
-
-        The answer answers ``id in ...`` as "this turn had no row before the
-        clear": a note names the turns without a row and says how far it read and
-        which later turns had their own row, so a turn archived after that read
-        counts as missing unless it has a row. Outside a pending rebuild nothing
-        is unknown and the answer is no for every id.
-        """
+        version began it."""
         state = json.loads(self._read_meta(f"reindex:{agent}") or '{"pending": false}')
+        note = self._read_meta(f"reindex_missing:{agent}")
         if not state["pending"]:
-            return _TurnsWithoutRow(set())
-        note = self._read_turns_without_row(agent)
+            return _TurnsWithoutRow()
         if not state.get("attempt") or note is None:
             return None  # a note may be left of a rebuild before that one
-        if note["missing"] is None:
-            return None  # nobody can tell: an older version began it
-        missing = set(note["missing"])
-        upto = note["upto"]
-        later = set(note["later"])
-        return _TurnsWithoutRow(missing, upto, later, plain=note["plain"])
+        note = json.loads(note)
+        if note is None:
+            return None
+        if isinstance(note, list):  # as a build between two releases wrote it
+            return _TurnsWithoutRow(note)
+        return _TurnsWithoutRow(**note)
 
     def hidden_words(
         self, agent: str, *, caller: str, rebuild: bool = False, known: bool = True

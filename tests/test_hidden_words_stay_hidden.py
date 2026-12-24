@@ -882,58 +882,96 @@ def test_a_turn_archived_twice_between_stops_still_survives_the_last_reindex(los
     assert lost.found() == []
 
 
-def test_a_turn_archived_between_the_two_reads_of_one_run_is_added_hidden(lost, monkeypatch):  # noqa: F811
-    """B: the turn is archived after the first read and before the second, and
-    its words are hidden before the rebuild gets to it."""
+@pytest.mark.parametrize("cut", [False, True])
+@pytest.mark.parametrize("own_row", [False, True])
+def test_a_turn_archived_between_the_two_reads_of_one_run(lost, monkeypatch, own_row, cut):
+    """B: turn 4 is archived after the first read of the archive and before the
+    clear, and the words of turn 3 are hidden then. Without a row of its own it is
+    added hidden. With one it stays visible, also when that run is cut short."""
     Y = "the ferry left at six in the morning"
     _turns(lost, Y)
     real_begin = vector_memory.VectorMemory.begin_reindex
-    state = {"turn": None}
+    done = []
 
     async def _begin(self, agent, turns=()):
-        if state["turn"] is None:
-            # after the first read of the archive, before the clear and before
-            # the second read: turn 4 has no row and its words are hidden
-            stores = await api._ensure_stores(lost.data)
-            vmem = stores["vector"]
+        if not done:
+            done.append(True)
             await api.ingest(Y, agent="a", data_dir=lost.data)
-            row_id = vmem.archived_rows("a")[4]
-            vmem._conn.execute("DELETE FROM vector_memory WHERE id = ?", (row_id,))
-            vmem._conn.commit()
-            stores["archive"]._conn.execute(
-                "UPDATE archive_index SET timestamp = timestamp - 100 WHERE id = ?", (4,)
-            )
-            stores["archive"]._conn.commit()
-            await vmem.supersede(vmem.archived_rows("a")[3], agent="a")
-            state["turn"] = "ingested"
+            rows = self.archived_rows("a")
+            if not own_row:
+                self._conn.execute("DELETE FROM vector_memory WHERE id = ?", (rows[4],))
+                self._conn.commit()
+            assert await self.supersede(rows[3], agent="a")
+            if cut:
+                await real_begin(self, agent, turns)
+                raise RuntimeError("cut short")
         return await real_begin(self, agent, turns)
 
     monkeypatch.setattr(vector_memory.VectorMemory, "begin_reindex", _begin)
+    if cut:
+        with pytest.raises(RuntimeError, match="cut short"):
+            lost.reindex()
+        lost.open()
     out = lost.reindex()
-    assert state["turn"] == "ingested"
-    assert _state(lost) == {1: True, 2: True, 3: True, 4: True}
-    assert _meta(lost, 4).get("hidden_with") is not None
-    assert out["added_hidden"] >= 1
-    assert lost.found() == []
-
-
-def test_a_note_that_is_a_plain_list_does_not_raise(install):  # noqa: F811
-    _turns(install, X)
-    _hide(install, 1)
-    _turns(install, "other words")
-    _lose(install, 2)  # no row before the rebuild
-    conn = install.vmem()._conn
-    conn.execute(
-        "UPDATE store_meta SET value = ? WHERE key = 'reindex:a'",
-        ('{"pending": true, "attempt": "abc"}',),
-    )
-    conn.execute(
-        "UPDATE store_meta SET value = ? WHERE key = 'reindex_missing:a'",
-        (json.dumps([2]),),  # a note written by a build before this change
-    )
-    conn.commit()
-    install.open()
-    out = install.reindex()
+    assert done
+    assert _state(lost) == {1: True, 2: True, 3: True, 4: not own_row}
     assert out["reindexed_ok"]
-    # turn 2's words were not hidden: it comes back visible
-    assert _state(install) == {1: True, 2: False}
+
+
+@pytest.mark.parametrize("cut_again", [False, True])
+def test_a_turn_with_its_own_row_archived_between_two_runs_stays_visible(lost, cut_again):
+    Y = "the ferry left at six in the morning"
+    _turns(lost, Y)
+    _cut_short(lost)
+    lost.reconcile(repair=True)
+    _turns(lost, Y)
+    _hide(lost, 3)
+    if cut_again:
+        _cut_short(lost)
+    lost.reindex()
+    assert _state(lost) == {1: True, 2: True, 3: True, 4: False}
+
+
+def test_a_turn_that_got_its_row_back_between_two_runs_stays_visible(lost):
+    """Turn 4 had no row at the first clear, but had one at the second."""
+    Y = "the ferry left at six in the morning"
+    _turns(lost, Y, Y)
+    _lose(lost, 4)
+    _cut_short(lost)
+    lost.reconcile(repair=True)
+    assert _state(lost) == {1: True, 3: False, 4: False}
+    _hide(lost, 3)
+    _cut_short(lost)
+    lost.reindex()
+    assert _state(lost) == {1: True, 2: True, 3: True, 4: False}
+
+
+def test_words_said_again_after_the_hide_between_two_runs_stay_visible(lost):
+    Y = "the ferry left at six in the morning"
+    _turns(lost, Y)
+    _cut_short(lost)
+    lost.reconcile(repair=True)
+    _hide(lost, 3)
+    _turns(lost, Y)
+    _lose(lost, 4)
+    lost.reindex()
+    assert _state(lost) == {1: True, 2: True, 3: True, 4: False}
+
+
+def test_a_note_that_is_a_plain_list_counts_for_its_ids_alone(lost):
+    """As a build between two releases wrote it."""
+    Y = "the ferry left at six in the morning"
+    _turns(lost, Y)
+    _cut_short(lost)
+    conn = lost.vmem()._conn
+    assert conn.execute(
+        "UPDATE store_meta SET value = '[2]' WHERE key = 'reindex_missing:a'"
+    ).rowcount == 1
+    conn.commit()
+    lost.open()
+    lost.reconcile(repair=True)
+    _turns(lost, Y)
+    _lose(lost, 4)
+    _hide(lost, 3)
+    assert lost.reindex()["reindexed_ok"]
+    assert _state(lost) == {1: True, 2: True, 3: True, 4: False}
