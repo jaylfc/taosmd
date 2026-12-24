@@ -17,4 +17,4 @@ ROLLBACK: downgrading is safe; exit codes return to always-0 behavior. The `miss
 
 KNOWN LIMITATIONS:
 - `reindex --check` does not look at vectors of another embedder (`reconcile --check` does). This is by design: the reindex dry-run only compares archive turns to the current agent's vector rows.
-- The cross-check between `reindex(check=True)` and `reconcile(repair=False)` shows that `missing + unclear_hidden` sums are equal across 350 test stores, so the per-turn matching algorithm is consistent.
+- The cross-check test compares `missing + unclear_hidden` of `reindex(check=True)` with `reconcile(repair=False)` across ten `_build` configurations; the sums agree.

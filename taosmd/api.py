@@ -2320,9 +2320,11 @@ def _reindex_check_turns(archive_turns, vector_rows, blocked, unclear_turns):
         if span is not None and span not in blocked:
             present_by_span.add(span)
         # Step (e) matches only with visible rows that have no archive id.
-        # A row that carries an archive id stands for its own turn (step (c));
-        # it never offsets another turn. Rows with an id are therefore not
-        # part of the text pools below.
+        # Hidden rows (valid_to set) never offset another turn, so they are
+        # kept out of the text-match pools below. A row that carries an archive
+        # id stands for its own turn (step (c)); it never offsets another turn.
+        if row.get("valid_to") is not None:
+            continue
         if span is not None:
             continue
 
@@ -2440,7 +2442,7 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
         repair: When True (default), re-add missing entries to the vector store.
             When False, only report without modifying (dry-run / ``--check``).
 
-Returns:
+    Returns:
         ``{
             "agent": str,
             "archive_turns": int,   # non-empty conversation turns in the archive
@@ -2733,7 +2735,7 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         check: When True, a dry-run: report counts without modifying anything
             (``cleared`` and ``readded`` are 0).
 
-Returns:
+    Returns:
         ``{
             "agent": str,
             "archive_turns": int,   # non-empty conversation turns in the archive

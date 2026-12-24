@@ -9,12 +9,25 @@ store-building primitives.
 
 from __future__ import annotations
 
-import asyncio
+import base64
 import shutil
 
-from .test_reindex_repair import install, _build  # noqa: F401 - install is a fixture, _build a helper
+from .test_embedder_fallback_guard import _state  # noqa: F401
+from .test_reindex_repair import install, _build, run  # noqa: F401
 from taosmd import cli
 from taosmd import api as taosmd_api
+
+
+def _add_unrelated_row(install, text="unrelated vector-only row"):
+    """Insert a vector row with no archive id whose text matches no archived turn."""
+    conn = install.vmem()._conn
+    embedding = base64.b64encode(b"\x00" * 384).decode("ascii")
+    conn.execute(
+        "INSERT INTO vector_memory (text, embedding, metadata_json, created_at, valid_to) "
+        "VALUES (?, ?, ?, ?, NULL)",
+        (text, embedding, "{}", 1000000.0),
+    )
+    conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -34,12 +47,17 @@ def test_reconcile_check_missing_turn_gives_exit_1(install, monkeypatch, capsys)
     """one missing turn beside one unrelated vector-only row gives exit 1."""
     install.ingest("the first turn", timestamp=1000)
     install.ingest("the second turn", timestamp=2000)  # this one will be missing from vector
-    # Remove the vector row for the second turn directly
     conn = install.vmem()._conn
     rows = conn.execute("SELECT id FROM vector_memory ORDER BY id").fetchall()
     conn.execute("DELETE FROM vector_memory WHERE id = ?", (rows[1][0],))
+    # An unrelated vector-only row keeps the totals balanced (2 archive turns,
+    # 2 vector rows) so a totals-based check would wrongly report ok.
+    _add_unrelated_row(install)
     conn.commit()
     install.open()
+
+    out = run(taosmd_api.reconcile(repair=False, agent="a", data_dir=install.data))
+    assert out["missing"] == 1
 
     rc = _run_cli([
         "--data-dir", install.data, "reconcile", "--agent", "a", "--check",
@@ -68,13 +86,16 @@ def test_reconcile_check_missing_with_unclear_gives_exit_1(install, monkeypatch,
     """missing turn beside an unclear turn gives exit 1."""
     install.ingest("the first turn", timestamp=1000)
     install.ingest("the second turn", timestamp=2000)  # this one will be missing from vector
-    # Hide the first turn's vector row and remove the second turn's row
     conn = install.vmem()._conn
     rows = conn.execute("SELECT id FROM vector_memory ORDER BY id").fetchall()
     conn.execute("UPDATE vector_memory SET valid_to = 1 WHERE id = ?", (rows[0][0],))
     conn.execute("DELETE FROM vector_memory WHERE id = ?", (rows[1][0],))
+    _add_unrelated_row(install)
     conn.commit()
     install.open()
+
+    out = run(taosmd_api.reconcile(repair=False, agent="a", data_dir=install.data))
+    assert out["missing"] == 1
 
     rc = _run_cli([
         "--data-dir", install.data, "reconcile", "--agent", "a", "--check",
@@ -91,6 +112,44 @@ def test_reconcile_check_healthy_gives_exit_0(install, monkeypatch):
     assert rc == 0, f"expected exit 0 for healthy store, got {rc}"
 
 
+def test_reconcile_check_other_length_exit_1(install, monkeypatch):
+    """reconcile --check exits 1 when other_length > 0 (vectors of another embedder)."""
+    install.ingest("a turn", timestamp=1000)
+    vmem = install.open()
+    real = vmem.reindex_needed
+
+    def fake(agent):
+        result = real(agent)
+        result["other_length"] = 2
+        return result
+
+    monkeypatch.setattr(vmem, "reindex_needed", fake)
+
+    rc = _run_cli([
+        "--data-dir", install.data, "reconcile", "--agent", "a", "--check",
+    ])
+    assert rc == 1, f"expected exit 1 for other_length > 0, got {rc}"
+
+
+def test_reconcile_check_unfinished_exit_1(install, monkeypatch):
+    """reconcile --check exits 1 when unfinished is true."""
+    install.ingest("a turn", timestamp=1000)
+    vmem = install.open()
+    real = vmem.reindex_needed
+
+    def fake(agent):
+        result = real(agent)
+        result["unfinished"] = True
+        return result
+
+    monkeypatch.setattr(vmem, "reindex_needed", fake)
+
+    rc = _run_cli([
+        "--data-dir", install.data, "reconcile", "--agent", "a", "--check",
+    ])
+    assert rc == 1, f"expected exit 1 for unfinished, got {rc}"
+
+
 # ---------------------------------------------------------------------------
 # RED-FIRST: exit code of reindex --check
 # ---------------------------------------------------------------------------
@@ -99,12 +158,17 @@ def test_reindex_check_mismatch_gives_exit_1(install, monkeypatch, capsys):
     """one missing turn beside one unrelated vector-only row gives MISMATCH exit 1."""
     install.ingest("the first turn", timestamp=1000)
     install.ingest("the second turn", timestamp=2000)  # this one will be missing
-    # Remove the vector row for the second turn directly
     conn = install.vmem()._conn
     rows = conn.execute("SELECT id FROM vector_memory ORDER BY id").fetchall()
     conn.execute("DELETE FROM vector_memory WHERE id = ?", (rows[1][0],))
+    # An unrelated vector-only row keeps the totals balanced so a totals-based
+    # check would wrongly report ok; per-turn matching reports missing.
+    _add_unrelated_row(install)
     conn.commit()
     install.open()
+
+    out = run(taosmd_api.reindex(check=True, agent="a", data_dir=install.data))
+    assert out["missing"] == 1
 
     rc = _run_cli([
         "--data-dir", install.data, "reindex", "--agent", "a", "--check",
@@ -151,6 +215,9 @@ def test_reindex_check_two_turns_same_words_one_row_gives_missing_1(
     conn.commit()
     install.open()
 
+    out = run(taosmd_api.reindex(check=True, agent="a", data_dir=install.data))
+    assert out["missing"] == 1
+
     rc = _run_cli([
         "--data-dir", install.data, "reindex", "--agent", "a", "--check",
     ])
@@ -165,13 +232,20 @@ def test_reindex_check_same_words_two_projects_one_row_gives_missing_1(
     archive id and project give missing 1 for reindex --check."""
     install.ingest("shared text", project="p1", timestamp=1000)
     install.ingest("shared text", project="p2", timestamp=2000)
-    # Remove both vector rows
+    # Keep one visible row with no archive id and no project; remove the other.
     conn = install.vmem()._conn
     rows = conn.execute("SELECT id FROM vector_memory ORDER BY id").fetchall()
-    conn.execute("DELETE FROM vector_memory WHERE id = ?", (rows[0][0],))
+    conn.execute(
+        "UPDATE vector_memory SET metadata_json = "
+        "json_remove(metadata_json, '$.archive_span_id', '$.project') WHERE id = ?",
+        (rows[0][0],),
+    )
     conn.execute("DELETE FROM vector_memory WHERE id = ?", (rows[1][0],))
     conn.commit()
     install.open()
+
+    out = run(taosmd_api.reindex(check=True, agent="a", data_dir=install.data))
+    assert out["missing"] == 1
 
     rc = _run_cli([
         "--data-dir", install.data, "reindex", "--agent", "a", "--check",
@@ -190,10 +264,6 @@ def test_cross_check_missing_unclear_sum(
 ):
     """For stores made with _build, missing + unclear_hidden of
     reindex(check=True) equals the same sum of reconcile(repair=False).
-
-    The lead tried 350 such stores with this algorithm: the sums were equal
-    in all of them. If yours differ, the helper is wrong; do not change
-    reconcile's counting.
     """
     # Build several stores with varying configurations (gone, old, hide,
     # noproject). Every index must be a valid turn position. The data dir is
@@ -218,8 +288,8 @@ def test_cross_check_missing_unclear_sum(
             install.path.mkdir(parents=True, exist_ok=True)
         first = False
         _build(install, projects, **edits)
-        reindex_out = asyncio.run(taosmd_api.reindex(check=True, agent="a", data_dir=install.data))
-        reconcile_out = asyncio.run(taosmd_api.reconcile(repair=False, agent="a", data_dir=install.data))
+        reindex_out = run(taosmd_api.reindex(check=True, agent="a", data_dir=install.data))
+        reconcile_out = run(taosmd_api.reconcile(repair=False, agent="a", data_dir=install.data))
 
         reindex_sum = reindex_out["missing"] + reindex_out["unclear_hidden"]
         reconcile_sum = reconcile_out["missing"] + reconcile_out["unclear_hidden"]
@@ -238,27 +308,26 @@ def test_cross_check_missing_unclear_sum(
 def test_reindex_check_no_file_written(install, monkeypatch):
     """--check of reindex changes no file of the data directory."""
     # The install fixture has no model file; that is a default install and must stay healthy.
-    # Run --check and verify data dir state is unchanged.
-    initial_state = install.vmem()._conn.execute("SELECT COUNT(*) FROM vector_memory").fetchone()[0]
+    install.ingest("a turn", timestamp=1000)
+    initial_state = _state(install.path)
     rc = _run_cli([
         "--data-dir", install.data, "reindex", "--agent", "a", "--check",
     ])
     assert rc == 0, f"reindex --check should exit 0 for healthy store, got {rc}"
-    final_state = install.vmem()._conn.execute("SELECT COUNT(*) FROM vector_memory").fetchone()[0]
-    assert initial_state == final_state, (
+    assert _state(install.path) == initial_state, (
         "reindex --check modified the data directory"
     )
 
 
 def test_reconcile_check_no_file_written(install, monkeypatch):
     """--check of reconcile changes no file of the data directory."""
-    initial_state = install.vmem()._conn.execute("SELECT COUNT(*) FROM vector_memory").fetchone()[0]
+    install.ingest("a turn", timestamp=1000)
+    initial_state = _state(install.path)
     rc = _run_cli([
         "--data-dir", install.data, "reconcile", "--agent", "a", "--check",
     ])
     assert rc == 0, f"reconcile --check should exit 0 for healthy store, got {rc}"
-    final_state = install.vmem()._conn.execute("SELECT COUNT(*) FROM vector_memory").fetchone()[0]
-    assert initial_state == final_state, (
+    assert _state(install.path) == initial_state, (
         "reconcile --check modified the data directory"
     )
 
@@ -268,7 +337,7 @@ def test_reconcile_check_no_file_written(install, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_reconcile_repair_10_of_12_exits_1(install, monkeypatch):
-    """A repair that brings back 10 of 12 exits 1 (two adds fail with -1)."""
+    """A repair that brings back fewer turns than missing exits 1 (two adds fail with -1)."""
     for n in range(12):
         install.ingest(f"turn {n}", timestamp=1000 + n)
     conn = install.vmem()._conn
@@ -279,19 +348,23 @@ def test_reconcile_repair_10_of_12_exits_1(install, monkeypatch):
     install.open()
 
     missing_texts = {"turn 10", "turn 11"}
-    real = taosmd_api._add_vector
+    from taosmd import vector_memory  # noqa: PLC0415
+    real_add = vector_memory.VectorMemory.add
 
-    async def _add_vector_fails(vmem, text, meta, *args):
+    async def add_fails(self, text, metadata=None, *, since=None, hides=None, archived_at=None):
         if text in missing_texts:
             return -1
-        return await real(vmem, text, meta, *args)
+        return await real_add(
+            self, text, metadata=metadata, since=since, hides=hides,
+            archived_at=archived_at,
+        )
 
-    monkeypatch.setattr(taosmd_api, "_add_vector", _add_vector_fails)
+    monkeypatch.setattr(vector_memory.VectorMemory, "add", add_fails)
 
     rc = _run_cli([
         "--data-dir", install.data, "reconcile", "--agent", "a",
     ])
-    assert rc == 1, f"expected exit 1 for 10-of-12 repair, got {rc}"
+    assert rc == 1, f"expected exit 1 for repair that comes back short, got {rc}"
 
 
 # ---------------------------------------------------------------------------
@@ -303,7 +376,7 @@ def test_reconcile_check_vectors_off_exit_1(install, monkeypatch):
     install.ingest("a turn", timestamp=1000)
     install.open().vectors_disabled = True
 
-    out = asyncio.run(taosmd_api.reconcile(repair=False, agent="a", data_dir=install.data))
+    out = run(taosmd_api.reconcile(repair=False, agent="a", data_dir=install.data))
     assert out["vectors"] == "off"
     assert out["other_length"] is None
 
