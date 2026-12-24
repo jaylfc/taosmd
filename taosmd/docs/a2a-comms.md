@@ -478,6 +478,32 @@ POST SERVER_URL/a2a/inbox/advance   {"to_id": 123}
 POST SERVER_URL/a2a/ack             {"message_id": 123}
 ```
 
+**Taking and keeping a link (claim, heartbeat, state):**
+
+```
+curl -s -X POST SERVER_URL/a2a/link/claim \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"placement": "worker-1"}'
+# -> {"generation": 1766..., "unfinished": 3, "heartbeat_s": 15, "confirm_s": 30}
+
+curl -s -X POST SERVER_URL/a2a/link/heartbeat \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"generation": 1766..., "busy": true}'
+# -> {"ok": true}
+
+curl -s -X POST SERVER_URL/a2a/inbox/123/state \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"generation": 1766..., "attempt": 1, "state": "handled"}'
+# -> {"state": "handled"}
+```
+
+The agent is only the verified token `sub`; an `agent_id` in the body is never
+read, and any query parameter is a `400`. `claim` needs the agent to be in the
+name list (`409 not_in_list` otherwise, the same answer with no list and for a
+human) and counts only channels the agent may read in `unfinished`. A link that
+gets a `409` stops and does not claim again. A server that forwards to another
+one answers `400 forwarding_server`: a link connects to the bus server itself.
+
 The inbox holds messages past the consumer's cursor that are addressed to it
 (an `@handle` mention, a thread named after the consumer, or a direct
 `recipient`); the consumer's own posts are left out, and kinds `alarm`, `ack`,
@@ -603,6 +629,9 @@ senders and counts.
 | `GET`  | `/a2a/inbox` | `?consumer=&limit=&include_kinds=&exclude_acked_by=` | `{"messages": [...]}`; messages past the consumer's cursor addressed to it, oldest-first, `limit` default 50; `include_kinds` is a comma list that widens the default (which excludes `alarm`, `ack`, `receipt`, `digest`); `exclude_acked_by` omits messages already acked by the named principal so the caller's result set is limited to messages that still need attention; with a registry verifier the consumer is the token `sub` (`401` without a token, `403` if `consumer` differs), otherwise `consumer` is required |
 | `POST` | `/a2a/inbox/advance` | body JSON `{"to_id": int}` | `{"ok": true}` (principal derived from the verified registry token `sub`; no standalone `?consumer=` fallback) |
 | `POST` | `/a2a/ack` | body JSON `{"message_id": int}` | `{"id", "acked_by", "ok"}` (principal derived from the verified registry token `sub`; no standalone `?consumer=` fallback) |
+| `POST` | `/a2a/link/claim` | body JSON `{"placement": str, "takeover"?: bool, "start_after"?: int, "allow_many"?: bool}` | `{"generation", "unfinished", "heartbeat_s", "confirm_s"}`; the agent is the verified token `sub` (an `agent_id` in the body is never read); a channel the agent may not read is not counted; `409 not_in_list` when the agent is not in the name list (the same answer with no list and for a human), `409 other_placement` / `placement_replaced`, `400 bad_placement` / `too_many` with `count`, `400 forwarding_server` when this server forwards to another one; any query parameter is `400` |
+| `POST` | `/a2a/link/heartbeat` | body JSON `{"generation": int, "busy"?: bool}` | `{"ok": true}`; the agent is the verified token `sub`; `409 old_generation` when the generation is not the link's; `400 forwarding_server` when this server forwards |
+| `POST` | `/a2a/inbox/{id}/state` | body JSON `{"generation": int, "attempt": int, "state": str, "error"?: str}`; `{id}` is 1 to 18 ASCII digits | `{"state": "<name>"}` where `<name>` is one of `waiting`, `handed`, `in_session`, `handled`, `failed`; `state` is one of `queued`, `in_session`, `handled`, `attempt_failed`; the agent is the verified token `sub`; `404 no_row` when the id is not 1 to 18 ASCII digits or the agent has no row for it (the same answer either way, so it never says whether the message exists), `400 bad_state`, `409 old_attempt` / `old_generation`, `400 forwarding_server` |
 | `GET`  | `/a2a/inbox/unhandled` | `?consumer=&limit=` | `{"messages": [...]}`; the inbox minus messages the consumer has acked (ack filter applied before `limit`); same consumer rules as `/a2a/inbox` |
 | `POST` | `/a2a/threads` | body JSON `{"thread", "participants", "agent"?}` | `{"thread", "created", "active_members"}`; create a thread (the verified token `sub` becomes owner, participants become members; a verified token is required, `401` without one; `409` if the thread already exists, unless the admin override header is sent) |
 | `GET`  | `/a2a/threads` | `?principal=` | `{"threads": [...]}`; sender-derived filter: returns only threads this principal has sent to |

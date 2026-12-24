@@ -126,6 +126,41 @@ read for content it was woken FOR. Non-mention traffic batches into a
 30-minute digest server-side (the client-side wake-diet of 2026-08-17,
 promoted to bus policy so every harness inherits it).
 
+### 7. Links: claim, heartbeat and state (tsk-vt6ar2)
+An agent takes a link with `POST /a2a/link/claim {placement}` and keeps it with
+`POST /a2a/link/heartbeat {generation, busy?}`; it reports what happened to a
+handed-out message with `POST /a2a/inbox/{id}/state {generation, attempt,
+state}`. The agent is only the verified registry token `sub` on all three; an
+`agent_id` in the body is never read, and any query parameter is a 400.
+
+Refusal codes, each with its status:
+- `409 not_in_list` (claim): the agent is not in the name list. The answer is
+  byte for byte the same with no name list at all and for a human principal, so
+  it never says whether a list exists and names no other agent. Nothing is
+  written in either case.
+- `409 other_placement` (claim): another placement holds the link and
+  `takeover` was not sent.
+- `409 placement_replaced` (claim): this placement was taken over before; the
+  old placement is gone for good, also with `takeover`.
+- `400 bad_placement` (claim): the placement is not a printable string of 1 to
+  200 characters.
+- `400 too_many` with `count` (claim): more than 20 messages would be open at
+  once and `allow_many` was not sent. `queued` ones count.
+- `409 old_generation` (heartbeat, state): the generation is not the link's; a
+  new claim replaced it.
+- `409 old_attempt` (state): the attempt is older than the row's.
+- `400 bad_state` (state): the state is not one of `queued`, `in_session`,
+  `handled`, `attempt_failed`.
+- `404 no_row` (state): the id is not 1 to 18 ASCII digits, or the agent has no
+  row for the message. The answer is byte for byte the same in both cases, so
+  it never says whether the message exists.
+- `400 forwarding_server` (all three): this server forwards to another one.
+
+A link that gets a 409 stops and does not claim again. At most 20 messages are
+open at a time (`MAX_OPEN`); `queued` ones count. A link connects to the bus
+server itself, never through a forwarding one: an ack or reply sent through a
+forwarding server counts for the token of that server, not of the agent.
+
 ## Deployment order
 1. Deploy current master to the Pi first (already queued: 139 commits behind;
    carries the 400-guard and thread pagination).

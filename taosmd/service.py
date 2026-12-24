@@ -36,6 +36,7 @@ import time
 import weakref
 
 from . import a2a_delivery
+from . import a2a_link
 from . import api as _api
 from . import config as _config
 from .archive import EVENT_A2A
@@ -1897,6 +1898,132 @@ async def a2a_accept_names(names: a2a_delivery.NameList, *, data_dir=None) -> di
     )
 
 
+async def a2a_link_threads(agent_id: str, *, start_after: int | None = None, data_dir=None) -> list[str]:
+    """The channels whose right to read must be known for a claim of ``agent_id``.
+
+    Without ``start_after``: the distinct ``app_id`` of the messages behind the
+    agent's rows in state WAITING or HANDED. With ``start_after``: the distinct
+    ``app_id`` of all bus messages (``event_type = 'a2a'``), because old rows
+    may be added. Reads only.
+    """
+    if _get_remote(data_dir) is not None:
+        raise a2a_link.LinkRefused(400, "forwarding_server")
+    stores = await _api._ensure_stores(data_dir)
+    archive = stores["archive"]
+    conn = archive._conn
+    if start_after is None:
+        rows = conn.execute(
+            """SELECT DISTINCT i.app_id FROM a2a_delivery d
+               JOIN archive_index i ON i.id = d.message_id
+               WHERE d.agent_id = ? AND d.state IN (?, ?)""",
+            (agent_id, a2a_delivery.WAITING, a2a_delivery.HANDED),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT DISTINCT app_id FROM archive_index WHERE event_type = 'a2a'"
+        ).fetchall()
+    return [r[0] for r in rows if r[0]]
+
+
+async def a2a_link_claim(
+    agent_id: str,
+    placement: str,
+    *,
+    takeover: bool = False,
+    start_after: int | None = None,
+    allow_many: bool = False,
+    readable_threads: list[str] | None = None,
+    data_dir=None,
+) -> dict:
+    """Take the link for ``agent_id`` in one transaction (the card's order).
+
+    a. the agent must be in the name list, else ``not_in_list`` (the same
+       answer with no list and for a human); b. old rows from before the
+       first name list when ``start_after`` is given; c. acks stored on the
+       message without a row; d. the readable set; e. ``a2a_link.claim``. A
+       refusal rolls back everything. After the commit the write signal is
+       bumped, so a waiting old stream ends at once.
+    """
+    if _get_remote(data_dir) is not None:
+        raise a2a_link.LinkRefused(400, "forwarding_server")
+    stores = await _api._ensure_stores(data_dir)
+    archive = stores["archive"]
+    threads = a2a_delivery.Threads(stores["data_dir"])
+    now = time.time()
+
+    def work(conn):
+        if conn.execute(
+            "SELECT 1 FROM a2a_name WHERE agent_id = ?", (agent_id,)
+        ).fetchone() is None:
+            raise a2a_link.LinkRefused(409, "not_in_list")
+        if start_after is not None:
+            a2a_delivery.add_old_rows(conn, agent_id, start_after, threads)
+        a2a_delivery.use_acks_without_rows(conn, agent_id, now)
+        if readable_threads is None:
+            readable = None
+        else:
+            readable = [
+                r[0]
+                for r in conn.execute(
+                    """SELECT d.message_id, i.app_id FROM a2a_delivery d
+                       JOIN archive_index i ON i.id = d.message_id
+                       WHERE d.agent_id = ? AND d.state IN (?, ?)""",
+                    (agent_id, a2a_delivery.WAITING, a2a_delivery.HANDED),
+                ).fetchall()
+                if r[1] in set(readable_threads)
+            ]
+        return a2a_link.claim(
+            conn, agent_id, placement, now,
+            takeover=takeover, start_after=start_after,
+            allow_many=allow_many, readable=readable,
+        )
+
+    result = await archive.a2a_transaction(work)
+    archive.a2a_written.bump()
+    return result
+
+
+async def a2a_link_heartbeat(agent_id: str, generation: int, busy: bool, *, data_dir=None) -> dict:
+    """Write the heartbeat and ``busy`` of the agent's link."""
+    if _get_remote(data_dir) is not None:
+        raise a2a_link.LinkRefused(400, "forwarding_server")
+    stores = await _api._ensure_stores(data_dir)
+    archive = stores["archive"]
+    now = time.time()
+    await archive.a2a_transaction(
+        lambda conn: a2a_link.heartbeat(conn, agent_id, generation, busy, now)
+    )
+    return {"ok": True}
+
+
+async def a2a_link_report(
+    agent_id: str,
+    generation: int,
+    message_id: int,
+    attempt: int,
+    state: str,
+    *,
+    error: str | None = None,
+    data_dir=None,
+) -> str:
+    """Report what happened to a handed-out message; returns the state name.
+
+    After the commit the write signal is bumped, so a place may be free now.
+    """
+    if _get_remote(data_dir) is not None:
+        raise a2a_link.LinkRefused(400, "forwarding_server")
+    stores = await _api._ensure_stores(data_dir)
+    archive = stores["archive"]
+    now = time.time()
+    result = await archive.a2a_transaction(
+        lambda conn: a2a_link.report(
+            conn, agent_id, generation, message_id, attempt, state, now, error=error
+        )
+    )
+    archive.a2a_written.bump()
+    return result
+
+
 async def task_create(
     title: str,
     *,
@@ -2714,6 +2841,7 @@ __all__ = ["ingest", "search", "pending_list", "pending_resolve", "reconcile", "
            "admin_a2a_supersede_message",
            "a2a_record_delivered", "a2a_record_seen", "a2a_get_receipts",
            "a2a_get_receipt", "a2a_prune_receipts", "a2a_ack", "a2a_accept_names",
+           "a2a_link_threads", "a2a_link_claim", "a2a_link_heartbeat", "a2a_link_report",
            "collections_create", "collections_list", "collections_get",
            "collections_index_start", "collections_index_run",
            "collections_index_background", "collections_link",

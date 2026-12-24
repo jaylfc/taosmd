@@ -159,6 +159,9 @@ Endpoints
 ``GET  /a2a/inbox``       ``?consumer=&limit=&include_kinds=&exclude_acked_by=&exclude_intents=``         -> ``{"messages": [...]}`` (``consumer`` is derived from the verified token ``sub`` when registry auth is configured; otherwise required as a query parameter; ``exclude_acked_by`` omits messages whose ``acked_by`` list contains the named principal; ``exclude_intents`` omits messages whose ``intent`` is one of the comma-separated values)
 ``POST /a2a/inbox/advance`` ``{"to_id": int}``                           -> ``{"ok": true}`` (principal derived from the verified token ``sub``)
 ``POST /a2a/ack``          ``{"message_id": int}``                      -> ``{"id", "acked_by", "ok"}`` (``by`` derived from the verified token ``sub``)
+``POST /a2a/link/claim``   ``{"placement": str, "takeover"?, "start_after"?, "allow_many"?}`` -> ``{"generation", "unfinished", "heartbeat_s", "confirm_s"}`` (the agent is the verified token ``sub``; a channel the agent may not read is not counted; refusals: 409 ``not_in_list``/``other_placement``/``placement_replaced``, 400 ``bad_placement``/``too_many`` with ``count``, 409 ``old_generation`` elsewhere)
+``POST /a2a/link/heartbeat`` ``{"generation": int, "busy"?}``           -> ``{"ok": true}`` (the agent is the verified token ``sub``; 409 ``old_generation`` when the generation is not the link's)
+``POST /a2a/inbox/{id}/state`` ``{"generation": int, "attempt": int, "state": str, "error"?}`` -> ``{"state": "<name>"}`` (``state`` is one of ``queued``, ``in_session``, ``handled``, ``attempt_failed``; the agent is the verified token ``sub``; 404 ``no_row`` when the id is not 1 to 18 ASCII digits or the agent has no row, 400 ``bad_state``, 409 ``old_attempt``/``old_generation``)
 ``GET  /a2a/inbox/unhandled`` ``?consumer=&limit=``                     -> ``{"messages": [...]}`` (composed query: mentions past cursor minus acks; never lists inform or done mail, which needs no answer)
 ``GET  /a2a/stream``       ``?thread=&since=&after_id=``   -> SSE stream (text/event-stream), sent as messages are written; each frame has the message id on its ``id:`` line; resume with ``after_id=`` or the ``Last-Event-ID`` header; ``since`` is an epoch timestamp in seconds, not a message id; values below 1e9 return 400
 ``GET  /a2a/threads``      ``?principal=``                  -> ``{"threads": [...]}`` thread list for the principal, ordered by latest activity desc; each entry has ``thread``, ``kind``, ``participants``, ``last_message: {id, ts, from, body_preview}`` (see notes below)
@@ -272,7 +275,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from . import __version__, a2a_delivery, api as _api, capabilities, config as _config, keywrap, service
+from . import __version__, a2a_delivery, a2a_link, api as _api, capabilities, config as _config, keywrap, service
 
 # ---------------------------------------------------------------------------
 # Static webui helpers
@@ -1704,6 +1707,18 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     self._handle_a2a_inbox_advance()
                 elif method == "POST" and path == "/a2a/ack":
                     self._handle_a2a_ack()
+                elif method == "POST" and path == "/a2a/link/claim":
+                    self._handle_a2a_link_claim(query)
+                elif method == "POST" and path == "/a2a/link/heartbeat":
+                    self._handle_a2a_link_heartbeat(query)
+                elif (
+                    method == "POST"
+                    and path.startswith("/a2a/inbox/")
+                    and path.endswith("/state")
+                ):
+                    self._handle_a2a_inbox_state(
+                        path[len("/a2a/inbox/") : -len("/state")], query
+                    )
                 elif method == "GET" and path == "/a2a/inbox/unhandled":
                     self._handle_a2a_inbox_unhandled(query)
                 elif method == "GET" and path == "/a2a/stream":
@@ -1910,6 +1925,11 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     self._send_json(404, {"error": f"unknown route: {method} {path}"})
             except _BadRequest as exc:
                 self._send_json(400, {"error": str(exc)})
+            except a2a_link.LinkRefused as exc:
+                payload: dict = {"error": exc.code}
+                if exc.count is not None:
+                    payload["count"] = exc.count
+                self._send_json(exc.status, payload)
             except ValueError as exc:
                 # Service-layer validation (e.g. missing agent, bad action).
                 self._send_json(400, {"error": str(exc)})
@@ -3296,6 +3316,127 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 return
             result = runner.run(service.a2a_ack(message_id, by, data_dir=data_dir))
             self._send_json(200, result)
+
+        # ----- A2A link routes (tsk-vt6ar2) -------------------------------
+        # The agent is only the verified token sub. An id in the body is never
+        # read. Any query parameter is a 400. A LinkRefused from the service
+        # becomes its own status with the code and, when present, the count.
+
+        @staticmethod
+        def _link_count(value: str, what: str) -> int:
+            """An int, not a bool, 0 or more and below 2**63, or a 400."""
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise _BadRequest(f"'{what}' must be an integer")
+            if not 0 <= value < 2 ** 63:
+                raise _BadRequest(f"'{what}' must be 0 or more and below 2**63")
+            return value
+
+        @staticmethod
+        def _link_flag(body: dict, name: str) -> bool:
+            """A real boolean or left out (False), or a 400."""
+            if name not in body:
+                return False
+            value = body[name]
+            if not isinstance(value, bool):
+                raise _BadRequest(f"'{name}' must be a boolean")
+            return value
+
+        def _link_auth(self) -> str | None:
+            """The verified agent id, or None with the 401 already written."""
+            agent = self._get_authenticated_agent_id()
+            if agent is None:
+                self._send_json(
+                    401,
+                    {"error": "registry auth: Bearer token with sub claim required"},
+                )
+            return agent
+
+        def _handle_a2a_link_claim(self, qs: dict) -> None:
+            """POST /a2a/link/claim -- take the link for the verified agent."""
+            agent = self._link_auth()
+            if agent is None:
+                return
+            _validate_a2a_params(qs, frozenset(), self._raw_qs)
+            body = self._read_json_body()
+            if "placement" not in body:
+                raise _BadRequest("'placement' is required")
+            placement = body["placement"]
+            if not isinstance(placement, str) or not 1 <= len(placement) <= 200 or not placement.isprintable():
+                raise _BadRequest("'placement' must be a printable string of 1 to 200 characters")
+            takeover = self._link_flag(body, "takeover")
+            allow_many = self._link_flag(body, "allow_many")
+            start_after = None
+            if "start_after" in body:
+                start_after = self._link_count(body["start_after"], "start_after")
+            # The right to read each channel is checked here, on the handler
+            # thread, never inside the transaction (it would wait for itself).
+            threads = runner.run(
+                service.a2a_link_threads(agent, start_after=start_after, data_dir=data_dir)
+            )
+            readable = [
+                t
+                for t in threads
+                if self._filter_readable([{"thread": t}], {}, self._channel_aliases(), {})
+            ]
+            result = runner.run(
+                service.a2a_link_claim(
+                    agent, placement,
+                    takeover=takeover, start_after=start_after,
+                    allow_many=allow_many, readable_threads=readable,
+                    data_dir=data_dir,
+                )
+            )
+            self._send_json(200, result)
+
+        def _handle_a2a_link_heartbeat(self, qs: dict) -> None:
+            """POST /a2a/link/heartbeat -- keep the link alive."""
+            agent = self._link_auth()
+            if agent is None:
+                return
+            _validate_a2a_params(qs, frozenset(), self._raw_qs)
+            body = self._read_json_body()
+            if "generation" not in body:
+                raise _BadRequest("'generation' is required")
+            generation = self._link_count(body["generation"], "generation")
+            busy = self._link_flag(body, "busy")
+            runner.run(
+                service.a2a_link_heartbeat(agent, generation, busy, data_dir=data_dir)
+            )
+            self._send_json(200, {"ok": True})
+
+        def _handle_a2a_inbox_state(self, message_id: str, qs: dict) -> None:
+            """POST /a2a/inbox/{id}/state -- report what happened to a message."""
+            agent = self._link_auth()
+            if agent is None:
+                return
+            _validate_a2a_params(qs, frozenset(), self._raw_qs)
+            # 1 to 18 ASCII digits, anything else the same 404 as no row, so
+            # the answer never says whether the message exists.
+            if not (1 <= len(message_id) <= 18) or not message_id.isascii() or not message_id.isdigit():
+                self._send_json(404, {"error": "no_row"})
+                return
+            body = self._read_json_body()
+            if "generation" not in body:
+                raise _BadRequest("'generation' is required")
+            generation = self._link_count(body["generation"], "generation")
+            if "attempt" not in body:
+                raise _BadRequest("'attempt' is required")
+            attempt = self._link_count(body["attempt"], "attempt")
+            if "state" not in body:
+                raise _BadRequest("'state' is required")
+            state = body["state"]
+            error = None
+            if "error" in body:
+                error = body["error"]
+                if not isinstance(error, str):
+                    raise _BadRequest("'error' must be a string")
+            name = runner.run(
+                service.a2a_link_report(
+                    agent, generation, int(message_id), attempt, state,
+                    error=error, data_dir=data_dir,
+                )
+            )
+            self._send_json(200, {"state": name})
 
         def _handle_a2a_inbox_unhandled(self, qs: dict) -> None:
             """GET /a2a/inbox/unhandled -- composed unhandled query.
