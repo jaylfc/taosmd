@@ -59,7 +59,7 @@ def _posted(payload, *signatures, **kw) -> dict:
 
 
 def _read(body: dict) -> d.NameList:
-    return d.read_name_list(json.dumps(body).encode(), public_key=PUB_PEM, bus_id=BUS)
+    return d.read_name_list(json.dumps(body).encode(), public_key=lambda: PUB_PEM, bus_id=BUS)
 
 
 def _token(sub, **extra):
@@ -359,9 +359,14 @@ async def test_an_id_is_never_renamed(bus):
     await bus.names()
     await bus.send("ann", "one", thread="t")
     await bus.send("ben", "two", thread="t")
+    by_id = await bus.send(ANN, "three", thread="t")
     # Ann left, and Cat has her id as a name.
     await bus.names({BEN: ["ben"], CAT: ["cat", ANN]}, revision=11)
-    assert (await bus.send("ben", "three", thread="t"))["delivery"]["to"] == []
+    assert (await bus.send("ben", "four", thread="t"))["delivery"]["to"] == []
+    assert (await bus.send("ben", "five", thread="t", reply_to=str(by_id["id"])))["delivery"]["to"] == []
+    # Ann is back.
+    await bus.names({ANN: ["ann"], BEN: ["ben"]}, revision=12)
+    assert (await bus.send("ben", "six", thread="t", reply_to=str(by_id["id"])))["delivery"]["to"] == [ANN]
 
 
 @bus_test
@@ -370,6 +375,8 @@ async def test_half_surrogates_do_not_stop_a_send(bus):
     assert (await bus.send("ag\ud800", "@ben hello \udfff"))["delivery"]["to"] == [BEN]
     await bus.send("ben", "no name in here", thread="t\ud800")
     assert (await bus.send("ag\ud800", "none here", thread="t\ud800"))["delivery"]["to"] == [BEN]
+    # They take one place each when the first 300 characters are counted.
+    assert (await bus.send("cat", "\ud800" * 50 + " @ben", thread="general"))["delivery"]["to"] == [BEN]
 
 
 @bus_test
@@ -527,7 +534,7 @@ def test_bad_shapes_are_refused():
         _refused(_posted({**_payload(), **over}), 400)
     for raw in (b"", b"[]", b"\xff", b"[" * 100_000, b"9" * 5000):
         with pytest.raises(d.NamesRefused):
-            d.read_name_list(raw, public_key=PUB_PEM, bus_id=BUS)
+            d.read_name_list(raw, public_key=lambda: PUB_PEM, bus_id=BUS)
 
 
 @bus_test
@@ -594,9 +601,15 @@ class Server:
         self.httpd.service_loop.close()
 
     def post(self, path, payload, token=None):
-        headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {token}"} if token else {})}
         raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
-        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=raw, headers=headers, method="POST")
+        return self._call(path, "POST", raw, token)
+
+    def get(self, path, token=None):
+        return self._call(path, "GET", None, token)
+
+    def _call(self, path, method, raw, token):
+        headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {token}"} if token else {})}
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=raw, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=20) as resp:
                 return resp.status, json.loads(resp.read())
@@ -640,10 +653,30 @@ def test_http_list_send_and_verified_reply(tmp_path):
 def test_http_answer_is_the_same_without_channel_access(tmp_path):
     with Server(tmp_path) as srv:
         srv.post("/a2a/names", _posted(_payload()))
-        srv.post("/a2a/threads", {"thread": "closed", "participants": []}, token=_token(ANN))
-        answers = [srv.post("/a2a/send", {"from": ANN, "body": "@ben @x hi", "thread": thread}, token=_token(ANN))[1]
-                   for thread in ("closed", "open")]
-        assert answers[0]["delivery"] == answers[1]["delivery"] == {"to": [BEN], "unresolved": ["x"]}
+        # Ben is no member of the one and may not read the other.
+        assert srv.post("/a2a/threads", {"thread": "members", "participants": [ANN]}, token=_token(ANN))[0] == 200
+        cfg.set_acl("closed", read=[ANN], data_dir=srv.dir)
+        for thread in ("members", "closed", "open"):
+            mail = {"from": ANN, "body": "@ben @x hi", "thread": thread}
+            assert srv.post("/a2a/send", mail, token=_token(ANN))[1]["delivery"] == {"to": [BEN], "unresolved": ["x"]}
+            shown = srv.get(f"/a2a/messages?thread={thread}", token=_token(BEN))[1].get("messages")
+            assert bool(shown) == (thread == "open"), thread
+
+
+def test_http_answer_does_not_say_who_wrote_in_a_channel_the_sender_cannot_read(tmp_path):
+    with Server(tmp_path) as srv:
+        srv.post("/a2a/names", _posted(_payload()))
+        cfg.set_acl("closed", read=[ANN], data_dir=srv.dir)
+        for thread, told in (("closed", []), ("open", [ANN])):
+            first = srv.post("/a2a/send", {"from": ANN, "body": "hi", "thread": thread}, token=_token(ANN))[1]
+            for more in ({}, {"reply_to": str(first["id"])}):
+                mail = {"from": BEN, "body": "hello", "thread": thread, **more}
+                status, sent = srv.post("/a2a/send", mail, token=_token(BEN))
+                assert (status, sent["delivery"]) == (200, {"to": told, "unresolved": []}), (thread, more)
+                assert srv.states(sent["id"]) == {ANN: d.WAITING}
+        # What the sender wrote itself is no secret.
+        mail = {"from": BEN, "body": "@ann hello", "thread": "closed"}
+        assert srv.post("/a2a/send", mail, token=_token(BEN))[1]["delivery"]["to"] == [ANN]
 
 
 def test_http_route_needs_no_server_token_but_a_registry_and_a_bus_id(tmp_path):
@@ -656,10 +689,28 @@ def test_http_route_needs_no_server_token_but_a_registry_and_a_bus_id(tmp_path):
                     assert srv.post(path, {"from": "a", "body": "b"})[0] == 401, path
 
 
+def test_http_the_registry_key_is_fetched_only_for_a_list_of_this_bus(tmp_path, monkeypatch):
+    fetched = []
+
+    def opener(url, token=None):
+        fetched.append(url)
+        raise OSError("registry down")
+
+    monkeypatch.setitem(globals(), "_opener", opener)
+    with Server(tmp_path) as srv:
+        fetched.clear()
+        junk = [b"{", b"[]", {"v": 1}, _posted(_payload(typ="x")), _posted(_payload(sub=ANN)),
+                _posted(_payload(iss="x")), _posted(_payload(aud="x"))]
+        assert {srv.post("/a2a/names", body)[0] for body in junk} == {400, 401}
+        assert fetched == []
+        assert srv.post("/a2a/names", _posted(_payload()))[0] == 503
+        assert len(fetched) == 1
+
+
 def test_an_unreadable_registry_key_is_503():
     with pytest.raises(d.NamesRefused) as refused:
         d.read_name_list(json.dumps(_posted(_payload())).encode(), bus_id=BUS,
-                         public_key="-----BEGIN PUBLIC KEY-----\nx\n-----END PUBLIC KEY-----")
+                         public_key=lambda: "-----BEGIN PUBLIC KEY-----\nx\n-----END PUBLIC KEY-----")
     assert refused.value.status == 503
 
 
@@ -714,12 +765,16 @@ async def test_send_stays_fast_with_a_large_store(bus):
     conn.commit()
 
     async def p95():
-        took = []
-        for i in range(200):
-            start = time.perf_counter()
-            await bus.send("a1", f"@a2 @a3 hello {i}", thread="t1", reply_to=str(i + 1))
-            took.append(time.perf_counter() - start)
-        return sorted(took)[189]
+        # The best of three rounds: a busy machine slows down single rounds.
+        rounds = []
+        for _ in range(3):
+            took = []
+            for i in range(100):
+                start = time.perf_counter()
+                await bus.send("a1", f"@a2 @a3 hello {i}", thread="t1", reply_to=str(i + 1))
+                took.append(time.perf_counter() - start)
+            rounds.append(sorted(took)[94])
+        return min(rounds)
 
     plain = await p95()
     await bus.names({f"a{i}-id": [f"a{i}"] for i in range(200)})

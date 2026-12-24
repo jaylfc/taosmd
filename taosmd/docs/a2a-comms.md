@@ -842,7 +842,8 @@ A message is for an agent when one of these fits, and never for its own sender:
 
 1. `recipient` names the agent.
 2. Its `@name` starts in the first 300 characters of the first line that is not empty.
-3. `reply_to` is a message of that agent in the same thread.
+3. `reply_to` is a message of that agent in the same thread. A permanent id stays that agent, also
+   when a later list gives it to somebody else as a name. Any other name means who has it now.
 4. Only the sender and that agent ever wrote in the thread, and the thread is not in
    `a2a_broadcast_threads` (a list in `config.json`, default `["general"]`).
 
@@ -851,7 +852,9 @@ Imported messages get no rows.
 
 `POST /a2a/send` answers with `"delivery": {"to": ["ben-2026"], "unresolved": ["newbie"]}`.
 `unresolved` are names nobody has; they wait 24 hours for a list that knows them. The answer does not
-say whether an agent may read the channel: a row is not a right to read.
+say whether an agent may read the channel: a row is not a right to read. A sender who may post in the
+channel but not read it is not told about agents found by rule 3 or 4 only: that would say who wrote
+there. Those agents still get their row.
 
 `POST /a2a/ack` marks the row of the caller as handled. So does a reply, but only when a token proved
 the sender. A post without a token never does.

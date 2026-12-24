@@ -2563,8 +2563,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             """POST /a2a/names -- the signed list of agents and their names.
 
             Open without a token, so a bad call must stay cheap: the size counts
-            before the body is read, the store is not touched before the signature
-            is checked, and refusals share one log line a minute.
+            before the body is read, the registry is asked for its key only for a list
+            that is for this bus, the store is not touched before the signature is
+            checked, and refusals share one log line a minute.
             """
             self._no_access_log = True
             try:
@@ -2574,12 +2575,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     raise a2a_delivery.NamesRefused(
                         401, "this bus has no registry or no bus id, so it cannot check a name list"
                     )
-                try:
-                    public_key = _registry_verifier.public_key()
-                except Exception as exc:  # noqa: BLE001 - registry down or a bad answer
-                    raise a2a_delivery.NamesRefused(503, "the registry key is not available") from exc
                 names = a2a_delivery.read_name_list(
-                    raw, public_key=public_key, bus_id=bus_id, is_human=_registry_verifier.is_human,
+                    raw, public_key=_registry_verifier.public_key, bus_id=bus_id,
+                    is_human=_registry_verifier.is_human,
                 )
                 result = runner.run(service.a2a_accept_names(names, data_dir=data_dir))
             except a2a_delivery.NamesRefused as exc:
@@ -2802,6 +2800,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                         from_,
                         warn_reason,
                     )
+            sender_reads = self._can_read_channel(
+                thread
+            ) and self._can_read_thread_by_membership(thread, {})
             refusal, result = runner.run(
                 service.a2a_guarded_post(
                     [thread],
@@ -2819,6 +2820,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                         alarm_key=alarm_key,
                         alarm_fingerprint=alarm_fingerprint,
                         sender_verified=sender_verified,
+                        sender_reads=sender_reads,
                         data_dir=data_dir,
                     ),
                     data_dir=data_dir,

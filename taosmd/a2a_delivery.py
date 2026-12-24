@@ -206,10 +206,11 @@ def _mail(data: dict, sender, thread) -> _Mail | None:
     body, recipient, kind = data.get("body"), data.get("recipient"), data.get("kind")
     if not isinstance(sender, str) or not sender or not isinstance(thread, str):
         return None
-    # Escaped as in the index: sqlite takes no half surrogates.
+    # Escaped as in the index: sqlite takes no half surrogates. The body is not bound
+    # to anything, and an escaped one would move its @names; _addressed() escapes those.
     return _Mail(
         sender=_escape_surrogates(sender), thread=_escape_surrogates(thread),
-        body=_escape_surrogates(body) if isinstance(body, str) else "",
+        body=body if isinstance(body, str) else "",
         recipient=_escape_surrogates(recipient) if isinstance(recipient, str) and recipient else None,
         reply_to=data.get("reply_to"),
         kind=kind if isinstance(kind, str) else "chat",
@@ -218,13 +219,33 @@ def _mail(data: dict, sender, thread) -> _Mail | None:
 
 def _addressed(body: str) -> list[str]:
     """The @names in the address line: the first line that is not empty."""
+    from .archive import _escape_surrogates  # noqa: PLC0415 - archive imports this module
+
     line = next((part for part in body.splitlines() if part.strip()), "")
     found = []
     for match in _MENTION_RE.finditer(line):
         if match.start() >= ADDRESS_CHARS:
             break
-        found.append(_normalise_handle(match.group(1)))
+        found.append(_escape_surrogates(_normalise_handle(match.group(1))))
     return list(dict.fromkeys(found))
+
+
+def _author(conn, name: str, threads: list[str]) -> str | None:
+    """The agent who wrote a stored message of a thread with these names.
+
+    A permanent id that wrote there stays that agent, also when somebody else has it as
+    a name now. It is nobody when that agent left the list.
+    """
+    marks = ",".join("?" * len(threads))
+    row = conn.execute(
+        f"""SELECT p.agent_id, EXISTS(SELECT 1 FROM a2a_name n WHERE n.agent_id = p.agent_id)
+            FROM a2a_thread_people p
+            WHERE p.thread IN ({marks}) AND p.known AND p.agent_id IN (?, ?) LIMIT 1""",
+        (*threads, name, _normalise_handle(name)),
+    ).fetchone()
+    if row is None:
+        return _agent(conn, name)
+    return row[0] if row[1] else None
 
 
 def _message_id(value) -> int | None:
@@ -276,7 +297,7 @@ def _decide(conn, mail: _Mail, redacted: _Mail, threads: Threads) -> tuple[dict,
                 (replied, *names),
             ).fetchone()
             if row is not None and "admin_action" not in _data(row[1]):
-                agent = _agent(conn, row[0])
+                agent = _author(conn, row[0], names)
                 if agent is not None:
                     agents.setdefault(agent, "reply")
         if not threads.is_broadcast(names):
@@ -373,9 +394,10 @@ class MailHook:
     later rebuild may index it without rows. The sender got an error and sends again.
     """
 
-    def __init__(self, threads: Threads, *, sender_verified: bool = False):
+    def __init__(self, threads: Threads, *, sender_verified: bool = False, sender_reads: bool = True):
         self._threads = threads
         self._verified = sender_verified
+        self._reads = sender_reads
         self._plan: tuple | None = None
         # What the sender is told; stays None on a bus without a name list.
         self.answer: dict | None = None
@@ -400,7 +422,10 @@ class MailHook:
         if self._verified and replied is not None and mail.kind not in NOT_AN_ANSWER_KINDS:
             mark_handled(conn, mail.sender, replied, ts)
         _set(conn, SEEN_TO_KEY, message_id)
-        self.answer = {"to": list(agents), "unresolved": unknown}
+        # These two reasons come from who wrote in the thread before. A sender who may
+        # post there but not read must not learn that from the answer.
+        told = [a for a, reason in agents.items() if self._reads or reason not in ("reply", "one_to_one")]
+        self.answer = {"to": told, "unresolved": unknown}
 
 
 class OtherEventHook:
@@ -569,11 +594,13 @@ def _clean_name(value, what: str, is_human) -> str:
     return name
 
 
-def read_name_list(raw: bytes, *, public_key: str, bus_id: str, is_human=lambda name: False) -> NameList:
+def read_name_list(raw: bytes, *, public_key, bus_id: str, is_human=lambda name: False) -> NameList:
     """Check a posted name list and return it, or raise :class:`NamesRefused`.
 
     Touches no store. A list that is not for this bus or not signed by the registry
-    is 401; a list with bad content is 400.
+    is 401; a list with bad content is 400. ``public_key`` returns the key of the
+    registry (PEM). It may ask the registry over the network, so it is only called for
+    a list that says it is for this bus.
     """
     outer = _json_object(raw, "the body")
     payload, signatures = outer.get("payload"), outer.get("signatures")
@@ -599,7 +626,11 @@ def read_name_list(raw: bytes, *, public_key: str, bus_id: str, is_human=lambda 
         raise NamesRefused(401, "the list is not from the trusted issuer")
     if content.get("aud") != bus_id:
         raise NamesRefused(401, "the list is not for this bus")
-    if not _signed(payload, signatures, public_key):
+    try:
+        key = public_key()
+    except Exception as exc:  # noqa: BLE001 - registry down or a bad answer
+        raise NamesRefused(503, "the registry key is not available") from exc
+    if not _signed(payload, signatures, key):
         raise NamesRefused(401, "no valid signature of the registry key")
 
     revision, agents = content.get("revision"), content.get("agents")

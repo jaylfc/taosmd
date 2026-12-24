@@ -482,6 +482,7 @@ async def a2a_send(
     alarm_key: str | None = None,
     alarm_fingerprint: str | None = None,
     sender_verified: bool = False,
+    sender_reads: bool = True,
     data_dir=None,
 ) -> dict:
     """Post a message onto the agent-to-agent bus.
@@ -525,7 +526,9 @@ async def a2a_send(
     ``{"to": [permanent ids], "unresolved": [names nobody has]}``.
 
     ``sender_verified`` says that a token proved ``sender``. Only then does a
-    reply mark the message it answers as handled for the sender.
+    reply mark the message it answers as handled for the sender. ``sender_reads``
+    False says that the sender may not read ``thread``: ``delivery`` then leaves out
+    the agents found by who wrote there before. Their rows are made all the same.
 
     When a remote server URL is configured the call is forwarded to
     :class:`~taosmd.remote.RemoteClient` transparently.
@@ -593,6 +596,7 @@ async def a2a_send(
             data["alarm_fingerprint"] = fp
     hook = a2a_delivery.MailHook(
         a2a_delivery.Threads(stores["data_dir"]), sender_verified=sender_verified,
+        sender_reads=sender_reads,
     )
     row_id = await archive.record(
         event_type=EVENT_A2A,
