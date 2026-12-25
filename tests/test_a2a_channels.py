@@ -379,6 +379,7 @@ def test_http_a2a_census_empty(live_server):
     assert status == 200, body
     assert body["census"] == {}
 
+
 # ---------------------------------------------------------------------------
 # member_last_ts (tsk-dgzldw)
 # ---------------------------------------------------------------------------
@@ -477,4 +478,4 @@ def test_http_a2a_channels_has_member_last_ts(live_server):
     ch = next(c for c in body["channels"] if c["channel"] == "proj-ts")
     assert "member_last_ts" in ch
     assert set(ch["member_last_ts"].keys()) == {"alice", "bob"}
-    assert all(isinstance(v, float) for v in ch["member_last_ts"].values())
+    assert max(ch["member_last_ts"].values()) == ch["last_ts"]
