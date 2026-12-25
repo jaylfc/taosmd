@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 import sqlite3
 import time
@@ -163,6 +164,7 @@ class CrystalStore:
             for turn in turns
             if isinstance(turn.get("timestamp"), (int, float))
             and not isinstance(turn.get("timestamp"), bool)
+            and math.isfinite(turn.get("timestamp"))
         ]
         session_start = min(numeric_timestamps) if numeric_timestamps else None
         if len(numeric_timestamps) >= 2:
@@ -221,6 +223,7 @@ class CrystalStore:
             "files_affected": files,
             "turn_count": len(turns),
             "duration_seconds": duration_seconds,
+            "session_start": session_start,
         }
 
     async def _llm_crystallize(
@@ -377,9 +380,11 @@ If no lessons or files, write "none" for that section."""
         return [dict(r) for r in rows]
 
     async def get_session(self, session_id: str) -> dict | None:
-        """Get crystal for a specific session."""
+        """Get the newest crystal for a specific session."""
         row = self._conn.execute(
-            "SELECT * FROM crystals WHERE session_id = ?", (session_id,)
+            """SELECT * FROM crystals WHERE session_id = ?
+               ORDER BY created_at DESC, rowid DESC LIMIT 1""",
+            (session_id,),
         ).fetchone()
         return dict(row) if row else None
 
