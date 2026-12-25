@@ -448,6 +448,7 @@ You can set the live controls three ways: the dashboard Settings panel (presets 
 | `embedder` | `arctic-embed-s` | Which ONNX dense embedder backs retrieval, set at setup (`arctic-embed-s`, `minilm-onnx` or `mdbr-leaf-ir`). | `arctic-embed-s` scores +0.057 judged retrieval over MiniLM at the same 384 dims and latency. MiniLM is the model the 97.0% Recall@5 headline was measured on; on that same LongMemEval-S Recall@5 run arctic-embed-s scores 95.6% (478/500 vs 485/500, research report N-031). | A one-time model fetch; changing it re-embeds the whole store. |
 | `binary_quant` | `off` | Stores 1 bit per dimension instead of full-precision floats. | 32x smaller vector footprint, recall-neutral; for SBC and low-memory tiers. | Re-embed to apply; then 32x smaller vectors and cheaper CPU distance. |
 | `late_interaction` | `off` | Token-level MaxSim scoring; the store is built with per-token vectors. | Lifts evidence recall from 0.64 to 0.85 on LoCoMo, CPU-only, with no GPU or reranker. | Re-index to apply; then about 110 ms per query on a 16-core CPU. |
+| `long_text_pieces` | `off` | Scores a long message by its later pieces too, so a match anywhere in the message can win, not only in its first 512 characters. | Finds a long message by any of its pieces; a message is still returned once, with its whole text, plus `matched_span` when a piece won. | Re-index to apply; extra embed calls and storage rows for long messages. Does nothing while `late_interaction` is on. |
 
 ### Consumer-side recommendation (applied in your answer-generation)
 
