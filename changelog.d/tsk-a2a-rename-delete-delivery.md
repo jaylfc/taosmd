@@ -8,7 +8,7 @@
 
 ### Upgrade
 
-- nothing to do; mail that was held back this way arrives at its next delivery try
+- nothing to do; mail held back this way that is still waiting arrives at its next delivery try. Mail the stream already gave up on (after seven days without access) is not sent again; it is still there when you read the new channel name
 
 ### Rollback
 
