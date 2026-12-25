@@ -453,8 +453,6 @@ def add_old_rows(conn, agent_id: str, start_after: int, threads: Threads) -> int
         thread_key = thread_names.get(thread)
         if thread_key is None:
             names = threads.names(thread)
-            if not names:
-                continue
             thread_key = names[0]
             thread_names[thread] = thread_key
         people = writers.get(thread_key)

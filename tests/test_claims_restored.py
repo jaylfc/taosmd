@@ -588,7 +588,7 @@ def test_reconcile_repairs_the_vectors_before_it_makes_claims(install, monkeypat
 
     async def _record(*args, **kwargs):
         # A long claims pass must not delay the repair of what was found missing.
-        found.append([row["text"] for row in vmem._rows_of("a", "TRUE")])
+        found.append([row["text"] for row in vmem.rows_of("a", "TRUE")])
         return await real(*args, **kwargs)
 
     monkeypatch.setattr(claims, "add_turn", _record)
