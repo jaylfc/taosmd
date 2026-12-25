@@ -2,15 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
-
 import pytest
 
 from taosmd.crystallize import CrystalStore
-
-
-def _run(coro):
-    return asyncio.run(coro)
 
 
 async def _fake_llm(
@@ -69,7 +63,7 @@ async def test_duration_uses_two_real_timestamps(tmp_path, monkeypatch):
             [
                 {"role": "user", "content": "a"},
                 {"role": "assistant", "content": "b", "timestamp": 100.0},
-                {"role": "user", "content": "c", "timestamp": 160.0},
+                {"role": "user", "content": "c", "timestamp": 160.04},
             ],
             agent_name="a",
         )

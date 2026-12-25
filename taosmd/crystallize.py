@@ -166,7 +166,7 @@ class CrystalStore:
         ]
         session_start = min(numeric_timestamps) if numeric_timestamps else None
         if len(numeric_timestamps) >= 2:
-            duration_seconds = float(max(numeric_timestamps) - min(numeric_timestamps))
+            duration_seconds = round(float(max(numeric_timestamps) - min(numeric_timestamps)), 1)
         else:
             duration_seconds = 0.0
 
@@ -220,7 +220,7 @@ class CrystalStore:
             "lessons": lessons,
             "files_affected": files,
             "turn_count": len(turns),
-            "duration_seconds": round(duration_seconds, 1),
+            "duration_seconds": duration_seconds,
         }
 
     async def _llm_crystallize(
