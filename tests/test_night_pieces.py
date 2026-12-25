@@ -132,7 +132,10 @@ def test_value_error_max_chars_too_small(bad):
 def test_default_max_chars():
     content = "a" * 7000
     pieces = session_pieces([{"content": content}])
-    assert len(pieces[0][0]["text"]) <= 6000
+    assert pieces
+    for piece in pieces:
+        assert len(_piece_text(piece)) <= 6000
+    assert sum(len(_piece_text(piece)) for piece in pieces) == len(content)
 
 
 # Missing role, timestamp and id
@@ -163,3 +166,29 @@ def test_two_million_characters():
     assert joined == content
     for piece in pieces:
         assert len(_piece_text(piece)) <= MAX_CHARS
+
+
+# Point 7: role None counts as missing
+def test_role_none_becomes_unknown():
+    pieces = session_pieces([{"content": "hi", "role": None}])
+    assert pieces[0][0]["role"] == "unknown"
+
+
+# Point 7: missing content key raises TypeError like wrong type
+def test_missing_content_key_type_error():
+    with pytest.raises(TypeError) as exc:
+        session_pieces([{"role": "user"}])
+    message = str(exc.value)
+    assert "turn 0" in message
+    assert "content" in message
+
+
+# Point 7: max_chars=200 accepted
+def test_max_chars_200_accepted():
+    content = ("hello world. " * 40).strip()
+    pieces = session_pieces([{"content": content, "role": "user"}], max_chars=200)
+    assert pieces
+    joined = "".join(part["text"] for piece in pieces for part in piece)
+    assert joined == content
+    for piece in pieces:
+        assert len(_piece_text(piece)) <= 200
