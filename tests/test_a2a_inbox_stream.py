@@ -865,7 +865,7 @@ def test_envelopes_read_only_the_ids(tmp_path, monkeypatch):
 
 
 def test_a_service_error_after_the_200_ends_the_stream(tmp_path, monkeypatch):
-    # a failure that is not an OSError (here: the second due raises) must not
+    # a failure that is not an OSError (here: the third due raises) must not
     # write a second answer into the open stream: log and end, no HTTP/1.1
     # after the first head.
     with Server(tmp_path) as srv:
@@ -876,7 +876,7 @@ def test_a_service_error_after_the_200_ends_the_stream(tmp_path, monkeypatch):
 
         async def flaky_due(agent_id, generation, *, data_dir=None):
             calls["n"] += 1
-            if calls["n"] >= 2:  # the second due (the loop's first) fails
+            if calls["n"] >= 3:  # the third due (the loop's first) fails
                 raise RuntimeError("locked store")
             return await real_due(agent_id, generation, data_dir=data_dir)
 
@@ -954,4 +954,302 @@ def test_rename_delete_acl_no_right_message_missing(tmp_path, monkeypatch):
         assert stream.got(visible, timeout=5)
         time.sleep(0.5)
         assert mid not in stream.arrived, "message should not arrive when reader lacks right to new"
+        stream.close()
+
+
+# ---------------------------------------------------------------------------
+# tsk-3lam6x inbox stream repairs (red-first for 1, 5, 6)
+# ---------------------------------------------------------------------------
+
+
+def test_client_leaves_before_headers_leaves_no_entry(tmp_path, monkeypatch):
+    """(1) A client that leaves before the headers leaves no entry behind."""
+    with Server(tmp_path) as srv:
+        _names(srv)
+        gen = _claim(srv, _token(ANN), placement="p")[1]["generation"]
+        real = service.a2a_write_signal
+        calls = {"n": 0}
+
+        async def flaky_write_signal(*, data_dir=None):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("boom before headers")
+            return await real(data_dir=data_dir)
+
+        monkeypatch.setattr(service, "a2a_write_signal", flaky_write_signal)
+        try:
+            srv.get(f"/a2a/inbox/stream?generation={gen}", token=_token(ANN))
+        except Exception:
+            pass
+        with srv.httpd.inbox_streams_lock:
+            assert ANN not in srv.httpd.inbox_streams
+
+
+def test_head_hands_out_nothing_message_arrives_on_next_get(tmp_path):
+    """(5) HEAD hands out nothing: the message still arrives on the next GET, attempt 1."""
+    with Server(tmp_path) as srv:
+        _names(srv)
+        gen = _claim(srv, _token(ANN), placement="p")[1]["generation"]
+        mid = _send(srv, CAT, "@ann hello", token=_token(CAT))
+        s = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+        req = (
+            f"HEAD /a2a/inbox/stream?generation={gen} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{srv.port}\r\n"
+            f"Authorization: Bearer {_token(ANN)}\r\n\r\n"
+        )
+        s.sendall(req.encode())
+        try:
+            s.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        resp = b""
+        while b"\r\n\r\n" not in resp:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            resp += chunk
+        s.close()
+        assert b" 200 " in resp.split(b"\r\n", 1)[0]
+        assert b"content-type: text/event-stream" in resp.lower()
+        # give a wrongly-started stream a moment to hand over / settle
+        time.sleep(0.3)
+        _wake(srv)
+        time.sleep(0.2)
+        with srv.httpd.inbox_streams_lock:
+            assert ANN not in srv.httpd.inbox_streams
+        rows = _rows(srv, ANN)
+        handed = [(m, st, att) for (m, st, att, _pr) in rows if m == mid]
+        assert handed == [(mid, 0, 0)]  # still waiting, attempt 0
+        stream = _open(srv, gen, token=_token(ANN))
+        assert stream.answer() == 200
+        assert stream.got(mid, timeout=5)
+        assert stream.frames[0]["attempt"] == 1
+        stream.close()
+
+
+def test_readable_message_behind_unreadable_ones_arrives_quickly(tmp_path):
+    """(6) One readable message behind 450 unreadable ones arrives within 3 seconds."""
+    with Server(tmp_path) as srv:
+        _names(srv)
+        gen = _claim(srv, _token(ANN), placement="p")[1]["generation"]
+        cfg.set_acl("secret", read=["other"], data_dir=srv.dir)
+        db = sqlite3.connect(f"{srv.dir}/archive-index.db")
+        with db:
+            for i in range(450):
+                cur = db.execute(
+                    "INSERT INTO archive_index (timestamp, event_type, agent_name, app_id,"
+                    " summary, file_path, line_number, data_json) VALUES (?, 'a2a', 'cat',"
+                    " 'secret', '', 'x', 0, ?)",
+                    (1.0 + i, json.dumps({"from": CAT, "body": f"@ann secret {i}",
+                                          "thread": "secret"})),
+                )
+                mid = cur.lastrowid
+                db.execute(
+                    "INSERT OR IGNORE INTO a2a_delivery (agent_id, message_id, reason, created_at)"
+                    " VALUES (?, ?, 'mention', 1.0)",
+                    (ANN, mid),
+                )
+        db.close()
+        good = _send(srv, CAT, "@ann readable", token=_token(CAT))
+        stream = _open(srv, gen, token=_token(ANN))
+        assert stream.answer() == 200
+        assert stream.got(good, timeout=3.0), (
+            "readable message behind 450 unreadable ones did not arrive within 3s"
+        )
+        stream.close()
+
+
+def test_old_generation_after_first_check_gets_409_and_newer_stream_stays_open(tmp_path):
+    """(2) An old generation that passes the first check and then waits gets 409, and the newer stream stays open."""
+    with Server(tmp_path) as srv:
+        _names(srv)
+        old = _claim(srv, _token(ANN), placement="p")[1]["generation"]
+        calls = {"n": 0}
+        real_due = service.a2a_link_due
+
+        async def gated_due(agent_id, generation, *, data_dir=None):
+            calls["n"] += 1
+            if agent_id == ANN and generation == old and calls["n"] == 2:
+                # Simulate the window between first check and storing the entry:
+                # a newer claim takes over before the recheck runs.
+                await service.a2a_link_claim(
+                    ANN, "p2", takeover=True, data_dir=srv.dir
+                )
+            return await real_due(agent_id, generation, data_dir=data_dir)
+
+        orig_run = srv.httpd.service_loop.run
+
+        def run_wrap(coro):
+            name = getattr(getattr(coro, "cr_code", None), "co_name", "")
+            if name == "a2a_link_due":
+                cr = coro.cr_frame
+                args = cr.f_locals
+                coro.close()
+                return orig_run(
+                    gated_due(
+                        args["agent_id"], args["generation"], data_dir=args.get("data_dir")
+                    )
+                )
+            return orig_run(coro)
+
+        srv.httpd.service_loop.run = run_wrap
+
+        status, body = srv.get(
+            f"/a2a/inbox/stream?generation={old}", token=_token(ANN)
+        )
+        assert status == 409
+        assert body["error"] == "old_generation"
+
+        # The newer stream (claimed during the window) stays open.
+        new_gen = _claim(srv, _token(ANN), placement="p3", takeover=True)[1]["generation"]
+        stream = _open(srv, new_gen, token=_token(ANN))
+        assert stream.answer() == 200
+        good = _send(srv, CAT, "@ann hi", token=_token(CAT))
+        assert stream.got(good, timeout=5)
+        stream.close()
+
+
+def test_write_timeout_on_connection_ends_stream(tmp_path, monkeypatch):
+    """(4) With the timeout set to 1 second, a client that never reads is gone from inbox_streams within 5 seconds."""
+    with Server(tmp_path) as srv:
+        _names(srv)
+        gen = _claim(srv, _token(ANN), placement="p")[1]["generation"]
+        monkeypatch.setattr(http_server, "_STREAM_WRITE_TIMEOUT_SECONDS", 0.2, raising=False)
+        monkeypatch.setattr(http_server, "_STREAM_CHECK_SECONDS", 0.05, raising=False)
+
+        from http.server import BaseHTTPRequestHandler
+        orig_setup = BaseHTTPRequestHandler.setup
+
+        def tiny_sndbuf_setup(self):
+            orig_setup(self)
+            try:
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024)
+            except OSError:
+                pass
+
+        monkeypatch.setattr(BaseHTTPRequestHandler, "setup", tiny_sndbuf_setup)
+
+        s = socket.create_connection(("127.0.0.1", srv.port), timeout=10)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+        req = (
+            f"GET /a2a/inbox/stream?generation={gen} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{srv.port}\r\n"
+            f"Authorization: Bearer {_token(ANN)}\r\n"
+            f"Accept: text/event-stream\r\n\r\n"
+        )
+        s.sendall(req.encode())
+        # Read only headers; stop reading body so server writes block.
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        assert b"200" in buf.split(b"\r\n", 1)[0]
+        # Produce enough data to fill kernel buffers and force a blocking send.
+        deadline = time.monotonic() + 5.0
+        gone = False
+        while time.monotonic() < deadline:
+            with srv.httpd.inbox_streams_lock:
+                if ANN not in srv.httpd.inbox_streams:
+                    gone = True
+                    break
+            for _ in range(20):
+                _send(srv, CAT, "@ann " + ("z" * 12000), token=_token(CAT))
+            _wake(srv)
+            time.sleep(0.05)
+        s.close()
+        assert gone, "stream entry remained after client stopped reading"
+
+
+def test_nothing_to_hand_out_due_calls_stay_below_limit(tmp_path, monkeypatch):
+    """(6) With nothing to hand out, the number of a2a_link_due calls in 1 second stays below 5."""
+    with Server(tmp_path) as srv:
+        _names(srv)
+        gen = _claim(srv, _token(ANN), placement="p")[1]["generation"]
+        calls = {"n": 0}
+        real_due = service.a2a_link_due
+
+        async def counted_due(agent_id, generation, *, data_dir=None):
+            calls["n"] += 1
+            return await real_due(agent_id, generation, data_dir=data_dir)
+
+        orig_run = srv.httpd.service_loop.run
+
+        def run_wrap(coro):
+            name = getattr(getattr(coro, "cr_code", None), "co_name", "")
+            if name == "a2a_link_due":
+                cr = coro.cr_frame
+                args = cr.f_locals
+                coro.close()
+                return orig_run(
+                    counted_due(
+                        args["agent_id"], args["generation"], data_dir=args.get("data_dir")
+                    )
+                )
+            return orig_run(coro)
+
+        srv.httpd.service_loop.run = run_wrap
+        stream = _open(srv, gen, token=_token(ANN))
+        assert stream.answer() == 200
+        # Let the stream run with nothing to hand out.
+        calls["n"] = 0
+        time.sleep(1.0)
+        n = calls["n"]
+        stream.close()
+        assert n < 5, f"a2a_link_due called {n} times in 1s with nothing to hand out"
+
+
+@pytest.mark.parametrize("fault", [RuntimeError("locked store"), sqlite3.OperationalError("locked")])
+def test_a_fault_in_the_second_check_is_a_500_and_leaves_the_open_stream(tmp_path, monkeypatch, fault):
+    """(1, 2) Nothing is out yet, so the client gets an answer, and the stream that is open stays."""
+    with Server(tmp_path) as srv:
+        _names(srv)
+        gen = _claim(srv, _token(ANN), placement="p")[1]["generation"]
+        stream = _open(srv, gen, token=_token(ANN))
+        stream.idle()
+        before = srv.httpd.inbox_streams[ANN]
+        real_due = service.a2a_link_due
+        real_signal = service.a2a_write_signal
+        armed = {"on": False}
+
+        async def signal_then_arm(*, data_dir=None):
+            # Asked for once per request, between the first and the second check.
+            armed["on"] = True
+            return await real_signal(data_dir=data_dir)
+
+        async def flaky_due(agent_id, generation, *, data_dir=None):
+            if armed["on"]:
+                armed["on"] = False
+                raise fault
+            return await real_due(agent_id, generation, data_dir=data_dir)
+
+        monkeypatch.setattr(service, "a2a_write_signal", signal_then_arm)
+        monkeypatch.setattr(service, "a2a_link_due", flaky_due)
+        second = _open(srv, gen, token=_token(ANN))
+        assert second.answer(timeout=5.0) == 500
+        second.close()
+        assert srv.httpd.inbox_streams.get(ANN) is before
+        armed["on"] = False
+        good = _send(srv, CAT, "@ann still here", token=_token(CAT))
+        assert stream.got(good, timeout=5)
+        stream.close()
+
+
+def test_unreadable_mail_does_not_move_the_keepalive(tmp_path, monkeypatch):
+    """(6) Keepalives go by the clock only, also while unreadable mail comes in."""
+    monkeypatch.setattr(http_server, "_STREAM_CHECK_SECONDS", 1.0)
+    with Server(tmp_path) as srv:
+        _names(srv)
+        cfg.set_acl("closed", read=[BEN], data_dir=srv.dir)
+        gen = _claim(srv, _token(ANN), placement="p")[1]["generation"]
+        stream = _open(srv, gen, token=_token(ANN))
+        stream.idle()
+        start = stream._keepalives
+        end = time.monotonic() + 4.0
+        while time.monotonic() < end:  # one every 0.3 s, well inside the keepalive time
+            _send(srv, CAT, "@ann closed", thread="closed", token=_token(CAT))
+            time.sleep(0.3)
+        assert stream._keepalives - start >= 3
+        assert not stream.frames
         stream.close()

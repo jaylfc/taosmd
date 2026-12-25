@@ -163,7 +163,7 @@ Endpoints
 ``POST /a2a/link/heartbeat`` ``{"generation": int, "busy"?}``           -> ``{"ok": true}`` (the agent is the verified token ``sub``; 409 ``old_generation`` when the generation is not the link's)
 ``POST /a2a/inbox/{id}/state`` ``{"generation": int, "attempt": int, "state": str, "error"?}`` -> ``{"state": "<name>"}`` (``state`` is one of ``queued``, ``in_session``, ``handled``, ``attempt_failed``; the agent is the verified token ``sub``; 404 ``no_row`` when the id is not 1 to 18 ASCII digits or the agent has no row, 400 ``bad_state``, 409 ``old_attempt``/``old_generation``)
 ``GET  /a2a/inbox/unhandled`` ``?consumer=&limit=``                     -> ``{"messages": [...]}`` (composed query: mentions past cursor minus acks; never lists inform or done mail, which needs no answer)
-``GET  /a2a/inbox/stream`` ``?generation=<int>``                       -> SSE stream (text/event-stream) of ONE agent's own mail, oldest first: each frame has the message id on its ``id:`` line and the envelope plus ``attempt``, ``possible_repeat``, ``generation`` on its ``data:`` line. The agent is the verified token ``sub``; 401 without an identity, 400 for a parameter that is not ``generation``, a missing or bad one, or a forwarding server; 409 ``old_generation`` when the generation is not the link's. One stream per agent: a new claim ends the old one. ``Last-Event-ID`` is ignored; the rows are the position.
+``GET  /a2a/inbox/stream`` ``?generation=<int>``                       -> SSE stream (text/event-stream) of ONE agent's own mail, oldest first: each frame has the message id on its ``id:`` line and the envelope plus ``attempt``, ``possible_repeat``, ``generation`` on its ``data:`` line. The agent is the verified token ``sub``; 401 without an identity, 400 for a parameter that is not ``generation``, a missing or bad one, or a forwarding server; 403 for a missing ``a2a_receive`` grant in enforce mode; 409 ``old_generation`` when the generation is not the link's. ``HEAD`` returns the headers only. One stream per agent: a new claim ends the old one. ``Last-Event-ID`` is ignored; the rows are the position.
 ``GET  /a2a/stream``       ``?thread=&since=&after_id=``   -> SSE stream (text/event-stream), sent as messages are written; each frame has the message id on its ``id:`` line; resume with ``after_id=`` or the ``Last-Event-ID`` header; ``since`` is an epoch timestamp in seconds, not a message id; values below 1e9 return 400
 ``GET  /a2a/threads``      ``?principal=``                  -> ``{"threads": [...]}`` thread list for the principal, ordered by latest activity desc; each entry has ``thread``, ``kind``, ``participants``, ``last_message: {id, ts, from, body_preview}`` (see notes below)
 ``GET  /a2a/threads/{thread}/messages`` ``?before=&after=&limit=`` -> ``{"thread", "messages": [...]}`` cursor-paginated message envelope, oldest-first
@@ -404,6 +404,9 @@ _CURSOR_MAX_DIGITS = 4300
 # How long an open /a2a/stream waits before it looks for itself. Messages of
 # this process wake it at once; this is for messages another process wrote.
 _STREAM_CHECK_SECONDS = 5.0
+# Write timeout for the inbox stream connection. A timed-out write ends the
+# stream quietly, like a client that went away.
+_STREAM_WRITE_TIMEOUT_SECONDS = 30.0
 
 # How long an open /a2a/inbox/stream waits between re-checks of the caller's
 # identity (tsk-tsktju). The stream re-resolves the token on its own request
@@ -3566,8 +3569,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             its own _send_json), False when a refusal was written or raised.
             The refusals here are 401 without an identity, 400 for a parameter
             that is not ``generation``, a missing or bad one, or a forwarding
-            server, and 409 ``old_generation`` when the generation is not the
-            link's. ``Last-Event-ID`` is ignored: the rows are the position.
+            server, 403 for a missing ``a2a_receive`` grant in enforce mode, and
+            409 ``old_generation`` when the generation is not the link's.
+            ``Last-Event-ID`` is ignored: the rows are the position.
 
             One stream per agent: a dict ``{agent_id: entry}`` on the server.
             A new stream puts its own entry in and bumps the write signal, so
@@ -3627,31 +3631,61 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 self._send_json(exc.status, {"error": exc.code})
                 return False
 
-            entry = object()
-            with inbox_streams_lock:
-                inbox_streams[agent] = entry
+            # Get the write signal before the entry goes into inbox_streams, so a
+            # failed setup never leaves a signal-less entry behind.
             signal = runner.run(service.a2a_write_signal(data_dir=data_dir))
             if signal is None:
                 # The forwarding gate above already passed, so this cannot
                 # happen; end defensively rather than run without a signal.
-                with inbox_streams_lock:
-                    if inbox_streams.get(agent) is entry:
-                        del inbox_streams[agent]
                 return True
-            signal.bump()  # wake an old stream of this agent at once
 
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "keep-alive")
-            self.end_headers()
-            # The stream ends by closing the connection, so the request thread
-            # must not loop back for another request on it.
-            self.close_connection = True
+            # HEAD answers with the headers only: no entry in the dict, no
+            # hand-over, no wake of another stream.
+            if self.command == "HEAD":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                return True
 
-            last_token_check = time.monotonic()
-            last_keepalive = time.monotonic()
+            entry = object()
+            answered = False  # True once an answer has begun
             try:
+                refused = None
+                with inbox_streams_lock:
+                    # Ask once more right before storing the entry, so a request
+                    # with an old generation cannot take the place of a newer
+                    # stream. The service loop never takes this lock.
+                    try:
+                        runner.run(
+                            service.a2a_link_due(agent, generation, data_dir=data_dir)
+                        )
+                    except a2a_link.LinkRefused as exc:
+                        refused = exc
+                    else:
+                        inbox_streams[agent] = entry
+                if refused is not None:
+                    # Written outside the lock: a slow client must not hold up
+                    # the streams of other agents.
+                    answered = True
+                    self._send_json(refused.status, {"error": refused.code})
+                    return False
+                signal.bump()  # wake an old stream of this agent at once
+
+                self.connection.settimeout(_STREAM_WRITE_TIMEOUT_SECONDS)
+                answered = True
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                # The stream ends by closing the connection, so the request thread
+                # must not loop back for another request on it.
+                self.close_connection = True
+
+                last_token_check = time.monotonic()
+                last_keepalive = time.monotonic()
                 while True:
                     # 1. End when the entry in the dict is not mine.
                     with inbox_streams_lock:
@@ -3685,6 +3719,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     except a2a_link.LinkRefused:
                         return True
                     sent = False
+                    deferred_unreadable = False
                     if ids:
                         # 5. Envelopes, then the read gate on this thread and
                         # outside any transaction, then hand over. The channel
@@ -3704,6 +3739,12 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                             if kept:
                                 readable.append(mid)
                         unreadable = [mid for mid in ids if mid not in readable]
+                        deferred_unreadable = bool(unreadable)
+                        # The entry must still be mine right before hand-over.
+                        # This narrows the gap, it does not close it.
+                        with inbox_streams_lock:
+                            if inbox_streams.get(agent) is not entry:
+                                return True
                         try:
                             handed = runner.run(
                                 service.a2a_link_hand_over(
@@ -3735,7 +3776,15 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                         self.wfile.flush()
                         sent = True
                     # 8. When nothing was sent, wait for a write or the clock.
+                    # A batch that deferred only unreadable messages asks for the
+                    # next batch at once; a batch that handed out nothing and
+                    # deferred nothing must still wait, so the loop never spins.
                     if not sent:
+                        if deferred_unreadable:
+                            # last_keepalive stays as it is: a keepalive that
+                            # came later would show that mail this agent may
+                            # not read was written.
+                            continue
                         quiet = time.monotonic() - last_keepalive
                         wait = max(0.0, _STREAM_CHECK_SECONDS - quiet)
                         wait = min(wait, _LINK_TOKEN_CHECK_SECONDS - (time.monotonic() - last_token_check))
@@ -3743,8 +3792,12 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     else:
                         last_keepalive = time.monotonic()
             except (BrokenPipeError, ConnectionResetError, OSError):
+                if not answered:
+                    raise
                 return True  # the client went away; end quietly
             except Exception:  # noqa: BLE001 - the 200 is out: log and end
+                if not answered:
+                    raise  # nothing is out yet: the router answers 500
                 # Anything else (a locked store, a service fault) must not go
                 # up to the router, which would write a second answer into the
                 # open stream. Log it and end the stream.
