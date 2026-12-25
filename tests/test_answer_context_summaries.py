@@ -186,7 +186,7 @@ def test_budget_quarter_and_no_cut_and_total(data_dir):
         assert out["tokens_used"] <= budget
         assert out["sessions_included"] == 0
         if out["summaries_included"]:
-            lines = [l for l in out["context"].splitlines() if l.startswith("<")]
+            lines = [l for l in out["context"].splitlines() if "[session " in l]
             for row in out["summaries_included"]:
                 assert any(row["session_id"] in l for l in lines)
             sidx = out["context"].find("Summaries of earlier sessions")
@@ -200,6 +200,78 @@ def test_budget_quarter_and_no_cut_and_total(data_dir):
                 assert "detail" in matching[0]
 
 
+TURNS = [
+    ("s1", "2023/05/20 (Sat) 02:21", "orchids need light in the morning " * 6),
+    ("s2", "2023/05/22 (Mon) 09:00", "the orchids were watered on monday " * 6),
+    ("s3", "2023/06/01 (Thu) 18:30", "new orchids came with the post " * 6),
+]
+
+
+def _ingest_turns(data_dir):
+    for sid, date, text in TURNS:
+        asyncio.run(taosmd.ingest(
+            [{"role": "user", "content": text, "session_id": sid, "turn_index": 0,
+              "session_date": date}], agent="a", data_dir=data_dir))
+
+
+def _ask(data_dir, budget):
+    return asyncio.run(taosmd.answer_context(
+        "orchids", agent="a", data_dir=data_dir, budget_tokens=budget, now=NOW))
+
+
+def test_block_stands_between_the_date_and_the_sessions(data_dir):
+    _ingest_turns(data_dir)
+    _insert_crystal(data_dir)
+    off = _ask(data_dir, 4000)
+    cfg.set_control("answer_summaries", True, data_dir=data_dir)
+    on = _ask(data_dir, 4000)
+
+    head, sessions = off["context"].split("\n\n", 1)
+    block = ("Summaries of earlier sessions (written by a model, the turns below count more)\n"
+             "2023-05-20 (Sat) [session s-old]: User keeps orchids in the greenhouse.")
+    assert off["sessions_included"] == 3
+    assert on["context"] == f"{head}\n\n{block}\n\n{sessions}"
+    # Only the text and its size change, and the one new key.
+    assert on.pop("summaries_included") == [
+        {"id": "c1", "session_id": "s-old", "agent": "a", "date": "2023-05-20 (Sat)"}]
+    for key in ("context", "tokens_used"):
+        on.pop(key)
+        off.pop(key)
+    assert on == off
+
+
+def test_total_stays_within_the_budget_beside_real_sessions(data_dir):
+    from taosmd.answer_context import estimate_tokens
+    _ingest_turns(data_dir)
+    for i in range(5):
+        _insert_crystal(data_dir, crystal_id=f"c{i}", session_id=f"old{i}",
+                        narrative=f"orchids {i} " + "detail " * (5 + 10 * i))
+    cfg.set_control("answer_summaries", True, data_dir=data_dir)
+    seen = set()
+    for budget in range(0, 700, 7):
+        out = _ask(data_dir, budget)
+        assert estimate_tokens(out["context"]) == out["tokens_used"] <= budget
+        assert ("Summaries of" in out["context"]) == bool(out["summaries_included"])
+        assert out["sessions_included"] + out["sessions_dropped"] == 3
+        seen.add((bool(out["summaries_included"]), out["sessions_included"]))
+    assert {(False, 0), (True, 3)} <= seen
+
+
+def test_an_error_costs_the_summaries_not_the_answer(data_dir, monkeypatch, caplog):
+    _ingest_turns(data_dir)
+    _insert_crystal(data_dir)
+    off = _ask(data_dir, 4000)
+    cfg.set_control("answer_summaries", True, data_dir=data_dir)
+
+    async def boom(self, *a, **k):
+        raise sqlite3.OperationalError("broken")
+    monkeypatch.setattr("taosmd.crystallize.CrystalStore.search_words", boom)
+    on = _ask(data_dir, 4000)
+    assert on.pop("summaries_included") == []
+    assert on == off
+    assert sum("session summaries could not be read" in r.message for r in caplog.records) == 1
+
+
 def test_no_crystals_db_no_file_created(data_dir):
     cfg.set_control("answer_summaries", True, data_dir=data_dir)
     db = Path(data_dir) / "crystals.db"
@@ -211,62 +283,6 @@ def test_no_crystals_db_no_file_created(data_dir):
     # also check sidecar files
     assert not Path(str(db) + "-wal").exists()
     assert not Path(str(db) + "-shm").exists()
-
-
-class _FakeSessionCatalog:
-    def __init__(self, *a, **k):
-        self._sessions = [
-            {"id": 1, "agent_name": "a", "start_line": 1, "end_line": 2,
-             "topic": "t", "description": "d", "importance": "low", "outcome": "o"},
-        ]
-
-    async def init(self):
-        return None
-
-    async def close(self):
-        return None
-
-    def split_day(self, date, force=False):
-        return {"sessions_created": 1}
-
-    async def lookup_date(self, date, agent_name=None):
-        return list(self._sessions)
-
-    async def get_session_context(self, sid, agent_name=None):
-        return {
-            "archive_lines": [
-                json.dumps({"summary": "no timestamp here", "data": {"content": "hello"}}),
-                json.dumps({"summary": "has timestamp", "data": {"content": "world"}, "timestamp": 1700000000.0}),
-            ]
-        }
-
-    async def enrich_session(self, *a, **k):
-        return None
-
-    def mark_enriched(self, *a, **k):
-        return None
-
-    def update_crystal_id(self, *a, **k):
-        return None
-
-
-class _FakeCrystalStore:
-    last_instance = None
-
-    def __init__(self, db_path=None):
-        self.db_path = db_path
-        self.calls = []
-        _FakeCrystalStore.last_instance = self
-
-    async def init(self):
-        return None
-
-    async def close(self):
-        return None
-
-    async def crystallize(self, **kw):
-        self.calls.append(kw)
-        return {"id": "x"}
 
 
 class _FakeKG:
@@ -317,9 +333,6 @@ def test_red_catalog_pipeline_no_timestamp_not_fabricated(monkeypatch, tmp_path)
     async def fake_llm(self, conversation, llm_url, model, llm_backend, data_dir=None):
         return ("narrative", [], [], [])
     monkeypatch.setattr(cp_mod.CrystalStore, "_llm_crystallize", fake_llm, raising=False)
-
-    from taosmd.crystallize import CrystalStore as RealCrystalStore
-    monkeypatch.setattr(cp_mod, "CrystalStore", RealCrystalStore)
 
     crystals_db = tmp_path / "crystals.db"
     p = cp_mod.CatalogPipeline(

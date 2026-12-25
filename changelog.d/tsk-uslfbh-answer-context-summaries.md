@@ -1,6 +1,25 @@
-- `answer_context` can include a session-summaries block when `controls.answer_summaries` is on (default off). The block is placed after the date header and before session turns, uses at most a quarter of the token budget, and never cuts a summary mid-way. Summaries are selected by CrystalStore word search for the same agent scope; project-scoped and collection-only requests do not include summaries. Summaries made by the nightly run carry no agent yet and are therefore not shown. (`tsk-uslfbh`)
+### Added
 
-Switch on: set `controls.answer_summaries` to `true` in config (`taosmd config` / controls API) or persist it via `taosmd.config.set_control("answer_summaries", True, data_dir=...)`.
-Switch off: set `controls.answer_summaries` to `false` (default). When off, `answer_context` does not read `crystals.db` and its result is unchanged (no `summaries_included` key).
+- `answer_context` can offer summaries of earlier sessions to the reader, with
+  the new control `answer_summaries` (off by default until it is measured). An
+  answer that stands only in a summary could not be found this way before.
+  When it is on, a block `Summaries of earlier sessions` stands after the
+  current date and before the sessions, one line per summary with the date of
+  its session (`date unknown` when it has none). The block takes at most a
+  quarter of the budget, a summary is never cut, and the total never exceeds
+  the budget. The result lists what was used in `summaries_included`.
+  - Switch on: `POST /controls` with `{"answer_summaries": true}`, or
+    `taosmd.config.set_control("answer_summaries", True)`. Switch off: the same
+    with `false`. Both work from the next question on.
+  - Off: `crystals.db` is not read and the result is the same as before, key
+    for key.
+  - Limits: summaries are written by a model and can be wrong or old. None are
+    shown for a request with `project` or `collections_only`. Summaries made by
+    the nightly run carry no agent yet and are therefore not shown. When the
+    summaries cannot be read, the answer comes without them and a warning is
+    logged.
 
-Limits: summaries are model-written and may be wrong or stale (turns count more). No summaries for `project` or `collections_only` requests. If summary loading fails, answer context is returned without summaries and a warning is logged.
+### Fixed
+
+- The nightly run gave a session event without a time the present time. The
+  time is now left out, so a summary never gets a made-up session date.

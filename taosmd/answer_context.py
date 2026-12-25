@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import api as _api
+from . import config as _config
 
 logger = logging.getLogger(__name__)
 
@@ -334,13 +335,7 @@ def _turn_from_hit(hit: dict) -> _Turn:
 
 def _summary_date(value) -> str:
     dt = _to_datetime(value)
-    if dt is None:
-        return "date unknown"
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    else:
-        dt = dt.astimezone(timezone.utc)
-    return _fmt_date(dt)
+    return _fmt_date(dt) if dt else "date unknown"
 
 
 def _render_oneline(value) -> str:
@@ -356,7 +351,7 @@ def _summaries_block(crystals: list[dict]) -> _Block:
         sid = _render_oneline(c.get("session_id"))
         narrative = _render_oneline(c.get("narrative"))
         date = _summary_date(c.get("session_start"))
-        lines.append(f"<{date}> [session {sid}]: {narrative}")
+        lines.append(f"{date} [session {sid}]: {narrative}")
     b = _Block(-1)
     b.kind = "summaries"
     b.fixed_text = "\n".join(lines)
@@ -364,39 +359,31 @@ def _summaries_block(crystals: list[dict]) -> _Block:
 
 
 async def _load_answer_summaries(query, *, agent, project, also_include, collections,
-                                 collections_only, data_dir) -> tuple[list[dict], bool]:
-    """Return (rows, enabled). enabled is True only when the setting is on."""
+                                 collections_only, data_dir) -> list[dict]:
+    """The best summaries this request may read. An error costs the summaries,
+    never the answer."""
+    # A summary does not know its project, and is not part of a collection.
     if project or collections_only:
-        # setting may be on; but spec says no summaries when project/collections_only.
-        # Still need to know if setting is on? "only present when the setting is on".
-        from taosmd import config as _config  # noqa: PLC0415
-        enabled = bool(_config.get_controls(data_dir).get("answer_summaries", False))
-        return [], enabled
-    from taosmd import config as _config  # noqa: PLC0415
-    controls = _config.get_controls(data_dir)
-    if not controls.get("answer_summaries", False):
-        return [], False
-    db_path = Path(_api._resolve_data_dir(data_dir)) / "crystals.db"
+        return []
+    db_path = Path(data_dir) / "crystals.db"
     if not db_path.exists():
-        return [], True
-    search_agents = _api._resolve_search_agents(
-        agent, project, also_include, collections, collections_only, data_dir)
-    if search_agents is None:
-        return [], True
+        return []
     from .crystallize import CrystalStore  # noqa: PLC0415
-    cs = CrystalStore(db_path=db_path)
     try:
-        await cs.init()
-        rows = await cs.search_words(query, limit=5, agents=search_agents)
-    finally:
-        await cs.close()
-    out = []
-    for row in rows:
-        narrative = row.get("narrative")
-        if not isinstance(narrative, str) or not narrative.strip():
-            continue
-        out.append(row)
-    return out, True
+        agents = _api._resolve_search_agents(
+            agent, project, also_include, collections, collections_only, data_dir)
+        if agents is None:
+            return []
+        store = CrystalStore(db_path=db_path)
+        try:
+            await store.init()
+            rows = await store.search_words(query, limit=5, agents=agents)
+        finally:
+            await store.close()
+    except Exception:
+        logger.warning("answer_context: session summaries could not be read", exc_info=True)
+        return []
+    return [r for r in rows if (r.get("narrative") or "").strip()]
 
 
 @_api._holds_stores
@@ -463,6 +450,12 @@ async def answer_context(
     every candidate turn left out (a trimmed session appears there with just its
     lost turns).
 
+    With the control ``answer_summaries`` on, a block of session summaries of the
+    same agents stands before the sessions. It takes at most a quarter of the
+    budget, holds whole summaries only, and is listed in ``summaries_included``
+    (``{"id", "session_id", "agent", "date"}``), not in ``included`` or the session
+    counts. Never with ``project`` or ``collections_only``.
+
     Returns ``{"context", "guidance", "sessions_included", "sessions_trimmed",
     "sessions_dropped", "hits_total", "tokens_used", "budget_available", "expanded", "included",
     "dropped"}``. ``included`` (in context order) and ``dropped`` (in rank order)
@@ -495,23 +488,11 @@ async def answer_context(
     # Once, so that search and the session read below use the same stores.
     data_dir = _api._resolve_data_dir(data_dir)
 
-    summaries: list[dict] = []
-    summaries_enabled = False
-    try:
-        summaries, summaries_enabled = await _load_answer_summaries(
-            query,
-            agent=agent,
-            project=project,
-            also_include=also_include,
-            collections=collections,
-            collections_only=collections_only,
-            data_dir=data_dir,
-        )
-    except Exception:
-        logger.warning("answer_context: failed to load session summaries", exc_info=True)
-        from taosmd import config as _config  # noqa: PLC0415
-        summaries_enabled = bool(_config.get_controls(data_dir).get("answer_summaries", False))
-        summaries = []
+    summaries_enabled = bool(_config.get_controls(data_dir).get("answer_summaries", False))
+    summaries = await _load_answer_summaries(
+        query, agent=agent, project=project, also_include=also_include,
+        collections=collections, collections_only=collections_only, data_dir=data_dir,
+    ) if summaries_enabled else []
 
     hits = await _api.search(
         query,
