@@ -13,12 +13,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import _db
+from . import migrations
 
 if TYPE_CHECKING:
     from .knowledge_graph import TemporalKnowledgeGraph
@@ -37,6 +39,7 @@ CREATE TABLE IF NOT EXISTS crystals (
     turn_count INTEGER NOT NULL DEFAULT 0,
     duration_seconds REAL NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
+    session_start REAL,
     catalog_session_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_crystals_session ON crystals(session_id);
@@ -73,6 +76,7 @@ class CrystalStore:
         self._conn.row_factory = sqlite3.Row
         _db.run_schema(self._conn, SCHEMA)
         self._conn.commit()
+        migrations.migrate(self._conn, "crystals")
 
     async def close(self) -> None:
         if self._conn:
@@ -157,6 +161,14 @@ class CrystalStore:
         start_time = turns[0].get("timestamp", time.time())
         end_time = turns[-1].get("timestamp", time.time())
 
+        numeric_timestamps = [
+            turn.get("timestamp")
+            for turn in turns
+            if isinstance(turn.get("timestamp"), (int, float))
+            and not isinstance(turn.get("timestamp"), bool)
+        ]
+        session_start = min(numeric_timestamps) if numeric_timestamps else None
+
         # LLM crystallization
         narrative, outcomes, lessons, files = await self._llm_crystallize(
             conversation, llm_url, model, llm_backend, data_dir=data_dir
@@ -168,11 +180,12 @@ class CrystalStore:
         self._conn.execute(
             """INSERT OR REPLACE INTO crystals
                (id, session_id, agent_name, narrative, outcomes, lessons,
-                files_affected, turn_count, duration_seconds, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                files_affected, turn_count, duration_seconds, created_at,
+                session_start)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (crystal_id, session_id, agent_name, narrative,
              json.dumps(outcomes), json.dumps(lessons), json.dumps(files),
-             len(turns), end_time - start_time, now),
+             len(turns), end_time - start_time, now, session_start),
         )
 
         # FTS index
@@ -321,6 +334,46 @@ If no lessons or files, write "none" for that section."""
                 (f"%{query}%", limit),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    async def search_words(
+        self, query: str, limit: int = 10, agents: list[str] | None = None
+    ) -> list[dict]:
+        """Search crystals by the words of a question.
+
+        Each word character run of the question becomes one FTS5 term; repeats
+        and words shorter than three characters are dropped, each term is quoted
+        as an FTS5 string, and the terms are joined with OR. Results are ordered
+        by FTS rank. With no words left this returns ``[]`` without running a
+        query. ``agents`` restricts rows to those agent names (filtered in SQL
+        before LIMIT); ``None`` means no filter.
+        """
+        words = re.findall(r"\w+", query)
+        seen: set[str] = set()
+        terms: list[str] = []
+        for word in words:
+            if len(word) < 3 or word in seen:
+                continue
+            seen.add(word)
+            terms.append(word)
+        if not terms:
+            return []
+        if agents is not None:
+            if not agents:
+                return []
+            placeholders = ", ".join("?" for _ in agents)
+            agent_filter = f"AND agent_name IN ({placeholders})"
+            params = [ " OR ".join(f'"{term}"' for term in terms), *agents, limit ]
+        else:
+            agent_filter = ""
+            params = [" OR ".join(f'"{term}"' for term in terms), limit]
+        rows = self._conn.execute(
+            f"""SELECT c.* FROM crystals_fts f
+               JOIN crystals c ON c.rowid = f.rowid
+               WHERE crystals_fts MATCH ? {agent_filter}
+               ORDER BY rank LIMIT ?""",
+            params,
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     async def get_session(self, session_id: str) -> dict | None:
         """Get crystal for a specific session."""

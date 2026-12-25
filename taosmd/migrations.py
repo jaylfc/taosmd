@@ -309,6 +309,30 @@ _VECTOR_MEMORY: tuple[Migration, ...] = (
 )
 
 
+# --- crystals.db --------------------------------------------------------
+
+def _crystals_baseline(conn: sqlite3.Connection) -> None:
+    from taosmd.crystallize import SCHEMA  # noqa: PLC0415
+
+    exec_script(conn, SCHEMA)
+
+
+def _crystals_session_start(conn: sqlite3.Connection) -> None:
+    add_column(conn, "crystals", "session_start", "REAL")
+
+
+_CRYSTALS: tuple[Migration, ...] = (
+    Migration(
+        1, "crystals_baseline", _crystals_baseline,
+        lambda c: table_exists(c, "crystals"),
+    ),
+    Migration(
+        2, "crystals_session_start", _crystals_session_start,
+        lambda c: has_column(c, "crystals", "session_start"),
+    ),
+)
+
+
 # --- a2a-receipts.db ----------------------------------------------------
 
 def _a2a_receipts_baseline(conn: sqlite3.Connection) -> None:
@@ -468,6 +492,7 @@ REGISTRY: dict[str, tuple[Migration, ...]] = {
     "archive_index": _ARCHIVE_INDEX,
     "claims": _CLAIMS,
     "collections": _COLLECTIONS,
+    "crystals": _CRYSTALS,
     "knowledge_graph": _KNOWLEDGE_GRAPH,
     "session_catalog": _SESSION_CATALOG,
     "vector_memory": _VECTOR_MEMORY,
@@ -507,6 +532,7 @@ DB_FILES: dict[str, str] = {
     "archive_index": "archive-index.db",
     "claims": "claims.db",
     "collections": "collections.db",
+    "crystals": "crystals.db",
     "knowledge_graph": "knowledge-graph.db",
     "session_catalog": "session-catalog.db",
     "vector_memory": "vector-memory.db",
