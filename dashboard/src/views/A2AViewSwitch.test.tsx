@@ -137,5 +137,6 @@ describe("MessageThread channel switch", () => {
     await act(async () => {});
 
     expect(FakeEventSource.instances).toHaveLength(0);
+    expect(getMessagesMock).toHaveBeenCalledTimes(1);
   });
 });
