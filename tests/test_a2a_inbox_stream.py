@@ -921,6 +921,28 @@ def test_rename_both_names_deleted_message_missing(tmp_path, monkeypatch):
         stream.close()
 
 
+@pytest.mark.parametrize("deleted, arrives", [(("old", "mid"), True), (("new",), False)])
+def test_renamed_twice_the_last_name_decides(tmp_path, monkeypatch, deleted, arrives):
+    """old -> mid -> new: only deleting `new` keeps the message back, and it is put off, not offered again at once."""
+    with Server(tmp_path) as srv:
+        _names(srv)
+        gen = _claim(srv, _token(ANN), placement="p")[1]["generation"]
+        mid = _send(srv, CAT, "@ann twice", thread="old", token=_token(CAT))
+        for frm, to in (("old", "mid"), ("mid", "new")):
+            assert _admin_post(srv, "/a2a/admin/rename-channel", {"from": frm, "to": to})[0] == 200
+        for name in deleted:
+            assert _admin_post(srv, "/a2a/admin/delete-channel", {"channel": name})[0] == 200
+        visible = _send(srv, CAT, "@ann visible", token=_token(CAT))
+        stream = _open(srv, gen, token=_token(ANN))
+        assert stream.answer() == 200
+        assert stream.got(visible, timeout=5)
+        time.sleep(0.5)
+        assert (mid in stream.arrived) is arrives
+        if not arrives:
+            assert srv.httpd.service_loop.run(service.a2a_link_due(ANN, gen, data_dir=srv.dir)) == []
+        stream.close()
+
+
 def test_rename_delete_supersede_hidden_message_missing(tmp_path, monkeypatch):
     """renamed, old name deleted, and the message hidden with supersede-message: does not arrive."""
     with Server(tmp_path) as srv:

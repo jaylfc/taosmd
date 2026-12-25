@@ -331,3 +331,33 @@ def test_http_restriction_counts_for_every_name_of_a_cycle(http_srv):
         status, raw = _call("GET", f"{base}{path}", token=_token(CAROL))
         assert status in (200, 403), raw
         assert ALICE not in raw and CANARY_A not in raw, path
+
+
+# ---------------------------------------------------------------------------
+# Delivery: the same rule for mail
+# ---------------------------------------------------------------------------
+
+
+def test_delivery_judges_a_renamed_channel_by_its_last_name(tmp_path):
+    from taosmd.a2a_delivery import Threads
+
+    admin = A2AAdminState(tmp_path)
+    admin.add_alias("a", "b")
+    admin.add_alias("b", "c")
+    admin.delete_channel("a")
+    admin.delete_channel("b")
+    assert [Threads(tmp_path).is_hidden(n) for n in "abc"] == [False] * 3
+    admin.delete_channel("c")
+    assert [Threads(tmp_path).is_hidden(n) for n in "abc"] == [True] * 3
+
+
+def test_delivery_gives_a_cycle_one_name(tmp_path):
+    from taosmd.a2a_delivery import Threads
+
+    admin = A2AAdminState(tmp_path)
+    admin.add_alias("a", "b")
+    admin.add_alias("b", "a")
+    assert [sorted(Threads(tmp_path).names(n)) for n in "ab"] == [["a", "b"]] * 2
+    assert [Threads(tmp_path).names(n)[0] for n in "ab"] == ["a", "a"]
+    admin.delete_channel("a")
+    assert [Threads(tmp_path).is_hidden(n) for n in "ab"] == [True, True]
