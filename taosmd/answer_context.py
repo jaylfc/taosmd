@@ -336,6 +336,10 @@ def _summary_date(value) -> str:
     dt = _to_datetime(value)
     if dt is None:
         return "date unknown"
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
     return _fmt_date(dt)
 
 
@@ -386,8 +390,13 @@ async def _load_answer_summaries(query, *, agent, project, also_include, collect
         rows = await cs.search_words(query, limit=5, agents=search_agents)
     finally:
         await cs.close()
-    return rows, True
-
+    out = []
+    for row in rows:
+        narrative = row.get("narrative")
+        if not isinstance(narrative, str) or not narrative.strip():
+            continue
+        out.append(row)
+    return out, True
 
 
 @_api._holds_stores
