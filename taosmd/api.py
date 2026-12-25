@@ -292,6 +292,7 @@ async def _open_stores(resolved: str) -> dict:
         onnx_path=onnx_path or "",
         late_interaction=bool(vm_cfg.get("late_interaction", False)),
         colbert_model=vm_cfg.get("colbert_model", "") or "",
+        long_text_pieces=bool(vm_cfg.get("long_text_pieces", False)),
         data_dir=str(path),
         # Nothing about the vectors may stop archiving: the store then
         # opens with vectors off rather than raising.

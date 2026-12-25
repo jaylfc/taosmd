@@ -132,6 +132,18 @@ CONTROLS: dict[str, Control] = {
         description="Store 1 bit per dimension instead of full-precision floats.",
         benchmarks_anchor="binary-embedding-quantization--recall-neutral-ships-as-an-sbc-footprint-option",
     ),
+    "long_text_pieces": Control(
+        id="long_text_pieces", label="Long-text piece search",
+        category="quality", scope="store", type="bool",
+        config_key="vector_memory.long_text_pieces", default=False,
+        cost="re-index to apply; extra embed calls and extra rows for long messages",
+        pros="finds a long message by any of its pieces, not only by its first 512 characters",
+        cons="store-level: pieces are written at ingest, so switching needs taosmd reindex; "
+             "a long message costs several embed calls and extra storage rows",
+        description="Score a long message by its later pieces too, so a match anywhere in the "
+                    "message can win, not only in the first 512 characters.",
+        benchmarks_anchor="",
+    ),
     "self_verify": Control(
         id="self_verify", label="Answer self-verification (consumer-side)",
         category="quality", scope="consumer", type="bool",

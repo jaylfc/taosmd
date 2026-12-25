@@ -1418,6 +1418,28 @@ class VectorMemory:
                 self._note_bad_row(ids[i], f"wrong length {n} (store dimension {dim})")
         return keep
 
+    def _read_pieces(self, ids: list[int]) -> list[tuple[int, int, int, str]]:
+        """Read every piece of the given row ids in ONE query (never one per row).
+
+        Returns (row_id, start_at, end_at, embedding) tuples. Only rows the
+        caller passes in are read, so a piece of a superseded or scoped-out
+        message is never scored or returned.
+        """
+        out: list[tuple[int, int, int, str]] = []
+        if not ids or not self._pieces_enabled():
+            return out
+        chunk = 500
+        for i in range(0, len(ids), chunk):
+            part = ids[i:i + chunk]
+            placeholders = ",".join("?" * len(part))
+            for row in self._conn.execute(
+                "SELECT row_id, start_at, end_at, embedding FROM vector_pieces "
+                f"WHERE row_id IN ({placeholders})",
+                part,
+            ):
+                out.append((row["row_id"], row["start_at"], row["end_at"], row["embedding"]))
+        return out
+
     def _embedder_identity(self) -> str:
         """A stable name for the embedding model, machine-path independent.
 
@@ -3378,6 +3400,74 @@ class VectorMemory:
                 # Dot product = cosine similarity (both normalised)
                 similarities = emb_norms @ query_norm
 
+            # Long-text pieces: score every piece of every active row in one
+            # query (never one per row), exactly like its row, and for each
+            # message keep the highest of the row score and its piece scores.
+            # Only rows from _load_active_rows are in `ids`, so a piece of a
+            # superseded or scoped-out message is never scored or returned.
+            matched_span_at: dict[int, list[int]] = {}
+            if self._pieces_enabled() and ids:
+                index_of = {row_id: i for i, row_id in enumerate(ids)}
+                dim = len(query_emb)
+                for row_id, start, end, raw in self._read_pieces(ids):
+                    i = index_of.get(row_id)
+                    if i is None:
+                        continue
+                    if self.binary_quant:
+                        try:
+                            piece_bits = np.frombuffer(
+                                base64.b64decode(raw, validate=True), dtype=np.uint8
+                            )
+                        except (base64.binascii.Error, ValueError):
+                            self._note_bad_row(row_id, f"piece {start}-{end}: bad base64")
+                            continue
+                        if piece_bits.size != query_bits.size:
+                            self._note_bad_row(
+                                row_id, f"piece {start}-{end}: wrong length {piece_bits.size}"
+                            )
+                            continue
+                        sim = float(
+                            1.0
+                            - int(np.unpackbits(np.bitwise_xor(piece_bits, query_bits)).sum())
+                            / dim
+                        )
+                    elif self.late_interaction:
+                        try:
+                            blob = base64.b64decode(raw, validate=True)
+                        except (base64.binascii.Error, ValueError):
+                            self._note_bad_row(row_id, f"piece {start}-{end}: bad base64")
+                            continue
+                        if not blob or len(blob) % (self._token_dim * 2):
+                            self._note_bad_row(
+                                row_id, f"piece {start}-{end}: wrong length {len(blob)}"
+                            )
+                            continue
+                        mat = (
+                            np.frombuffer(blob, dtype=np.float16)
+                            .reshape(-1, self._token_dim)
+                            .astype(np.float32)
+                        )
+                        if mat.size == 0 or mat.shape[1] != qmat.shape[1]:
+                            self._note_bad_row(
+                                row_id, f"piece {start}-{end}: wrong width {mat.shape}"
+                            )
+                            continue
+                        sim = float((qmat @ mat.T).max(axis=1).mean())
+                    else:
+                        emb, why = self._read_dense_row(raw)
+                        if emb is None:
+                            self._note_bad_row(row_id, f"piece {start}-{end}: {why}")
+                            continue
+                        if len(emb) != dim:
+                            self._note_bad_row(
+                                row_id, f"piece {start}-{end}: wrong length {len(emb)}"
+                            )
+                            continue
+                        sim = cosine_similarity(query_emb, emb)
+                    if sim > float(similarities[i]):
+                        similarities[i] = sim
+                        matched_span_at[i] = [start, end]
+
             if (
                 hybrid
                 and keywords
@@ -3486,8 +3576,9 @@ class VectorMemory:
                     )
                     additive_scores = (similarities + bm25_norm) / 2.0
                     top_indices = np.argsort(additive_scores)[::-1][:limit]
-                    return [
-                        {
+                    hits = []
+                    for i in top_indices:
+                        hit = {
                             "id": ids[i],
                             "text": texts[i],
                             "similarity": round(float(similarities[i]), 4),
@@ -3495,16 +3586,20 @@ class VectorMemory:
                             "metadata": json.loads(metas[i]),
                             "created_at": created[i],
                         }
-                        for i in top_indices
-                    ]
+                        span = matched_span_at.get(i)
+                        if span is not None:
+                            hit["matched_span"] = span
+                        hits.append(hit)
+                    return hits
 
                 # RRF fusion (default for rrf, bm25_rrf, bm25_lemma_rrf)
                 rrf_scores = (1.0 / (rrf_k + semantic_ranks)) + (
                     1.0 / (rrf_k + keyword_ranks)
                 )
                 top_indices = np.argsort(rrf_scores)[::-1][:limit]
-                return [
-                    {
+                hits = []
+                for i in top_indices:
+                    hit = {
                         "id": ids[i],
                         "text": texts[i],
                         "similarity": round(float(similarities[i]), 4),
@@ -3512,8 +3607,11 @@ class VectorMemory:
                         "metadata": json.loads(metas[i]),
                         "created_at": created[i],
                     }
-                    for i in top_indices
-                ]
+                    span = matched_span_at.get(i)
+                    if span is not None:
+                        hit["matched_span"] = span
+                    hits.append(hit)
+                return hits
 
             elif hybrid and keywords and fusion == "boost":
                 # Legacy additive keyword boost
@@ -3526,16 +3624,20 @@ class VectorMemory:
             # Pure semantic or boost mode; sort by similarity
             top_indices = np.argsort(similarities)[::-1][:limit]
 
-            return [
-                {
+            hits = []
+            for i in top_indices:
+                hit = {
                     "id": ids[i],
                     "text": texts[i],
                     "similarity": round(float(similarities[i]), 4),
                     "metadata": json.loads(metas[i]),
                     "created_at": created[i],
                 }
-                for i in top_indices
-            ]
+                span = matched_span_at.get(i)
+                if span is not None:
+                    hit["matched_span"] = span
+                hits.append(hit)
+            return hits
         except ImportError:
             # Fallback to Python loop if numpy not available. Binary-quant needs
             # numpy (packbits/popcount) and stores non-JSON bit blobs, so it has
@@ -3564,20 +3666,46 @@ class VectorMemory:
             keep = self._rows_matching_store_dim(
                 [len(e) for _, e in parsed], [r["id"] for r, _ in parsed]
             )
+            keep_ids = {parsed[i][0]["id"] for i in keep}
+            row_sim = {}
+            for i in keep:
+                row, emb = parsed[i]
+                row_sim[row["id"]] = cosine_similarity(query_emb, emb)
+            matched_span_at: dict[int, list[int]] = {}
+            if self._pieces_enabled():
+                for row_id, start, end, raw in self._read_pieces(
+                    [r["id"] for r, _ in parsed]
+                ):
+                    if row_id not in keep_ids:
+                        continue
+                    emb, why = self._read_dense_row(raw, use_numpy=False)
+                    if emb is None:
+                        self._note_bad_row(row_id, f"piece {start}-{end}: {why}")
+                        continue
+                    if len(emb) != len(query_emb):
+                        self._note_bad_row(
+                            row_id, f"piece {start}-{end}: wrong length {len(emb)}"
+                        )
+                        continue
+                    sim = cosine_similarity(query_emb, emb)
+                    if sim > row_sim[row_id]:
+                        row_sim[row_id] = sim
+                        matched_span_at[row_id] = [start, end]
             scored = []
             for i in keep:
                 row, emb = parsed[i]
                 try:
-                    sim = cosine_similarity(query_emb, emb)
-                    scored.append(
-                        {
-                            "id": row["id"],
-                            "text": row["text"],
-                            "similarity": round(sim, 4),
-                            "metadata": json.loads(row["metadata_json"]),
-                            "created_at": row["created_at"],
-                        }
-                    )
+                    hit = {
+                        "id": row["id"],
+                        "text": row["text"],
+                        "similarity": round(row_sim[row["id"]], 4),
+                        "metadata": json.loads(row["metadata_json"]),
+                        "created_at": row["created_at"],
+                    }
+                    span = matched_span_at.get(row["id"])
+                    if span is not None:
+                        hit["matched_span"] = span
+                    scored.append(hit)
                 except (json.JSONDecodeError, TypeError):
                     continue
             scored.sort(key=lambda x: x["similarity"], reverse=True)

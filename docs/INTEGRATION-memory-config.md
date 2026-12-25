@@ -22,6 +22,7 @@ Every control is defined once in `taosmd/controls.py`. The standalone dashboard,
 | `embedder` | store (re-index) | `vector_memory.embed_model` | `arctic-embed-s` | Dense ONNX embedder, set at setup. `arctic-embed-s` / `minilm-onnx` / `mdbr-leaf-ir`. |
 | `binary_quant` | store (re-index) | `vector_memory.binary_quant` | `off` | 1 bit per dimension, 32x smaller vectors, recall-neutral. |
 | `late_interaction` | store (re-index) | `vector_memory.late_interaction` | `off` | Token-level MaxSim; per-token vectors are written at ingest. |
+| `long_text_pieces` | store (re-index) | `vector_memory.long_text_pieces` | `off` | Scores a long message by its later pieces too, so a match anywhere in the message can win, not only in the first 512 characters. A message is still returned once, with its whole text, plus `matched_span` when a piece won. |
 | `self_verify` | consumer (answer-gen) | `answer.self_verify` | `off` | CoVe-style answer self-verification, run in the app's answer-generation. |
 | `generator_profile` | consumer (answer-gen) | `generator_profile` | `balanced` | Selects the answer generator by workload per hardware tier. `balanced` / `factual-recall` (granite4.1:8b at 12/8 GB for single-fact QA; loses conversational/long-context work). |
 
