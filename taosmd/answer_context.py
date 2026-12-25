@@ -17,10 +17,14 @@ string an agent answers from:
 from __future__ import annotations
 
 import json
+import logging
 import math
 from datetime import datetime, timezone
+from pathlib import Path
 
 from . import api as _api
+
+logger = logging.getLogger(__name__)
 
 #: Shown to the reader model next to the context. Returned verbatim.
 GUIDANCE = (
@@ -32,6 +36,7 @@ GUIDANCE = (
 MAX_LIMIT = 500
 MAX_BUDGET_TOKENS = 262144
 _FIELD_MAX_LEN = 200
+_SUMMARY_HEADER = "Summaries of earlier sessions (written by a model, the turns below count more)"
 
 
 def _sanitise_field(value: str | None) -> tuple[str | None, bool]:
@@ -327,6 +332,64 @@ def _turn_from_hit(hit: dict) -> _Turn:
     return _turn_from_row(md.get("role"), text, md, hit.get("timestamp"))
 
 
+def _summary_date(value) -> str:
+    dt = _to_datetime(value)
+    if dt is None:
+        return "date unknown"
+    return _fmt_date(dt)
+
+
+def _render_oneline(value) -> str:
+    """Render stored text as a single safe line (no line breaks, no control chars)."""
+    if not isinstance(value, str):
+        value = "" if value is None else str(value)
+    return " ".join(_render_text(value).split())
+
+
+def _summaries_block(crystals: list[dict]) -> _Block:
+    lines = [_SUMMARY_HEADER]
+    for c in crystals:
+        sid = _render_oneline(c.get("session_id"))
+        narrative = _render_oneline(c.get("narrative"))
+        date = _summary_date(c.get("session_start"))
+        lines.append(f"<{date}> [session {sid}]: {narrative}")
+    b = _Block(-1)
+    b.kind = "summaries"
+    b.fixed_text = "\n".join(lines)
+    return b
+
+
+async def _load_answer_summaries(query, *, agent, project, also_include, collections,
+                                 collections_only, data_dir) -> tuple[list[dict], bool]:
+    """Return (rows, enabled). enabled is True only when the setting is on."""
+    if project or collections_only:
+        # setting may be on; but spec says no summaries when project/collections_only.
+        # Still need to know if setting is on? "only present when the setting is on".
+        from taosmd import config as _config  # noqa: PLC0415
+        enabled = bool(_config.get_controls(data_dir).get("answer_summaries", False))
+        return [], enabled
+    from taosmd import config as _config  # noqa: PLC0415
+    controls = _config.get_controls(data_dir)
+    if not controls.get("answer_summaries", False):
+        return [], False
+    db_path = Path(_api._resolve_data_dir(data_dir)) / "crystals.db"
+    if not db_path.exists():
+        return [], True
+    search_agents = _api._resolve_search_agents(
+        agent, project, also_include, collections, collections_only, data_dir)
+    if search_agents is None:
+        return [], True
+    from .crystallize import CrystalStore  # noqa: PLC0415
+    cs = CrystalStore(db_path=db_path)
+    try:
+        await cs.init()
+        rows = await cs.search_words(query, limit=5, agents=search_agents)
+    finally:
+        await cs.close()
+    return rows, True
+
+
+
 @_api._holds_stores
 async def answer_context(
     query: str,
@@ -423,6 +486,24 @@ async def answer_context(
     # Once, so that search and the session read below use the same stores.
     data_dir = _api._resolve_data_dir(data_dir)
 
+    summaries: list[dict] = []
+    summaries_enabled = False
+    try:
+        summaries, summaries_enabled = await _load_answer_summaries(
+            query,
+            agent=agent,
+            project=project,
+            also_include=also_include,
+            collections=collections,
+            collections_only=collections_only,
+            data_dir=data_dir,
+        )
+    except Exception:
+        logger.warning("answer_context: failed to load session summaries", exc_info=True)
+        from taosmd import config as _config  # noqa: PLC0415
+        summaries_enabled = bool(_config.get_controls(data_dir).get("answer_summaries", False))
+        summaries = []
+
     hits = await _api.search(
         query,
         agent=agent,
@@ -449,7 +530,9 @@ async def answer_context(
         "included": [],
         "dropped": [],
     }
-    if not hits:
+    if summaries_enabled:
+        result["summaries_included"] = []
+    if not hits and not summaries:
         return result
 
     fact_hits = [h for h in hits if h.get("source") in _FACT_SOURCES]
@@ -551,8 +634,33 @@ async def answer_context(
 
     header = f"Current date: {_fmt_date(now_dt)}"
 
+    summaries_block = None
+    summaries_selected: list[dict] = []
+    if summaries:
+        summary_budget = max(0, available // 4)
+        picked: list[dict] = []
+        for row in summaries:
+            candidate_rows = picked + [row]
+            b = _summaries_block(candidate_rows)
+            if count(b.render()) <= summary_budget:
+                picked = candidate_rows
+            # one that does not fit is left out, never cut
+        if picked:
+            summaries_block = _summaries_block(picked)
+            summaries_selected = picked
+
+    def layout_blocks(session_blocks: list[_Block]) -> list[_Block]:
+        ordered = []
+        if summaries_block is not None:
+            ordered.append(summaries_block)
+        ordered.extend(_in_layout_order(session_blocks, facts_block))
+        return ordered
+
+    def layout_text(session_blocks: list[_Block]) -> str:
+        return "\n\n".join([header] + [b.render() for b in layout_blocks(session_blocks)])
+
     def fits(candidate: list[_Block]) -> bool:
-        return count(_layout(header, candidate, facts_block)) <= available
+        return count(layout_text(candidate)) <= available
 
     # Pass 1, coverage: every candidate session gets its window before any
     # session is grown. A session block that does not fit whole is trimmed: its
@@ -635,10 +743,15 @@ async def answer_context(
               if b.full is not None or b.kind == "facts"
               or any(t.line() not in shown for t in b.turns)]
 
-    if chosen:
-        context = _layout(header, chosen, facts_block)
-        result["context"] = context
-        result["tokens_used"] = count(context)
+    if chosen or summaries_block is not None:
+        context = layout_text(chosen)
+        if count(context) > available and summaries_block is not None and not chosen:
+            context = ""
+            summaries_block = None
+            summaries_selected = []
+        if context:
+            result["context"] = context
+            result["tokens_used"] = count(context)
     # What the budget cost the sessions that were included: the candidate turns
     # that are not in the context (checked after pass 2, which may have grown a
     # session back to whole).
@@ -657,6 +770,16 @@ async def answer_context(
     result["expanded"] = expanded
     result["included"] = [b.ids(count) for b in _in_layout_order(chosen, facts_block)]
     result["dropped"] = [b.ids(count) for b in sorted(dropped + leftovers, key=lambda b: b.rank)]
+    if summaries_enabled:
+        result["summaries_included"] = [
+            {
+                "id": row.get("id"),
+                "session_id": row.get("session_id"),
+                "agent": row.get("agent_name"),
+                "date": _summary_date(row.get("session_start")),
+            }
+            for row in summaries_selected
+        ]
     return result
 
 
