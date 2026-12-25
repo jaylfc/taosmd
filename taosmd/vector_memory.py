@@ -1432,11 +1432,17 @@ class VectorMemory:
         for i in range(0, len(ids), chunk):
             part = ids[i:i + chunk]
             placeholders = ",".join("?" * len(part))
-            for row in self._conn.execute(
-                "SELECT row_id, start_at, end_at, embedding FROM vector_pieces "
-                f"WHERE row_id IN ({placeholders})",
-                part,
-            ):
+            try:
+                rows = self._conn.execute(
+                    "SELECT row_id, start_at, end_at, embedding FROM vector_pieces "
+                    f"WHERE row_id IN ({placeholders})",
+                    part,
+                )
+            except sqlite3.OperationalError as exc:
+                if "no such table: vector_pieces" not in str(exc):
+                    raise
+                return out
+            for row in rows:
                 out.append((row["row_id"], row["start_at"], row["end_at"], row["embedding"]))
         return out
 

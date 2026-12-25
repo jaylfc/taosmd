@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import time
 
+import numpy as np
+
 from taosmd.vector_memory import VectorMemory
 
 
@@ -201,44 +203,122 @@ def test_matched_span_for_piece_hit_absent_for_row_hit(tmp_path):
 # -- The reranker is fed the matching part, not text[:512] ----------------
 
 
-def test_reranker_gets_the_matching_part(tmp_path, monkeypatch):
+def test_reranker_gets_the_matching_part(tmp_path):
     from taosmd.cross_encoder import CrossEncoderReranker
 
     long_text = _long_text(2500, 3000)
     mid = "MATCHME in the tail sentence here. "
     assert long_text[2500:2500 + len(mid)] == mid
 
-    recorded = {}
+    recorded = {"texts": []}
 
-    def stub_score(self, query, results):
-        texts = []
-        for r in results:
-            text = r.get("text", "")
-            span = (r.get("metadata") or {}).get("matched_span")
-            if (
-                isinstance(span, (list, tuple))
-                and len(span) == 2
-                and all(isinstance(x, int) for x in span)
-            ):
-                start, end = int(span[0]), int(span[1])
-                if 0 <= start < end <= len(text):
-                    texts.append(text[start:end])
-                else:
-                    texts.append(text[:512])
-            else:
-                texts.append(text[:512])
-        recorded["texts"] = texts
-        return [0.0] * len(texts)
+    class FakeTokenizer:
+        def __call__(self, queries, texts, **kwargs):
+            recorded["texts"].extend(list(texts))
+            n = len(texts)
+            ones = np.ones((n, 4), dtype=np.int64)
+            return {
+                "input_ids": ones.copy(),
+                "attention_mask": ones.copy(),
+                "token_type_ids": ones.copy(),
+            }
 
-    monkeypatch.setattr(CrossEncoderReranker, "_score", stub_score)
+    class FakeSession:
+        def get_inputs(self):
+            return [
+                type("Input", (), {"name": name})()
+                for name in ("input_ids", "attention_mask", "token_type_ids")
+            ]
+
+        def run(self, *args, **kwargs):
+            return [np.array([[0.0], [1.0]], dtype=np.float32)]
+
     reranker = CrossEncoderReranker(onnx_path="/nonexistent/path")
+    reranker._model_file = "dummy.onnx"
+    reranker._session = FakeSession()
+    reranker._tokenizer = FakeTokenizer()
+    reranker._tokenize_lock = None
+
     results = [
         {"text": long_text, "metadata": {"matched_span": [2500, 2500 + len(mid)]}},
         {"text": "MATCHME at the start", "metadata": {}},
     ]
-    reranker._score("MATCHME", results)
+    scores = reranker._score("MATCHME", results)
     assert recorded["texts"][0] == mid
     assert recorded["texts"][1] == "MATCHME at the start"
+    assert scores == [0.0, 1.0]
+
+
+def test_piece_hit_matched_span_reaches_reranker(tmp_path):
+    long_text = _long_text(2500, 3000)
+
+    vmem = _make_store(tmp_path, long_text_pieces=True)
+    run(vmem.init())
+    _patch_embedder(vmem)
+    long_id = run(vmem.add(long_text, {"agent": "a"}))
+    run(vmem.add("filler", {"agent": "a"}))
+    res = run(vmem.search("MATCHME", hybrid=False, limit=5))
+    run(vmem.close())
+
+    piece_hit = next(r for r in res if r["id"] == long_id)
+    start, end = piece_hit["matched_span"]
+    assert "MATCHME" in long_text[start:end]
+
+    # retrieval._adapt_vector nests the whole vector result under "metadata",
+    # so matched_span must be readable from metadata by the reranker.
+    adapted = {"text": piece_hit["text"], "metadata": dict(piece_hit)}
+
+    class _RecordingTokenizer:
+        def __init__(self) -> None:
+            self.texts: list[str] = []
+
+        def __call__(self, queries, texts, **kwargs):
+            self.texts.extend(list(texts))
+            n = len(texts)
+            ones = np.ones((n, 4), dtype=np.int64)
+            return {
+                "input_ids": ones.copy(),
+                "attention_mask": ones.copy(),
+                "token_type_ids": ones.copy(),
+            }
+
+    class _FakeSession:
+        def get_inputs(self):
+            return [
+                type("Input", (), {"name": name})()
+                for name in ("input_ids", "attention_mask", "token_type_ids")
+            ]
+
+        def run(self, *args, **kwargs):
+            feed = args[1] if len(args) > 1 else {}
+            batch = len(next(iter(feed.values()))) if feed else 1
+            return [np.array([[float(i)] for i in range(batch)], dtype=np.float32)]
+
+    from taosmd.cross_encoder import CrossEncoderReranker
+
+    reranker = CrossEncoderReranker(onnx_path="/nonexistent/path")
+    reranker._model_file = "dummy.onnx"
+    recorded = _RecordingTokenizer()
+    reranker._session = _FakeSession()
+    reranker._tokenizer = recorded
+    reranker._tokenize_lock = None
+    reranker._score("MATCHME", [adapted])
+    assert recorded.texts[0] == long_text[start:end]
+
+
+def test_missing_pieces_table_is_tolerated(tmp_path):
+    vmem = _make_store(tmp_path, long_text_pieces=True)
+    run(vmem.init())
+    _patch_embedder(vmem)
+    long_id = run(vmem.add(_long_text(2500, 3000), {"agent": "a"}))
+    run(vmem.add("filler", {"agent": "a"}))
+    vmem._conn.execute("DROP TABLE vector_pieces")
+    vmem._conn.commit()
+    res = run(vmem.search("MATCHME", hybrid=False, limit=5))
+    run(vmem.close())
+    ids = _ids(res)
+    assert long_id in ids
+    assert all("matched_span" not in r for r in res)
 
 
 # -- binary_quant: same winner --------------------------------------------
