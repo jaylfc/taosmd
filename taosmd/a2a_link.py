@@ -7,7 +7,9 @@ handing out due messages, reporting what happened to them, and retrying the ones
 that fail.
 
 Nothing here is called by any route yet. A later PR adds the HTTP routes, the
-token check and the rule who may read what, and calls these functions.
+token check and the rule who may read what, and calls these functions. The
+``GET /a2a/inbox/stream`` route calls :func:`due` and :func:`hand_over` to hand
+mail out to the agent's own stream.
 
 The functions work on a sqlite connection and never commit or begin; the caller
 owns the transaction. ``now`` is always an argument (seconds, float); this
