@@ -159,8 +159,8 @@ async def test_non_finite_timestamps_ignored_for_duration_and_start(
                 {"role": "user", "content": "c", "timestamp": 160.0},
             ],
             [
-                {"role": "user", "content": "a", "timestamp": 100.0},
-                {"role": "assistant", "content": "b", "timestamp": float("nan")},
+                {"role": "user", "content": "a", "timestamp": float("nan")},
+                {"role": "assistant", "content": "b", "timestamp": 100.0},
                 {"role": "user", "content": "c", "timestamp": 160.0},
             ],
             [
