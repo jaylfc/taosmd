@@ -27,6 +27,7 @@ from . import _db, migrations
 from .api import _is_lfs_pointer
 from .gpu_lease import resolve_device
 from .config import get_gpu_lease_url, _config_path
+from .text_pieces import later_pieces
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +134,26 @@ CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+"""
+
+_PIECES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS vector_pieces (
+    row_id INTEGER NOT NULL,
+    start_at INTEGER NOT NULL,
+    end_at INTEGER NOT NULL,
+    embedding TEXT NOT NULL,
+    PRIMARY KEY (row_id, start_at)
+);
+CREATE TRIGGER IF NOT EXISTS vector_pieces_delete
+AFTER DELETE ON vector_memory
+BEGIN
+    DELETE FROM vector_pieces WHERE row_id = OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS vector_pieces_embedding_update
+AFTER UPDATE OF embedding ON vector_memory
+BEGIN
+    DELETE FROM vector_pieces WHERE row_id = OLD.id;
+END;
 """
 
 
@@ -721,6 +742,7 @@ class VectorMemory:
         lease_client=None,  # injected GpuLeaseClient; None => real client from config URL
         requested_embed_mode: str | None = None,  # set if the caller already fell back
         degrade_on_mismatch: bool = False,
+        long_text_pieces: bool = False,
     ):
         self._db_path = str(db_path)
         self._onnx_path = onnx_path
@@ -770,6 +792,9 @@ class VectorMemory:
         # fallback and the marker names it. Vectors of that length are accepted
         # whatever is stored.
         self._writer_length: int | None = None
+        # Extra vectors for the later parts of a long message. Off by default:
+        # when off the store keeps exactly its current shape.
+        self._long_text_pieces = long_text_pieces
         # Resolve the QMD remote embed route from config once, in __init__, and
         # only in qmd mode: a later set_embed_route does not change a live
         # instance, and local/onnx modes never touch the config. Unset keeps
@@ -861,6 +886,11 @@ class VectorMemory:
         # SELECT touches it.
         migrations.migrate(self._conn, "vector_memory")
         self._conn.commit()
+        if self._long_text_pieces and self.late_interaction:
+            logger.info("long_text_pieces is on but late_interaction is on; no pieces are made")
+        if self._long_text_pieces and not self.late_interaction:
+            self._conn.executescript(_PIECES_SCHEMA)
+            self._conn.commit()
         self._store_dim = None
         # QMD embed mode talks to a remote QMD server over HTTP. When the
         # caller does not hand in a client, create and own one so _embed_qmd
@@ -2304,6 +2334,7 @@ class VectorMemory:
         length = await self.check_can_replace(agent)
         attempt = uuid.uuid4().hex
         embedded: dict[int, object] = {}
+        embedded_pieces: dict[int, list[tuple[int, int, str]]] = {}
         while True:
             for row in self._rows_that_stay(agent):
                 if row["id"] in embedded:
@@ -2315,6 +2346,7 @@ class VectorMemory:
                         f"was cleared. Try again."
                     )
                 embedded[row["id"]] = vector
+                embedded_pieces[row["id"]] = await self._embed_pieces(row["text"], vector)
             self._begin()
             try:
                 kept = self._rows_that_stay(agent)
@@ -2335,6 +2367,8 @@ class VectorMemory:
                     "UPDATE vector_memory SET embedding = ? WHERE id = ?",
                     [(self._encode(embedded[r["id"]])[0], r["id"]) for r in kept],
                 )
+                for row in kept:
+                    self._insert_pieces(row["id"], embedded_pieces.get(row["id"], []))
                 self._note_turns_without_row(agent, turns)
                 cleared = self._conn.execute(
                     f"DELETE FROM vector_memory WHERE valid_to IS NULL AND {_AGENT_SQL} = ? "
@@ -2680,6 +2714,43 @@ class VectorMemory:
         arr = np.asarray(vector, dtype="<f4")
         return base64.b64encode(arr.tobytes()).decode("ascii"), len(vector)
 
+    def _pieces_enabled(self) -> bool:
+        return self._long_text_pieces and not self.late_interaction
+
+    async def _embed_pieces(self, text: str, row_vector) -> list[tuple[int, int, str]]:
+        if not self._pieces_enabled():
+            return []
+        spans = later_pieces(text)
+        if not spans:
+            return []
+        row_len = self._encode(row_vector)[1]
+        pieces: list[tuple[int, int, str]] = []
+        for start, end in spans:
+            vector = await self.embed(text[start:end], task="search_document")
+            if not vector:
+                logger.warning(
+                    "long_text_pieces: could not embed %d pieces for a message; storing the row without pieces",
+                    len(spans),
+                )
+                return []
+            enc, length = self._encode(vector)
+            if length != row_len:
+                logger.warning(
+                    "long_text_pieces: could not embed %d pieces for a message; storing the row without pieces",
+                    len(spans),
+                )
+                return []
+            pieces.append((start, end, enc))
+        return pieces
+
+    def _insert_pieces(self, row_id: int, pieces: list[tuple[int, int, str]]) -> None:
+        if not pieces:
+            return
+        self._conn.executemany(
+            "INSERT INTO vector_pieces (row_id, start_at, end_at, embedding) VALUES (?, ?, ?, ?)",
+            [(row_id, start, end, emb) for start, end, emb in pieces],
+        )
+
     async def add(
         self,
         text: str,
@@ -2727,6 +2798,7 @@ class VectorMemory:
         self._embedder_answers = bool(vector)
         if not vector:
             return -1
+        pieces = await self._embed_pieces(text, vector)
 
         # What was hidden is read without the lock, because it can be many rows.
         # With hides coming in all the time, the last try reads them under it.
@@ -2772,15 +2844,17 @@ class VectorMemory:
                     hide and hide["valid_to"],
                 ),
             )
+            row_id = cursor.lastrowid
+            self._insert_pieces(row_id, pieces)
             if hide is not None:
                 self._audit(
-                    cursor.lastrowid, "same words hidden", str(hide["row"]),
+                    row_id, "same words hidden", str(hide["row"]),
                     hides.caller, time.time(),
                 )
-                hides.wrote(cursor.lastrowid, text, metadata, hide["valid_to"])
+                hides.wrote(row_id, text, metadata, hide["valid_to"])
             self._conn.commit()
             if hide is not None:
-                hides.added.add(cursor.lastrowid)
+                hides.added.add(row_id)
         except BaseException as exc:
             self._conn.rollback()
             if isinstance(exc, StoreModeMismatch):
@@ -2791,7 +2865,7 @@ class VectorMemory:
             self._marker_on_write = False
             self._seen_conflict = {}  # the marker names this embedder now
         self._bm25_dirty = True  # corpus changed; invalidate BM25 cache
-        return cursor.lastrowid
+        return row_id
 
     def _load_active_rows(
         self,
