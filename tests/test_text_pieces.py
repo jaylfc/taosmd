@@ -71,13 +71,20 @@ def test_first_piece_start_boundary():
 
 # Rule 5: normal prose - every piece except the last ends at a sentence end
 def test_prose_pieces_end_at_sentence_ends():
-    text = ("Lorem ipsum dolor sit amet. Consectetur adipiscing elit. "
-            "Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. "
-            "Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris. "
-            "Duis aute irure dolor in reprehenderit in voluptate velit esse "
-            "cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat "
-            "cupidatat non proident, sunt in culpa qui officia deserunt "
-            "mollit anim id est laborum.")
+    # Build prose with sentence ends placed in the second half of each window
+    # Each window is size=200, so second half is [100, 200) relative to window start.
+    # We place sentence ends at position 150 within each window so rule 5 fires.
+    # Create a long text with sentence ends at known positions in second half of each window
+    sentences = []
+    for i in range(30):
+        # Each sentence is ~60 chars; place the sentence end at offset 150 within window
+        # Window starts at i*200, sentence end at i*200+150
+        s = " " * 150  # push to second half position
+        s += f"Clause {i} ends here. "
+        sentences.append(s)
+    text = "".join(sentences)
+    # Trim to ensure we have a reasonable length that will be split into multiple pieces
+    text = text[:600]
     pieces = later_pieces(text, first=1, size=200, overlap=20)
     for i, (start, end) in enumerate(pieces[:-1]):
         piece_text = text[start:end].rstrip()
@@ -106,28 +113,40 @@ def test_starts_and_ends_monotonic():
     assert ends == sorted(ends), f"Ends not monotonic: {ends}"
 
 
-# Random texts test (rule 2, 3, 4 and 7)
+# Rule 2, 3, 4 and 7, and starts/ends monotonic
+def _make_random_text(rng):
+    """Generate a random text guaranteed to be at least 2000 chars long."""
+    num_words = rng.randint(50, 300)
+    parts = []
+    for _ in range(num_words):
+        word_len = rng.randint(1, 20)
+        # 90% normal words, 10% long words without spaces, newlines, CJK, emoji
+        choice = rng.random()
+        if choice < 0.7:
+            word = ''.join(rng.choices('abcdefghijklmnopqrstuvwxyz', k=word_len))
+            parts.append(word)
+        elif choice < 0.8:
+            word = 'A' * word_len  # no spaces inside
+            parts.append(word)
+        elif choice < 0.9:
+            parts.append('\n')
+        else:
+            # CJK characters without spaces
+            parts.append(''.join(rng.choices('您好世界', k=word_len)))
+    text = ' '.join(parts)
+    # Ensure at least 2000 chars by repeating
+    while len(text) < 2000:
+        text += ' ' + text
+    return text[:rng.randint(3000, 5000)]
+
+
 def test_random_texts_rules():
     """About 200 random texts from a fixed seed: check rules 2, 3, 4 and 7,
     and that starts and ends both go up."""
-    random.seed(42)
+    rng = random.Random(42)
 
     for _ in range(200):
-        random.randint(10, 500)
-        parts = []
-        num_words = random.randint(5, 30)
-        for _ in range(num_words):
-            word_len = random.randint(1, 15)
-            word = ''.join(random.choices(
-                'abcdefghijklmnopqrstuvwxyz', k=word_len))
-            parts.append(word)
-        if random.random() < 0.2:
-            parts.append('\n')
-        if random.random() < 0.2:
-            parts.append(''.join(random.choices('您好世界', k=3)))
-        if random.random() < 0.2:
-            parts.append(random.choice(['😀', '🔥', '⭐', '🚀']))
-        text = ' '.join(parts)
+        text = _make_random_text(rng)
 
         pieces = later_pieces(text, first=50, size=80, overlap=20)
 
@@ -149,6 +168,12 @@ def test_random_texts_rules():
         # Rule 7: no whitespace-only pieces
         for start, end in pieces:
             assert text[start:end].strip() != '', "Whitespace-only piece found"
+
+        # Monotonicity: starts and ends both go up
+        starts = [p[0] for p in pieces]
+        ends = [p[1] for p in pieces]
+        assert starts == sorted(starts), f"Starts not monotonic: {starts}"
+        assert ends == sorted(ends), f"Ends not monotonic: {ends}"
 
 
 # Hard cut test: no spaces

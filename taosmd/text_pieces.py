@@ -53,7 +53,7 @@ def later_pieces(text: str, first: int = 512, size: int = 450, overlap: int = 80
             for i in range(window_end - 1, second_half_start - 1, -1):
                 if text[i] in '.!?':
                     if i + 1 < len(text) and text[i + 1] in ' \n':
-                        piece_end = i + 2
+                        piece_end = min(i + 2, window_end)
                         found_sentence_end = True
                         break
                     elif i + 1 >= window_end:
