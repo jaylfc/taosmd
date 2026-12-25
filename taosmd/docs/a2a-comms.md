@@ -642,7 +642,9 @@ verifier does not apply the gate. The gate applies to:
 
 `GET /a2a/channels`, `GET /a2a/census` and `GET /a2a/members` use the channel
 ACL only, not membership, so they still list a members-only thread's name,
-senders and counts.
+senders and counts. The one exception is `member_last_ts` in `/a2a/channels`:
+when each member last wrote is shown to active members only, and the key is
+absent for everyone else.
 
 ## Reference
 
@@ -841,7 +843,8 @@ stored in `a2a_alarm_state` and survives restarts. Use
 `POST /a2a/alarms/{key}/clear` to re-arm a key.
 
 Each channel in `/a2a/channels` has shape:
-`{"channel", "members", "message_count", "created_ts", "last_ts"}`
+`{"channel", "members", "message_count", "created_ts", "last_ts", "member_last_ts"}`.
+`member_last_ts` maps each member name to the timestamp of their newest message in that channel, in seconds as in `last_ts`. The key is absent, never empty, on a server older than this change and for a members-only thread the caller may not read (see "Membership read gate").
 
 ### Human principals
 

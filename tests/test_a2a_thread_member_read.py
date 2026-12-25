@@ -479,6 +479,54 @@ def test_standalone_member_thread_stays_readable(srv_standalone):
 
 
 # ---------------------------------------------------------------------------
+# /a2a/channels: the listing stays, when each member last wrote does not
+# ---------------------------------------------------------------------------
+
+
+def _channel(srv, name, who):
+    status, raw = _call("GET", f"{srv.base}/a2a/channels", None, _tok(who))
+    assert status == 200, raw
+    return next(c for c in _j(raw)["channels"] if c["channel"] == name)
+
+
+@pytest.mark.parametrize("who", ["alice", "bob"])
+def test_channels_member_sees_member_last_ts(srv, who):
+    _seed(srv)
+    ch = _channel(srv, MEMBER_THREAD, who)
+    assert ch["member_last_ts"] == {ALICE: ch["last_ts"]}
+
+
+@pytest.mark.parametrize("who", ["carol", "anon"])
+def test_channels_non_member_gets_no_member_last_ts(srv, who):
+    _seed(srv)
+    full = _channel(srv, MEMBER_THREAD, "alice")
+    ch = _channel(srv, MEMBER_THREAD, who)
+    # The key is absent, not empty or null, and nothing else changes.
+    assert "member_last_ts" not in ch
+    full.pop("member_last_ts")
+    assert ch == full
+    assert ch["members"] == [ALICE]
+    assert ch["message_count"] == 1
+
+
+@pytest.mark.parametrize("who", ["alice", "carol", "anon"])
+def test_channels_open_thread_keeps_member_last_ts(srv, who):
+    _seed(srv)
+    ch = _channel(srv, OPEN_THREAD, who)
+    assert ch["member_last_ts"] == {POSTER: ch["last_ts"]}
+
+
+def test_channels_standalone_keeps_member_last_ts(srv_standalone):
+    # Seed through the service layer: a tokenless HTTP post to a member thread is 401.
+    run = srv_standalone.httpd.service_loop.run
+    data_dir = srv_standalone.data_dir
+    run(service.a2a_create_thread(MEMBER_THREAD, [BOB], ALICE, data_dir=data_dir))
+    run(service.a2a_send(sender=ALICE, body="hi", thread=MEMBER_THREAD, data_dir=data_dir))
+    ch = _channel(srv_standalone, MEMBER_THREAD, "anon")
+    assert ch["member_last_ts"] == {ALICE: ch["last_ts"]}
+
+
+# ---------------------------------------------------------------------------
 # No channel ACL interaction: membership gate is independent
 # ---------------------------------------------------------------------------
 

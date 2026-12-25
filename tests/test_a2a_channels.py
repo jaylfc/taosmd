@@ -378,3 +378,104 @@ def test_http_a2a_census_empty(live_server):
     status, body = _get(f"{live_server}/a2a/census")
     assert status == 200, body
     assert body["census"] == {}
+
+
+# ---------------------------------------------------------------------------
+# member_last_ts (tsk-dgzldw)
+# ---------------------------------------------------------------------------
+
+def test_a2a_channels_member_last_ts_tracks_latest_per_sender(isolated_data_dir):
+    """member_last_ts maps each sender to the ts of their newest message."""
+    dd = str(isolated_data_dir)
+
+    asyncio.run(service.a2a_send("alice", "a1", thread="ts-per", data_dir=dd))
+    asyncio.run(service.a2a_send("bob", "b1", thread="ts-per", data_dir=dd))
+    asyncio.run(service.a2a_send("alice", "a2", thread="ts-per", data_dir=dd))
+
+    feed = asyncio.run(service.a2a_feed(thread="ts-per", data_dir=dd))
+    alice_second_ts = next(m["ts"] for m in feed if m["from"] == "alice" and m["body"] == "a2")
+    bob_ts = next(m["ts"] for m in feed if m["from"] == "bob" and m["body"] == "b1")
+
+    channels = asyncio.run(service.a2a_channels(data_dir=dd))
+    ch = next(c for c in channels if c["channel"] == "ts-per")
+    assert set(ch["member_last_ts"].keys()) == {"alice", "bob"}
+    assert ch["member_last_ts"]["alice"] == alice_second_ts
+    assert ch["member_last_ts"]["bob"] == bob_ts
+    assert max(ch["member_last_ts"].values()) == ch["last_ts"]
+
+
+def test_a2a_channels_member_last_ts_ignores_superseded(isolated_data_dir):
+    """Superseded messages do not contribute to member_last_ts or members."""
+    dd = str(isolated_data_dir)
+    from taosmd.admin import A2AAdminState
+
+    asyncio.run(service.a2a_send("alice", "a1", thread="sup-ch", data_dir=dd))
+    asyncio.run(service.a2a_send("alice", "a2", thread="sup-ch", data_dir=dd))
+
+    feed = asyncio.run(service.a2a_feed(thread="sup-ch", data_dir=dd))
+    alice_first_ts = next(m["ts"] for m in feed if m["from"] == "alice" and m["body"] == "a1")
+    alice_second_id = next(m["id"] for m in feed if m["from"] == "alice" and m["body"] == "a2")
+
+    A2AAdminState(dd).supersede_message(alice_second_id)
+
+    channels = asyncio.run(service.a2a_channels(data_dir=dd))
+    ch = next(c for c in channels if c["channel"] == "sup-ch")
+    assert ch["member_last_ts"] == {"alice": alice_first_ts}
+    assert ch["members"] == ["alice"]
+
+    # bob's only message is superseded: bob is absent, channel remains via alice
+    asyncio.run(service.a2a_send("alice", "keep", thread="sup-ch2", data_dir=dd))
+    asyncio.run(service.a2a_send("bob", "b1", thread="sup-ch2", data_dir=dd))
+    feed2 = asyncio.run(service.a2a_feed(thread="sup-ch2", data_dir=dd))
+    bob_id = next(m["id"] for m in feed2 if m["from"] == "bob")
+    A2AAdminState(dd).supersede_message(bob_id)
+
+    channels = asyncio.run(service.a2a_channels(data_dir=dd))
+    ch2 = next(c for c in channels if c["channel"] == "sup-ch2")
+    assert "bob" not in ch2["members"]
+    assert "bob" not in ch2["member_last_ts"]
+    assert ch2["members"] == ["alice"]
+
+
+def test_a2a_channels_member_last_ts_follows_alias_and_delete(isolated_data_dir):
+    """Aliased channels merge member_last_ts; deleted channel disappears."""
+    dd = str(isolated_data_dir)
+    from taosmd.admin import A2AAdminState
+
+    asyncio.run(service.a2a_send("alice", "a1", thread="old-ch", data_dir=dd))
+    asyncio.run(service.a2a_send("bob", "b1", thread="new-ch", data_dir=dd))
+
+    old_feed = asyncio.run(service.a2a_feed(thread="old-ch", data_dir=dd))
+    new_feed = asyncio.run(service.a2a_feed(thread="new-ch", data_dir=dd))
+    alice_ts = old_feed[0]["ts"]
+    bob_ts = new_feed[0]["ts"]
+
+    admin = A2AAdminState(dd)
+    admin.add_alias("old-ch", "new-ch")
+
+    channels = asyncio.run(service.a2a_channels(data_dir=dd))
+    names = [c["channel"] for c in channels]
+    assert "old-ch" not in names
+    ch = next(c for c in channels if c["channel"] == "new-ch")
+    assert set(ch["member_last_ts"].keys()) == {"alice", "bob"}
+    assert ch["member_last_ts"]["alice"] == alice_ts
+    assert ch["member_last_ts"]["bob"] == bob_ts
+
+    admin.delete_channel("new-ch")
+    channels = asyncio.run(service.a2a_channels(data_dir=dd))
+    assert all(c["channel"] != "new-ch" for c in channels)
+
+
+def test_http_a2a_channels_has_member_last_ts(live_server):
+    """GET /a2a/channels includes member_last_ts per member."""
+    _http_post(f"{live_server}/a2a/send",
+               {"from": "alice", "body": "hello", "thread": "proj-ts"})
+    _http_post(f"{live_server}/a2a/send",
+               {"from": "bob", "body": "hi", "thread": "proj-ts"})
+
+    status, body = _get(f"{live_server}/a2a/channels")
+    assert status == 200, body
+    ch = next(c for c in body["channels"] if c["channel"] == "proj-ts")
+    assert "member_last_ts" in ch
+    assert set(ch["member_last_ts"].keys()) == {"alice", "bob"}
+    assert max(ch["member_last_ts"].values()) == ch["last_ts"]

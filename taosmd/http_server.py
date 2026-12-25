@@ -2608,6 +2608,14 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 and c["channel"]
                 and self._can_read_channel(c["channel"], acl_map)
             ]
+            # When each member last wrote is for those who may read the thread.
+            # The key is left out: an empty map would say nobody has written.
+            membership_map: dict = {}
+            for c in channels:
+                if not self._can_read_thread_by_membership(
+                    c["channel"], membership_map
+                ):
+                    c.pop("member_last_ts", None)
             self._send_json(200, {"channels": channels})
 
         def _handle_a2a_census(self, qs: dict) -> None:

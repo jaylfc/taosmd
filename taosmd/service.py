@@ -958,9 +958,12 @@ async def a2a_channels(*, data_dir=None) -> list[dict]:
     thread name) and aggregates membership, message count, and timestamps.
 
     Each item has shape ``{"channel", "members", "message_count",
-    "created_ts", "last_ts"}``, sorted by ``last_ts`` descending (most
-    recently active channel first). ``members`` is a sorted list of unique
-    sender names observed on that channel.
+    "created_ts", "last_ts", "member_last_ts"}``, sorted by ``last_ts``
+    descending (most recently active channel first). ``members`` is a sorted
+    list of unique sender names observed on that channel. ``member_last_ts``
+    maps each sender name to the highest ``timestamp`` of that sender's
+    messages in the channel (seconds, same units as ``last_ts``); a server
+    older than this change does not send the field.
 
     When a remote server URL is configured the call is forwarded to
     :class:`~taosmd.remote.RemoteClient` transparently.
@@ -1008,6 +1011,7 @@ async def a2a_channels(*, data_dir=None) -> list[dict]:
             channels[thread] = {
                 "channel": thread,
                 "_members": set(),
+                "_member_last_ts": {},
                 "message_count": 0,
                 "created_ts": ts,
                 "last_ts": ts,
@@ -1015,6 +1019,9 @@ async def a2a_channels(*, data_dir=None) -> list[dict]:
         ch = channels[thread]
         if sender:
             ch["_members"].add(sender)
+            prev = ch["_member_last_ts"].get(sender)
+            if prev is None or ts > prev:
+                ch["_member_last_ts"][sender] = ts
         ch["message_count"] += 1
         if ts < ch["created_ts"]:
             ch["created_ts"] = ts
@@ -1029,6 +1036,9 @@ async def a2a_channels(*, data_dir=None) -> list[dict]:
             "message_count": ch["message_count"],
             "created_ts": ch["created_ts"],
             "last_ts": ch["last_ts"],
+            "member_last_ts": {
+                name: ch["_member_last_ts"][name] for name in sorted(ch["_members"])
+            },
         })
     result.sort(key=lambda c: c["last_ts"], reverse=True)
     return result
