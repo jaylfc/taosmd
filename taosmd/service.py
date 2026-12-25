@@ -2068,7 +2068,19 @@ async def a2a_link_envelopes(ids, *, data_dir=None) -> dict[int, dict]:
     # between. ``query_by_ids`` reads only the ids asked for, in pieces of
     # at most 200.
     rows = await archive.query_by_ids(ids, event_type=EVENT_A2A)
-    alias_sources, deleted, superseded = _a2a_admin_names(None, data_dir)
+    alias_sources: list[str] = []
+    deleted: set[str] = set()
+    superseded: set[int] = set()
+    if data_dir is not None:
+        from .admin import A2AAdminState  # noqa: PLC0415
+        admin = A2AAdminState(data_dir)
+        deleted = admin.deleted_channels()
+        superseded = admin.superseded_messages()
+        # Mail of a renamed channel stays when its old name is deleted, as in a
+        # read of the new name: only the direct target counts, no chains.
+        alias_sources = [
+            k for k, v in admin.channel_aliases().items() if v not in deleted
+        ]
     messages = _a2a_rows_to_messages(rows, alias_sources, deleted, superseded)
     return {m["id"]: m for m in messages}
 
