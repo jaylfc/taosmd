@@ -361,13 +361,14 @@ class CrossEncoderReranker:
         texts = []
         for r in results:
             text = r.get("text", "")
-            span = (r.get("metadata") or {}).get("matched_span")
+            # A plain vector hit has it at the top, a hit from retrieval nested.
+            span = r.get("matched_span") or (r.get("metadata") or {}).get("matched_span")
             if (
                 isinstance(span, (list, tuple))
                 and len(span) == 2
                 and all(isinstance(x, int) for x in span)
             ):
-                start, end = int(span[0]), int(span[1])
+                start, end = span
                 if 0 <= start < end <= len(text):
                     texts.append(text[start:end])
                     continue

@@ -1425,26 +1425,19 @@ class VectorMemory:
         caller passes in are read, so a piece of a superseded or scoped-out
         message is never scored or returned.
         """
-        out: list[tuple[int, int, int, str]] = []
         if not ids or not self._pieces_enabled():
-            return out
-        chunk = 500
-        for i in range(0, len(ids), chunk):
-            part = ids[i:i + chunk]
-            placeholders = ",".join("?" * len(part))
-            try:
-                rows = self._conn.execute(
-                    "SELECT row_id, start_at, end_at, embedding FROM vector_pieces "
-                    f"WHERE row_id IN ({placeholders})",
-                    part,
-                )
-            except sqlite3.OperationalError as exc:
-                if "no such table: vector_pieces" not in str(exc):
-                    raise
-                return out
-            for row in rows:
-                out.append((row["row_id"], row["start_at"], row["end_at"], row["embedding"]))
-        return out
+            return []
+        try:
+            rows = self._conn.execute(
+                "SELECT row_id, start_at, end_at, embedding FROM vector_pieces "
+                "WHERE row_id IN (SELECT value FROM json_each(?)) ORDER BY row_id, start_at",
+                (json.dumps(ids),),
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table: vector_pieces" not in str(exc):
+                raise
+            return []
+        return [(row["row_id"], row["start_at"], row["end_at"], row["embedding"]) for row in rows]
 
     def _embedder_identity(self) -> str:
         """A stable name for the embedding model, machine-path independent.
@@ -3412,65 +3405,37 @@ class VectorMemory:
             # Only rows from _load_active_rows are in `ids`, so a piece of a
             # superseded or scoped-out message is never scored or returned.
             matched_span_at: dict[int, list[int]] = {}
-            if self._pieces_enabled() and ids:
-                index_of = {row_id: i for i, row_id in enumerate(ids)}
-                dim = len(query_emb)
-                for row_id, start, end, raw in self._read_pieces(ids):
-                    i = index_of.get(row_id)
-                    if i is None:
-                        continue
-                    if self.binary_quant:
-                        try:
-                            piece_bits = np.frombuffer(
-                                base64.b64decode(raw, validate=True), dtype=np.uint8
-                            )
-                        except (base64.binascii.Error, ValueError):
-                            self._note_bad_row(row_id, f"piece {start}-{end}: bad base64")
-                            continue
-                        if piece_bits.size != query_bits.size:
-                            self._note_bad_row(
-                                row_id, f"piece {start}-{end}: wrong length {piece_bits.size}"
-                            )
-                            continue
-                        sim = float(
-                            1.0
-                            - int(np.unpackbits(np.bitwise_xor(piece_bits, query_bits)).sum())
-                            / dim
-                        )
-                    elif self.late_interaction:
-                        try:
-                            blob = base64.b64decode(raw, validate=True)
-                        except (base64.binascii.Error, ValueError):
-                            self._note_bad_row(row_id, f"piece {start}-{end}: bad base64")
-                            continue
-                        if not blob or len(blob) % (self._token_dim * 2):
-                            self._note_bad_row(
-                                row_id, f"piece {start}-{end}: wrong length {len(blob)}"
-                            )
-                            continue
-                        mat = (
-                            np.frombuffer(blob, dtype=np.float16)
-                            .reshape(-1, self._token_dim)
-                            .astype(np.float32)
-                        )
-                        if mat.size == 0 or mat.shape[1] != qmat.shape[1]:
-                            self._note_bad_row(
-                                row_id, f"piece {start}-{end}: wrong width {mat.shape}"
-                            )
-                            continue
-                        sim = float((qmat @ mat.T).max(axis=1).mean())
-                    else:
-                        emb, why = self._read_dense_row(raw)
-                        if emb is None:
-                            self._note_bad_row(row_id, f"piece {start}-{end}: {why}")
-                            continue
-                        if len(emb) != dim:
-                            self._note_bad_row(
-                                row_id, f"piece {start}-{end}: wrong length {len(emb)}"
-                            )
-                            continue
-                        sim = cosine_similarity(query_emb, emb)
-                    if sim > float(similarities[i]):
+            pieces = []
+            index_of = {row_id: i for i, row_id in enumerate(ids)}
+            for row_id, start, end, raw in self._read_pieces(ids):
+                why = ""
+                if self.binary_quant:
+                    try:
+                        emb = np.frombuffer(base64.b64decode(raw, validate=True), dtype=np.uint8)
+                    except (TypeError, ValueError):
+                        emb, why = None, "bad base64"
+                    wanted = query_bits.size
+                else:
+                    emb, why = self._read_dense_row(raw)
+                    wanted = len(query_emb)
+                if emb is not None and len(emb) != wanted:
+                    emb, why = None, f"wrong length {len(emb)}"
+                elif emb is not None and not np.isfinite(emb).all():
+                    emb, why = None, "a value that is not a number"
+                if emb is None:
+                    self._note_bad_row(row_id, f"piece {start}-{end}: {why}")
+                    continue
+                pieces.append((index_of[row_id], start, end, emb))
+            if pieces:
+                if self.binary_quant:
+                    xor = np.bitwise_xor(np.array([p[3] for p in pieces]), query_bits[None, :])
+                    piece_sims = 1.0 - np.unpackbits(xor, axis=1).sum(axis=1).astype(np.float32) / dim
+                else:
+                    mat = np.array([p[3] for p in pieces], dtype=np.float32)
+                    mat = mat / (np.linalg.norm(mat, axis=1, keepdims=True) + 1e-8)
+                    piece_sims = mat @ query_norm
+                for (i, start, end, _), sim in zip(pieces, piece_sims):
+                    if sim > similarities[i]:
                         similarities[i] = sim
                         matched_span_at[i] = [start, end]
 
@@ -3694,6 +3659,11 @@ class VectorMemory:
                         )
                         continue
                     sim = cosine_similarity(query_emb, emb)
+                    if not math.isfinite(sim):
+                        self._note_bad_row(
+                            row_id, f"piece {start}-{end}: a value that is not a number"
+                        )
+                        continue
                     if sim > row_sim[row_id]:
                         row_sim[row_id] = sim
                         matched_span_at[row_id] = [start, end]

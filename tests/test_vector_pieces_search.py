@@ -6,6 +6,7 @@ import asyncio
 import time
 
 import numpy as np
+import pytest
 
 from taosmd.vector_memory import VectorMemory
 
@@ -414,14 +415,14 @@ def test_off_results_equal_before(tmp_path):
     assert all("matched_span" not in r for r in res)
 
 
-# -- 500 messages with pieces: exactly one pieces query -------------------
+# -- 501 messages with pieces: exactly one pieces query -------------------
 
 
-def test_500_messages_one_pieces_query(tmp_path):
+def test_501_messages_one_pieces_query(tmp_path):
     vmem = _make_store(tmp_path, long_text_pieces=True)
     run(vmem.init())
     _patch_embedder(vmem)
-    for i in range(500):
+    for i in range(501):
         run(vmem.add(_long_text(1000 + i % 400, 1500), {"agent": "a"}))
     run(vmem.close())
 
@@ -442,3 +443,65 @@ def test_500_messages_one_pieces_query(tmp_path):
         run(vmem.close())
 
     assert len(statements) == 1, statements
+
+
+# -- Pieces that cannot be used, and equal scoring ------------------------
+
+
+def _spoil_piece(vmem, value):
+    with vmem._conn:
+        vmem._conn.execute("UPDATE vector_pieces SET embedding = ?", (value,))
+
+
+@pytest.mark.parametrize("value", ["not base64 !", "[1.0, 2.0]", "[NaN, 1, 0, 0, 0, 0, 0, 0]"])
+def test_a_bad_piece_is_noted_and_the_message_still_counts(tmp_path, value):
+    vmem = _make_store(tmp_path, long_text_pieces=True)
+    run(vmem.init())
+    _patch_embedder(vmem)
+    long_id = run(vmem.add(_long_text(), {"agent": "a"}))
+    _spoil_piece(vmem, value)
+    res = run(vmem.search("MATCHME", hybrid=False, limit=5))
+    run(vmem.close())
+    assert _ids(res) == [long_id]
+    assert "matched_span" not in res[0]
+    assert "piece" in vmem.skipped_rows[long_id]
+
+
+def test_a_piece_with_the_vector_of_its_row_does_not_win(tmp_path):
+    """Rows and pieces are scored alike, also for very small vectors."""
+    vmem = _make_store(tmp_path, long_text_pieces=True)
+    run(vmem.init())
+
+    async def tiny(text, task="search_document"):
+        return [1e-9] + [0.0] * 7
+
+    vmem.embed = tiny  # type: ignore[assignment]
+    run(vmem.add(_long_text(), {"agent": "a"}))
+    assert vmem._conn.execute("SELECT COUNT(*) FROM vector_pieces").fetchone()[0] > 0
+    res = run(vmem.search("MATCHME", hybrid=False, limit=5))
+    run(vmem.close())
+    assert "matched_span" not in res[0]
+
+
+def test_reranker_reads_the_span_of_a_plain_vector_hit():
+    from taosmd.cross_encoder import CrossEncoderReranker
+
+    seen = []
+
+    class Stop(Exception):
+        pass
+
+    def tokenizer(queries, texts, **kwargs):
+        seen.extend(texts)
+        raise Stop
+
+    class Session:
+        def get_inputs(self):
+            return []
+
+    reranker = CrossEncoderReranker(onnx_path="/nonexistent/path")
+    reranker._model_file = "dummy.onnx"
+    reranker._session, reranker._tokenizer, reranker._tokenize_lock = Session(), tokenizer, None
+    with pytest.raises(Stop):
+        reranker._score("q", [{"text": _long_text(), "matched_span": [2500, 2507]}])
+    assert seen == ["MATCHME"]

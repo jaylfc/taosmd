@@ -139,9 +139,11 @@ CONTROLS: dict[str, Control] = {
         cost="re-index to apply; extra embed calls and extra rows for long messages",
         pros="finds a long message by any of its pieces, not only by its first 512 characters",
         cons="store-level: pieces are written at ingest, so switching needs taosmd reindex; "
-             "a long message costs several embed calls and extra storage rows",
+             "a long message costs several embed calls and extra storage rows; "
+             "does nothing while late_interaction is on",
         description="Score a long message by its later pieces too, so a match anywhere in the "
-                    "message can win, not only in the first 512 characters.",
+                    "message can win, not only in the first 512 characters. Not used together "
+                    "with late_interaction, which reads only the first 512 characters.",
         benchmarks_anchor="",
     ),
     "self_verify": Control(
