@@ -309,7 +309,7 @@ _VECTOR_MEMORY: tuple[Migration, ...] = (
 )
 
 
-# --- a2a-receipts.db ----------------------------------------------------
+# --- crystals.db --------------------------------------------------------
 
 def _crystals_baseline(conn: sqlite3.Connection) -> None:
     from taosmd.crystallize import SCHEMA  # noqa: PLC0415

@@ -55,6 +55,16 @@ async def _fresh_store(tmp_path):
     return store
 
 
+async def _fake_llm_ranked(
+    self, conversation, llm_url, model, llm_backend="ollama", data_dir=None
+):
+    # Only agent a's session says "alpha"; every other summary repeats the word
+    # and so ranks above a's.
+    if "alpha" in conversation:
+        return "The release was moved to Friday", [], [], []
+    return "release release release", [], [], []
+
+
 def _enable_crystallise(monkeypatch):
     monkeypatch.setattr(
         "taosmd.agents.is_task_enabled",
@@ -190,7 +200,7 @@ async def test_agents_filter_excludes_other_agents_and_agentless_rows(
     tmp_path, monkeypatch,
 ):
     _enable_crystallise(monkeypatch)
-    monkeypatch.setattr(CrystalStore, "_llm_crystallize", _fake_llm)
+    monkeypatch.setattr(CrystalStore, "_llm_crystallize", _fake_llm_ranked)
 
     store = await _fresh_store(tmp_path)
     try:
@@ -223,7 +233,10 @@ async def test_agents_filter_excludes_other_agents_and_agentless_rows(
     # in SQL before LIMIT, so only agent a's row survives.
     assert len(hits) == 1
     assert all(hit["agent_name"] == "a" for hit in hits)
-    assert len(all_hits) <= 5
+    # Without the filter the five best rows are all someone else's: a filter
+    # applied after LIMIT would lose agent a's row.
+    assert len(all_hits) == 5
+    assert "a" not in [hit["agent_name"] for hit in all_hits]
     # 1 (a) + 21 (b) + 1 (no agent) all contain "release".
     assert len(no_filter) == 23
 
