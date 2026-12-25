@@ -904,34 +904,45 @@ def test_refusal_log_says_how_many_were_left_out(caplog):
 
 
 # ---------------------------------------------------------------------------
-# speed
+# work per send
 # ---------------------------------------------------------------------------
 
 @bus_test
-async def test_send_stays_fast_with_a_large_store(bus):
-    """At most 5 ms slower at p95 with 100,000 messages and 200 names."""
+async def test_send_does_no_more_work_in_a_large_store(bus):
+    """Counts the steps SQLite takes, not the time, so a busy machine changes nothing."""
     conn = await bus.conn()
-    conn.executemany(
-        """INSERT INTO archive_index (timestamp, event_type, agent_name, app_id, summary, file_path, line_number,
-           data_json) VALUES (?, 'a2a', ?, ?, '', 'x', 0, '{"body": "x"}')""",
-        ((float(i), f"a{i % 100}", f"t{i % 50}") for i in range(100_000)))
-    conn.commit()
 
-    async def p95():
-        # The best of three rounds: a busy machine slows down single rounds.
-        rounds = []
-        for _ in range(3):
-            took = []
-            for i in range(100):
-                start = time.perf_counter()
+    def fill(count):
+        conn.executemany(
+            """INSERT INTO archive_index (timestamp, event_type, agent_name, app_id, summary, file_path, line_number,
+               data_json) VALUES (?, 'a2a', ?, ?, '', 'x', 0, '{"body": "x"}')""",
+            ((float(i), f"a{i % 100}", f"t{i % 50}") for i in range(count)))
+        conn.commit()
+
+    async def work():
+        """The median of ten sends, in units of ten steps."""
+        # The first send also takes in the rows that were written past the bus.
+        await bus.send("a1", "@a2 @a3 first", thread="t1")
+        counts = []
+        for i in range(10):
+            ticks = []
+            conn.set_progress_handler(lambda: ticks.append(1), 10)
+            try:
                 await bus.send("a1", f"@a2 @a3 hello {i}", thread="t1", reply_to=str(i + 1))
-                took.append(time.perf_counter() - start)
-            rounds.append(sorted(took)[94])
-        return min(rounds)
+            finally:
+                conn.set_progress_handler(None, 0)
+            counts.append(len(ticks))
+        return sorted(counts)[5]
 
-    plain = await p95()
+    fill(1_000)
+    plain = await work()
     await bus.names({f"a{i}-id": [f"a{i}"] for i in range(200)})
-    assert await p95() - plain < 0.005
+    small = await work()
+    fill(20_000)
+    large = await work()
+    assert plain > 0
+    assert small <= 5 * plain
+    assert large <= 2 * small
 
 
 # ---------------------------------------------------------------------------
