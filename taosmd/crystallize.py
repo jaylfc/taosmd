@@ -158,9 +158,6 @@ class CrystalStore:
             conv_parts.append(f"{role}: {content}")
         conversation = "\n".join(conv_parts)[:4000]
 
-        start_time = turns[0].get("timestamp", time.time())
-        end_time = turns[-1].get("timestamp", time.time())
-
         numeric_timestamps = [
             turn.get("timestamp")
             for turn in turns
@@ -168,6 +165,10 @@ class CrystalStore:
             and not isinstance(turn.get("timestamp"), bool)
         ]
         session_start = min(numeric_timestamps) if numeric_timestamps else None
+        if len(numeric_timestamps) >= 2:
+            duration_seconds = round(float(max(numeric_timestamps) - min(numeric_timestamps)), 1)
+        else:
+            duration_seconds = 0.0
 
         # LLM crystallization
         narrative, outcomes, lessons, files = await self._llm_crystallize(
@@ -185,7 +186,7 @@ class CrystalStore:
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (crystal_id, session_id, agent_name, narrative,
              json.dumps(outcomes), json.dumps(lessons), json.dumps(files),
-             len(turns), end_time - start_time, now, session_start),
+             len(turns), duration_seconds, now, session_start),
         )
 
         # FTS index
@@ -219,7 +220,7 @@ class CrystalStore:
             "lessons": lessons,
             "files_affected": files,
             "turn_count": len(turns),
-            "duration_seconds": round(end_time - start_time, 1),
+            "duration_seconds": duration_seconds,
         }
 
     async def _llm_crystallize(
