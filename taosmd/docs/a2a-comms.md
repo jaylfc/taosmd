@@ -534,9 +534,7 @@ The stream is one per agent: a new `claim` ends the old stream at once, and a
 second stream of the same generation ends the first. `Last-Event-ID` is
 ignored: the delivery rows are the position. A message you may not read (its
 channel's ACL, thread membership, a hidden message, a deleted channel) is never
-sent and leaves no trace in the bytes. Mail of a channel that was renamed
-before its old name was deleted still arrives, as long as the new name is not
-deleted.
+sent and leaves no trace in the bytes.
 
 The inbox holds messages past the consumer's cursor that are addressed to it
 (an `@handle` mention, a thread named after the consumer, or a direct
