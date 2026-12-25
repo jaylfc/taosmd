@@ -738,20 +738,21 @@ async def a2a_import(
 
 def _a2a_admin_names(
     thread: str | None, data_dir
-) -> tuple[list[str], set[str], set[int]]:
-    """``(alias_sources, deleted, superseded)`` for a read of ``thread``.
+) -> tuple[list[str], set[str], set[int], dict[str, str]]:
+    """``(alias_sources, deleted, superseded, final_aliases)`` for a read of ``thread``.
 
     ``alias_sources`` are the channel names that were renamed to ``thread``, so
     a read of the canonical name includes the history of the old names.
     """
     if data_dir is None:
-        return [], set(), set()
+        return [], set(), set(), {}
     from .admin import A2AAdminState  # noqa: PLC0415
     admin = A2AAdminState(data_dir)
+    final_aliases = admin.final_channel_aliases()
     alias_sources = []
-    if thread is not None:
-        alias_sources = [k for k, v in admin.channel_aliases().items() if v == thread]
-    return alias_sources, admin.deleted_channels(), admin.superseded_messages()
+    if thread is not None and thread not in admin.deleted_channels():
+        alias_sources = [k for k, v in final_aliases.items() if v == thread]
+    return alias_sources, admin.deleted_channels(), admin.superseded_messages(), final_aliases
 
 
 def _a2a_rows_to_messages(
@@ -759,11 +760,13 @@ def _a2a_rows_to_messages(
     alias_sources: list[str],
     deleted: set[str],
     superseded: set[int],
+    final_aliases: dict[str, str] | None = None,
 ) -> list[dict]:
     """Turn archive rows into bus messages, in the order given.
 
     Rows of deleted channels, superseded messages and admin actions are left out.
     """
+    final_aliases = final_aliases or {}
     result = []
     for row in rows:
         try:
@@ -781,7 +784,9 @@ def _a2a_rows_to_messages(
         # row when it is NOT being merged in as alias history for this query,
         # so "rename then delete the old name" keeps the history under the new
         # name without mutating the zero-loss archive.
-        if msg_thread in deleted and msg_thread not in alias_sources:
+        final_thread = final_aliases.get(msg_thread, msg_thread)
+        effective_deleted = msg_thread in deleted or final_thread in deleted
+        if effective_deleted and not (msg_thread in alias_sources and final_thread not in deleted):
             continue
         # Skip admin-action rows (they have no "from" field)
         if data.get("admin_action"):
@@ -842,7 +847,7 @@ async def a2a_feed(
     stores = await _api._ensure_stores(data_dir)
     archive = stores["archive"]
 
-    alias_sources, deleted, superseded = _a2a_admin_names(thread, data_dir)
+    alias_sources, deleted, superseded, final_aliases = _a2a_admin_names(thread, data_dir)
 
     # Query with no thread filter when we need to merge history from aliases
     if alias_sources and thread is not None:
@@ -863,7 +868,7 @@ async def a2a_feed(
     rows = list(reversed(rows))
     if raw_count is not None:
         raw_count.append(len(rows))
-    return _a2a_rows_to_messages(rows, alias_sources, deleted, superseded)
+    return _a2a_rows_to_messages(rows, alias_sources, deleted, superseded, final_aliases)
 
 
 async def a2a_feed_page(
@@ -884,7 +889,7 @@ async def a2a_feed_page(
     """
     stores = await _api._ensure_stores(data_dir)
     archive = stores["archive"]
-    alias_sources, deleted, superseded = _a2a_admin_names(thread, data_dir)
+    alias_sources, deleted, superseded, final_aliases = _a2a_admin_names(thread, data_dir)
     # Read before the page: a row written in between has a higher id and is
     # left for the next read instead of being stepped over.
     head = await archive.highest_id()
@@ -903,7 +908,7 @@ async def a2a_feed_page(
         names = {thread, *alias_sources}
         rows = [r for r in rows if r.get("app_id") in names]
     return {
-        "messages": _a2a_rows_to_messages(rows, alias_sources, deleted, superseded),
+        "messages": _a2a_rows_to_messages(rows, alias_sources, deleted, superseded, final_aliases),
         "position": position,
         "more": more,
     }
@@ -983,7 +988,7 @@ async def a2a_channels(*, data_dir=None) -> list[dict]:
         from .admin import A2AAdminState  # noqa: PLC0415
         _admin = A2AAdminState(data_dir)
         deleted = _admin.deleted_channels()
-        aliases = _admin.channel_aliases()
+        aliases = _admin.final_channel_aliases()
         superseded = _admin.superseded_messages()
 
     channels: dict[str, dict] = {}
@@ -1072,7 +1077,7 @@ async def a2a_sender_census(*, data_dir=None) -> dict:
         from .admin import A2AAdminState  # noqa: PLC0415
         _admin = A2AAdminState(data_dir)
         deleted = _admin.deleted_channels()
-        aliases = _admin.channel_aliases()
+        aliases = _admin.final_channel_aliases()
         superseded = _admin.superseded_messages()
 
     census: dict[str, dict] = {}
@@ -1207,7 +1212,7 @@ async def a2a_threads(*, principal: str | None = None, data_dir=None) -> list[di
         from .admin import A2AAdminState  # noqa: PLC0415
         _admin = A2AAdminState(data_dir)
         deleted = _admin.deleted_channels()
-        aliases = _admin.channel_aliases()
+        aliases = _admin.final_channel_aliases()
         superseded = _admin.superseded_messages()
 
     threads: dict[str, dict] = {}
@@ -2081,17 +2086,17 @@ async def a2a_link_envelopes(ids, *, data_dir=None) -> dict[int, dict]:
     alias_sources: list[str] = []
     deleted: set[str] = set()
     superseded: set[int] = set()
+    final_aliases: dict[str, str] = {}
     if data_dir is not None:
         from .admin import A2AAdminState  # noqa: PLC0415
         admin = A2AAdminState(data_dir)
         deleted = admin.deleted_channels()
         superseded = admin.superseded_messages()
         # Mail of a renamed channel stays when its old name is deleted, as in a
-        # read of the new name: only the direct target counts, no chains.
-        alias_sources = [
-            k for k, v in admin.channel_aliases().items() if v not in deleted
-        ]
-    messages = _a2a_rows_to_messages(rows, alias_sources, deleted, superseded)
+        # read of the new name: the last name counts.
+        final_aliases = admin.final_channel_aliases()
+        alias_sources = [k for k, v in final_aliases.items() if v not in deleted]
+    messages = _a2a_rows_to_messages(rows, alias_sources, deleted, superseded, final_aliases)
     return {m["id"]: m for m in messages}
 
 
@@ -2600,13 +2605,8 @@ def _serialised_membership(fn):
 def _alias_canonical(aliases: dict, name: str) -> str:
     """Final name of ``name`` after following renames. A cycle (left by older
     versions) resolves to its smallest name so every member agrees."""
-    path: list[str] = []
-    while name in aliases:
-        if name in path:
-            return min(path[path.index(name):])
-        path.append(name)
-        name = aliases[name]
-    return name
+    from .admin import alias_canonical  # noqa: PLC0415
+    return alias_canonical(aliases, name)
 
 
 def _thread_gate_names(thread: str, data_dir) -> list[str]:

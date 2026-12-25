@@ -54,6 +54,18 @@ _SHELF_ARCHIVE_MARKER = "shelf-archive"
 # A2A admin sidecar
 # ---------------------------------------------------------------------------
 
+def alias_canonical(aliases: dict, name: str) -> str:
+    """Final name of ``name`` after following renames. A cycle (left by older
+    versions) resolves to its smallest name so every member agrees."""
+    path: list[str] = []
+    while name in aliases:
+        if name in path:
+            return min(path[path.index(name):])
+        path.append(name)
+        name = aliases[name]
+    return name
+
+
 class A2AAdminState:
     """Manages the persisted sidecar for A2A admin operations.
 
@@ -98,6 +110,21 @@ class A2AAdminState:
 
     def channel_aliases(self) -> dict[str, str]:
         return self._read()["channel_aliases"]
+
+    def final_channel_aliases(self) -> dict[str, str]:
+        """Every old name mapped to the last name of its rename chain.
+
+        A cycle (left by older versions) resolves to its smallest name, like
+        ``alias_canonical``. A name that resolves to itself is left out.
+        Reads only; never writes the state file.
+        """
+        aliases = self.channel_aliases()
+        out: dict[str, str] = {}
+        for name in aliases:
+            final = alias_canonical(aliases, name)
+            if final != name:
+                out[name] = final
+        return out
 
     def superseded_messages(self) -> set[int]:
         return set(int(x) for x in self._read()["superseded_messages"])
