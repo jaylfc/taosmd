@@ -9,7 +9,8 @@
   - The returned value and the stored one are now the same, rounded to a tenth
     of a second.
   - Limits: summaries that are already stored keep the duration they have.
-    Making a summary again gives it the right one.
+    Making a summary again adds a second one with the right duration; the old
+    one stays.
 
 ### Upgrade and rollback
 
