@@ -121,7 +121,7 @@ def test_delete_old_names_keeps_c_listed_and_readable(isolated_data_dir):
 
 def test_delete_final_name_hides_all_three(isolated_data_dir):
     dd = str(isolated_data_dir)
-    _send_three(dd)
+    ids = _send_three(dd)
     _rename_a_b_c(isolated_data_dir)
 
     A2AAdminState(isolated_data_dir).delete_channel("c")
@@ -131,6 +131,7 @@ def test_delete_final_name_hides_all_three(isolated_data_dir):
     # no old name should surface either
     assert asyncio.run(service.a2a_feed(thread="b", data_dir=dd)) == []
     assert asyncio.run(service.a2a_feed(thread="a", data_dir=dd)) == []
+    assert asyncio.run(service.a2a_link_envelopes(ids, data_dir=dd)) == {}
 
 
 def test_link_envelopes_survive_old_name_delete(isolated_data_dir):
@@ -306,3 +307,27 @@ def test_http_middle_name_read_restriction_applies(http_srv):
     bodies = [m["body"] for m in body["messages"]]
     assert not any(CANARY_A in b for b in bodies)
     assert not any(CANARY_B in b for b in bodies)
+
+
+def test_http_restriction_counts_for_every_name_of_a_cycle(http_srv):
+    """A cycle left by older versions: the listing shows it under its smallest
+    name, so a restriction on any of its names must hold for that name."""
+    base, dd = http_srv
+    s, r = _call("POST", f"{base}/a2a/send",
+                 {"from": ALICE, "body": f"a-body {CANARY_A}", "thread": "a"}, _token(ALICE))
+    assert s == 200, r
+    admin = A2AAdminState(dd)
+    admin.add_alias("a", "b")
+    admin.add_alias("b", "c")
+    admin.add_alias("c", "a")
+    s, r = _call("POST", f"{base}/a2a/admin/set-channel-acl",
+                 {"channel": "b", "read": [ALICE]}, ADMIN)
+    assert s == 200, r
+
+    for path in ("/a2a/channels", "/a2a/threads", "/a2a/messages?thread=a"):
+        status, raw = _call("GET", f"{base}{path}", token=_token(ALICE))
+        assert status == 200, raw
+        assert ALICE in raw, path
+        status, raw = _call("GET", f"{base}{path}", token=_token(CAROL))
+        assert status in (200, 403), raw
+        assert ALICE not in raw and CANARY_A not in raw, path

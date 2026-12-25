@@ -617,9 +617,14 @@ refused with `409` (`members-only threads cannot be renamed`); membership rows n
 rename. Aliases already on disk resolve to one canonical name per group of linked names, and
 add, remove, list, the post check and the read gate all use that group's single member set.
 Renaming an open thread back to a name that points at it drops that alias instead of making
-a cycle. A channel renamed more than once is listed and read under its last name, and its full history follows that name.
-The check and the write run
+a cycle. The check and the write run
 under one lock, so a member removed mid-request cannot land a post.
+
+A channel renamed more than once is listed under its last name, and `GET /a2a/messages` and the
+streams give its whole history under that name. `GET /a2a/threads/<name>/messages` still gives
+only the messages stored under the name you ask for. In a cycle left by an older version the
+channel is listed under its smallest name, and a read or post restriction on any name of the
+cycle holds for all of them.
 
 `POST /a2a/threads` on a thread that already has messages or membership rows returns
 `409` (`thread already exists`), so an existing open thread such as `general` cannot be
