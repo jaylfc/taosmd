@@ -111,6 +111,16 @@ CONTROLS: dict[str, Control] = {
         description="Append a derived knowledge-graph fact block (currently-valid facts) to retrieval. The int value is the block's token budget; 0 is off. Default off (bi-temporal Phase 1, valid-time only).",
         benchmarks_anchor="",
     ),
+    "answer_summaries": Control(
+        id="answer_summaries", label="Session summaries in answer context",
+        category="quality", scope="runtime", type="bool",
+        config_key="controls.answer_summaries", default=False,
+        cost="one CrystalStore word search per answer_context call when on; no cost when off",
+        pros="can surface a session summary when the answer is not in the retrieved turns",
+        cons="summaries are model-written and may be wrong or stale; they are not shown for project-scoped or collection-only requests",
+        description="Offer session summaries in answer_context. Off by default until measured.",
+        benchmarks_anchor="",
+    ),
     "embedder": Control(
         id="embedder", label="Dense embedder",
         category="hardware", scope="store", type="choice",

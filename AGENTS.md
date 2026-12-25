@@ -220,7 +220,7 @@ sessions = await pipeline.catalog.search_topic("the topic")
 await pipeline.close()
 ```
 
-Keep it current: the catalogue is what you browse when structured retrieval comes up short (see below). It is not consulted by `search()` or `answer_context()`, which retrieve from vector memory, the knowledge graph and the archive only; the per-agent Librarian setting controls how many candidates each of those layers returns, not which layers are used.
+Keep it current: the catalogue is what you browse when structured retrieval comes up short (see below). It is not consulted by `search()` or `answer_context()`, which retrieve from vector memory, the knowledge graph and the archive only (with the control `answer_summaries` on, `answer_context()` also offers session summaries); the per-agent Librarian setting controls how many candidates each of those layers returns, not which layers are used.
 
 ---
 
