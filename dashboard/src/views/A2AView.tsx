@@ -259,14 +259,15 @@ export function handleStreamMessage(
 }
 
 export function streamStart(msgs: A2AMessage[], nowSeconds: number): { afterId: number | null; since: number } {
-  const afterId = msgs.length ? Math.max(...msgs.map((m) => Number(m.id))) : null;
+  const finiteIds = msgs.map((m) => Number(m.id)).filter((n) => Number.isFinite(n));
+  const afterId = finiteIds.length ? Math.max(...finiteIds) : null;
   const since = msgs.length ? msgs[msgs.length - 1].ts : nowSeconds;
   return { afterId, since };
 }
 
 // ---- Message thread panel ----
 
-function MessageThread({
+export function MessageThread({
   channel,
   onStatusChange,
 }: {
@@ -359,6 +360,7 @@ function MessageThread({
 
   // Load history + open stream when channel changes
   useEffect(() => {
+    let cancelled = false;
     setMessages([]);
     setNewIds(new Set());
     shownIdsRef.current = new Set();
@@ -368,6 +370,7 @@ function MessageThread({
 
     getMessages(channel.channel, 200)
       .then((msgs) => {
+        if (cancelled) return;
         setMessages(msgs);
         msgs.forEach((m) => shownIdsRef.current.add(m.id));
         const { afterId, since } = streamStart(msgs, Date.now() / 1000);
@@ -377,11 +380,13 @@ function MessageThread({
         openStream(channel.channel, afterId, since);
       })
       .catch((e) => {
+        if (cancelled) return;
         setError(e instanceof Error ? e.message : String(e));
         setLoading(false);
       });
 
     return () => {
+      cancelled = true;
       if (esRef.current) {
         esRef.current.close();
         esRef.current = null;
