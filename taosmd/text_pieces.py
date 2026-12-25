@@ -12,17 +12,18 @@ def later_pieces(text: str, first: int = 512, size: int = 450, overlap: int = 80
     1. len(text) <= first returns [].
     2. Every non-blank character at index first or later is inside at least one piece.
     3. No piece is longer than size. The last piece ends at or after the last non-blank character.
-    4. The first piece starts at most overlap characters before first, and never after first.
-    5. End of a piece: last sentence end in second half of window;
-       if none, last whitespace in second half; if none, exactly size characters.
-    6. Start of next piece: first sentence start in last overlap chars of previous piece;
-       if none, first word start there; if none, end of piece before minus overlap.
+    4. The first window starts overlap characters before first (or at 0).
+    5. End of a piece: last sentence end in the second half of the window (after
+       ``.``, ``!`` or ``?`` followed by whitespace, or after a newline); if none,
+       last whitespace there; if none, exactly size characters. A window that
+       reaches the end of the text takes all of the rest.
+    6. Start of the next piece: first sentence start in the last overlap characters
+       of the piece before; if none, first word start there; if none, end of the
+       piece before minus overlap.
     7. A piece that is only whitespace is left out.
     8. ValueError unless first >= 1, size >= 2, 0 <= overlap < size // 2.
-       That bound is what makes each step move forward.
-    9. Time grows in line with text length; do not slice the rest of the text again in each step.
+    9. Time grows in line with the text length.
     """
-    # Rule 8: Validate arguments
     if first < 1:
         raise ValueError("first must be >= 1")
     if size < 2:
@@ -30,88 +31,52 @@ def later_pieces(text: str, first: int = 512, size: int = 450, overlap: int = 80
     if overlap < 0 or overlap >= size // 2:
         raise ValueError("overlap must be >= 0 and < size // 2")
 
-    # Rule 1: Short text
     if len(text) <= first:
         return []
 
     pieces: list[tuple[int, int]] = []
-    pos = max(0, first - overlap)  # Rule 4
-
+    pos = max(0, first - overlap)
     while pos < len(text):
-        window_end = min(pos + size, len(text))
-        half = size // 2
-        second_half_start = pos + half
-
-        # Rule 5: Find piece end
-        piece_end = window_end  # Default: exactly size chars (or to end of text)
-
-        if second_half_start < window_end:
-            # Look for the last sentence end in the second half
-            # (`.`, `!`, `?` followed by whitespace)
-            found_sentence_end = False
-
-            for i in range(window_end - 1, second_half_start - 1, -1):
-                if text[i] in '.!?':
-                    if i + 1 < len(text) and text[i + 1] in ' \n':
-                        piece_end = min(i + 2, window_end)
-                        found_sentence_end = True
-                        break
-                    elif i + 1 >= window_end:
-                        piece_end = i + 1
-                        found_sentence_end = True
-                        break
-
-            if not found_sentence_end:
-                # Look for the last whitespace in the second half
-                for i in range(window_end - 1, second_half_start - 1, -1):
-                    if text[i] in ' \n':
-                        piece_end = i + 1
-                        break
-                # If no whitespace found, piece_end stays at window_end
-
-        # Rule 7: Skip whitespace-only pieces
-        if pos < piece_end and text[pos:piece_end].strip() == '':
-            pos = piece_end
+        end = _piece_end(text, pos, size)
+        if text[pos:end].isspace():
+            pos = end
             continue
-
-        pieces.append((pos, piece_end))
-
-        # If this piece reaches or beyond the end of text, we're done (rule 3)
-        if piece_end >= len(text):
+        pieces.append((pos, end))
+        if end == len(text):
             break
-
-        # Rule 6: Find next piece start
-        overlap_start = max(piece_end - overlap, pos)
-
-        next_pos = None
-
-        # Look for "sentence start" in [overlap_start, piece_end)
-        for i in range(overlap_start, piece_end):
-            if text[i] in '.!?':
-                if i + 1 < len(text) and text[i + 1] in ' \n':
-                    next_pos = i + 2
-                    if next_pos > piece_end:
-                        next_pos = piece_end
-                    break
-                elif i + 1 >= piece_end or i + 1 >= len(text):
-                    next_pos = i + 1
-                    break
-
-        # If no sentence start, try first word start
-        if next_pos is None:
-            for i in range(overlap_start, piece_end):
-                if text[i] not in ' \n':
-                    next_pos = i
-                    break
-
-        # If no word start, use end of piece minus overlap
-        if next_pos is None:
-            next_pos = piece_end - overlap
-
-        # Ensure progress (rule 8 guarantees overlap < size // 2 moves forward)
-        if next_pos <= pos:
-            next_pos = pos + 1
-
-        pos = next_pos
-
+        # A piece is longer than size // 2 and overlap is smaller than that, so
+        # the next start is always after this one and the next end after this end.
+        pos = _next_start(text, end, overlap)
     return pieces
+
+
+def _piece_end(text: str, pos: int, size: int) -> int:
+    """End of the piece that starts at ``pos`` (rule 5)."""
+    limit = pos + size
+    if limit >= len(text):
+        return len(text)
+    half = pos + size // 2
+    for end in range(limit, half, -1):
+        last = text[end - 1]
+        if last == "\n" or (last in ".!?" and text[end].isspace()):
+            return end
+    for end in range(limit, half, -1):
+        if text[end - 1].isspace():
+            return end
+    return limit
+
+
+def _next_start(text: str, end: int, overlap: int) -> int:
+    """Start of the piece after the one that ends at ``end`` (rule 6)."""
+    low = end - overlap
+    words = [
+        i for i in range(low, end)
+        if not text[i].isspace() and text[i - 1].isspace()
+    ]
+    for start in words:
+        before = start - 1
+        while before > 0 and text[before].isspace() and text[before] != "\n":
+            before -= 1
+        if text[before] in ".!?\n":
+            return start
+    return words[0] if words else low

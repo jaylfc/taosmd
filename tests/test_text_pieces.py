@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+
 import pytest
 
 from taosmd.text_pieces import later_pieces
@@ -62,34 +63,45 @@ def test_no_piece_longer_than_size():
 
 # Rule 4: first piece start boundary
 def test_first_piece_start_boundary():
-    text = "a" * 1000
-    pieces = later_pieces(text, first=500, size=200, overlap=50)
-    if pieces:
-        first_start = pieces[0][0]
-        assert 450 <= first_start <= 500, f"First piece starts at {first_start}, expected [450, 500]"
+    pieces = later_pieces("a" * 1000, first=500, size=200, overlap=50)
+    assert pieces[0][0] == 450
+    assert later_pieces("a" * 30, first=5, size=20, overlap=9)[0][0] == 0
 
 
-# Rule 5: normal prose - every piece except the last ends at a sentence end
+# Rule 5: where a piece ends
 def test_prose_pieces_end_at_sentence_ends():
-    # Build prose with sentence ends placed in the second half of each window
-    # Each window is size=200, so second half is [100, 200) relative to window start.
-    # We place sentence ends at position 150 within each window so rule 5 fires.
-    # Create a long text with sentence ends at known positions in second half of each window
-    sentences = []
-    for i in range(30):
-        # Each sentence is ~60 chars; place the sentence end at offset 150 within window
-        # Window starts at i*200, sentence end at i*200+150
-        s = " " * 150  # push to second half position
-        s += f"Clause {i} ends here. "
-        sentences.append(s)
-    text = "".join(sentences)
-    # Trim to ensure we have a reasonable length that will be split into multiple pieces
-    text = text[:600]
-    pieces = later_pieces(text, first=1, size=200, overlap=20)
-    for i, (start, end) in enumerate(pieces[:-1]):
-        piece_text = text[start:end].rstrip()
-        assert piece_text.endswith((".", "!", "?")), \
-            f"Piece {i} does not end at sentence end: {piece_text!r}"
+    text = " ".join(f"Clause number {i} ends here." for i in range(200))
+    pieces = later_pieces(text)
+    assert len(pieces) > 5
+    for start, end in pieces[:-1]:
+        assert text[start:end].endswith("."), text[start:end]
+        assert text[end] == " "
+
+
+@pytest.mark.parametrize("text, first_piece", [
+    ("aaaaaaa. bbbbbbbbbbbb", (0, 8)),       # sentence end
+    ("aaaaaa\nb cccccccccc", (0, 7)),        # a newline is a sentence end
+    ("aaaaaaa xx.Yyyyyyyyyy", (0, 8)),       # the window ends after a dot inside a word
+    ("aaaaaa\tbbbbbbbbbbbb", (0, 7)),        # a tab is whitespace
+    ("aaaaaaaaaaaaaaaaaaaaa", (0, 11)),      # nothing to cut at
+])
+def test_piece_end(text, first_piece):
+    assert later_pieces(text, first=1, size=11, overlap=2)[0] == first_piece
+
+
+def test_the_last_window_takes_the_rest():
+    assert later_pieces("aaaaaa. bbb", first=1, size=11, overlap=2) == [(0, 11)]
+
+
+# Rule 6: where the next piece starts
+@pytest.mark.parametrize("text, start", [
+    ("aaaaaaaaaa bb. Cc dd. ffffffffffff", 15),  # sentence start before word start
+    ("aaaaaaaaaaaaa bb cc dd fffffffffffff", 14),  # first word start, not inside "aaa"
+    ("a" * 40, 12),                                  # neither: end minus overlap
+])
+def test_next_start(text, start):
+    pieces = later_pieces(text, first=1, size=22, overlap=10)
+    assert pieces[1][0] == start, pieces
 
 
 # Rule 7: whitespace-only pieces are left out
@@ -109,8 +121,8 @@ def test_starts_and_ends_monotonic():
     pieces = later_pieces(text, first=10, size=50, overlap=10)
     starts = [p[0] for p in pieces]
     ends = [p[1] for p in pieces]
-    assert starts == sorted(starts), f"Starts not monotonic: {starts}"
-    assert ends == sorted(ends), f"Ends not monotonic: {ends}"
+    assert starts == sorted(set(starts)), f"Starts not monotonic: {starts}"
+    assert ends == sorted(set(ends)), f"Ends not monotonic: {ends}"
 
 
 # Rule 2, 3, 4 and 7, and starts/ends monotonic
@@ -131,8 +143,8 @@ def _make_random_text(rng):
         elif choice < 0.9:
             parts.append('\n')
         else:
-            # CJK characters without spaces
-            parts.append(''.join(rng.choices('您好世界', k=word_len)))
+            # CJK characters and emoji without spaces
+            parts.append(''.join(rng.choices('您好世界😀🎉', k=word_len)))
     text = ' '.join(parts)
     # Ensure at least 2000 chars by repeating
     while len(text) < 2000:
@@ -161,9 +173,7 @@ def test_random_texts_rules():
             assert end - start <= 80, f"Piece of length {end-start} exceeds size 80"
 
         # Rule 4: first piece starts at most overlap before first
-        if pieces:
-            first_start = pieces[0][0]
-            assert 30 <= first_start <= 50, f"First piece starts at {first_start}"
+        assert 30 <= pieces[0][0] <= 50, f"First piece starts at {pieces[0][0]}"
 
         # Rule 7: no whitespace-only pieces
         for start, end in pieces:
@@ -172,8 +182,8 @@ def test_random_texts_rules():
         # Monotonicity: starts and ends both go up
         starts = [p[0] for p in pieces]
         ends = [p[1] for p in pieces]
-        assert starts == sorted(starts), f"Starts not monotonic: {starts}"
-        assert ends == sorted(ends), f"Ends not monotonic: {ends}"
+        assert starts == sorted(set(starts)), f"Starts not monotonic: {starts}"
+        assert ends == sorted(set(ends)), f"Ends not monotonic: {ends}"
 
 
 # Hard cut test: no spaces
