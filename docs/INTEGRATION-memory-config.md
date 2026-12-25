@@ -65,7 +65,7 @@ Separate from the `/controls` registry, a handful of deployment settings are rea
 | `collections.allowed_roots` | `TAOSMD_COLLECTIONS_ALLOWED_ROOTS` | empty (collections off) | See [collections.md](collections.md). |
 | `server_token` / `admin_token` | `TAOSMD_TOKEN` / `TAOSMD_ADMIN_TOKEN` | unset | Bearer tokens for `taosmd serve`; see [serve-service.md](serve-service.md). Set with `taosmd config set-token` and `taosmd config set-admin-token`. |
 
-The LLM endpoint is used by the catalogue, crystal and reflect jobs and, at query time, only by the optional LLM query-expansion and LLM-reranker steps. Product search retrieves from the vector store, knowledge graph and archive only: the session catalogue, crystals and the Librarian are not consulted when answering a query (the Librarian only sets the search fan-out).
+The LLM endpoint is used by the catalogue, crystal and reflect jobs and, at query time, only by the optional LLM query-expansion and LLM-reranker steps. Product search retrieves from the vector store, knowledge graph and archive only: the session catalogue, crystals and the Librarian are not consulted when answering a query (the Librarian only sets the search fan-out). One exception: with `answer_summaries` on, `answer_context()` also offers session summaries from the crystal store.
 
 ## Install-time profiles vs runtime controls
 

@@ -358,7 +358,7 @@ def _summaries_block(crystals: list[dict]) -> _Block:
     return b
 
 
-async def _load_answer_summaries(query, *, agent, project, also_include, collections,
+async def _load_answer_summaries(query, *, agent, project, also_include,
                                  collections_only, data_dir) -> list[dict]:
     """The best summaries this request may read. An error costs the summaries,
     never the answer."""
@@ -370,8 +370,10 @@ async def _load_answer_summaries(query, *, agent, project, also_include, collect
         return []
     from .crystallize import CrystalStore  # noqa: PLC0415
     try:
+        # Without the collections: a grant is for a folder's text, not for the
+        # summaries of an agent that happens to have the same name.
         agents = _api._resolve_search_agents(
-            agent, project, also_include, collections, collections_only, data_dir)
+            agent, project, also_include, None, False, data_dir)
         if agents is None:
             return []
         store = CrystalStore(db_path=db_path)
@@ -491,7 +493,7 @@ async def answer_context(
     summaries_enabled = bool(_config.get_controls(data_dir).get("answer_summaries", False))
     summaries = await _load_answer_summaries(
         query, agent=agent, project=project, also_include=also_include,
-        collections=collections, collections_only=collections_only, data_dir=data_dir,
+        collections_only=collections_only, data_dir=data_dir,
     ) if summaries_enabled else []
 
     hits = await _api.search(

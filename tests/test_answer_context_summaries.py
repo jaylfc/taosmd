@@ -4,6 +4,7 @@ import json
 import sqlite3
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -99,10 +100,8 @@ def test_off_no_crystalstore_call_and_equal_result(data_dir, monkeypatch):
     # off by default
     _insert_crystal(data_dir)
 
-    class BoomStore:
-        def __init__(self, *a, **k):
-            raise AssertionError("CrystalStore must not be constructed when off")
-    monkeypatch.setattr("taosmd.crystallize.CrystalStore", BoomStore)
+    store = Mock()
+    monkeypatch.setattr("taosmd.crystallize.CrystalStore", store)
 
     before = asyncio.run(taosmd.answer_context(
         "orchids greenhouse", agent="a", data_dir=data_dir, budget_tokens=2000, now=NOW))
@@ -111,6 +110,7 @@ def test_off_no_crystalstore_call_and_equal_result(data_dir, monkeypatch):
     after = asyncio.run(taosmd.answer_context(
         "orchids greenhouse", agent="a", data_dir=data_dir, budget_tokens=2000, now=NOW))
     assert before == after
+    store.assert_not_called()
 
 
 def test_other_agent_and_no_agent_not_shown(data_dir):
@@ -127,16 +127,35 @@ def test_other_agent_and_no_agent_not_shown(data_dir):
 def test_project_set_shows_no_summaries(data_dir, monkeypatch):
     _insert_crystal(data_dir)
 
-    class BoomStore:
-        def __init__(self, *a, **k):
-            raise AssertionError("CrystalStore must not be constructed when project is set")
-
-    monkeypatch.setattr("taosmd.crystallize.CrystalStore", BoomStore)
+    store = Mock()
+    monkeypatch.setattr("taosmd.crystallize.CrystalStore", store)
     cfg.set_control("answer_summaries", True, data_dir=data_dir)
     out = asyncio.run(taosmd.answer_context(
         "orchids", agent="a", project="p1", data_dir=data_dir, budget_tokens=2000, now=NOW))
     assert out["summaries_included"] == []
     assert "Summaries of earlier sessions" not in out["context"]
+    out = asyncio.run(taosmd.answer_context(
+        "orchids", agent="a", collections_only=True, data_dir=data_dir, budget_tokens=2000, now=NOW))
+    assert out["summaries_included"] == []
+    store.assert_not_called()
+
+
+def test_a_collection_grant_gives_no_summaries_of_an_agent_with_that_name(data_dir, monkeypatch):
+    from taosmd.collections import CollectionStore
+    folder = Path(data_dir) / "folder"
+    folder.mkdir()
+    monkeypatch.setenv("TAOSMD_COLLECTIONS_ALLOWED_ROOTS", str(folder))
+    collections = CollectionStore(data_dir)
+    try:
+        cid = collections.create(name="docs", kind="docs", source_path=str(folder))["id"]
+        collections.grant(cid, "a")
+    finally:
+        collections.close()
+    _insert_crystal(data_dir, agent_name=cid)
+    cfg.set_control("answer_summaries", True, data_dir=data_dir)
+    out = asyncio.run(taosmd.answer_context(
+        "orchids", agent="a", collections=[cid], data_dir=data_dir, budget_tokens=2000, now=NOW))
+    assert out["summaries_included"] == []
 
 
 def test_real_date_and_date_unknown(data_dir):
