@@ -335,7 +335,7 @@ Text:
 JSON:"""
 
 
-def piece_summary_prompt(text: str, *, agent_name: str = "default") -> str:
+def piece_summary_prompt(text: str, *, agent_name: str) -> str:
     """Night summary of one piece. Returns narrative + outcomes + lessons."""
     return f"""{persona_for(agent_name)}
 
@@ -371,7 +371,7 @@ PIECE>>>
 JSON:"""
 
 
-def piece_facts_prompt(text: str, *, agent_name: str = "default") -> str:
+def piece_facts_prompt(text: str, *, agent_name: str) -> str:
     """Night fact extraction for one piece. Returns subject/predicate/object triples."""
     return f"""{persona_for(agent_name)}
 

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import traceback
 
 import httpx
 import pytest
 
 from taosmd.llm_complete import llm_complete, llm_complete_strict
-from taosmd.night_pieces import PieceFailed, facts_of_piece, summarise_piece
+from taosmd.night_pieces import PieceFailed, facts_of_piece, session_pieces, summarise_piece
 
 
 OLLAMA = "http://ollama.test"
@@ -87,139 +88,131 @@ def test_strict_openai_good_answer():
     _run(run())
 
 
-# --- reason mapping tests (one per reason) ---
-
 def _piece():
     return [{"turn": 0, "role": "user", "text": f"hi {MARKER}", "timestamp": 1, "id": "t1"}]
 
 
-def test_reason_http_ollama():
-    async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(500, json={"error": "boom"})
+SERVERS = [("ollama", OLLAMA), ("openai", OPENAI)]
+CALLS = [summarise_piece, facts_of_piece]
+GOOD_SUMMARY = '{"narrative":"ok","outcomes":["x"],"lessons":[]}'
+
+
+def _answer(api, text, stop="stop", tokens=(10, 5)):
+    """A 200 answer in the dialect of the server."""
+    if api == "ollama":
+        body = {"response": text, "prompt_eval_count": tokens[0], "eval_count": tokens[1]}
+        if stop is not None:
+            body["done_reason"] = stop
+        return httpx.Response(200, json=body)
+    choice = {"message": {"content": text}}
+    if stop is not None:
+        choice["finish_reason"] = stop
+    usage = {"prompt_tokens": tokens[0], "completion_tokens": tokens[1]}
+    return httpx.Response(200, json={"choices": [choice], "usage": usage})
+
+
+async def _call(fn, api, url, response, piece=None, **kw):
+    def handler(request):
+        if isinstance(response, type):
+            raise response("failed", request=request)
+        return response
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        return await fn(piece or _piece(), client, url, "m", agent_name="a", api=api, **kw)
+
+
+# --- one failure per reason, for both servers and both calls ---
+
+def _failures(api):
+    yield "http", httpx.Response(500, text=MARKER)
+    yield "http", httpx.ConnectError
+    yield "timeout", httpx.ReadTimeout
+    yield "too_long", httpx.Response(400, json={"error": MARKER})
+    yield "cut", _answer(api, GOOD_SUMMARY, stop="length")
+    yield "cut", _answer(api, GOOD_SUMMARY, stop=None)
+    yield "empty", _answer(api, "  ")
+    yield "empty", _answer(api, None)
+    yield "unreadable", _answer(api, f"not json {MARKER}")
+    yield "unreadable", _answer(api, f'"{MARKER}"')
+    yield "unreadable", _answer(api, {"narrative": MARKER})
+    yield "unreadable", httpx.Response(200, text=f"<html>{MARKER}")
+    yield "unreadable", httpx.Response(200, json=[MARKER])
+
+
+@pytest.mark.parametrize("fn", CALLS)
+@pytest.mark.parametrize("api,url", SERVERS)
+def test_every_failure_has_its_reason_and_no_fallback(fn, api, url, monkeypatch):
+    import taosmd.crystallize as cr
+    import taosmd.memory_extractor as me
+
+    def boom(*a, **k):
+        raise AssertionError("a fallback must not be called")
+
+    monkeypatch.setattr(me, "extract_facts_from_text", boom)
+    monkeypatch.setattr(cr.CrystalStore, "_fallback_crystallize", boom)
+
+    for reason, response in _failures(api):
+        with pytest.raises(PieceFailed) as exc:
+            _run(_call(fn, api, url, response))
+        assert exc.value.reason == reason, response
+        assert "m" == exc.value.model
+        assert "model=m" in str(exc.value)
+        assert MARKER not in "".join(traceback.format_exception(exc.value))
+
+
+def test_context_is_checked_for_ollama_only():
+    full = (8000, 193)
+    with pytest.raises(PieceFailed) as exc:
+        _run(_call(summarise_piece, "ollama", OLLAMA, _answer("ollama", GOOD_SUMMARY, tokens=full)))
+    assert exc.value.reason == "context"
+    exact = _answer("ollama", GOOD_SUMMARY, tokens=(8000, 192))
+    assert _run(_call(summarise_piece, "ollama", OLLAMA, exact))["narrative"] == "ok"
+    other = _answer("openai", GOOD_SUMMARY, tokens=full)
+    assert _run(_call(summarise_piece, "openai", OPENAI, other))["narrative"] == "ok"
+
+
+@pytest.mark.parametrize("text,reason", [
+    ('{"narrative":" ","outcomes":[],"lessons":[]}', "empty"),
+    ('{"outcomes":[],"lessons":[]}', "unreadable"),
+    ('{"narrative":"ok","outcomes":"x","lessons":[]}', "unreadable"),
+    ('{"narrative":"ok","outcomes":[],"lessons":[1]}', "unreadable"),
+    ('{"narrative":"ok","outcomes":[],"lessons":[]} and more', "unreadable"),
+])
+def test_summary_of_the_wrong_shape_fails(text, reason):
+    with pytest.raises(PieceFailed) as exc:
+        _run(_call(summarise_piece, "ollama", OLLAMA, _answer("ollama", text)))
+    assert exc.value.reason == reason
+
+
+@pytest.mark.parametrize("api,url", SERVERS)
+def test_good_answers_with_and_without_a_fence(api, url):
+    want = {"narrative": "ok", "outcomes": ["x"], "lessons": []}
+    for text in (GOOD_SUMMARY, f"```json\n{GOOD_SUMMARY}\n```"):
+        assert _run(_call(summarise_piece, api, url, _answer(api, text))) == want
+    assert _run(_call(facts_of_piece, api, url, _answer(api, "[]"))) == {"facts": [], "dropped": 0}
+
+
+def test_an_unknown_argument_is_refused():
+    with pytest.raises(TypeError):
+        _run(_call(summarise_piece, "ollama", OLLAMA, _answer("ollama", GOOD_SUMMARY), sede=1))
+
+
+def test_seed_and_temperature_are_sent():
+    seen = {}
+
+    def handler(request):
+        seen.update(json.loads(request.content))
+        return _answer("ollama", GOOD_SUMMARY)
 
     async def run():
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        with pytest.raises(PieceFailed) as exc:
-            await summarise_piece(_piece(), client, OLLAMA, "m", agent_name="a", api="ollama")
-        await client.aclose()
-        assert exc.value.reason == "http"
-        assert "SENSITIVE_SESSION_MARKER" not in str(exc.value)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            await summarise_piece(
+                _piece(), client, OLLAMA, "m", agent_name="a", api="ollama", seed=7, temperature=0.3
+            )
 
     _run(run())
-
-
-def test_reason_timeout_openai():
-    async def handler(request: httpx.Request) -> httpx.Response:
-        raise httpx.ReadTimeout("slow", request=request)
-
-    async def run():
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        with pytest.raises(PieceFailed) as exc:
-            await summarise_piece(_piece(), client, OPENAI, "m", agent_name="a", api="openai")
-        await client.aclose()
-        assert exc.value.reason == "timeout"
-        assert MARKER not in str(exc.value)
-
-    _run(run())
-
-
-def test_reason_too_long_ollama():
-    async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(400, json={"error": "too big"})
-
-    async def run():
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        with pytest.raises(PieceFailed) as exc:
-            await summarise_piece(_piece(), client, OLLAMA, "m", agent_name="a", api="ollama")
-        await client.aclose()
-        assert exc.value.reason == "too_long"
-
-    _run(run())
-
-
-def test_reason_cut_openai_finish_reason_length():
-    async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "choices": [{"message": {"content": "{}"}, "finish_reason": "length"}],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
-            },
-        )
-
-    async def run():
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        with pytest.raises(PieceFailed) as exc:
-            await summarise_piece(_piece(), client, OPENAI, "m", agent_name="a", api="openai")
-        await client.aclose()
-        assert exc.value.reason == "cut"
-
-    _run(run())
-
-
-def test_reason_cut_ollama_missing_done_reason():
-    async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"response": "{}", "prompt_eval_count": 1, "eval_count": 1})
-
-    async def run():
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        with pytest.raises(PieceFailed) as exc:
-            await summarise_piece(_piece(), client, OLLAMA, "m", agent_name="a", api="ollama")
-        await client.aclose()
-        assert exc.value.reason == "cut"
-
-    _run(run())
-
-
-def test_reason_empty_ollama():
-    async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"response": "   ", "done_reason": "stop", "prompt_eval_count": 1, "eval_count": 1})
-
-    async def run():
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        with pytest.raises(PieceFailed) as exc:
-            await summarise_piece(_piece(), client, OLLAMA, "m", agent_name="a", api="ollama")
-        await client.aclose()
-        assert exc.value.reason == "empty"
-
-    _run(run())
-
-
-def test_reason_unreadable_openai():
-    async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "choices": [{"message": {"content": "not json at all"}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
-            },
-        )
-
-    async def run():
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        with pytest.raises(PieceFailed) as exc:
-            await summarise_piece(_piece(), client, OPENAI, "m", agent_name="a", api="openai")
-        await client.aclose()
-        assert exc.value.reason == "unreadable"
-
-    _run(run())
-
-
-def test_reason_context_ollama():
-    async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={"response": "{}", "done_reason": "stop", "prompt_eval_count": 7000, "eval_count": 2000},
-        )
-
-    async def run():
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        with pytest.raises(PieceFailed) as exc:
-            await summarise_piece(_piece(), client, OLLAMA, "m", agent_name="a", api="ollama", num_ctx=8192)
-        await client.aclose()
-        assert exc.value.reason == "context"
-
-    _run(run())
+    assert seen["options"]["seed"] == 7
+    assert seen["options"]["temperature"] == 0.3
 
 
 # --- full 6000-char piece text is in request for both prompts ---
@@ -242,9 +235,7 @@ def test_full_piece_text_in_summary_request_ollama():
         await summarise_piece(_big_piece(), client, OLLAMA, "m", agent_name="a", api="ollama")
         await client.aclose()
         prompt = seen["body"]["prompt"]
-        assert "middle marker 12345" in prompt
-        assert "A" * 2000 in prompt
-        assert "B" * 3977 in prompt
+        assert f"user: {_big_piece()[0]['text']}\n" in prompt
 
     _run(run())
 
@@ -261,9 +252,7 @@ def test_full_piece_text_in_facts_request_openai():
         await facts_of_piece(_big_piece(), client, OPENAI, "m", agent_name="a", api="openai")
         await client.aclose()
         prompt = seen["body"]["messages"][0]["content"]
-        assert "middle marker 12345" in prompt
-        assert "A" * 2000 in prompt
-        assert "B" * 3977 in prompt
+        assert f"user: {_big_piece()[0]['text']}\n" in prompt
 
     _run(run())
 
@@ -324,48 +313,23 @@ def test_fact_source_line_dropped_and_good_fact_has_metadata():
     _run(run())
 
 
-def test_fact_source_line_matches_split_turn_whitespace_normalized():
-    # Simulate a split turn: same turn/id/timestamp appears as two parts
-    piece = [
-        {"turn": 7, "role": "user", "text": "Alice   uses\nLinux   daily.", "timestamp": 200.0, "id": "id-7", "start": 0, "end": 26},
-    ]
-    response = json.dumps([
+def test_fact_from_a_split_turn():
+    first = "Alice   uses\nLinux   daily. " + "x" * 180
+    turns = [{"role": "user", "content": first + " Bob likes tea.", "timestamp": 200.0, "id": "id-7"}]
+    pieces = session_pieces(turns, max_chars=200)
+    assert len(pieces) == 2
+    answer = _answer("ollama", json.dumps([
         {"subject": "Alice", "predicate": "uses", "object": "Linux", "source_line": "Alice uses Linux daily."},
-    ])
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"response": response, "done_reason": "stop", "prompt_eval_count": 1, "eval_count": 1})
-
-    async def run():
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        out = await facts_of_piece(piece, client, OLLAMA, "m", agent_name="a", api="ollama")
-        await client.aclose()
-        assert out["dropped"] == 0
-        assert out["facts"][0]["turn"] == 7
-        assert out["facts"][0]["id"] == "id-7"
-        assert out["facts"][0]["timestamp"] == 200.0
-
-    _run(run())
-
-
-# --- PieceFailed message does not contain session marker ---
-
-def test_piece_failed_message_has_no_session_text():
-    async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(500, text="bad")
-
-    async def run():
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        with pytest.raises(PieceFailed) as exc:
-            await summarise_piece(_piece(), client, OLLAMA, "m", agent_name="a", api="ollama")
-        await client.aclose()
-        msg = str(exc.value)
-        assert MARKER not in msg
-        assert "SENSITIVE_SESSION_MARKER" not in msg
-        assert "model=m" in msg
-        assert "reason=http" in msg
-
-    _run(run())
+        {"subject": "Bob", "predicate": "likes", "object": "tea", "source_line": "Bob likes tea."},
+        "not a fact",
+        {"subject": "", "predicate": "likes", "object": "tea", "source_line": "Bob likes tea."},
+    ]))
+    got = [_run(_call(facts_of_piece, "ollama", OLLAMA, answer, piece)) for piece in pieces]
+    assert [[f["subject"] for f in g["facts"]] for g in got] == [["Alice"], ["Bob"]]
+    assert [g["dropped"] for g in got] == [3, 3]
+    for g in got:
+        fact = g["facts"][0]
+        assert (fact["turn"], fact["id"], fact["timestamp"]) == (0, "id-7", 200.0)
 
 
 # --- llm_complete bodies unchanged for both server kinds ---
@@ -414,51 +378,5 @@ def test_llm_complete_openai_body_unchanged():
             "temperature": 0.2,
             "max_tokens": 400,
         }
-
-    _run(run())
-
-
-# --- regex fallback replaced by stub that raises and is never called ---
-
-def test_no_regex_fallback_used(monkeypatch):
-    import taosmd.memory_extractor as me
-
-    def boom(*a, **k):
-        raise AssertionError("regex fallback must not be called")
-
-    monkeypatch.setattr(me, "extract_facts_from_text", boom)
-
-    response = json.dumps([{"subject": "A", "predicate": "is", "object": "B", "source_line": "A is B."}])
-    piece = [{"turn": 0, "role": "user", "text": "A is B.", "timestamp": 1, "id": "x"}]
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"response": response, "done_reason": "stop", "prompt_eval_count": 1, "eval_count": 1})
-
-    async def run():
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        out = await facts_of_piece(piece, client, OLLAMA, "m", agent_name="a", api="ollama")
-        await client.aclose()
-        assert out["dropped"] == 0
-        assert len(out["facts"]) == 1
-
-    _run(run())
-
-
-def test_summarise_no_fallback_used(monkeypatch):
-    import taosmd.crystallize as cr
-
-    def boom(*a, **k):
-        raise AssertionError("fallback crystallize must not be called")
-
-    monkeypatch.setattr(cr.CrystalStore, "_fallback_crystallize", boom)
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"response": '{"narrative":"ok","outcomes":["x"],"lessons":[]}', "done_reason": "stop", "prompt_eval_count": 1, "eval_count": 1})
-
-    async def run():
-        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-        out = await summarise_piece(_piece(), client, OLLAMA, "m", agent_name="a", api="ollama")
-        await client.aclose()
-        assert out["narrative"] == "ok"
 
     _run(run())

@@ -165,6 +165,17 @@ async def llm_complete(
     return text
 
 
+def _json_object(resp: httpx.Response) -> dict:
+    try:
+        data = resp.json()
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        # Raised outside the except block: a JSON error carries the whole answer.
+        raise httpx.DecodingError("the answer is not a JSON object", request=resp.request)
+    return data
+
+
 async def llm_complete_strict(
     client: httpx.AsyncClient,
     llm_url: str,
@@ -173,13 +184,15 @@ async def llm_complete_strict(
     *,
     api: str = "",
     temperature: float = 0.0,
-    max_tokens,
-    num_ctx,
-    seed=None,
-    timeout,
+    max_tokens: int,
+    num_ctx: int,
+    seed: int | None = None,
+    timeout: float | None,
     data_dir: str | Path | None = None,
 ) -> dict:
-    """One completion, either dialect. Raises on HTTP/network failure.
+    """One completion, either dialect. Every failure is an ``httpx.HTTPError``.
+
+    An answer that is not a JSON object raises ``httpx.DecodingError``.
 
     Returns a dict with text, stop_reason, prompt_tokens, output_tokens.
     Missing server fields are returned as None. Text is the content field
@@ -211,7 +224,7 @@ async def llm_complete_strict(
             f"{base}/api/generate", json=payload, headers=headers, **kw
         )
         resp.raise_for_status()
-        data = resp.json()
+        data = _json_object(resp)
         choice = data
         text = data.get("response")
         stop_reason = data.get("done_reason")
@@ -230,14 +243,16 @@ async def llm_complete_strict(
             **kw,
         )
         resp.raise_for_status()
-        data = resp.json()
-        choices = data.get("choices") or []
-        choice = choices[0] if choices else {}
-        message = choice.get("message") if isinstance(choice, dict) else None
+        data = _json_object(resp)
+        choices = data.get("choices")
+        choice = choices[0] if isinstance(choices, list) and choices else {}
+        if not isinstance(choice, dict):
+            choice = {}
+        message = choice.get("message")
         if not isinstance(message, dict):
             message = {}
         text = message.get("content")
-        stop_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
+        stop_reason = choice.get("finish_reason")
         usage = data.get("usage")
         if not isinstance(usage, dict):
             usage = {}

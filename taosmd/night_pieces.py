@@ -1,6 +1,8 @@
-"""Cut a session into pieces for the night work, with nothing lost.
+"""Pieces of a session for the night work, and the strict model calls on them.
 
-Pure function, standard library only. Nothing uses it yet.
+``session_pieces`` cuts a session with nothing lost. ``summarise_piece`` and
+``facts_of_piece`` ask a model about one piece; a failed or cut answer raises
+``PieceFailed`` and is never a result. Nothing uses this module yet.
 """
 
 from __future__ import annotations
@@ -9,7 +11,7 @@ import json
 
 import httpx
 
-from taosmd.llm_complete import llm_complete_strict
+from taosmd.llm_complete import _family, llm_complete_strict
 from taosmd.prompts import piece_facts_prompt, piece_summary_prompt
 from taosmd.text_pieces import _piece_end
 
@@ -135,44 +137,30 @@ def _line_in_part(source_line: str, part_text: str) -> bool:
     return needle in _normalize_ws(part_text)
 
 
-def _classify_http_status(e: httpx.HTTPStatusError) -> str:
-    status = e.response.status_code if e.response is not None else None
-    if status == 400:
-        return "too_long"
-    return "http"
-
-
-async def _strict_call(
-    piece: list[dict],
+async def _strict_json(
     client: httpx.AsyncClient,
     llm_url: str,
     model: str,
-    *,
     prompt: str,
-    agent_name: str,
+    *,
     num_ctx: int,
-    max_tokens: int,
-    timeout: float,
     **kw,
-) -> dict:
+) -> object:
+    """The parsed JSON of one complete answer, or PieceFailed."""
+    api = kw.pop("api", "")
+    if api not in ("ollama", "openai"):
+        api = await _family(llm_url, client)
     try:
         result = await llm_complete_strict(
-            client,
-            llm_url,
-            model,
-            prompt,
-            temperature=0.0,
-            max_tokens=max_tokens,
-            num_ctx=num_ctx,
-            seed=kw.get("seed"),
-            timeout=timeout,
-            data_dir=kw.get("data_dir"),
-            api=kw.get("api", ""),
+            client, llm_url, model, prompt, api=api, num_ctx=num_ctx, **kw
         )
     except httpx.TimeoutException as e:
         raise PieceFailed(model, "timeout") from e
+    except httpx.DecodingError as e:
+        raise PieceFailed(model, "unreadable") from e
     except httpx.HTTPStatusError as e:
-        raise PieceFailed(model, _classify_http_status(e)) from e
+        reason = "too_long" if e.response.status_code == 400 else "http"
+        raise PieceFailed(model, reason, f"status={e.response.status_code}") from e
     except httpx.HTTPError as e:
         raise PieceFailed(model, "http") from e
 
@@ -182,17 +170,25 @@ async def _strict_call(
 
     prompt_tokens = result.get("prompt_tokens")
     output_tokens = result.get("output_tokens")
+    # num_ctx is only sent to Ollama, so it says nothing about another server.
     if (
-        isinstance(prompt_tokens, int)
+        api == "ollama"
+        and isinstance(prompt_tokens, int)
         and isinstance(output_tokens, int)
         and prompt_tokens + output_tokens > num_ctx
     ):
         raise PieceFailed(model, "context", f"used={prompt_tokens + output_tokens} num_ctx={num_ctx}")
 
     text = result.get("text")
-    if text is None or not str(text).strip():
+    if text is None or (isinstance(text, str) and not text.strip()):
         raise PieceFailed(model, "empty")
-    return result
+    if not isinstance(text, str):
+        raise PieceFailed(model, "unreadable")
+    try:
+        return json.loads(_strip_fence(text))
+    except (ValueError, RecursionError):
+        # No cause: a JSON error carries the whole answer.
+        raise PieceFailed(model, "unreadable") from None
 
 
 async def summarise_piece(
@@ -207,33 +203,30 @@ async def summarise_piece(
     timeout: float = 120,
     **kw,
 ) -> dict:
+    """``{"narrative", "outcomes", "lessons"}`` of one piece, or PieceFailed.
+
+    ``kw`` goes to ``llm_complete_strict`` (api, temperature, seed, data_dir).
+    """
     prompt = piece_summary_prompt(_piece_text(piece), agent_name=agent_name)
-    result = await _strict_call(
-        piece,
+    obj = await _strict_json(
         client,
         llm_url,
         model,
-        prompt=prompt,
-        agent_name=agent_name,
+        prompt,
         num_ctx=num_ctx,
         max_tokens=max_tokens,
         timeout=timeout,
         **kw,
     )
-    raw = _strip_fence(str(result.get("text") or ""))
-    try:
-        obj = json.loads(raw)
-    except Exception as e:
-        raise PieceFailed(model, "unreadable") from e
     if not isinstance(obj, dict):
         raise PieceFailed(model, "unreadable")
     narrative = obj.get("narrative")
     outcomes = obj.get("outcomes")
     lessons = obj.get("lessons")
-    if not isinstance(narrative, str) or not narrative.strip():
-        if isinstance(narrative, str):
-            raise PieceFailed(model, "empty")
+    if not isinstance(narrative, str):
         raise PieceFailed(model, "unreadable")
+    if not narrative.strip():
+        raise PieceFailed(model, "empty")
     if not isinstance(outcomes, list) or not all(isinstance(x, str) for x in outcomes):
         raise PieceFailed(model, "unreadable")
     if not isinstance(lessons, list) or not all(isinstance(x, str) for x in lessons):
@@ -253,24 +246,21 @@ async def facts_of_piece(
     timeout: float = 120,
     **kw,
 ) -> dict:
+    """``{"facts": [...], "dropped": n}`` of one piece, or PieceFailed.
+
+    A fact whose ``source_line`` is not word for word in one part is dropped.
+    """
     prompt = piece_facts_prompt(_piece_text(piece), agent_name=agent_name)
-    result = await _strict_call(
-        piece,
+    obj = await _strict_json(
         client,
         llm_url,
         model,
-        prompt=prompt,
-        agent_name=agent_name,
+        prompt,
         num_ctx=num_ctx,
         max_tokens=max_tokens,
         timeout=timeout,
         **kw,
     )
-    raw = _strip_fence(str(result.get("text") or ""))
-    try:
-        obj = json.loads(raw)
-    except Exception as e:
-        raise PieceFailed(model, "unreadable") from e
     if not isinstance(obj, list):
         raise PieceFailed(model, "unreadable")
 
