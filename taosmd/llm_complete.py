@@ -60,6 +60,33 @@ async def _family(base_url: str, client: httpx.AsyncClient) -> str:
     return fam
 
 
+def _request_context(
+    llm_url: str, data_dir: str | Path | None
+) -> tuple[str, str | None, str, dict[str, str] | None]:
+    base = llm_url.rstrip("/")
+    gateway = get_llm_gateway(data_dir)
+    band = get_llm_band(data_dir)
+    headers = {"X-Taos-Band": band} if gateway else None
+    return base, gateway, band, headers
+
+
+def _log_gateway_job(
+    resp: httpx.Response,
+    data: object,
+    choice: object,
+    gateway: str | None,
+    band: str,
+) -> None:
+    if not gateway:
+        return
+    job_id = (
+        resp.headers.get("X-Taos-Job-Id")
+        or (isinstance(data, dict) and data.get("job_id"))
+        or (isinstance(choice, dict) and choice.get("job_id"))
+    )
+    logger.info("llm_complete: job=%s band=%s gateway=%s", job_id, band, gateway)
+
+
 async def llm_complete(
     client: httpx.AsyncClient,
     llm_url: str,
@@ -89,13 +116,9 @@ async def llm_complete(
     field ``job_id``) is logged. With no gateway configured behaviour is
     unchanged.
     """
-    base = llm_url.rstrip("/")
+    base, gateway, band, headers = _request_context(llm_url, data_dir)
     fam = api if api in ("ollama", "openai") else await _family(base, client)
     kw = {"timeout": timeout} if timeout is not None else {}
-
-    gateway = get_llm_gateway(data_dir)
-    band = get_llm_band(data_dir)
-    headers = {"X-Taos-Band": band} if gateway else None
 
     data = None
     choice = None
@@ -138,14 +161,111 @@ async def llm_complete(
         else:
             text = choice.get("content") or ""
 
-    if gateway:
-        job_id = (
-            resp.headers.get("X-Taos-Job-Id")
-            or (isinstance(data, dict) and data.get("job_id"))
-            or (isinstance(choice, dict) and choice.get("job_id"))
-        )
-        logger.info("llm_complete: job=%s band=%s gateway=%s", job_id, band, gateway)
+    _log_gateway_job(resp, data, choice, gateway, band)
     return text
 
 
-__all__ = ["llm_complete", "set_api_family"]
+def _json_object(resp: httpx.Response) -> dict:
+    try:
+        data = resp.json()
+    except ValueError:
+        data = None
+    if not isinstance(data, dict):
+        # Raised outside the except block: a JSON error carries the whole answer.
+        raise httpx.DecodingError("the answer is not a JSON object", request=resp.request)
+    return data
+
+
+async def llm_complete_strict(
+    client: httpx.AsyncClient,
+    llm_url: str,
+    model: str,
+    prompt: str,
+    *,
+    api: str = "",
+    temperature: float = 0.0,
+    max_tokens: int,
+    num_ctx: int,
+    seed: int | None = None,
+    timeout: float | None,
+    data_dir: str | Path | None = None,
+) -> dict:
+    """One completion, either dialect. Every failure is an ``httpx.HTTPError``.
+
+    An answer that is not a JSON object raises ``httpx.DecodingError``.
+
+    Returns a dict with text, stop_reason, prompt_tokens, output_tokens.
+    Missing server fields are returned as None. Text is the content field
+    only (never thinking/reasoning).
+    """
+    base, gateway, band, headers = _request_context(llm_url, data_dir)
+    fam = api if api in ("ollama", "openai") else await _family(base, client)
+    kw = {"timeout": timeout} if timeout is not None else {}
+
+    data = None
+    choice = None
+    if fam == "ollama":
+        options: dict = {
+            "temperature": temperature,
+            "num_predict": max_tokens,
+            "num_ctx": num_ctx,
+        }
+        if seed is not None:
+            options["seed"] = seed
+        payload: dict = {
+            "model": model,
+            "prompt": prompt,
+            "stream": False,
+            "truncate": False,
+            "shift": False,
+            "options": options,
+        }
+        resp = await client.post(
+            f"{base}/api/generate", json=payload, headers=headers, **kw
+        )
+        resp.raise_for_status()
+        data = _json_object(resp)
+        choice = data
+        text = data.get("response")
+        stop_reason = data.get("done_reason")
+        prompt_tokens = data.get("prompt_eval_count")
+        output_tokens = data.get("eval_count")
+    else:
+        resp = await client.post(
+            f"{base}/v1/chat/completions",
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            },
+            headers=headers,
+            **kw,
+        )
+        resp.raise_for_status()
+        data = _json_object(resp)
+        choices = data.get("choices")
+        choice = choices[0] if isinstance(choices, list) and choices else {}
+        if not isinstance(choice, dict):
+            choice = {}
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            message = {}
+        text = message.get("content")
+        stop_reason = choice.get("finish_reason")
+        usage = data.get("usage")
+        if not isinstance(usage, dict):
+            usage = {}
+        prompt_tokens = usage.get("prompt_tokens")
+        output_tokens = usage.get("completion_tokens")
+
+    _log_gateway_job(resp, data, choice, gateway, band)
+    return {
+        "text": text,
+        "stop_reason": stop_reason,
+        "prompt_tokens": prompt_tokens,
+        "output_tokens": output_tokens,
+    }
+
+
+__all__ = ["llm_complete", "llm_complete_strict", "set_api_family"]
