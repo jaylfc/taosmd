@@ -116,7 +116,7 @@ def test_an_older_reindex_does_not_show_a_turn_hidden_meanwhile(
     out = two_turns.reindex()
     assert not left
     assert out["failed"] == 0
-    hidden = [r["hidden"] for r in second._rows_of("a", "TRUE")]
+    hidden = [r["hidden"] for r in second.rows_of("a", "TRUE")]
     assert hidden == [True, True]
     assert two_turns.found() == []
 
@@ -183,7 +183,7 @@ def test_reconcile_does_not_end_a_reindex_that_began_after_it_looked(
         run(vmem.begin_reindex("a"))
         for n, text in enumerate(("turn one", "turn two")):
             run(second.add(text, {"agent": "a", "archive_span_id": n + 1}))
-        real, left = vmem._rows_of, [1]
+        real, left = vmem.rows_of, [1]
 
         def _rows(*args):
             rows = real(*args)
@@ -194,7 +194,7 @@ def test_reconcile_does_not_end_a_reindex_that_began_after_it_looked(
                 second._conn.commit()
             return rows
 
-        monkeypatch.setattr(vmem, "_rows_of", _rows)
+        monkeypatch.setattr(vmem, "rows_of", _rows)
     out = two_turns.reconcile(repair=True)
     assert not left
     assert "attempt" not in out

@@ -411,7 +411,7 @@ def test_a_retry_whose_vector_fails_again_counts_it(install, monkeypatch):
     assert len(_claim_spans(install)) == 1
 
 
-def test_a_retry_with_two_archive_rows_of_one_source_id(install, monkeypatch):
+def test_a_retry_with_two_archiverows_of_one_source_id(install, monkeypatch):
     _send_failing(install, monkeypatch)
     run(_stores(install)["archive"].record("conversation", dict(_TURN), agent_name="a"))
     out = _send(install)
@@ -588,7 +588,7 @@ def test_reconcile_repairs_the_vectors_before_it_makes_claims(install, monkeypat
 
     async def _record(*args, **kwargs):
         # A long claims pass must not delay the repair of what was found missing.
-        found.append([row["text"] for row in vmem._rows_of("a", "TRUE")])
+        found.append([row["text"] for row in vmem.rows_of("a", "TRUE")])
         return await real(*args, **kwargs)
 
     monkeypatch.setattr(claims, "add_turn", _record)

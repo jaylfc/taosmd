@@ -527,6 +527,7 @@ def test_a_wrong_thread_is_refused_while_a_close_waits(tmp_path, monkeypatch):
         # the opening thread's close still finishes when the search does.
         assert not closing.done()
         release.set()
+        await running
         assert await asyncio.wait_for(closing, _STUCK_S) == 1
         assert _locked_files(tmp_path) == []
 

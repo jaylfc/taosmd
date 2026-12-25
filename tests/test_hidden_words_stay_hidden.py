@@ -30,14 +30,14 @@ def _turns(install, *texts, agent="a", **kwargs):  # noqa: F811
 
 def _state(install, agent="a"):  # noqa: F811
     """``{archive id: hidden}``; fails on a turn with two rows."""
-    rows = install.vmem()._rows_of(agent, "TRUE")
+    rows = install.vmem().rows_of(agent, "TRUE")
     out = {r["span"]: r["hidden"] for r in rows}
     assert len(out) == len(rows)
     return out
 
 
 def _row(install, span, agent="a"):  # noqa: F811
-    return next(r["id"] for r in install.vmem()._rows_of(agent, "TRUE") if r["span"] == span)
+    return next(r["id"] for r in install.vmem().rows_of(agent, "TRUE") if r["span"] == span)
 
 
 def _meta(install, span):  # noqa: F811
@@ -117,11 +117,13 @@ def test_a_retry_adds_a_turn_with_hidden_words_hidden(install, monkeypatch, othe
     assert hide_when == "before" or not left
     assert (out["duplicate"], out["vector_id"]) == (True, None)
     assert "degraded" not in out
+    assert "vector_failures" not in out
     assert _state(install) == {1: True, 2: True}
     assert install.found() == []
     again = install.ingest(item)
     assert (again["archived"], again["vector_id"]) == (0, None)
     assert "degraded" not in again
+    assert "vector_failures" not in again
     assert _state(install) == {1: True, 2: True}
 
 
@@ -175,7 +177,12 @@ def test_a_reindex_cut_short_by_an_older_version(install, by_id, cut_again):  # 
     _turns(install, "other words")
     archived = install.admin_args()["stores"]["archive"]._conn
     _turns(install, X)
-    archived.execute("UPDATE archive_index SET timestamp = timestamp - 3600 WHERE id = 3")
+    turn = archived.execute(
+        "SELECT id FROM archive_index WHERE agent_name = 'a' AND "
+        "json_extract(data_json, '$.content') = ? ORDER BY id DESC LIMIT 1",
+        (X,),
+    ).fetchone()[0]
+    archived.execute("UPDATE archive_index SET timestamp = timestamp - 3600 WHERE id = ?", (turn,))
     archived.commit()
     _cut_short_by_0_5_152(install)
     if cut_again:
@@ -592,7 +599,7 @@ def test_words_said_after_the_hide_stay_visible_beside_an_added_copy(lost):
 
 
 @pytest.mark.parametrize("how", REPAIRS)
-def test_hidden_rows_of_others_count_for_nobody(install, how):  # noqa: F811
+def test_hiddenrows_of_others_count_for_nobody(install, how):  # noqa: F811
     _turns(install, X)
     _turns(install, X, agent="b")
     _lose(install, 1)
@@ -651,7 +658,7 @@ def test_an_old_visible_row_beside_an_old_hidden_one_of_another_project(install)
 def _p2_rows(store, agent="a"):
     """The rows of the p2 turn: ``[(id, hidden, metadata)]``, one per row."""
     out = []
-    for row in store.vmem()._rows_of(agent, "TRUE"):
+    for row in store.vmem().rows_of(agent, "TRUE"):
         meta = json.loads(
             store.vmem()._conn.execute(
                 "SELECT metadata_json FROM vector_memory WHERE id = ?", (row["id"],)

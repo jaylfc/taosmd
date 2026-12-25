@@ -735,7 +735,7 @@ def _build(
     for n, project in enumerate(projects):
         install.ingest(_X, project=project, timestamp=_T0 + n)
     conn = install.vmem()._conn
-    if hidden_directly:
+    if hidden_directly is not None:
         meta = {"agent": "a", "project": hidden_directly, "timestamp": _T0 + 9}
         row_id = run(install.vmem().add(_X, meta))
         conn.execute("UPDATE vector_memory SET valid_to = 1 WHERE id = ?", (row_id,))

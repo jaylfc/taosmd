@@ -496,7 +496,7 @@ class _RowsFromNow:
     """The rows an agent got since this was made, read a few at a time.
 
     With ``scanned``, all rows of the agent as the caller read them
-    (:meth:`VectorMemory._rows_of`), it means since that read, and
+    (:meth:`VectorMemory.rows_of`), it means since that read, and
     :meth:`changed` tells whether the read still holds for a text.
     """
 
@@ -2193,13 +2193,13 @@ class VectorMemory:
     def recount_unclear_hidden(self, agent: str, count) -> int:
         """Set the number of unclear turns to ``count(rows)`` and return it.
 
-        ``rows`` are all rows of ``agent`` (:meth:`_rows_of`), read under the
+        ``rows`` are all rows of ``agent`` (:meth:`rows_of`), read under the
         write lock: a number worked out from an earlier read could replace the
         newer one of another process.
         """
         self._begin()
         try:
-            number = count(self._rows_of(agent, "TRUE"))
+            number = count(self.rows_of(agent, "TRUE"))
             self.set_unclear_hidden(agent, number)
         finally:
             if self._conn.in_transaction:  # the number was right already
@@ -2306,7 +2306,7 @@ class VectorMemory:
                         f"rows of other agents, which cannot stay beside the new "
                         f"format. Nothing was cleared."
                     )
-            elif self.late_interaction and kept or any(n == length for _, n in kept):
+            elif (self.late_interaction and kept) or any(n == length for _, n in kept):
                 raise StoreModeMismatch(
                     f"rows of other agents in vector store {name} come from embedder "
                     f"{self._seen_conflict.get('embedder', 'unknown')} and have the "
@@ -2426,7 +2426,7 @@ class VectorMemory:
         less the turns that have a row by now: the clear took the rows of all others.
         Without one (an older version was interrupted) null is noted: nobody can tell.
         """
-        rows = self._rows_of(agent, "TRUE")
+        rows = self.rows_of(agent, "TRUE")
         have = {r["span"] for r in rows if r["span"] is not None}
         upto = max((t[0] for t in turns), default=0)
         later: set[int] = set()
@@ -2527,10 +2527,10 @@ class VectorMemory:
         the text stays, whatever its project. So does a visible row that records
         none; :meth:`settle_visible` then looks up its project.
         """
-        rows = self._rows_of(agent, "valid_to IS NOT NULL")
+        rows = self.rows_of(agent, "valid_to IS NOT NULL")
         old = {(r["text"], r["project"]) for r in rows if r["span"] is None}
         if old:
-            visible = self._rows_of(
+            visible = self.rows_of(
                 agent,
                 "valid_to IS NULL AND text IN (SELECT value FROM json_each(?))",
                 json.dumps(sorted({text for text, _ in old})),
@@ -2563,7 +2563,7 @@ class VectorMemory:
         """
         self._begin()
         try:
-            label, drop = self._settle(self._rows_of(agent, "TRUE"), turns)
+            label, drop = self._settle(self.rows_of(agent, "TRUE"), turns)
             self._conn.executemany(
                 "UPDATE vector_memory SET metadata_json = "
                 "json_set(metadata_json, '$.project', ?) WHERE id = ?",
@@ -2595,6 +2595,7 @@ class VectorMemory:
         """What :meth:`settle_visible` does to ``rows``: ``(project, row id)``
         pairs to write, and the ids to delete. Sets the projects in ``rows``.
         """
+        # api._hidden_turns makes the same row-vs-turn count; change one, look at the other.
         old = [r for r in rows if r["span"] is None]
         hidden = {(r["text"], r["project"]) for r in old if r["hidden"]}
         texts = {text for text, _ in hidden}
@@ -2635,7 +2636,7 @@ class VectorMemory:
         }
         return label, drop
 
-    def _rows_of(self, agent: str, where: str, *params) -> list[dict]:
+    def rows_of(self, agent: str, where: str, *params) -> list[dict]:
         out = []
         for row in self._conn.execute(
             "SELECT id, text, metadata_json, valid_to FROM vector_memory "
@@ -2856,12 +2857,13 @@ class VectorMemory:
                 metadata = {**metadata, _COPIED_HIDE: {"row": hide["row"], "at": hide["at"]}}
                 if hide["marker"]:
                     metadata["hidden_by"] = hide["marker"]
-            self._claim_store(0 if self.late_interaction else self._encode(vector)[1])
+            encoded, encoded_len = self._encode(vector)
+            self._claim_store(0 if self.late_interaction else encoded_len)
             cursor = self._conn.execute(
                 "INSERT INTO vector_memory (text, embedding, metadata_json, created_at, valid_to) "
                 "VALUES (?, ?, ?, ?, ?)",
                 (
-                    text, self._encode(vector)[0], json.dumps(metadata), time.time(),
+                    text, encoded, json.dumps(metadata), time.time(),
                     hide and hide["valid_to"],
                 ),
             )
