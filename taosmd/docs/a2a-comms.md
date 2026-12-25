@@ -841,7 +841,8 @@ stored in `a2a_alarm_state` and survives restarts. Use
 `POST /a2a/alarms/{key}/clear` to re-arm a key.
 
 Each channel in `/a2a/channels` has shape:
-`{"channel", "members", "message_count", "created_ts", "last_ts"}`
+`{"channel", "members", "message_count", "created_ts", "last_ts", "member_last_ts"}`.
+`member_last_ts` maps each member name to the timestamp of their newest message in that channel, in seconds as in `last_ts`. A server older than this change does not send the field.
 
 ### Human principals
 
