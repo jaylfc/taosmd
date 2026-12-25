@@ -3650,7 +3650,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 return True
 
             entry = object()
+            answered = False  # True once an answer has begun
             try:
+                refused = None
                 with inbox_streams_lock:
                     # Ask once more right before storing the entry, so a request
                     # with an old generation cannot take the place of a newer
@@ -3660,17 +3662,19 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                             service.a2a_link_due(agent, generation, data_dir=data_dir)
                         )
                     except a2a_link.LinkRefused as exc:
-                        self._send_json(exc.status, {"error": exc.code})
-                        return False
-                    except RuntimeError:
-                        # Service-level error (e.g. locked store): continue
-                        # so the stream headers are sent, then the loop will
-                        # end on the next a2a_link_due iteration.
-                        pass
-                    inbox_streams[agent] = entry
+                        refused = exc
+                    else:
+                        inbox_streams[agent] = entry
+                if refused is not None:
+                    # Written outside the lock: a slow client must not hold up
+                    # the streams of other agents.
+                    answered = True
+                    self._send_json(refused.status, {"error": refused.code})
+                    return False
                 signal.bump()  # wake an old stream of this agent at once
 
                 self.connection.settimeout(_STREAM_WRITE_TIMEOUT_SECONDS)
+                answered = True
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
@@ -3777,7 +3781,9 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     # deferred nothing must still wait, so the loop never spins.
                     if not sent:
                         if deferred_unreadable:
-                            last_keepalive = time.monotonic()
+                            # last_keepalive stays as it is: a keepalive that
+                            # came later would show that mail this agent may
+                            # not read was written.
                             continue
                         quiet = time.monotonic() - last_keepalive
                         wait = max(0.0, _STREAM_CHECK_SECONDS - quiet)
@@ -3786,8 +3792,12 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     else:
                         last_keepalive = time.monotonic()
             except (BrokenPipeError, ConnectionResetError, OSError):
+                if not answered:
+                    raise
                 return True  # the client went away; end quietly
             except Exception:  # noqa: BLE001 - the 200 is out: log and end
+                if not answered:
+                    raise  # nothing is out yet: the router answers 500
                 # Anything else (a locked store, a service fault) must not go
                 # up to the router, which would write a second answer into the
                 # open stream. Log it and end the stream.

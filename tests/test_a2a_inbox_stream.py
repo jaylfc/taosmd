@@ -865,7 +865,7 @@ def test_envelopes_read_only_the_ids(tmp_path, monkeypatch):
 
 
 def test_a_service_error_after_the_200_ends_the_stream(tmp_path, monkeypatch):
-    # a failure that is not an OSError (here: the second due raises) must not
+    # a failure that is not an OSError (here: the third due raises) must not
     # write a second answer into the open stream: log and end, no HTTP/1.1
     # after the first head.
     with Server(tmp_path) as srv:
@@ -876,7 +876,7 @@ def test_a_service_error_after_the_200_ends_the_stream(tmp_path, monkeypatch):
 
         async def flaky_due(agent_id, generation, *, data_dir=None):
             calls["n"] += 1
-            if calls["n"] >= 2:  # the second due (the loop's first) fails
+            if calls["n"] >= 3:  # the third due (the loop's first) fails
                 raise RuntimeError("locked store")
             return await real_due(agent_id, generation, data_dir=data_dir)
 
@@ -1198,3 +1198,58 @@ def test_nothing_to_hand_out_due_calls_stay_below_limit(tmp_path, monkeypatch):
         n = calls["n"]
         stream.close()
         assert n < 5, f"a2a_link_due called {n} times in 1s with nothing to hand out"
+
+
+@pytest.mark.parametrize("fault", [RuntimeError("locked store"), sqlite3.OperationalError("locked")])
+def test_a_fault_in_the_second_check_is_a_500_and_leaves_the_open_stream(tmp_path, monkeypatch, fault):
+    """(1, 2) Nothing is out yet, so the client gets an answer, and the stream that is open stays."""
+    with Server(tmp_path) as srv:
+        _names(srv)
+        gen = _claim(srv, _token(ANN), placement="p")[1]["generation"]
+        stream = _open(srv, gen, token=_token(ANN))
+        stream.idle()
+        before = srv.httpd.inbox_streams[ANN]
+        real_due = service.a2a_link_due
+        real_signal = service.a2a_write_signal
+        armed = {"on": False}
+
+        async def signal_then_arm(*, data_dir=None):
+            # Asked for once per request, between the first and the second check.
+            armed["on"] = True
+            return await real_signal(data_dir=data_dir)
+
+        async def flaky_due(agent_id, generation, *, data_dir=None):
+            if armed["on"]:
+                armed["on"] = False
+                raise fault
+            return await real_due(agent_id, generation, data_dir=data_dir)
+
+        monkeypatch.setattr(service, "a2a_write_signal", signal_then_arm)
+        monkeypatch.setattr(service, "a2a_link_due", flaky_due)
+        second = _open(srv, gen, token=_token(ANN))
+        assert second.answer(timeout=5.0) == 500
+        second.close()
+        assert srv.httpd.inbox_streams.get(ANN) is before
+        armed["on"] = False
+        good = _send(srv, CAT, "@ann still here", token=_token(CAT))
+        assert stream.got(good, timeout=5)
+        stream.close()
+
+
+def test_unreadable_mail_does_not_move_the_keepalive(tmp_path, monkeypatch):
+    """(6) Keepalives go by the clock only, also while unreadable mail comes in."""
+    monkeypatch.setattr(http_server, "_STREAM_CHECK_SECONDS", 1.0)
+    with Server(tmp_path) as srv:
+        _names(srv)
+        cfg.set_acl("closed", read=[BEN], data_dir=srv.dir)
+        gen = _claim(srv, _token(ANN), placement="p")[1]["generation"]
+        stream = _open(srv, gen, token=_token(ANN))
+        stream.idle()
+        start = stream._keepalives
+        end = time.monotonic() + 4.0
+        while time.monotonic() < end:  # one every 0.3 s, well inside the keepalive time
+            _send(srv, CAT, "@ann closed", thread="closed", token=_token(CAT))
+            time.sleep(0.3)
+        assert stream._keepalives - start >= 3
+        assert not stream.frames
+        stream.close()

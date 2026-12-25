@@ -1,15 +1,14 @@
 """The store side of an agent's link: claim, hand over, report and retry.
 
 Every bus message gets one row per agent it is for, in the table ``a2a_delivery``
-(state ``waiting``). Nothing hands these rows out yet. This module builds the
-part that works on the tables only: claiming a link for an agent and placement,
+(state ``waiting``). This module is the part that works on the tables only: claiming a link for an agent and placement,
 handing out due messages, reporting what happened to them, and retrying the ones
 that fail.
 
-Nothing here is called by any route yet. A later PR adds the HTTP routes, the
-token check and the rule who may read what, and calls these functions. The
-``GET /a2a/inbox/stream`` route calls :func:`due` and :func:`hand_over` to hand
-mail out to the agent's own stream.
+The HTTP routes check the token and who may read what, then call these functions
+through ``taosmd.service``: ``GET /a2a/inbox/stream`` calls :func:`due` and
+:func:`hand_over`, the ``/a2a/link/...`` routes and ``/a2a/inbox/{id}/state``
+call the others.
 
 The functions work on a sqlite connection and never commit or begin; the caller
 owns the transaction. ``now`` is always an argument (seconds, float); this
