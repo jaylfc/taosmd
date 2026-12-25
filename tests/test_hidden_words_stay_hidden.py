@@ -117,13 +117,11 @@ def test_a_retry_adds_a_turn_with_hidden_words_hidden(install, monkeypatch, othe
     assert hide_when == "before" or not left
     assert (out["duplicate"], out["vector_id"]) == (True, None)
     assert "degraded" not in out
-    assert "vector_failures" not in out
     assert _state(install) == {1: True, 2: True}
     assert install.found() == []
     again = install.ingest(item)
     assert (again["archived"], again["vector_id"]) == (0, None)
     assert "degraded" not in again
-    assert "vector_failures" not in again
     assert _state(install) == {1: True, 2: True}
 
 
@@ -599,7 +597,7 @@ def test_words_said_after_the_hide_stay_visible_beside_an_added_copy(lost):
 
 
 @pytest.mark.parametrize("how", REPAIRS)
-def test_hiddenrows_of_others_count_for_nobody(install, how):  # noqa: F811
+def test_hidden_rows_of_others_count_for_nobody(install, how):  # noqa: F811
     _turns(install, X)
     _turns(install, X, agent="b")
     _lose(install, 1)
@@ -1018,6 +1016,9 @@ def test_a_retry_does_not_report_a_row_another_process_added_hidden(
     monkeypatch.setattr(install.vmem(), "add", _add)
     out = install.ingest(item)
     assert out["duplicate"] is True
+    assert out["vector_id"] is None
+    assert "degraded" not in out
+    assert "vector_failures" not in out
     assert out["vector_id"] != second._conn.execute(
         "SELECT id FROM vector_memory WHERE valid_to IS NOT NULL"
     ).fetchone()[0]

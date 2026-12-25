@@ -584,7 +584,7 @@ def test_an_unnamed_store_of_another_length_is_off_and_can_be_repaired(
     assert sorted(install.vmem()._length_counts()) == [("a", 384, 2), ("b", 384, 1)]
 
 
-def test_an_unnamed_store_with_somerows_of_the_model_is_named(install, monkeypatch):
+def test_an_unnamed_store_with_some_rows_of_the_model_is_named(install, monkeypatch):
     for n in range(40):
         install.ingest(f"b {n}", agent="b")
     install.ingest("a one", agent="a")

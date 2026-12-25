@@ -411,7 +411,7 @@ def test_a_retry_whose_vector_fails_again_counts_it(install, monkeypatch):
     assert len(_claim_spans(install)) == 1
 
 
-def test_a_retry_with_two_archiverows_of_one_source_id(install, monkeypatch):
+def test_a_retry_with_two_archive_rows_of_one_source_id(install, monkeypatch):
     _send_failing(install, monkeypatch)
     run(_stores(install)["archive"].record("conversation", dict(_TURN), agent_name="a"))
     out = _send(install)

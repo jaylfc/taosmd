@@ -626,7 +626,7 @@ def test_recorded_embedder_with_an_unexpected_length_is_still_refused(
     asyncio.run(vm.close())
 
 
-def test_search_skips_therows_of_the_minority_length(tmp_path, monkeypatch):
+def test_search_skips_the_rows_of_the_minority_length(tmp_path, monkeypatch):
     _seed(tmp_path, _MINILM, [_f32(768), _f32(384), _f32(384)])
     _working_onnx(monkeypatch)
     vm = _open(tmp_path)
