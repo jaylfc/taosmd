@@ -18,6 +18,24 @@ describe("streamStart", () => {
     expect(result.since).toBe(1002);
   });
 
+  it("ids 11, \"abc\", 10 give afterId 11", () => {
+    const msgs = [
+      { id: 11, ts: 1001, from: "agent-a", body: "body-11", thread: "t-1" },
+      { id: "abc", ts: 1002, from: "agent-a", body: "body-abc", thread: "t-1" },
+      { id: 10, ts: 1003, from: "agent-a", body: "body-10", thread: "t-1" },
+    ] as unknown as A2AMessage[];
+    const result = streamStart(msgs, 5000);
+    expect(result.afterId).toBe(11);
+    expect(result.since).toBe(1003);
+  });
+
+  it("a list with only the id \"abc\" gives afterId null and since the ts of that entry", () => {
+    const msgs = [{ id: "abc", ts: 1002, from: "agent-a", body: "body-abc", thread: "t-1" }] as unknown as A2AMessage[];
+    const result = streamStart(msgs, 5000);
+    expect(result.afterId).toBeNull();
+    expect(result.since).toBe(1002);
+  });
+
   it("an empty list with now 5000 gives afterId null and since 5000", () => {
     const msgs: A2AMessage[] = [];
     const result = streamStart(msgs, 5000);
