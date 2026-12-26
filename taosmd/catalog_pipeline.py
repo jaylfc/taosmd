@@ -368,11 +368,14 @@ class CatalogPipeline:
                         summary = event.get("summary") or (
                             event.get("data", {}) or {}
                         ).get("content", "")
-                        turns.append({
+                        turn = {
                             "role": "user",
                             "content": summary,
-                            "timestamp": event.get("timestamp", time.time()),
-                        })
+                        }
+                        ts = event.get("timestamp")
+                        if ts is not None:
+                            turn["timestamp"] = ts
+                        turns.append(turn)
 
                     if turns:
                         await cs.crystallize(

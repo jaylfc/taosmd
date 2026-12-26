@@ -292,9 +292,9 @@ def test_marker_keys_match_what_vector_memory_writes(tmp_path):
 
 
 def test_unregistered_db_is_listed_unversioned(tmp_path):
-    _make_stamped(tmp_path / "crystals.db", "claims")
+    _make_stamped(tmp_path / "orphan.db", "claims")
     r = _probe(tmp_path)
-    c = next(d for d in r.databases if d.db == "crystals")
+    c = next(d for d in r.databases if d.db == "orphan")
     assert c.state.value == "unversioned"
     assert r.state.value == "current"
 

@@ -1303,17 +1303,14 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             list; an open ``["*"]`` yields to a restricted one).
             """
             from . import config as _cfg  # noqa: PLC0415
+            from .admin import alias_canonical  # noqa: PLC0415
 
             if aliases is None:
                 aliases = self._channel_aliases()
-            canonical = channel
-            seen: set[str] = set()
-            while canonical in aliases and canonical not in seen:
-                seen.add(canonical)
-                canonical = aliases[canonical]
+            canonical = alias_canonical(aliases, channel)
             names = {channel, canonical}
             names.update(
-                k for k in aliases if self._alias_target(k, aliases) == canonical
+                k for k in aliases if alias_canonical(aliases, k) == canonical
             )
             merged: dict = {}
             for dim in ("read", "post"):
@@ -1331,14 +1328,6 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     )
                 merged[dim] = ["*"] if allowed is None else allowed
             return merged
-
-        @staticmethod
-        def _alias_target(name: str, aliases: dict) -> str:
-            seen: set[str] = set()
-            while name in aliases and name not in seen:
-                seen.add(name)
-                name = aliases[name]
-            return name
 
         def _acl_allows(self, acl: dict, action: str) -> bool:
             """R-ID / R-CLOSED: decide from the verified token ``sub`` only."""

@@ -292,6 +292,7 @@ async def _open_stores(resolved: str) -> dict:
         onnx_path=onnx_path or "",
         late_interaction=bool(vm_cfg.get("late_interaction", False)),
         colbert_model=vm_cfg.get("colbert_model", "") or "",
+        long_text_pieces=bool(vm_cfg.get("long_text_pieces", False)),
         data_dir=str(path),
         # Nothing about the vectors may stop archiving: the store then
         # opens with vectors off rather than raising.
@@ -871,7 +872,7 @@ def _may_add_vector(vmem, agent: str, data: dict) -> bool:
     it may be the row of this very turn.
     """
     for text in {str(data.get("content", "")).strip(), _stored_text(data)}:
-        if any(r["span"] is None for r in vmem._rows_of(agent, "text = ?", text)):
+        if any(r["span"] is None for r in vmem.rows_of(agent, "text = ?", text)):
             return False
     return True
 
@@ -933,6 +934,11 @@ async def ingest(
     Per the agent-rules contract: call after every meaningful exchange.
     Verbatim text is preserved in the append-only archive; a copy is
     embedded into vector memory so a later ``search()`` can find it.
+
+    A turn whose text can never be embedded (for example half a surrogate
+    pair) answers ``degraded`` on every retry. A client should repeat a
+    degraded turn a fixed number of times and then stop; the turn is safe in
+    the archive.
 
     Args:
         transcript: A single message (str), a structured turn dict
@@ -1150,7 +1156,7 @@ async def ingest_batch(
 
     The migration path for external memory stores (taOS user memory): each
     item carries its own stable ``id`` (the caller's content hash) so the
-    whole batch can be re-POSTed safely — items whose ``id`` is already
+    whole batch can be re-POSTed safely -- items whose ``id`` is already
     stored are counted in ``skipped`` instead of duplicated.
 
     Args:
@@ -1853,7 +1859,8 @@ def _catalog_stats(data_dir: str) -> dict:
     """Read-only total_sessions from ``<data_dir>/session-catalog.db``.
 
     Reports zeros and never creates the file when it is absent. Opens the
-    existing SQLite file read-only (mode=ro) so GET /stats never writes it.
+    existing SQLite file read-only (mode=ro) so GET /stats never changes the
+    file itself; SQLite can still leave -wal and -shm files beside it.
     """
     db_path = Path(data_dir) / "session-catalog.db"
     if not db_path.is_file():
@@ -1875,7 +1882,8 @@ def _crystals_stats(data_dir: str) -> dict:
     """Read-only crystal counts from ``<data_dir>/crystals.db``.
 
     Reports zeros and never creates the file when it is absent. Opens the
-    existing SQLite file read-only (mode=ro) so GET /stats never writes it.
+    existing SQLite file read-only (mode=ro) so GET /stats never changes the
+    file itself; SQLite can still leave -wal and -shm files beside it.
     """
     db_path = Path(data_dir) / "crystals.db"
     if not db_path.is_file():
@@ -2287,13 +2295,14 @@ def _hidden_turns(
     keeps them), but a row that records one still covers only a turn of it.
 
     ``turns`` are the agent's archived turns as ``(data, index row)`` and
-    ``rows`` its vector rows (``VectorMemory._rows_of``). ``texts`` keeps the
+    ``rows`` its vector rows (``VectorMemory.rows_of``). ``texts`` keeps the
     stored words per archive id from one call to the next: working them out for
     many turns takes seconds.
 
     Returns ``(blocked, unclear)``: the archive ids that must not be added, and
     how many of them no old row can stand for.
     """
+    # VectorMemory._settle makes the same row-vs-turn count; change one, look at the other.
     from collections import Counter  # noqa: PLC0415
 
     texts = {} if texts is None else texts
@@ -2362,7 +2371,7 @@ def _reindex_check_turns(archive_turns, vector_rows, blocked, unclear_turns):
         if span is not None and span not in blocked:
             present_by_span.add(span)
         # Step (e) matches only with visible rows that have no archive id.
-        # Hidden rows never offset another turn; _rows_of reports the key
+        # Hidden rows never offset another turn; rows_of reports the key
         # ``hidden`` (not ``valid_to``, which is always None here).
         if row["hidden"]:
             continue
@@ -2549,7 +2558,7 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
     # clears rows seen below, and must not be marked as done here.
     needed = vmem.reindex_needed(agent)
     attempt = needed.pop("attempt")
-    old_rows = vmem._rows_of(agent, "TRUE")
+    old_rows = vmem.rows_of(agent, "TRUE")
     since = vmem.rows_from_now(agent, old_rows)
     vector_counter: Counter[str] = Counter(r["text"] for r in old_rows)
     have = {r["span"] for r in old_rows}
@@ -2566,6 +2575,7 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
     stored_texts: dict[int, str] = {}
     blocked, unclear = _hidden_turns(turns_of_agent, old_rows, stored_texts)
     extra: dict[tuple, list[tuple[str, dict, dict]]] = {}
+    # It holds the turns whose words match a hidden old row but that are not blocked.
     if hidden_texts:
         from taosmd.secret_filter import redact_secrets  # noqa: PLC0415
 
@@ -2654,6 +2664,7 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
             span_id = row.get("id")
             if isinstance(span_id, int) and span_id >= 0:
                 meta["archive_span_id"] = span_id
+            # A turn without a time counts as unknown on purpose, so keep row.get.
             new_id = await _add_vector(vmem, text, meta, since, hides, row.get("timestamp"))
             if new_id != -1 and new_id not in hides.added:
                 readded += 1
@@ -2670,7 +2681,8 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
 
         # Once before the write lock: a row hidden meanwhile can need the stored
         # words of many turns, and nobody can write while those are worked out.
-        _count(vmem._rows_of(agent, "TRUE"))
+        _count(vmem.rows_of(agent, "TRUE"))
+        # missing is the number from the start of the run, unclear_hidden the one from its end.
         unclear = vmem.recount_unclear_hidden(agent, _count)
 
     # other_length and unfinished are read again after the repair, just before
@@ -2837,7 +2849,7 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         )
         # (b) Read vector rows separately: rows_after_settling leaves out ordinary
         # visible rows, so every healthy turn would look missing.
-        vector_rows = vmem._rows_of(agent, "TRUE")
+        vector_rows = vmem.rows_of(agent, "TRUE")
         missing, reindexed_ok = _reindex_check_turns(
             archive_turns, vector_rows, blocked, unclear
         )
@@ -2848,7 +2860,7 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
             "cleared": 0,
             "readded": 0,
             "added_hidden": 0,
-            "kept_hidden": len(vmem._rows_of(agent, "valid_to IS NOT NULL")),
+            "kept_hidden": len(vmem.rows_of(agent, "valid_to IS NOT NULL")),
             "failed": 0,
             "unclear_hidden": unclear,
             "missing": missing,
@@ -2885,7 +2897,7 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
     # Visible rows with the words of an old hidden row were not cleared, so the
     # turns they belong to are still known. Now look up the missing projects.
     cleared += vmem.settle_visible(agent, _settling(archive_turns))
-    blocked, unclear = _hidden_turns(archive_turns, vmem._rows_of(agent, "TRUE"))
+    blocked, unclear = _hidden_turns(archive_turns, vmem.rows_of(agent, "TRUE"))
     vmem.set_unclear_hidden(agent, unclear)
 
     claims_step = _ClaimsStep(stores, agent, "reindex")

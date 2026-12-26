@@ -177,11 +177,9 @@ class Threads:
         return frozenset(get_a2a_broadcast_threads(self._data_dir))
 
     def _canonical(self, name: str) -> str:
-        seen: set[str] = set()
-        while name in self._aliases and name not in seen:
-            seen.add(name)
-            name = self._aliases[name]
-        return name
+        from .admin import alias_canonical  # noqa: PLC0415
+
+        return alias_canonical(self._aliases, name)
 
     def names(self, thread: str) -> list[str]:
         """The present name of ``thread`` and every old name that leads to it."""
@@ -203,17 +201,17 @@ class Threads:
         """True when ``message_id`` is gone or cannot be read from ``thread``.
         Without an id only the channel counts.
 
-        That is a superseded message, or any message of a deleted channel. The old
-        name of a renamed channel is not a deleted channel.
+        That is a superseded message, or any message of a deleted channel. For a
+        renamed channel its last name counts, as in a read.
         """
+        from .admin import alias_canonical  # noqa: PLC0415
+
         state = self._state
         if state is None:
             return False
         if message_id in state.superseded_messages():
             return True
-        if thread not in state.deleted_channels():
-            return False
-        return thread not in state.channel_aliases()
+        return alias_canonical(state.channel_aliases(), thread) in state.deleted_channels()
 
 
 # ---------------------------------------------------------------------------
@@ -455,8 +453,6 @@ def add_old_rows(conn, agent_id: str, start_after: int, threads: Threads) -> int
         thread_key = thread_names.get(thread)
         if thread_key is None:
             names = threads.names(thread)
-            if not names:
-                continue
             thread_key = names[0]
             thread_names[thread] = thread_key
         people = writers.get(thread_key)

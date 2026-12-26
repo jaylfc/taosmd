@@ -27,6 +27,7 @@ from . import _db, migrations
 from .api import _is_lfs_pointer
 from .gpu_lease import resolve_device
 from .config import get_gpu_lease_url, _config_path
+from .text_pieces import later_pieces
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +134,26 @@ CREATE TABLE IF NOT EXISTS store_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+"""
+
+_PIECES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS vector_pieces (
+    row_id INTEGER NOT NULL,
+    start_at INTEGER NOT NULL,
+    end_at INTEGER NOT NULL,
+    embedding TEXT NOT NULL,
+    PRIMARY KEY (row_id, start_at)
+);
+CREATE TRIGGER IF NOT EXISTS vector_pieces_delete
+AFTER DELETE ON vector_memory
+BEGIN
+    DELETE FROM vector_pieces WHERE row_id = OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS vector_pieces_embedding_update
+AFTER UPDATE OF embedding ON vector_memory
+BEGIN
+    DELETE FROM vector_pieces WHERE row_id = OLD.id;
+END;
 """
 
 
@@ -475,7 +496,7 @@ class _RowsFromNow:
     """The rows an agent got since this was made, read a few at a time.
 
     With ``scanned``, all rows of the agent as the caller read them
-    (:meth:`VectorMemory._rows_of`), it means since that read, and
+    (:meth:`VectorMemory.rows_of`), it means since that read, and
     :meth:`changed` tells whether the read still holds for a text.
     """
 
@@ -721,6 +742,7 @@ class VectorMemory:
         lease_client=None,  # injected GpuLeaseClient; None => real client from config URL
         requested_embed_mode: str | None = None,  # set if the caller already fell back
         degrade_on_mismatch: bool = False,
+        long_text_pieces: bool = False,
     ):
         self._db_path = str(db_path)
         self._onnx_path = onnx_path
@@ -770,6 +792,9 @@ class VectorMemory:
         # fallback and the marker names it. Vectors of that length are accepted
         # whatever is stored.
         self._writer_length: int | None = None
+        # Extra vectors for the later parts of a long message. Off by default:
+        # when off the store keeps exactly its current shape.
+        self._long_text_pieces = long_text_pieces
         # Resolve the QMD remote embed route from config once, in __init__, and
         # only in qmd mode: a later set_embed_route does not change a live
         # instance, and local/onnx modes never touch the config. Unset keeps
@@ -861,6 +886,11 @@ class VectorMemory:
         # SELECT touches it.
         migrations.migrate(self._conn, "vector_memory")
         self._conn.commit()
+        if self._long_text_pieces and self.late_interaction:
+            logger.info("long_text_pieces is on but late_interaction is on; no pieces are made")
+        if self._long_text_pieces and not self.late_interaction:
+            self._conn.executescript(_PIECES_SCHEMA)
+            self._conn.commit()
         self._store_dim = None
         # QMD embed mode talks to a remote QMD server over HTTP. When the
         # caller does not hand in a client, create and own one so _embed_qmd
@@ -1387,6 +1417,27 @@ class VectorMemory:
             else:
                 self._note_bad_row(ids[i], f"wrong length {n} (store dimension {dim})")
         return keep
+
+    def _read_pieces(self, ids: list[int]) -> list[tuple[int, int, int, str]]:
+        """Read every piece of the given row ids in ONE query (never one per row).
+
+        Returns (row_id, start_at, end_at, embedding) tuples. Only rows the
+        caller passes in are read, so a piece of a superseded or scoped-out
+        message is never scored or returned.
+        """
+        if not ids or not self._pieces_enabled():
+            return []
+        try:
+            rows = self._conn.execute(
+                "SELECT row_id, start_at, end_at, embedding FROM vector_pieces "
+                "WHERE row_id IN (SELECT value FROM json_each(?)) ORDER BY row_id, start_at",
+                (json.dumps(ids),),
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table: vector_pieces" not in str(exc):
+                raise
+            return []
+        return [(row["row_id"], row["start_at"], row["end_at"], row["embedding"]) for row in rows]
 
     def _embedder_identity(self) -> str:
         """A stable name for the embedding model, machine-path independent.
@@ -2142,13 +2193,13 @@ class VectorMemory:
     def recount_unclear_hidden(self, agent: str, count) -> int:
         """Set the number of unclear turns to ``count(rows)`` and return it.
 
-        ``rows`` are all rows of ``agent`` (:meth:`_rows_of`), read under the
+        ``rows`` are all rows of ``agent`` (:meth:`rows_of`), read under the
         write lock: a number worked out from an earlier read could replace the
         newer one of another process.
         """
         self._begin()
         try:
-            number = count(self._rows_of(agent, "TRUE"))
+            number = count(self.rows_of(agent, "TRUE"))
             self.set_unclear_hidden(agent, number)
         finally:
             if self._conn.in_transaction:  # the number was right already
@@ -2255,7 +2306,7 @@ class VectorMemory:
                         f"rows of other agents, which cannot stay beside the new "
                         f"format. Nothing was cleared."
                     )
-            elif self.late_interaction and kept or any(n == length for _, n in kept):
+            elif (self.late_interaction and kept) or any(n == length for _, n in kept):
                 raise StoreModeMismatch(
                     f"rows of other agents in vector store {name} come from embedder "
                     f"{self._seen_conflict.get('embedder', 'unknown')} and have the "
@@ -2304,6 +2355,7 @@ class VectorMemory:
         length = await self.check_can_replace(agent)
         attempt = uuid.uuid4().hex
         embedded: dict[int, object] = {}
+        embedded_pieces: dict[int, list[tuple[int, int, str]]] = {}
         while True:
             for row in self._rows_that_stay(agent):
                 if row["id"] in embedded:
@@ -2315,6 +2367,7 @@ class VectorMemory:
                         f"was cleared. Try again."
                     )
                 embedded[row["id"]] = vector
+                embedded_pieces[row["id"]] = await self._embed_pieces(row["text"], vector)
             self._begin()
             try:
                 kept = self._rows_that_stay(agent)
@@ -2335,6 +2388,8 @@ class VectorMemory:
                     "UPDATE vector_memory SET embedding = ? WHERE id = ?",
                     [(self._encode(embedded[r["id"]])[0], r["id"]) for r in kept],
                 )
+                for row in kept:
+                    self._insert_pieces(row["id"], embedded_pieces.get(row["id"], []))
                 self._note_turns_without_row(agent, turns)
                 cleared = self._conn.execute(
                     f"DELETE FROM vector_memory WHERE valid_to IS NULL AND {_AGENT_SQL} = ? "
@@ -2371,7 +2426,7 @@ class VectorMemory:
         less the turns that have a row by now: the clear took the rows of all others.
         Without one (an older version was interrupted) null is noted: nobody can tell.
         """
-        rows = self._rows_of(agent, "TRUE")
+        rows = self.rows_of(agent, "TRUE")
         have = {r["span"] for r in rows if r["span"] is not None}
         upto = max((t[0] for t in turns), default=0)
         later: set[int] = set()
@@ -2472,10 +2527,10 @@ class VectorMemory:
         the text stays, whatever its project. So does a visible row that records
         none; :meth:`settle_visible` then looks up its project.
         """
-        rows = self._rows_of(agent, "valid_to IS NOT NULL")
+        rows = self.rows_of(agent, "valid_to IS NOT NULL")
         old = {(r["text"], r["project"]) for r in rows if r["span"] is None}
         if old:
-            visible = self._rows_of(
+            visible = self.rows_of(
                 agent,
                 "valid_to IS NULL AND text IN (SELECT value FROM json_each(?))",
                 json.dumps(sorted({text for text, _ in old})),
@@ -2508,7 +2563,7 @@ class VectorMemory:
         """
         self._begin()
         try:
-            label, drop = self._settle(self._rows_of(agent, "TRUE"), turns)
+            label, drop = self._settle(self.rows_of(agent, "TRUE"), turns)
             self._conn.executemany(
                 "UPDATE vector_memory SET metadata_json = "
                 "json_set(metadata_json, '$.project', ?) WHERE id = ?",
@@ -2540,6 +2595,7 @@ class VectorMemory:
         """What :meth:`settle_visible` does to ``rows``: ``(project, row id)``
         pairs to write, and the ids to delete. Sets the projects in ``rows``.
         """
+        # api._hidden_turns makes the same row-vs-turn count; change one, look at the other.
         old = [r for r in rows if r["span"] is None]
         hidden = {(r["text"], r["project"]) for r in old if r["hidden"]}
         texts = {text for text, _ in hidden}
@@ -2580,7 +2636,7 @@ class VectorMemory:
         }
         return label, drop
 
-    def _rows_of(self, agent: str, where: str, *params) -> list[dict]:
+    def rows_of(self, agent: str, where: str, *params) -> list[dict]:
         out = []
         for row in self._conn.execute(
             "SELECT id, text, metadata_json, valid_to FROM vector_memory "
@@ -2680,6 +2736,43 @@ class VectorMemory:
         arr = np.asarray(vector, dtype="<f4")
         return base64.b64encode(arr.tobytes()).decode("ascii"), len(vector)
 
+    def _pieces_enabled(self) -> bool:
+        return self._long_text_pieces and not self.late_interaction
+
+    async def _embed_pieces(self, text: str, row_vector) -> list[tuple[int, int, str]]:
+        if not self._pieces_enabled():
+            return []
+        spans = later_pieces(text)
+        if not spans:
+            return []
+        row_len = self._encode(row_vector)[1]
+        pieces: list[tuple[int, int, str]] = []
+        for start, end in spans:
+            vector = await self.embed(text[start:end], task="search_document")
+            if not vector:
+                logger.warning(
+                    "long_text_pieces: could not embed %d pieces for a message; storing the row without pieces",
+                    len(spans),
+                )
+                return []
+            enc, length = self._encode(vector)
+            if length != row_len:
+                logger.warning(
+                    "long_text_pieces: could not embed %d pieces for a message; storing the row without pieces",
+                    len(spans),
+                )
+                return []
+            pieces.append((start, end, enc))
+        return pieces
+
+    def _insert_pieces(self, row_id: int, pieces: list[tuple[int, int, str]]) -> None:
+        if not pieces:
+            return
+        self._conn.executemany(
+            "INSERT INTO vector_pieces (row_id, start_at, end_at, embedding) VALUES (?, ?, ?, ?)",
+            [(row_id, start, end, emb) for start, end, emb in pieces],
+        )
+
     async def add(
         self,
         text: str,
@@ -2727,6 +2820,7 @@ class VectorMemory:
         self._embedder_answers = bool(vector)
         if not vector:
             return -1
+        pieces = await self._embed_pieces(text, vector)
 
         # What was hidden is read without the lock, because it can be many rows.
         # With hides coming in all the time, the last try reads them under it.
@@ -2763,24 +2857,27 @@ class VectorMemory:
                 metadata = {**metadata, _COPIED_HIDE: {"row": hide["row"], "at": hide["at"]}}
                 if hide["marker"]:
                     metadata["hidden_by"] = hide["marker"]
-            self._claim_store(0 if self.late_interaction else self._encode(vector)[1])
+            encoded, encoded_len = self._encode(vector)
+            self._claim_store(0 if self.late_interaction else encoded_len)
             cursor = self._conn.execute(
                 "INSERT INTO vector_memory (text, embedding, metadata_json, created_at, valid_to) "
                 "VALUES (?, ?, ?, ?, ?)",
                 (
-                    text, self._encode(vector)[0], json.dumps(metadata), time.time(),
+                    text, encoded, json.dumps(metadata), time.time(),
                     hide and hide["valid_to"],
                 ),
             )
+            row_id = cursor.lastrowid
+            self._insert_pieces(row_id, pieces)
             if hide is not None:
                 self._audit(
-                    cursor.lastrowid, "same words hidden", str(hide["row"]),
+                    row_id, "same words hidden", str(hide["row"]),
                     hides.caller, time.time(),
                 )
-                hides.wrote(cursor.lastrowid, text, metadata, hide["valid_to"])
+                hides.wrote(row_id, text, metadata, hide["valid_to"])
             self._conn.commit()
             if hide is not None:
-                hides.added.add(cursor.lastrowid)
+                hides.added.add(row_id)
         except BaseException as exc:
             self._conn.rollback()
             if isinstance(exc, StoreModeMismatch):
@@ -2791,7 +2888,7 @@ class VectorMemory:
             self._marker_on_write = False
             self._seen_conflict = {}  # the marker names this embedder now
         self._bm25_dirty = True  # corpus changed; invalidate BM25 cache
-        return cursor.lastrowid
+        return row_id
 
     def _load_active_rows(
         self,
@@ -3304,6 +3401,46 @@ class VectorMemory:
                 # Dot product = cosine similarity (both normalised)
                 similarities = emb_norms @ query_norm
 
+            # Long-text pieces: score every piece of every active row in one
+            # query (never one per row), exactly like its row, and for each
+            # message keep the highest of the row score and its piece scores.
+            # Only rows from _load_active_rows are in `ids`, so a piece of a
+            # superseded or scoped-out message is never scored or returned.
+            matched_span_at: dict[int, list[int]] = {}
+            pieces = []
+            index_of = {row_id: i for i, row_id in enumerate(ids)}
+            for row_id, start, end, raw in self._read_pieces(ids):
+                why = ""
+                if self.binary_quant:
+                    try:
+                        emb = np.frombuffer(base64.b64decode(raw, validate=True), dtype=np.uint8)
+                    except (TypeError, ValueError):
+                        emb, why = None, "bad base64"
+                    wanted = query_bits.size
+                else:
+                    emb, why = self._read_dense_row(raw)
+                    wanted = len(query_emb)
+                if emb is not None and len(emb) != wanted:
+                    emb, why = None, f"wrong length {len(emb)}"
+                elif emb is not None and not np.isfinite(emb).all():
+                    emb, why = None, "a value that is not a number"
+                if emb is None:
+                    self._note_bad_row(row_id, f"piece {start}-{end}: {why}")
+                    continue
+                pieces.append((index_of[row_id], start, end, emb))
+            if pieces:
+                if self.binary_quant:
+                    xor = np.bitwise_xor(np.array([p[3] for p in pieces]), query_bits[None, :])
+                    piece_sims = 1.0 - np.unpackbits(xor, axis=1).sum(axis=1).astype(np.float32) / dim
+                else:
+                    mat = np.array([p[3] for p in pieces], dtype=np.float32)
+                    mat = mat / (np.linalg.norm(mat, axis=1, keepdims=True) + 1e-8)
+                    piece_sims = mat @ query_norm
+                for (i, start, end, _), sim in zip(pieces, piece_sims):
+                    if sim > similarities[i]:
+                        similarities[i] = sim
+                        matched_span_at[i] = [start, end]
+
             if (
                 hybrid
                 and keywords
@@ -3412,8 +3549,9 @@ class VectorMemory:
                     )
                     additive_scores = (similarities + bm25_norm) / 2.0
                     top_indices = np.argsort(additive_scores)[::-1][:limit]
-                    return [
-                        {
+                    hits = []
+                    for i in top_indices:
+                        hit = {
                             "id": ids[i],
                             "text": texts[i],
                             "similarity": round(float(similarities[i]), 4),
@@ -3421,16 +3559,20 @@ class VectorMemory:
                             "metadata": json.loads(metas[i]),
                             "created_at": created[i],
                         }
-                        for i in top_indices
-                    ]
+                        span = matched_span_at.get(i)
+                        if span is not None:
+                            hit["matched_span"] = span
+                        hits.append(hit)
+                    return hits
 
                 # RRF fusion (default for rrf, bm25_rrf, bm25_lemma_rrf)
                 rrf_scores = (1.0 / (rrf_k + semantic_ranks)) + (
                     1.0 / (rrf_k + keyword_ranks)
                 )
                 top_indices = np.argsort(rrf_scores)[::-1][:limit]
-                return [
-                    {
+                hits = []
+                for i in top_indices:
+                    hit = {
                         "id": ids[i],
                         "text": texts[i],
                         "similarity": round(float(similarities[i]), 4),
@@ -3438,8 +3580,11 @@ class VectorMemory:
                         "metadata": json.loads(metas[i]),
                         "created_at": created[i],
                     }
-                    for i in top_indices
-                ]
+                    span = matched_span_at.get(i)
+                    if span is not None:
+                        hit["matched_span"] = span
+                    hits.append(hit)
+                return hits
 
             elif hybrid and keywords and fusion == "boost":
                 # Legacy additive keyword boost
@@ -3452,16 +3597,20 @@ class VectorMemory:
             # Pure semantic or boost mode; sort by similarity
             top_indices = np.argsort(similarities)[::-1][:limit]
 
-            return [
-                {
+            hits = []
+            for i in top_indices:
+                hit = {
                     "id": ids[i],
                     "text": texts[i],
                     "similarity": round(float(similarities[i]), 4),
                     "metadata": json.loads(metas[i]),
                     "created_at": created[i],
                 }
-                for i in top_indices
-            ]
+                span = matched_span_at.get(i)
+                if span is not None:
+                    hit["matched_span"] = span
+                hits.append(hit)
+            return hits
         except ImportError:
             # Fallback to Python loop if numpy not available. Binary-quant needs
             # numpy (packbits/popcount) and stores non-JSON bit blobs, so it has
@@ -3490,20 +3639,51 @@ class VectorMemory:
             keep = self._rows_matching_store_dim(
                 [len(e) for _, e in parsed], [r["id"] for r, _ in parsed]
             )
+            keep_ids = {parsed[i][0]["id"] for i in keep}
+            row_sim = {}
+            for i in keep:
+                row, emb = parsed[i]
+                row_sim[row["id"]] = cosine_similarity(query_emb, emb)
+            matched_span_at: dict[int, list[int]] = {}
+            if self._pieces_enabled():
+                for row_id, start, end, raw in self._read_pieces(
+                    [r["id"] for r, _ in parsed]
+                ):
+                    if row_id not in keep_ids:
+                        continue
+                    emb, why = self._read_dense_row(raw, use_numpy=False)
+                    if emb is None:
+                        self._note_bad_row(row_id, f"piece {start}-{end}: {why}")
+                        continue
+                    if len(emb) != len(query_emb):
+                        self._note_bad_row(
+                            row_id, f"piece {start}-{end}: wrong length {len(emb)}"
+                        )
+                        continue
+                    sim = cosine_similarity(query_emb, emb)
+                    if not math.isfinite(sim):
+                        self._note_bad_row(
+                            row_id, f"piece {start}-{end}: a value that is not a number"
+                        )
+                        continue
+                    if sim > row_sim[row_id]:
+                        row_sim[row_id] = sim
+                        matched_span_at[row_id] = [start, end]
             scored = []
             for i in keep:
                 row, emb = parsed[i]
                 try:
-                    sim = cosine_similarity(query_emb, emb)
-                    scored.append(
-                        {
-                            "id": row["id"],
-                            "text": row["text"],
-                            "similarity": round(sim, 4),
-                            "metadata": json.loads(row["metadata_json"]),
-                            "created_at": row["created_at"],
-                        }
-                    )
+                    hit = {
+                        "id": row["id"],
+                        "text": row["text"],
+                        "similarity": round(row_sim[row["id"]], 4),
+                        "metadata": json.loads(row["metadata_json"]),
+                        "created_at": row["created_at"],
+                    }
+                    span = matched_span_at.get(row["id"])
+                    if span is not None:
+                        hit["matched_span"] = span
+                    scored.append(hit)
                 except (json.JSONDecodeError, TypeError):
                     continue
             scored.sort(key=lambda x: x["similarity"], reverse=True)

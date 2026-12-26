@@ -358,7 +358,21 @@ class CrossEncoderReranker:
         # them explicitly when the session declares the input.
         needs_token_types = "token_type_ids" in session_input_names
 
-        texts = [r.get("text", "")[:512] for r in results]
+        texts = []
+        for r in results:
+            text = r.get("text", "")
+            # A plain vector hit has it at the top, a hit from retrieval nested.
+            span = r.get("matched_span") or (r.get("metadata") or {}).get("matched_span")
+            if (
+                isinstance(span, (list, tuple))
+                and len(span) == 2
+                and all(isinstance(x, int) for x in span)
+            ):
+                start, end = span
+                if 0 <= start < end <= len(text):
+                    texts.append(text[start:end])
+                    continue
+            texts.append(text[:512])
         scores = [0.0] * len(texts)
         batch_size = max(1, int(getattr(self, "batch_size", _BATCH_SIZE) or _BATCH_SIZE))
         lock = self._tokenize_lock

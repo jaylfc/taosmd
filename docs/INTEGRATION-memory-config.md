@@ -19,9 +19,11 @@ Every control is defined once in `taosmd/controls.py`. The standalone dashboard,
 | `fusion` | runtime (live) | `controls.fusion` | `rrf` | How dense and lexical hits combine. `rrf` / `mem0_additive` / `boost`. Overrides the recipe per query. |
 | `adjacent_turns` | runtime (live) | `controls.adjacent_turns` | `2` (0 to 4) | Positional neighbours included around each hit. Overrides the recipe per query. |
 | `graph_expansion` | runtime (live) | `controls.graph_expansion` | `0` (off; 0 to 2000) | Bi-temporal fact readback (Phase 1): appends a derived block of currently-valid KG facts connected to the served hits. The int is the block's token budget; `0` is off. Valid-time only, no `as-of` surface yet (Phase 2). Default off pending EventQA validation (E-025). |
+| `answer_summaries` | runtime (live) | `controls.answer_summaries` | `off` | Adds a session-summaries block to `answer_context()` when on (off by default). Summaries are model-written and may be wrong or stale, so the turns below them count more. Not shown for project-scoped or collection-only requests. Summaries made by the nightly run carry no agent yet and are therefore not shown. |
 | `embedder` | store (re-index) | `vector_memory.embed_model` | `arctic-embed-s` | Dense ONNX embedder, set at setup. `arctic-embed-s` / `minilm-onnx` / `mdbr-leaf-ir`. |
 | `binary_quant` | store (re-index) | `vector_memory.binary_quant` | `off` | 1 bit per dimension, 32x smaller vectors, recall-neutral. |
 | `late_interaction` | store (re-index) | `vector_memory.late_interaction` | `off` | Token-level MaxSim; per-token vectors are written at ingest. |
+| `long_text_pieces` | store (re-index) | `vector_memory.long_text_pieces` | `off` | Scores a long message by its later pieces too, so a match anywhere in the message can win, not only in the first 512 characters. A message is still returned once, with its whole text, plus `matched_span` when a piece won. Does nothing while `late_interaction` is on. |
 | `self_verify` | consumer (answer-gen) | `answer.self_verify` | `off` | CoVe-style answer self-verification, run in the app's answer-generation. |
 | `generator_profile` | consumer (answer-gen) | `generator_profile` | `balanced` | Selects the answer generator by workload per hardware tier. `balanced` / `factual-recall` (granite4.1:8b at 12/8 GB for single-fact QA; loses conversational/long-context work). |
 
@@ -63,7 +65,7 @@ Separate from the `/controls` registry, a handful of deployment settings are rea
 | `collections.allowed_roots` | `TAOSMD_COLLECTIONS_ALLOWED_ROOTS` | empty (collections off) | See [collections.md](collections.md). |
 | `server_token` / `admin_token` | `TAOSMD_TOKEN` / `TAOSMD_ADMIN_TOKEN` | unset | Bearer tokens for `taosmd serve`; see [serve-service.md](serve-service.md). Set with `taosmd config set-token` and `taosmd config set-admin-token`. |
 
-The LLM endpoint is used by the catalogue, crystal and reflect jobs and, at query time, only by the optional LLM query-expansion and LLM-reranker steps. Product search retrieves from the vector store, knowledge graph and archive only: the session catalogue, crystals and the Librarian are not consulted when answering a query (the Librarian only sets the search fan-out).
+The LLM endpoint is used by the catalogue, crystal and reflect jobs and, at query time, only by the optional LLM query-expansion and LLM-reranker steps. Product search retrieves from the vector store, knowledge graph and archive only: the session catalogue, crystals and the Librarian are not consulted when answering a query (the Librarian only sets the search fan-out). One exception: with `answer_summaries` on, `answer_context()` also offers session summaries from the crystal store.
 
 ## Install-time profiles vs runtime controls
 

@@ -128,6 +128,7 @@ await vmem.add("User is building taOS, a personal AI operating system on Orange 
 ```python
 from taosmd import answer_context, default_budget_tokens
 
+query = "the question"
 budget = default_budget_tokens(window_tokens=32768, used_tokens=used_by_prompt_and_chat)
 r = await answer_context(query, agent="assistant", budget_tokens=budget)
 # answer from r["context"] following r["guidance"]; r["sessions_dropped"] tells you what did not fit
@@ -219,7 +220,7 @@ sessions = await pipeline.catalog.search_topic("the topic")
 await pipeline.close()
 ```
 
-Keep it current: the catalogue is what you browse when structured retrieval comes up short (see below). It is not consulted by `search()` or `answer_context()`, which retrieve from vector memory, the knowledge graph and the archive only; the per-agent Librarian setting controls how many candidates each of those layers returns, not which layers are used.
+Keep it current: the catalogue is what you browse when structured retrieval comes up short (see below). It is not consulted by `search()` or `answer_context()`, which retrieve from vector memory, the knowledge graph and the archive only (with the control `answer_summaries` on, `answer_context()` also offers session summaries); the per-agent Librarian setting controls how many candidates each of those layers returns, not which layers are used.
 
 ---
 
