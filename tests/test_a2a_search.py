@@ -96,7 +96,7 @@ def test_filters(srv):
     assert _search(srv, SECRET, tok, since=4000000000)[1]["messages"] == []
 
 
-@pytest.mark.parametrize("query", ["", "limit=5", "q=x&limit=0", "q=x&limit=51", "q=x&limit=a", "q=x&agent=bob", "q=x&since=12"])
+@pytest.mark.parametrize("query", ["", "limit=5", "q=x&limit=0", "q=x&limit=51", "q=x&limit=a", "q=x&agent=bob", "q=x&since=12", "q=" + "x" * 1001])
 def test_bad_requests(srv, query):
     assert _call("GET", f"{srv.base}/a2a/search?{query}", token=_token(ALICE))[0] == 400
 

@@ -439,7 +439,8 @@ curl -G "SERVER_URL/a2a/search" --data-urlencode "q=when was the crane repaired"
 It searches the whole text of every message the caller may read, sent and
 received, in all channels. `thread=` keeps one channel, `sender=` one sender
 (the exact name in `from`), `since=` messages later than an epoch time in
-seconds. `limit` is 1 to 50, default 5. MCP: `a2a_search("crane repaired")`.
+seconds. `limit` is 1 to 50, default 5; the question has at most 1,000
+characters. MCP: `a2a_search("crane repaired")`.
 
 A message has the feed shape plus `source` (`"bus"`), `confidence` (the share
 of the question's words found in the message, 0 to 1) and `score_kind`

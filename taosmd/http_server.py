@@ -3203,6 +3203,8 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             query = (qs.get("q") or [""])[0]
             if not query.strip():
                 raise _BadRequest("'q' (non-empty string) is required")
+            if len(query) > 1000:
+                raise _BadRequest("'q' must have at most 1000 characters")
             try:
                 limit = int((qs.get("limit") or [5])[0])
             except (TypeError, ValueError) as exc:
@@ -3213,28 +3215,28 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             aliases = self._channel_aliases()
             acl_map: dict = {}
             membership_map: dict = {}
-            closed: set = set()
+            thread = (qs.get("thread") or [None])[0]
             # A thread the caller may not read is left out of the search itself,
-            # so its messages neither show nor use up the limit. Each round
-            # closes at least one more thread, so this ends.
-            while True:
-                found = runner.run(
-                    service.a2a_search(
-                        query,
-                        limit=limit,
-                        thread=(qs.get("thread") or [None])[0],
-                        sender=(qs.get("sender") or [None])[0],
-                        since=since,
-                        closed_threads=closed,
-                        data_dir=data_dir,
-                    )
+            # so its messages neither show nor use up the limit. Worked out once,
+            # with the same check as every read: one request is one search.
+            names = runner.run(service.a2a_thread_names(thread=thread, data_dir=data_dir))
+            readable = self._filter_readable(
+                [{"thread": name} for name in names], acl_map, aliases, membership_map
+            )
+            closed = set(names) - {row["thread"] for row in readable}
+            found = runner.run(
+                service.a2a_search(
+                    query,
+                    limit=limit,
+                    thread=thread,
+                    sender=(qs.get("sender") or [None])[0],
+                    since=since,
+                    closed_threads=closed,
+                    data_dir=data_dir,
                 )
-                readable = self._filter_readable(found, acl_map, aliases, membership_map)
-                kept = {m["id"] for m in readable}
-                newly_closed = {m["thread"] for m in found if m["id"] not in kept} - closed
-                if not newly_closed:
-                    break
-                closed |= newly_closed
+            )
+            # Last check, for a thread that appeared in between. It only drops.
+            readable = self._filter_readable(found, acl_map, aliases, membership_map)
             self._send_json(200, {"messages": readable, "notice": service.A2A_SEARCH_NOTICE})
 
         def _handle_a2a_mentions(self, qs: dict) -> None:

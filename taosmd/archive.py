@@ -2219,6 +2219,8 @@ class ArchiveStore:
         event_type: str | None = None,
         app_ids: list[str] | None = None,
         since: float | None = None,
+        without_app_ids: list[str] | None = None,
+        without_ids: list[int] | None = None,
     ) -> list[dict]:
         """Full-text search across all archived content using FTS5.
 
@@ -2229,7 +2231,8 @@ class ArchiveStore:
         rows; a row without an agent (or project) passes, as in ``retrieve()``.
         The filter is part of the query, so ``limit`` counts only rows the
         caller may get. ``event_type``, ``app_ids`` and ``since`` (later than
-        this time) narrow it further. Each row carries ``score``: the share of the query's
+        this time) narrow it further, ``without_app_ids`` and ``without_ids``
+        leave rows out, also before ``limit``. Each row carries ``score``: the share of the query's
         words found in it, 0 to 1. It is worked out from the row alone, never
         from how often a word occurs elsewhere, so it tells nothing about
         rows of other agents.
@@ -2244,6 +2247,13 @@ class ArchiveStore:
         if since is not None:
             scope += " AND a.timestamp > ?"
             scope_params.append(since)
+        # As one JSON value each: these lists have no fixed upper size.
+        if without_app_ids:
+            scope += " AND COALESCE(a.app_id, 'general') NOT IN (SELECT value FROM json_each(?))"
+            scope_params.append(json.dumps(sorted(without_app_ids)))
+        if without_ids:
+            scope += " AND a.id NOT IN (SELECT value FROM json_each(?))"
+            scope_params.append(json.dumps(sorted(without_ids)))
         try:
             match = _fts_match_query(query)
             if match is None:
@@ -2263,7 +2273,8 @@ class ArchiveStore:
         except Exception as e:
             # Fallback to LIKE search if FTS query syntax fails
             logger.debug("FTS MATCH failed for %r, falling back to LIKE search: %r", query, e)
-            if event_type is not None or app_ids is not None or since is not None:
+            if (event_type is not None or app_ids is not None or since is not None
+                    or without_app_ids or without_ids):
                 return []  # the LIKE search cannot keep these limits
             return await self.query(search=query, limit=limit, agents=agents, project=project)
 

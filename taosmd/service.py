@@ -755,6 +755,22 @@ def _a2a_admin_names(
     return alias_sources, admin.deleted_channels(), admin.superseded_messages(), final_aliases
 
 
+def _a2a_thread_removed(
+    name: str, alias_sources: list[str], deleted: set[str], final_aliases: dict[str, str]
+) -> bool:
+    """True when the rows of thread ``name`` are not shown because of a deleted channel.
+
+    A deleted channel is delisted and unreadable by its own name, but if it was
+    renamed first its rows are still surfaced as alias-merged history under the
+    (live) canonical thread. So "rename then delete the old name" keeps the
+    history under the new name without mutating the zero-loss archive.
+    """
+    final = final_aliases.get(name, name)
+    if name not in deleted and final not in deleted:
+        return False
+    return not (name in alias_sources and final not in deleted)
+
+
 def _a2a_rows_to_messages(
     rows: list[dict],
     alias_sources: list[str],
@@ -778,15 +794,7 @@ def _a2a_rows_to_messages(
         if row_id in superseded:
             continue
         msg_thread = data.get("thread") or row.get("app_id") or "general"
-        # A deleted channel is delisted and unreadable by its own name, but if
-        # it was renamed first its rows are still surfaced as alias-merged
-        # history under the (live) canonical thread. Only skip a deleted-thread
-        # row when it is NOT being merged in as alias history for this query,
-        # so "rename then delete the old name" keeps the history under the new
-        # name without mutating the zero-loss archive.
-        final_thread = final_aliases.get(msg_thread, msg_thread)
-        effective_deleted = msg_thread in deleted or final_thread in deleted
-        if effective_deleted and not (msg_thread in alias_sources and final_thread not in deleted):
+        if _a2a_thread_removed(msg_thread, alias_sources, deleted, final_aliases):
             continue
         # Skip admin-action rows (they have no "from" field)
         if data.get("admin_action"):
@@ -876,6 +884,29 @@ A2A_SEARCH_NOTICE = (
 )
 
 
+async def _a2a_thread_names(archive) -> list[str]:
+    return [
+        row[0] for row in archive._conn.execute(
+            "SELECT DISTINCT COALESCE(app_id, 'general') FROM archive_index WHERE event_type = ?",
+            (EVENT_A2A,),
+        )
+    ]
+
+
+async def a2a_thread_names(*, thread: str | None = None, data_dir=None) -> list[str]:
+    """Names of all threads with messages, deleted and renamed ones included.
+
+    With ``thread``, only that name and the names that were renamed to it: what
+    a read of ``thread`` can show. Empty when a remote server holds the bus.
+    """
+    if _get_remote(data_dir) is not None:
+        return []
+    if thread is not None:
+        return [thread, *_a2a_admin_names(thread, data_dir)[0]]
+    stores = await _api._ensure_stores(data_dir)
+    return await _a2a_thread_names(stores["archive"])
+
+
 async def a2a_search(
     query: str,
     *,
@@ -895,7 +926,8 @@ async def a2a_search(
     threads named in ``closed_threads`` are left out before ``limit`` counts.
 
     This function does not know who asks. A server passes the threads the
-    caller may not read in ``closed_threads``.
+    caller may not read in ``closed_threads``. It costs one search in the
+    archive, however many messages are left out.
     """
     remote = _get_remote(data_dir)
     if remote is not None:
@@ -904,22 +936,24 @@ async def a2a_search(
         return []
     stores = await _api._ensure_stores(data_dir)
     alias_sources, deleted, superseded, final_aliases = _a2a_admin_names(thread, data_dir)
-    window = limit * 4
-    while True:
-        rows = await stores["archive"].search_fts(
-            query, limit=window, event_type=EVENT_A2A, since=since,
-            agents=[sender] if sender is not None else None,
-            app_ids=[thread, *alias_sources] if thread is not None else None,
-        )
-        scores = {row["id"]: row.get("score", 0.0) for row in rows}
-        found = [
-            {**msg, "source": "bus", "confidence": round(scores[msg["id"]], 4), "score_kind": "bm25-rank"}
-            for msg in _a2a_rows_to_messages(rows, alias_sources, deleted, superseded, final_aliases)
-            if msg["thread"] not in closed_threads
-        ]
-        if len(found) >= limit or len(rows) < window:
-            return found[:limit]
-        window *= 4
+    removed = {
+        name for name in await _a2a_thread_names(stores["archive"])
+        if _a2a_thread_removed(name, alias_sources, deleted, final_aliases)
+    } if deleted else set()
+    # Some more than asked for: the log entries of admin actions drop out below.
+    rows = await stores["archive"].search_fts(
+        query, limit=limit + 20, event_type=EVENT_A2A, since=since,
+        agents=[sender] if sender is not None else None,
+        app_ids=[thread, *alias_sources] if thread is not None else None,
+        without_app_ids=[*closed_threads, *removed],
+        without_ids=list(superseded),
+    )
+    scores = {row["id"]: row.get("score", 0.0) for row in rows}
+    return [
+        {**msg, "source": "bus", "confidence": round(scores[msg["id"]], 4), "score_kind": "bm25-rank"}
+        for msg in _a2a_rows_to_messages(rows, alias_sources, deleted, superseded, final_aliases)
+        if msg["thread"] not in closed_threads
+    ][:limit]
 
 
 async def a2a_feed_page(
@@ -2972,7 +3006,7 @@ async def a2a_remove_member(
 
 
 __all__ = ["ingest", "search", "pending_list", "pending_resolve", "reconcile", "stats",
-           "supersede", "fetch_by_ref", "a2a_import", "a2a_send", "a2a_feed", "a2a_feed_page", "a2a_search",
+           "supersede", "fetch_by_ref", "a2a_import", "a2a_send", "a2a_feed", "a2a_feed_page", "a2a_search", "a2a_thread_names",
            "a2a_stream_start", "a2a_write_signal", "a2a_channels", "a2a_sender_census",
            "a2a_members", "a2a_threads", "a2a_thread_messages",
            "a2a_mentions_feed", "a2a_migrate_kinds", "a2a_alarms_clear", "can_read",
