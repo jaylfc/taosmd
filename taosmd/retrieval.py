@@ -373,11 +373,14 @@ class _VisibleArchive:
 
 
 def _visible_sources(sources: dict) -> dict:
-    """``sources`` with hidden and expired memories left out of the archive too."""
+    """``sources`` with hidden and expired memories, and older versions of an
+    entry, left out of the archive too."""
     archive, vmem = sources.get("archive"), sources.get("vector")
-    if archive is None or not callable(getattr(type(vmem), "hidden_archive_ids", None)):
-        return sources
-    hidden = vmem.hidden_archive_ids()
+    hidden: set[int] = set()
+    if archive is not None and callable(getattr(type(vmem), "hidden_archive_ids", None)):
+        hidden |= vmem.hidden_archive_ids()
+    if callable(getattr(type(archive), "outdated_entries", None)):
+        hidden |= archive.outdated_entries().keys()
     return {**sources, "archive": _VisibleArchive(archive, hidden)} if hidden else sources
 
 

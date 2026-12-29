@@ -557,6 +557,10 @@ class _RowsFromNow:
         }
 
 
+#: Audit reason of a row hidden because its entry has a newer version.
+NEWER_VERSION = "newer version"
+
+
 class _HiddenWords:
     """What was hidden for an agent, to decide about a turn that lost its row.
 
@@ -604,6 +608,8 @@ class _HiddenWords:
             (self._agent,),
         ):
             reason = row["reason"]
+            if reason == NEWER_VERSION:
+                continue  # says nothing about other turns with the same words
             # Hidden again by a call that writes no audit; or by a merge, which
             # can be much later than the hide it applied.
             if reason in ("restored", "sync"):
