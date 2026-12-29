@@ -97,12 +97,21 @@ of one (`StreamKey`) or in plain words ("which key is a stream stored under?").
   when the piece holds every code name in the query) in their metadata. The text is
   the piece of the file, unchanged except for secrets.
 - **Long queries:** only the first 64 words are used to look for code.
-- **Order:** documents or memories and code take turns, because their scores are
-  different measures. Code goes first when its best hit has `exact_name`. At most two
-  pieces of one file come back, and tests rank lower unless the query says "test".
+- **Order with `collections_only: true`:** documents and code take turns, because their
+  scores are different measures. Code goes first when its best hit has `exact_name`.
+- **Order next to conversation memory:** a clear code name (`a_b`, `--a`, `a::b`, `a()`,
+  or a name that is defined in the hit) puts code first. For any other question code
+  takes a place only when it holds more of the question's words than the memory it
+  would push back.
+- At most two pieces of one file come back, and tests rank lower unless the query says
+  "test".
+- **For a question about code, search the collection alone** (`collections_only: true`).
+  Naming a collection next to conversation memory lets its documents compete with the
+  memories for the same places.
 - **Storage:** `code-index.db` in the data dir. Code is not embedded, makes no claims
   and no facts, and adds nothing to the archive. The older versions of a file stay in
-  `code-index.db`, marked and not searched.
+  `code-index.db`, marked and not searched. To destroy them, stop the server and delete
+  that file; the next index run reads the code as it is then.
 - **During a run** a search finds the code as it was before the run; all of it
   changes in one step at the end. Documents change file by file, so for a moment the
   old and the new version of one can both come up.

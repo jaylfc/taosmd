@@ -334,3 +334,60 @@ def test_a_pasted_page_as_a_query_still_answers_quickly(repo, data):
     start = time.monotonic()
     assert code_index.search(data, [cid], page)[0]["file_path"] == "src/limits.py"
     assert time.monotonic() - start < 2
+
+
+@pytest.fixture
+def talk(repo, data):
+    """A code collection, and an agent with messages about the same words."""
+    (repo / "readme.md").unlink()  # documents take part in the memory search itself
+    for i in range(12):
+        (repo / "src" / f"gpu{i}.py").write_text(f"def queue_{i}(job):\n    # GPU review of the PR\n    return job\n")
+    cid = _collection(data, repo)
+    _index(cid, data)
+    for text in ("The GPU review of the PR is done, the queue is free.",
+                 "The GPU queue was full during the review of the PR.",
+                 "After the PR review the GPU queue can take a job."):
+        asyncio.run(api.ingest(text, agent="me", data_dir=data))
+    return cid
+
+
+def test_code_does_not_push_messages_out_of_an_ordinary_question(talk, data):
+    question = "is the GPU queue free after the review of the PR"
+    alone = asyncio.run(api.search(question, agent="me", limit=3, data_dir=data))
+    both = _find(question, data, talk, limit=3, collections_only=False)
+    assert len(alone) == 3
+    assert [h["text"] for h in both] == [h["text"] for h in alone]
+
+
+@pytest.mark.parametrize("query", ["SHOT_LIMIT", "makeStreamKey", "--list-hidden", "where is SHOT_LIMIT set"])
+def test_a_code_name_comes_first_next_to_messages_too(talk, data, query):
+    asyncio.run(api.ingest(f"We talked about {query} yesterday.", agent="me", data_dir=data))
+    hits = _find(query, data, talk, collections_only=False)
+    assert hits[0]["source"] == "code" and hits[0]["metadata"]["exact_name"]
+    assert any("yesterday" in h["text"] for h in hits)
+
+
+def test_code_that_fits_better_than_the_messages_is_shown(talk, data):
+    hits = _find("build the key under which a stream is stored", data, talk, collections_only=False)
+    assert "src/limits.py" in _files(hits)
+
+
+def test_answer_context_holds_the_code(repo, data):
+    from taosmd import answer_context
+
+    cid = _collection(data, repo)
+    _index(cid, data)
+    r = asyncio.run(answer_context("SHOT_LIMIT", agent="me", budget_tokens=2000, collections=[cid], data_dir=data))
+    assert "SHOT_LIMIT = 12" in r["context"]
+    r = asyncio.run(answer_context("SHOT_LIMIT", agent="stranger", budget_tokens=2000, collections=[cid], data_dir=data))
+    assert "SHOT_LIMIT" not in r["context"]
+
+
+def test_a_lost_index_is_made_again_by_the_next_run(repo, data):
+    cid = _collection(data, repo)
+    _index(cid, data)
+    for name in ("", "-wal", "-shm"):
+        (Path(data) / (code_index.DB_FILE + name)).unlink(missing_ok=True)
+    stats = _index(cid, data)
+    assert (stats["code_files_indexed"], stats["files_unchanged"]) == (3, 1)
+    assert _files(_find("SHOT_LIMIT", data, cid))[0] == "src/limits.py"

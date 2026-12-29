@@ -916,6 +916,9 @@ async def ingest_folder(
             source_root = store.resolve_source_path(col["source_path"])
             include_code = col["kind"] in ("codebase", "mixed")
             prior = store.file_states(collection_id)
+            if not _code_index.has_collection(resolved_dir, collection_id):
+                # code-index.db is gone or from another copy: read all code again.
+                prior = {rel: h for rel, h in prior.items() if not h.startswith("code:")}
             # The walk (os.walk + per-file stat + null-byte sniff over every
             # candidate) is blocking filesystem work; run it on a worker thread so
             # the 202+poll contract holds and the single service loop keeps

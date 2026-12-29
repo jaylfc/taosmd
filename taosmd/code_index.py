@@ -201,6 +201,25 @@ def _match_query(query: str) -> tuple[str | None, list[str]]:
     return (" OR ".join(terms) or None), list(dict.fromkeys(names))
 
 
+def is_code_name_query(query: str, symbols: Iterable[str]) -> bool:
+    """True when the query asks for a name in code, not only for a word like ``GPU``:
+    it is written as only code is (``a_b``, ``--a``, ``a::b``, ``a()``), or each name in
+    it is one of ``symbols``, the names defined in the piece that was found."""
+    if re.search(r"\w_\w|(?:^|\s)--\w|\w::\w|\w\(\)", query):
+        return True
+    names = _match_query(query)[1]
+    return bool(names) and set(names) <= {_exact(s) for s in symbols}
+
+
+def word_share(query: str, text: str) -> float:
+    """The part of the query's words that ``text`` holds, 0 to 1, for any kind of text."""
+    def words(value: str) -> set[str]:
+        return {re.sub(r"(ing|ed|es|s|e)$", "", p) if len(p) > 4 else p for p in _parts(value)}
+
+    asked = words(" ".join(p for p in _parts(query) if p not in _STOP))
+    return len(asked & words(text)) / len(asked) if asked else 0.0
+
+
 def _table(collection_id: str) -> str:
     return "code_fts_" + re.sub(r"[^A-Za-z0-9]", "_", collection_id)
 
@@ -209,6 +228,16 @@ def _connect(data_dir) -> sqlite3.Connection:
     conn = _db.connect(Path(data_dir) / DB_FILE)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def has_collection(data_dir, collection_id: str) -> bool:
+    """True when source code of this collection was stored here before."""
+    if not (Path(data_dir) / DB_FILE).is_file():
+        return False
+    with closing(_connect(data_dir)) as conn:
+        return bool(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = ?", (_table(collection_id),)
+        ).fetchone())
 
 
 def replace_files(

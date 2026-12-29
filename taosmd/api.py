@@ -1432,12 +1432,17 @@ def _with_place(hits: list[dict]) -> list[dict]:
 
 
 async def _with_code(
-    hits: list[dict], query: str, agent: str, collections: list[str] | None, limit: int, data_dir
+    hits: list[dict], query: str, agent: str, collections: list[str] | None, limit: int, data_dir,
+    collections_only: bool,
 ) -> list[dict]:
     """``hits`` with the source code of the granted collections mixed in.
 
-    Scores of the two searches are different measures, so they take turns. Code
-    goes first when its best hit holds every code name in the query.
+    Scores of the two searches are different measures, so they take turns. In a
+    search of collections only, code goes first when its best hit holds every code
+    name in the query. Next to conversation memory almost every question shares some
+    word with some code, so there code goes first only for a clear code name, and
+    otherwise takes a place only when it holds more of the query's words than the
+    hit it would push back.
     """
     granted = _granted_collections(agent, collections, data_dir)
     if not granted:
@@ -1474,9 +1479,21 @@ async def _with_code(
             "is_current": True,
         },
     } for r in rows]
-    first, second = (code, hits) if rows and rows[0]["exact"] else (hits, code)
-    mixed = [h for pair in zip_longest(first, second) for h in pair if h is not None]
-    return mixed[:limit]
+    code_first = bool(rows) and rows[0]["exact"] and (
+        collections_only or code_index.is_code_name_query(query, rows[0]["symbols"].split())
+    )
+    if collections_only or code_first:
+        first, second = (code, hits) if code_first else (hits, code)
+        return [h for pair in zip_longest(first, second) for h in pair if h is not None][:limit]
+    share = functools.partial(code_index.word_share, query)
+    waiting = [(share(f"{h['metadata']['file_path']} {h['text']}"), h) for h in code]
+    mixed, turn = [], False
+    for hit in hits:
+        if turn and waiting and waiting[0][0] > share(hit["text"]):
+            mixed.append(waiting.pop(0)[1])
+        mixed.append(hit)
+        turn = True
+    return (mixed + [h for _, h in waiting])[:limit]
 
 
 async def _attach_and_gate_claims(
@@ -1888,7 +1905,7 @@ async def search(
             )
         return _with_place(await _with_code(await _attach_and_gate_claims(
             hits, stores.get("claims"), prefer_verified, stores["vector"]
-        ), query, agent, collections, limit, data_dir))
+        ), query, agent, collections, limit, data_dir, collections_only))
 
     # Resolve the active recipe (per-agent -> global default -> recommend()[0])
     # and map its retrieval knobs onto the retrieve() call below. The recipe is
@@ -1962,7 +1979,7 @@ async def search(
         hits[0].setdefault("metadata", {})["recipe_degraded"] = degraded
     return _with_place(await _with_code(await _attach_and_gate_claims(
         hits, stores.get("claims"), prefer_verified, stores["vector"]
-    ), query, agent, collections, limit, data_dir))
+    ), query, agent, collections, limit, data_dir, collections_only))
 
 
 async def list_projects(*, data_dir=None) -> list[dict]:
