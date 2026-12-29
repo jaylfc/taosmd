@@ -2275,7 +2275,10 @@ class ArchiveStore:
         except Exception as e:
             # Fallback to LIKE search if FTS query syntax fails
             logger.debug("FTS MATCH failed for %r, falling back to LIKE search: %r", query, e)
-            return await self.query(search=query, limit=limit, agents=agents, project=project)
+            rows = await self.query(search=query, limit=limit, agents=agents, project=project)
+            for row in rows:
+                row["score"] = 1.0  # LIKE finds only rows that hold the whole query
+            return rows
 
     def _add_word_scores(self, match: str, rows: list[dict]) -> None:
         """Set ``score`` on each row: the share of the terms in ``match`` it holds."""
