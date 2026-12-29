@@ -141,6 +141,17 @@ def _fts_match_query(text: str) -> str | None:
     return " OR ".join(quoted)
 
 
+#: ``app_id`` of an entry with versions (see ``api.ingest_batch``) starts with this.
+_ENTRY_PREFIX = "entry:"
+
+
+def entry_app_id(project: str | None, source_path: str, entry_key: str) -> str:
+    """The ``app_id`` all versions of one entry share. A hash: the path and the
+    key stay in the redacted data only."""
+    name = json.dumps([project or None, source_path, entry_key])
+    return _ENTRY_PREFIX + hashlib.sha256(name.encode()).hexdigest()
+
+
 def _scope_clause(
     agents: list[str] | None, project: str | None, prefix: str = ""
 ) -> tuple[str, list]:
@@ -2277,6 +2288,42 @@ class ArchiveStore:
                     or without_app_ids or without_ids):
                 return []  # the LIKE search cannot keep these limits
             return await self.query(search=query, limit=limit, agents=agents, project=project)
+
+    def entry_version(self, agent: str, app_id: str, version: int) -> dict | None:
+        """The archived row of one version of an entry, or None."""
+        for row in self._conn.execute(
+            "SELECT id, project, data_json FROM archive_index "
+            "WHERE app_id = ? AND agent_name = ? AND event_type = ? ORDER BY id",
+            (app_id, agent, EVENT_CONVERSATION),
+        ):
+            data = json.loads(row["data_json"])
+            if data["metadata"]["version"] == version:
+                return {"id": row["id"], "project": row["project"], "data": data}
+        return None
+
+    def outdated_entries(self, agent: str | None = None, app_id: str | None = None) -> dict[int, int]:
+        """``{archive id: archive id of the newest version}`` of every entry row
+        recall must not show: older versions, and the newest one of a removed
+        entry. Read from the rows each time, so nothing else has to be kept."""
+        sql = ("SELECT id, agent_name, app_id, data_json FROM archive_index "
+               "WHERE app_id >= ? AND app_id < ? AND event_type = ?")
+        params: list = [app_id or _ENTRY_PREFIX, (app_id or _ENTRY_PREFIX[:-1]) + ";", EVENT_CONVERSATION]
+        if agent is not None:
+            sql += " AND agent_name = ?"
+            params.append(agent)
+        entries: dict[tuple, list[tuple[int, int, bool]]] = {}
+        for row in self._conn.execute(sql + " ORDER BY id", params):
+            try:
+                meta = json.loads(row["data_json"])["metadata"]
+                version = (meta["version"], -row["id"], bool(meta.get("removed")))
+            except (ValueError, TypeError, KeyError):
+                continue  # not written by ingest_batch
+            entries.setdefault((row["agent_name"], row["app_id"]), []).append(version)
+        out: dict[int, int] = {}
+        for versions in entries.values():
+            _, newest, removed = max(versions)
+            out.update({-row: -newest for _, row, _ in versions if row != newest or removed})
+        return out
 
     def _add_word_scores(self, match: str, rows: list[dict]) -> None:
         """Set ``score`` on each row: the share of the terms in ``match`` it holds."""

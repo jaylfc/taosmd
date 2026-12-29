@@ -839,6 +839,8 @@ Collections (`/collections`, `/collections/{id}`, link, grants, index) are docum
 
 `/ingest/batch` is the bulk-import path: each item can carry a stable `id` (your content hash), preserved as `source_id` and used to skip already-imported items, so the whole batch can be re-POSTed safely after a partial migration. `mode=bm25` on `/search` skips query embedding entirely and returns keyword-ranked hits in about 10ms, built for search-as-you-type UIs over short-form memory; the default mode remains the full recipe-driven retrieval.
 
+For text that changes (a decision, a note, a to-do line) send each change as a new version of one entry: `{"id": "notes/crane.md#colour@1798554000000", "text": "...", "metadata": {"source_path": "notes/crane.md", "entry_key": "colour", "version": 1798554000000}}`. `version` is a whole number that grows with every change, and the `id` is `<source_path>#<entry_key>@<version>`. Search shows only the newest version for that agent, project, path and key. `"removed": true` in a newer version takes the entry out of search. Older versions stay in the archive.
+
 ### Version and capability discovery
 
 Do not probe for a feature with a status code. `taosmd serve` answers unknown non-API paths with the dashboard SPA, so `GET /collections` returns `200 text/html` even on a build that has no collections code at all. Ask `GET /version` instead:
