@@ -504,10 +504,13 @@ class ArchiveStore:
             logger.warning("could not extend the legacy id map on open", exc_info=True)
         try:
             self._index_message_bodies()
-        except sqlite3.Error:
-            # Only the search text is behind; the next open tries again.
+        except Exception as exc:
+            # Only the search text is behind; the next open tries again. The
+            # error is named by type alone: its message could quote a row.
             self._conn.rollback()
-            logger.warning("could not add message texts to the search index on open", exc_info=True)
+            logger.warning(
+                "could not add message texts to the search index on open: %s", type(exc).__name__
+            )
         # Sealing has its own state and never makes init fail: Sealer.open()
         # does not raise, and a failed re-wrap only leaves the spool in place.
         self._sealer = keywrap.Sealer(self._keys_dir, refuse=self._keys_refuse)
@@ -536,40 +539,62 @@ class ArchiveStore:
         files, because some rows exist only there. Each open looks at the rows
         added since the last one, so messages an older version wrote after a
         downgrade are picked up too. Nothing but the search text is written.
+        A row whose text cannot be made ready is skipped and logged by its id.
         """
-        changed = 0
+        changed = skipped = 0
         while True:
             top = self._conn.execute(
                 "SELECT COALESCE(MAX(id), 0) FROM archive_index"
             ).fetchone()[0]
             if top <= self._read_int_setting(self.FTS_BODY_KEY):
+                if skipped:
+                    logger.warning("%d messages were left with their short search text", skipped)
                 return changed
             # Short steps, each saved: a stop half way loses nothing and other
             # processes can write in between.
             self._conn.execute("BEGIN IMMEDIATE")
             # Read again under the write lock: another process may have done it.
             done = self._read_int_setting(self.FTS_BODY_KEY)
-            upto = min(done + self.FTS_BODY_STEP, top)
+            # Counted in rows, not ids: ids from a damaged raw file can have huge gaps.
+            step = self._conn.execute(
+                "SELECT id FROM archive_index WHERE id > ? AND id <= ? ORDER BY id LIMIT 1 OFFSET ?",
+                (done, top, self.FTS_BODY_STEP - 1),
+            ).fetchone()
+            upto = step[0] if step else max(done, top)
             rows = self._conn.execute(
-                """SELECT a.id, a.data_json, f.content FROM archive_index a
-                   JOIN archive_fts f ON f.rowid = a.id
+                """SELECT a.id, a.summary, a.data_json, f.rowid AS fts_id, f.content
+                   FROM archive_index a LEFT JOIN archive_fts f ON f.rowid = a.id
                    WHERE a.id > ? AND a.id <= ? AND a.event_type = ?""",
                 (done, upto, EVENT_A2A),
             ).fetchall()
             for row in rows:
                 try:
                     data = json.loads(row["data_json"] or "{}")
-                except (json.JSONDecodeError, TypeError, RecursionError):
+                except (ValueError, TypeError, RecursionError):
                     continue
                 body = data.get("body") if isinstance(data, dict) else None
                 if not isinstance(body, str) or body == row["content"]:
                     continue
-                text = _fts_content(EVENT_A2A, "", {"body": _redact_leaves(body)})
-                if text.strip() and text != row["content"]:
+                try:
+                    text = _fts_content(EVENT_A2A, "", {"body": _redact_leaves(body)})
+                except Exception as exc:
+                    skipped += 1
+                    logger.warning(
+                        "message %d keeps its short search text: %s", row["id"], type(exc).__name__
+                    )
+                    continue
+                if not text.strip() or text == row["content"]:
+                    continue
+                if row["fts_id"] is None:
+                    self._conn.execute(
+                        "INSERT INTO archive_fts (rowid, summary, content) VALUES (?, ?, ?)",
+                        (row["id"], row["summary"], text),
+                    )
+                else:
                     self._conn.execute(
                         "UPDATE archive_fts SET content = ? WHERE rowid = ?", (text, row["id"])
                     )
-                    changed += 1
+                changed += 1
             self._raise_setting_to(self.FTS_BODY_KEY, upto)
             self._conn.commit()
 
@@ -2250,7 +2275,10 @@ class ArchiveStore:
         except Exception as e:
             # Fallback to LIKE search if FTS query syntax fails
             logger.debug("FTS MATCH failed for %r, falling back to LIKE search: %r", query, e)
-            return await self.query(search=query, limit=limit, agents=agents, project=project)
+            rows = await self.query(search=query, limit=limit, agents=agents, project=project)
+            for row in rows:
+                row["score"] = 1.0  # LIKE finds only rows that hold the whole query
+            return rows
 
     def _add_word_scores(self, match: str, rows: list[dict]) -> None:
         """Set ``score`` on each row: the share of the terms in ``match`` it holds."""
