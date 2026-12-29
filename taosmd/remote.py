@@ -364,6 +364,23 @@ class RemoteClient:
         resp = await self._run("GET", "/a2a/messages", params=params)
         return resp.get("messages", [])
 
+    async def a2a_search(
+        self,
+        query: str,
+        *,
+        limit: int = 5,
+        thread: str | None = None,
+        sender: str | None = None,
+        since: float | None = None,
+    ) -> list[dict]:
+        """GET /a2a/search: word search over the remote bus, best match first."""
+        params: dict = {"q": query, "limit": limit}
+        for name, value in (("thread", thread), ("sender", sender), ("since", since)):
+            if value is not None:
+                params[name] = value
+        resp = await self._run("GET", "/a2a/search", params=params)
+        return resp.get("messages", [])
+
     async def a2a_mentions_feed(
         self,
         reader: str,

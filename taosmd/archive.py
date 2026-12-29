@@ -2216,6 +2216,9 @@ class ArchiveStore:
         *,
         agents: list[str] | None = None,
         project: str | None = None,
+        event_type: str | None = None,
+        app_ids: list[str] | None = None,
+        since: float | None = None,
     ) -> list[dict]:
         """Full-text search across all archived content using FTS5.
 
@@ -2225,12 +2228,22 @@ class ArchiveStore:
         ``agents`` and ``project`` keep only those agents' and that project's
         rows; a row without an agent (or project) passes, as in ``retrieve()``.
         The filter is part of the query, so ``limit`` counts only rows the
-        caller may get. Each row carries ``score``: the share of the query's
+        caller may get. ``event_type``, ``app_ids`` and ``since`` (later than
+        this time) narrow it further. Each row carries ``score``: the share of the query's
         words found in it, 0 to 1. It is worked out from the row alone, never
         from how often a word occurs elsewhere, so it tells nothing about
         rows of other agents.
         """
         scope, scope_params = _scope_clause(agents, project, "a.")
+        if event_type is not None:
+            scope += " AND a.event_type = ?"
+            scope_params.append(event_type)
+        if app_ids is not None:
+            scope += f" AND a.app_id IN ({','.join('?' for _ in app_ids)})"
+            scope_params.extend(app_ids)
+        if since is not None:
+            scope += " AND a.timestamp > ?"
+            scope_params.append(since)
         try:
             match = _fts_match_query(query)
             if match is None:
@@ -2250,6 +2263,8 @@ class ArchiveStore:
         except Exception as e:
             # Fallback to LIKE search if FTS query syntax fails
             logger.debug("FTS MATCH failed for %r, falling back to LIKE search: %r", query, e)
+            if event_type is not None or app_ids is not None or since is not None:
+                return []  # the LIKE search cannot keep these limits
             return await self.query(search=query, limit=limit, agents=agents, project=project)
 
     def _add_word_scores(self, match: str, rows: list[dict]) -> None:
