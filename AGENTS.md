@@ -333,6 +333,7 @@ All data is stored in `~/.taosmd/` by default (set `TAOSMD_DATA_DIR`, or pass `-
 | `insights.db` | Cross-memory reflection insights |
 | `tasks.db` | The dependency-aware task graph |
 | `collections.db` | Indexed folders (collections) and their grants |
+| `code-index.db` | Source code of `codebase` and `mixed` collections, searched by exact names |
 | `a2a-mentions.db`, `a2a-receipts.db` | A2A bus mention index and read receipts (bus messages themselves live in the archive) |
 | `agents.json` | The agent registry |
 | `config.json` | Settings written by setup and the CLI (recipe, controls, endpoints, tokens) |

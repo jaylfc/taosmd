@@ -32,6 +32,7 @@ import threading
 import time
 from collections.abc import Iterable
 from datetime import datetime, timezone
+from itertools import zip_longest
 from pathlib import Path
 from weakref import WeakValueDictionary
 
@@ -1196,6 +1197,7 @@ async def ingest_batch(
     agent: str,
     project: str | None = None,
     data_dir=None,
+    pause: bool = False,
 ) -> dict:
     """Bulk-shelve memory chunks with idempotent re-import (#25 contract).
 
@@ -1214,6 +1216,9 @@ async def ingest_batch(
             if absent.
         project: Optional project fingerprint, as in :func:`ingest`.
         data_dir: Optional taosmd data dir (see :func:`ingest`).
+        pause: Give the event loop back before each item, so that a long batch does
+            not hold up everything else. Only for a caller that is the only writer
+            for this agent: two calls with the same ids at once could store an item twice.
 
     **Entries with versions.** An item whose metadata has an ``entry_key`` is one
     version of an entry (a decision, a note, a to-do line). It then needs
@@ -1264,15 +1269,15 @@ async def ingest_batch(
 
     stores = await _ensure_stores(data_dir)
     if not any(entry_ids):
-        return await _ingest_items(items, entry_ids, stores, agent, project, data_dir)
+        return await _ingest_items(items, entry_ids, stores, agent, project, data_dir, pause)
     # One call at a time: two that send the same version must not both save it.
     async with stores.setdefault("entries_lock", asyncio.Lock()):
-        return await _ingest_items(items, entry_ids, stores, agent, project, data_dir)
+        return await _ingest_items(items, entry_ids, stores, agent, project, data_dir, pause)
 
 
 async def _ingest_items(
     items: list[dict], entry_ids: list[str | None], stores: dict,
-    agent: str, project: str | None, data_dir,
+    agent: str, project: str | None, data_dir, pause: bool = False,
 ) -> dict:
     """The writing part of :func:`ingest_batch`, for items it has checked."""
     from taosmd.agents import ensure_agent, update_stats
@@ -1289,6 +1294,8 @@ async def _ingest_items(
     claims_step = _ClaimsStep(stores, agent, "ingest_batch")
     since = _rows_from_now(stores["vector"], agent)
     for item, entry_id in zip(items, entry_ids):
+        if pause:
+            await asyncio.sleep(0)
         raw_text = item["text"]
         sid = item.get("id")
 
@@ -1422,6 +1429,54 @@ def _with_place(hits: list[dict]) -> list[dict]:
     for place, hit in enumerate(hits, 1):
         hit["place"] = place
     return hits
+
+
+async def _with_code(
+    hits: list[dict], query: str, agent: str, collections: list[str] | None, limit: int, data_dir
+) -> list[dict]:
+    """``hits`` with the source code of the granted collections mixed in.
+
+    Scores of the two searches are different measures, so they take turns. Code
+    goes first when its best hit holds every code name in the query.
+    """
+    granted = _granted_collections(agent, collections, data_dir)
+    if not granted:
+        return hits
+    from taosmd import code_index  # noqa: PLC0415
+
+    try:
+        rows = await asyncio.to_thread(
+            code_index.search, _resolve_data_dir(data_dir), granted, query, limit
+        )
+    except Exception as exc:  # noqa: BLE001 - as in retrieval: one source never fails a search
+        logger.warning("taosmd search: the code index could not be read: %s", type(exc).__name__)
+        return hits
+    code = [{
+        "text": r["text"],
+        "source": "code",
+        "timestamp": r["indexed_at"],
+        "confidence": round(r["share"], 4),
+        "score_kind": "bm25-rank",
+        "metadata": {
+            "collection_id": r["collection_id"],
+            "agent": r["collection_id"],
+            "source": "collection",
+            "file_path": r["file_path"],
+            "file_hash": r["file_hash"],
+            "symbol": r["symbols"].split(" ")[0],
+            "symbols": r["symbols"].split(),
+            "line_start": r["line_start"],
+            "line_end": r["line_end"],
+            "language": r["language"],
+            "exact_name": r["exact"],
+            "indexed_at": r["indexed_at"],
+            "as_of": r["indexed_at"],
+            "is_current": True,
+        },
+    } for r in rows]
+    first, second = (code, hits) if rows and rows[0]["exact"] else (hits, code)
+    mixed = [h for pair in zip_longest(first, second) for h in pair if h is not None]
+    return mixed[:limit]
 
 
 async def _attach_and_gate_claims(
@@ -1652,6 +1707,34 @@ def _apply_runtime_overrides(recipe_retrieval: dict, overrides: dict) -> dict:
     return rc
 
 
+def _granted_collections(agent: str, collections: list[str] | None, data_dir) -> list[str]:
+    """The ids in ``collections`` that ``agent`` holds a grant for.
+
+    Unknown, archived and ungranted ones are left out silently, so a caller
+    cannot probe for their existence.
+    """
+    if not collections:
+        return []
+    from taosmd.collections import CollectionNotFoundError, CollectionStore  # noqa: PLC0415
+
+    cstore = CollectionStore(_resolve_data_dir(data_dir))
+    try:
+        granted: list[str] = []
+        for cid in collections:
+            if not isinstance(cid, str) or not cid:
+                continue
+            try:
+                col = cstore.get(cid)
+            except CollectionNotFoundError:
+                continue
+            if col["status"] == "archived" or not cstore.has_grant(agent, cid):
+                continue
+            granted.append(cid)
+        return granted
+    finally:
+        cstore.close()
+
+
 def _resolve_search_agents(
     agent: str,
     project: str | None,
@@ -1678,29 +1761,9 @@ def _resolve_search_agents(
 
     # Collection scoping: content rows live under the collection id as their
     # agent namespace, so granting search access is just extending the
-    # search_agents list. Grants are enforced here (per requesting agent);
-    # unknown, archived, or ungranted collections are silently skipped so a
-    # caller cannot probe for their existence.
+    # search_agents list. Grants are enforced per requesting agent.
     if collections:
-        from taosmd.collections import CollectionNotFoundError, CollectionStore  # noqa: PLC0415
-
-        cstore = CollectionStore(_resolve_data_dir(data_dir))
-        try:
-            granted: list[str] = []
-            for cid in collections:
-                if not isinstance(cid, str) or not cid:
-                    continue
-                try:
-                    col = cstore.get(cid)
-                except CollectionNotFoundError:
-                    continue
-                if col["status"] == "archived":
-                    continue
-                if not cstore.has_grant(agent, cid):
-                    continue
-                granted.append(cid)
-        finally:
-            cstore.close()
+        granted = _granted_collections(agent, collections, data_dir)
         if collections_only:
             if not granted:
                 return None
@@ -1753,7 +1816,8 @@ async def search(
             enforced per requesting agent: a collection the agent holds no
             grant for (or that is archived) contributes no hits. Collection
             hits carry ``collection_id``, ``file_path``, and ``source`` in
-            their metadata.
+            their metadata; source code (``source: "code"``) also ``symbol``,
+            ``line_start``, ``line_end`` and ``language``.
         collections_only: When True (with ``collections``), restrict the
             search to the granted collections and exclude conversation
             memory. Returns ``[]`` when no requested collection is granted.
@@ -1822,9 +1886,9 @@ async def search(
                     }
                 )
             )
-        return _with_place(await _attach_and_gate_claims(
+        return _with_place(await _with_code(await _attach_and_gate_claims(
             hits, stores.get("claims"), prefer_verified, stores["vector"]
-        ))
+        ), query, agent, collections, limit, data_dir))
 
     # Resolve the active recipe (per-agent -> global default -> recommend()[0])
     # and map its retrieval knobs onto the retrieve() call below. The recipe is
@@ -1896,9 +1960,9 @@ async def search(
     hits = [_format_hit(hit) for hit in raw]
     if degraded and hits:
         hits[0].setdefault("metadata", {})["recipe_degraded"] = degraded
-    return _with_place(await _attach_and_gate_claims(
+    return _with_place(await _with_code(await _attach_and_gate_claims(
         hits, stores.get("claims"), prefer_verified, stores["vector"]
-    ))
+    ), query, agent, collections, limit, data_dir))
 
 
 async def list_projects(*, data_dir=None) -> list[dict]:

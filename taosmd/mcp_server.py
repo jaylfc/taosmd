@@ -269,7 +269,7 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         project (cross-agent reads). Optional ``collection`` (an id from
         ``memory_list_collections``) adds that collection's indexed content when
         the agent holds a grant for it; collection hits carry ``file_path``
-        metadata.
+        metadata, source code also ``line_start``, ``line_end`` and ``symbol``.
         """
         opts: dict = {}
         if project:

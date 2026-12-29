@@ -16,7 +16,8 @@ If you've got one OpenClaw process running five agents, or one LangChain harness
 ├── knowledge-graph.db   ← shared knowledge graph (all agents)
 ├── archive/             ← shared zero-loss archive files (all agents)
 ├── archive-index.db     ← shared archive index (all agents)
-└── collections.db       ← collections and their grants (see collections.md)
+├── collections.db       ← collections and their grants (see collections.md)
+└── code-index.db        ← source code of collections (made when the first code is indexed)
 ```
 
 One taosmd process holds the embedding model and the LLM client in memory. There is **one shared set of stores** for the whole data directory: `vector-memory.db`, `knowledge-graph.db`, and `archive-index.db` are used by every agent. Per-agent isolation is enforced by an `agent` field stored in each row's metadata and filtered at query time, not by separate files.

@@ -27,7 +27,8 @@ reversible); re-indexing supersedes replaced rows via the existing
 Content rows live in the normal vector/archive stores under the agent name
 ``<collection id>`` (collection ids match the agent-name grammar by
 construction), so the existing per-agent search scoping doubles as the
-collection scoping mechanism with no new query machinery.
+collection scoping mechanism with no new query machinery. Source code (kinds
+``codebase`` and ``mixed``) is the exception: see :mod:`taosmd.code_index`.
 """
 
 from __future__ import annotations
@@ -45,7 +46,7 @@ from datetime import date
 from pathlib import Path
 
 from . import _db
-from . import config as _config, migrations
+from . import code_index as _code_index, config as _config, migrations
 
 #: Phase 1 schema, migration version 1. Adding a whole new table here is safe
 #: (CREATE TABLE IF NOT EXISTS reaches existing databases); changing an
@@ -628,14 +629,16 @@ def collect_files(
     *,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_files: int = DEFAULT_MAX_FILES,
+    include_code: bool = False,
 ) -> tuple[list[tuple[Path, str]], dict]:
     """Walk ``source_root`` and return ``([(abs_path, rel_posix)], skips)``.
 
     Gitignore-aware (root and nested .gitignore files), skips VCS/dependency
     directories and hidden directories, binary files (by extension and by a
     null-byte sniff), files over ``max_file_bytes``, symlinks that escape the
-    root, and files no registered loader claims. ``skips`` counts each skip
-    reason so ingest stats can surface them.
+    root, and files no registered loader claims. ``include_code`` also takes the
+    source files :func:`taosmd.code_index.language_of` knows by name. ``skips``
+    counts each skip reason so ingest stats can surface them.
 
     Raises ``ValueError`` when the tree holds more than ``max_files``
     ingestable files: the walk stops instead of grinding through a tree far
@@ -696,7 +699,7 @@ def collect_files(
             except OSError:
                 skips["skipped_symlink"] += 1
                 continue
-            if _loader_for(fpath) is None:
+            if _loader_for(fpath) is None and not (include_code and _code_index.language_of(rel_f)):
                 skips["skipped_unclaimed"] += 1
                 continue
             try:
@@ -832,6 +835,27 @@ def _hash_and_chunk(
     return file_hash, chunk_text(text, max_chars=chunk_chars)
 
 
+def _read_code(path: Path, root: Path, max_bytes: int, prior_hash: str | None) -> tuple[str, list | None]:
+    """``(state hash, pieces)`` of one source file, run off the event loop.
+
+    The pieces are None when the file is unchanged, and ``[]`` when it is empty or
+    not written by hand (a line longer than ``MAX_LINE_CHARS``).
+    """
+    path = resolve_within(path, root)
+    check_size(path, max_bytes)
+    with open(path, encoding="utf-8", errors="replace", newline="") as fh:
+        text = fh.read()
+    # "code:" so that a file indexed as a document before is read again as code.
+    state = "code:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if state == prior_hash:
+        return state, None
+    if not text.strip() or any(
+        len(line) > _code_index.MAX_LINE_CHARS for line in text.splitlines()
+    ):
+        return state, []
+    return state, _code_index.split_code(_code_index.redact_code(text))
+
+
 async def ingest_folder(
     collection_id: str,
     *,
@@ -852,6 +876,11 @@ async def ingest_folder(
     under the collection id as the agent namespace, so the batch dedup and
     metadata preservation come for free and every chunk lands in the
     zero-loss archive.
+
+    Collections of kind ``codebase`` and ``mixed`` also take source files. Those go
+    to :mod:`taosmd.code_index` only: no embedding, no claims, no archive rows.
+    They change in one step after all files are read, so a search during the run
+    sees the code as it was before.
 
     A file whose new chunks did not all get a vector keeps its old rows visible
     and is tried again by the next run, whatever its content is by then.
@@ -885,6 +914,7 @@ async def ingest_folder(
         store.set_status(collection_id, "indexing")
         try:
             source_root = store.resolve_source_path(col["source_path"])
+            include_code = col["kind"] in ("codebase", "mixed")
             prior = store.file_states(collection_id)
             # The walk (os.walk + per-file stat + null-byte sniff over every
             # candidate) is blocking filesystem work; run it on a worker thread so
@@ -892,7 +922,7 @@ async def ingest_folder(
             # serving /search and /ingest while a collection indexes.
             files, skips = await asyncio.to_thread(
                 collect_files, source_root,
-                max_file_bytes=max_file_bytes, max_files=max_files,
+                max_file_bytes=max_file_bytes, max_files=max_files, include_code=include_code,
             )
 
             stores = await _api._ensure_stores(data_dir)
@@ -916,9 +946,30 @@ async def ingest_folder(
             unchanged = 0
             errors: list[str] = []
             seen: set[str] = set()
+            code_files: list[tuple[str, str, list[dict]]] = []
+            generated = 0
 
             for abs_path, rel in files:
                 seen.add(rel)
+                if include_code and _code_index.language_of(rel):
+                    try:
+                        state, pieces = await asyncio.to_thread(
+                            _read_code, abs_path, source_root, max_file_bytes, prior.get(rel)
+                        )
+                    except Exception as exc:  # noqa: BLE001 - per-file failures are non-fatal
+                        errors.append(f"{rel}: {type(exc).__name__}: {exc}")
+                        continue
+                    if pieces is None:
+                        unchanged += 1
+                    elif pieces:
+                        code_files.append((rel, state, pieces))
+                    else:
+                        # Empty or generated: retired like an emptied document.
+                        generated += abs_path.stat().st_size > 0
+                        seen.discard(rel)
+                        if rel in prior:
+                            emptied.add(rel)
+                    continue
                 loader = _loader_for(abs_path)
                 if loader is None:  # pragma: no cover - collect_files already filtered
                     continue
@@ -992,13 +1043,23 @@ async def ingest_folder(
             # New chunks first: old ones are hidden only once every chunk that
             # replaces them can be found.
             if items:
-                result = await _api.ingest_batch(items, agent=collection_id, data_dir=data_dir)
+                result = await _api.ingest_batch(
+                    items, agent=collection_id, data_dir=data_dir, pause=True
+                )
                 stored = vmem.existing_source_ids(agent=collection_id)
             else:
                 result = {"ingested": 0, "skipped": 0}
                 stored = set()
             failed = [rel for rel, _, ids in indexed if not ids <= stored]
             done = {rel: file_hash for rel, file_hash, ids in indexed if ids <= stored}
+            code = {"added": 0, "superseded": 0}
+            code_gone = [rel for rel in retired if prior.get(rel, "").startswith("code:")]
+            if code_files or code_gone:
+                code = await asyncio.to_thread(
+                    _code_index.replace_files, resolved_dir, collection_id, code_files, code_gone
+                )
+                # Also hides the document rows of a file that is read as code now.
+                done.update((rel, state) for rel, state, _ in code_files)
             chunks_superseded = _supersede_collection_rows(
                 vmem, collection_id, {**done, **dict.fromkeys(retired)}
             )
@@ -1019,12 +1080,15 @@ async def ingest_folder(
                 "files_deleted": len(removed),
                 "files_emptied": len(emptied),
                 "files_total": len(store.file_states(collection_id)),
-                "chunks_ingested": result.get("ingested", 0),
+                "chunks_ingested": result.get("ingested", 0) + code["added"],
                 "chunks_skipped": result.get("skipped", 0),
-                "chunks_superseded": chunks_superseded,
+                "chunks_superseded": chunks_superseded + code["superseded"],
                 "errors": errors[:20],
                 **skips,
             }
+            if include_code:
+                stats["code_files_indexed"] = len(code_files)
+                stats["skipped_generated"] = generated
             if result.get("vector_failures"):
                 stats["vector_failures"] = result["vector_failures"]
                 stats["degraded"] = True
