@@ -489,10 +489,13 @@ class ArchiveStore:
             logger.warning("could not extend the legacy id map on open", exc_info=True)
         try:
             self._index_message_bodies()
-        except sqlite3.Error:
-            # Only the search text is behind; the next open tries again.
+        except Exception as exc:
+            # Only the search text is behind; the next open tries again. The
+            # error is named by type alone: its message could quote a row.
             self._conn.rollback()
-            logger.warning("could not add message texts to the search index on open", exc_info=True)
+            logger.warning(
+                "could not add message texts to the search index on open: %s", type(exc).__name__
+            )
         # Sealing has its own state and never makes init fail: Sealer.open()
         # does not raise, and a failed re-wrap only leaves the spool in place.
         self._sealer = keywrap.Sealer(self._keys_dir, refuse=self._keys_refuse)
@@ -521,13 +524,16 @@ class ArchiveStore:
         files, because some rows exist only there. Each open looks at the rows
         added since the last one, so messages an older version wrote after a
         downgrade are picked up too. Nothing but the search text is written.
+        A row whose text cannot be made ready is skipped and logged by its id.
         """
-        changed = 0
+        changed = skipped = 0
         while True:
             top = self._conn.execute(
                 "SELECT COALESCE(MAX(id), 0) FROM archive_index"
             ).fetchone()[0]
             if top <= self._read_int_setting(self.FTS_BODY_KEY):
+                if skipped:
+                    logger.warning("%d messages were left with their short search text", skipped)
                 return changed
             # Short steps, each saved: a stop half way loses nothing and other
             # processes can write in between.
@@ -549,7 +555,14 @@ class ArchiveStore:
                 body = data.get("body") if isinstance(data, dict) else None
                 if not isinstance(body, str) or body == row["content"]:
                     continue
-                text = _fts_content(EVENT_A2A, "", {"body": _redact_leaves(body)})
+                try:
+                    text = _fts_content(EVENT_A2A, "", {"body": _redact_leaves(body)})
+                except Exception as exc:
+                    skipped += 1
+                    logger.warning(
+                        "message %d keeps its short search text: %s", row["id"], type(exc).__name__
+                    )
+                    continue
                 if text.strip() and text != row["content"]:
                     self._conn.execute(
                         "UPDATE archive_fts SET content = ? WHERE rowid = ?", (text, row["id"])

@@ -5,6 +5,7 @@ import sqlite3
 
 import pytest
 
+from taosmd import archive as archive_module
 from taosmd.archive import ArchiveStore
 from taosmd.retrieval import _adapt_archive
 
@@ -130,6 +131,57 @@ async def test_a_damaged_row_does_not_stop_the_store_from_opening(tmp_path):
     await arc.init()
     assert [r["id"] for r in await arc.search_fts("zanzibar")] == [good]
     assert [r["id"] for r in await arc.search_fts("damaged")] == [bad]
+    await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_a_row_that_cannot_be_redacted_is_skipped_and_named_by_id_only(tmp_path, monkeypatch, caplog):
+    arc = _store(tmp_path)
+    await arc.init()
+    odd = "odd one, keep this private. " * 10
+    bad = await _post(arc, odd)
+    good = await _post(arc, LONG)
+    await arc.close()
+    _as_old_code_left_it(tmp_path)
+    real = archive_module._redact_leaves
+
+    def redact(value):
+        if value == odd:
+            raise RuntimeError(f"cannot redact {value}")
+        return real(value)
+
+    monkeypatch.setattr(archive_module, "_redact_leaves", redact)
+    arc = _store(tmp_path)
+    await arc.init()
+    assert [r["id"] for r in await arc.search_fts("zanzibar")] == [good]
+    assert not arc._conn.in_transaction
+    assert f"message {bad} keeps" in caplog.text and "RuntimeError" in caplog.text
+    assert [r["id"] for r in await arc.search_fts("odd")] == [bad]  # by its summary, as before
+    assert "private" not in caplog.text
+    await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_any_error_in_the_catch_up_leaves_an_open_and_writable_store(tmp_path, monkeypatch, caplog):
+    arc = _store(tmp_path)
+    await arc.init()
+    await _post(arc, LONG)
+    await arc.close()
+    _as_old_code_left_it(tmp_path)
+    real = ArchiveStore._raise_setting_to
+
+    def fail(self, key, value):
+        if key == self.FTS_BODY_KEY:
+            raise RuntimeError("keep this private")
+        real(self, key, value)
+
+    monkeypatch.setattr(ArchiveStore, "_raise_setting_to", fail)
+    arc = _store(tmp_path)
+    await arc.init()
+    assert not arc._conn.in_transaction
+    assert "private" not in caplog.text
+    row_id = await _post(arc, "written afterwards")
+    assert [r["id"] for r in await arc.search_fts("afterwards")] == [row_id]
     await arc.close()
 
 
