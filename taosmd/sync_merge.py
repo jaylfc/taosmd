@@ -18,10 +18,11 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import uuid
 import time
 
 from .predicate_vocab import normalise, SINGULAR_PREDICATES
-from .vector_memory import _COPIED_HIDE, StoreModeMismatch
+from .vector_memory import _COPIED_HIDE, METADATA_CHANGED, StoreModeMismatch
 
 
 def _content_key(text: str, metadata_json: str) -> str:
@@ -406,6 +407,15 @@ def merge_vectors(local_db_path: str, peer_db_path: str, peer_id: str | None = N
                     match_row["metadata_json"] = new_metadata_json
                     match_row["valid_to"] = new_valid_to
 
+        if metadata_updated:
+            # A server that has this store open keeps what it read of each row.
+            local_conn.execute(  # a store of an early version may not have the table
+                "CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            local_conn.execute(
+                "INSERT OR REPLACE INTO store_meta (key, value) VALUES (?, ?)",
+                (METADATA_CHANGED, uuid.uuid4().hex),
+            )
         local_conn.commit()
         return {"added": added, "deduped": deduped, "metadata_updated": metadata_updated, "hid": hid}
 

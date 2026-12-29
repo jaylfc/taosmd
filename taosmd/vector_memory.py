@@ -683,6 +683,92 @@ class _HiddenWords:
         self._state = self._now()
 
 
+#: ``store_meta`` key, set anew by a merge that rewrote the metadata of rows.
+METADATA_CHANGED = "metadata_changed"
+
+
+class _RowHides:
+    """Which archived turns are hidden, kept in memory between searches.
+
+    A search needs this each time, and reading the metadata of every row takes
+    longer than the search may. So each row's metadata is read once, and after
+    a write only the new rows and the list of hidden row ids are read. Row ids
+    are never used twice. Rows deleted, or metadata rewritten by a merge, by any
+    process, make it read all again.
+    """
+
+    def __init__(self) -> None:
+        self._forget()
+        self._stamp: tuple | None = None
+
+    def _forget(self) -> None:
+        self._last = 0
+        self._span: dict[int, int | None] = {}
+        self._ends: dict[int, float] = {}  # row id -> forget_after
+        self._hidden: set[int] = set()
+        self._epoch: str | None = None
+        self._answer: frozenset[int] | None = None
+        self._good_until = 0.0
+        self._answered_at = 0.0
+
+    def refresh(self, conn) -> None:
+        # data_version: commits of other connections. total_changes: our own writes.
+        stamp = (id(conn), conn.execute("PRAGMA data_version").fetchone()[0], conn.total_changes)
+        if stamp == self._stamp:
+            return
+        epoch = conn.execute(
+            "SELECT value FROM store_meta WHERE key = ?", (METADATA_CHANGED,)
+        ).fetchone()
+        epoch = epoch and epoch[0]
+        if epoch != self._epoch:
+            self._forget()
+            self._epoch = epoch
+        self._read_new(conn)
+        if conn.execute("SELECT COUNT(*) FROM vector_memory").fetchone()[0] != len(self._span):
+            self._forget()
+            self._epoch = epoch
+            self._read_new(conn)
+        self._hidden = {
+            r[0] for r in conn.execute("SELECT id FROM vector_memory WHERE valid_to IS NOT NULL")
+        }
+        self._answer = None
+        self._stamp = stamp
+
+    def _read_new(self, conn) -> None:
+        for row_id, text in conn.execute(
+            "SELECT id, metadata_json FROM vector_memory WHERE id > ? ORDER BY id", (self._last,)
+        ):
+            self._last, span = row_id, None
+            try:
+                meta = json.loads(text)
+            except (ValueError, TypeError):
+                meta = None
+            if isinstance(meta, dict):
+                if type(meta.get("archive_span_id")) is int:
+                    span = meta["archive_span_id"]
+                end = _forget_after(meta, row_id)
+                if end is not None:
+                    self._ends[row_id] = end
+            self._span[row_id] = span
+
+    def at(self, now: float) -> frozenset[int]:
+        if self._answer is None or not self._answered_at <= now <= self._good_until:
+            gone = self._hidden | {row for row, end in self._ends.items() if end < now}
+            shown = {span for row, span in self._span.items() if row not in gone}
+            self._answer = frozenset(
+                {self._span[row] for row in gone if row in self._span} - shown - {None}
+            )
+            self._answered_at = now
+            self._good_until = min((e for e in self._ends.values() if e >= now), default=float("inf"))
+        return self._answer
+
+    def visible_from(self, archive_ids) -> list[tuple[int, int]]:
+        return [
+            (row, span) for row, span in self._span.items()
+            if span in archive_ids and row not in self._hidden
+        ]
+
+
 class _TurnsWithoutRow:
     """Answers ``archive id in ...``: had this turn no row before the clear?
 
@@ -705,18 +791,23 @@ class _TurnsWithoutRow:
         )
 
 
-def _expired(meta: dict, now: float, row_id: int) -> bool:
-    """True when the row's ``forget_after`` has passed. A value that is no number never hides."""
+def _forget_after(meta: dict, row_id: int) -> float | None:
+    """When the row stops being shown, or None. A value that is no number never hides."""
     fa = meta.get("forget_after")
     if fa is None and isinstance(meta.get("metadata"), dict):
         fa = meta["metadata"].get("forget_after")
     if fa is None:
-        return False
+        return None
     try:
-        return float(fa) < now
+        return float(fa)
     except (TypeError, ValueError):
         logger.debug("ignore non-numeric forget_after=%r on row id=%s", fa, row_id)
-        return False
+        return None
+
+
+def _expired(meta: dict, now: float, row_id: int) -> bool:
+    end = _forget_after(meta, row_id)
+    return end is not None and end < now
 
 
 class VectorMemory:
@@ -806,6 +897,7 @@ class VectorMemory:
         self._unchecked = False
         # agent -> (last row id read, {archive span id: row id})
         self._spans: dict[str, tuple[int, dict[int, int]]] = {}
+        self._row_hides = _RowHides()
         # Length of the vectors already in the store, read lazily by add().
         self._store_dim: int | None = None
         # Native length of the embedder in use, set when it loaded without a
@@ -2673,38 +2765,23 @@ class VectorMemory:
             })
         return out
 
-    def hidden_archive_ids(self, now: float | None = None) -> set[int]:
+    def hidden_archive_ids(self, now: float | None = None) -> frozenset[int]:
         """Archive ids of the turns that recall must not show: every row made from
         them is hidden or past its ``forget_after``. A hidden row of an early
         version records no archive id, so its turn is not in here.
         """
         now = time.time() if now is None else now
-        gone: set[int] = set()
-        shown: set[int] = set()
-        for row in self._conn.execute(
-            "SELECT id, metadata_json, valid_to FROM vector_memory "
-            "WHERE valid_to IS NOT NULL OR instr(metadata_json, '\"forget_after\"') > 0"
-        ):
-            try:
-                meta = json.loads(row["metadata_json"])
-            except (ValueError, TypeError):
-                continue
-            span = meta.get("archive_span_id") if isinstance(meta, dict) else None
-            if not isinstance(span, int):
-                continue
-            hidden = row["valid_to"] is not None or _expired(meta, now, row["id"])
-            (gone if hidden else shown).add(span)
-        gone -= shown
-        if gone:
-            # A turn can have a second row that is visible (a merge, an old repair).
-            gone -= {
-                r[0] for r in self._conn.execute(
-                    "SELECT json_extract(metadata_json, '$.archive_span_id') FROM vector_memory "
-                    "WHERE valid_to IS NULL AND instr(metadata_json, '\"forget_after\"') = 0 "
-                    "AND json_valid(metadata_json)"
-                )
-            }
-        return gone
+        return self._read_hides().at(now)
+
+    def visible_rows_from(self, archive_ids) -> list[tuple[int, int]]:
+        """``(row id, archive id)`` of every visible row made from these turns."""
+        return self._read_hides().visible_from(archive_ids)
+
+    def _read_hides(self) -> _RowHides:
+        # Rows of an open transaction can still be taken back: never remember them.
+        hides = _RowHides() if self._conn.in_transaction else self._row_hides
+        hides.refresh(self._conn)
+        return hides
 
     def archived_rows(self, agent: str, *, fresh: bool = False) -> dict[int, int]:
         """``{archive span id: row id}`` for ``agent``, hidden rows included.

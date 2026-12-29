@@ -28,7 +28,8 @@ import asyncio
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Mapping
 
 from . import _db, a2a_delivery, a2a_link, keywrap, migrations
 
@@ -150,6 +151,66 @@ def entry_app_id(project: str | None, source_path: str, entry_key: str) -> str:
     key stay in the redacted data only."""
     name = json.dumps([project or None, source_path, entry_key])
     return _ENTRY_PREFIX + hashlib.sha256(name.encode()).hexdigest()
+
+
+class _EntryRows:
+    """The rows of entries with versions, and which of them are outdated.
+
+    Kept in memory between searches: after a write only the new rows are read.
+    """
+
+    #: Every entry. ``;`` is the character after ``:``. Answered from the index on app_id.
+    ALL = f"app_id >= '{_ENTRY_PREFIX}' AND app_id < '{_ENTRY_PREFIX[:-1]};'"
+
+    def __init__(self) -> None:
+        self._stamp: tuple | None = None
+        self._forget()
+
+    def _forget(self) -> None:
+        self.out: dict[int, int] = {}
+        self._entries: dict[tuple, list[tuple[int, int, bool]]] = {}
+        self._last = 0
+        self._count = 0
+
+    def add(self, conn, where: str, params=()) -> None:
+        changed = set()
+        for row in conn.execute(
+            "SELECT id, event_type, agent_name, app_id, data_json FROM archive_index "
+            f"WHERE {where} ORDER BY id", params,
+        ):
+            self._last, self._count = max(self._last, row["id"]), self._count + 1
+            if row["event_type"] != EVENT_CONVERSATION:
+                continue
+            try:
+                meta = json.loads(row["data_json"])["metadata"]
+                version = (meta["version"] + 0, -row["id"], bool(meta.get("removed")))
+            except (ValueError, TypeError, KeyError, AttributeError):
+                continue  # not written by ingest_batch
+            key = (row["agent_name"], row["app_id"])
+            self._entries.setdefault(key, []).append(version)
+            changed.add(key)
+        for key in changed:
+            versions = self._entries[key]
+            _, newest, removed = max(versions)
+            for _, row_id, _ in versions:
+                if row_id != newest or removed:
+                    self.out[-row_id] = -newest
+                else:
+                    self.out.pop(-row_id, None)
+
+    def read(self, conn) -> dict[int, int]:
+        # data_version: commits of other connections. total_changes: our own writes.
+        stamp = (id(conn), conn.execute("PRAGMA data_version").fetchone()[0], conn.total_changes)
+        if stamp != self._stamp:
+            self.add(conn, f"{self.ALL} AND id > ?", (self._last,))
+            if conn.execute(
+                f"SELECT COUNT(*) FROM archive_index WHERE {self.ALL}"
+            ).fetchone()[0] != self._count:
+                # An index rebuild took rows away or put some in between.
+                self._forget()
+                self.add(conn, self.ALL)
+            self._stamp = stamp
+        return self.out
 
 
 def _scope_clause(
@@ -433,6 +494,7 @@ class ArchiveStore:
             for base in (os.path.abspath(self._keys_dir), os.path.realpath(self._keys_dir)):
                 skip.add(os.path.join(base, sub) + os.sep)
         self._keys_skip = tuple(skip)
+        self._outdated = _EntryRows()
         self._rewrap_task: asyncio.Task | None = None
         self._closing = False  # stops a re-wrap between two steps
         self._shutting = False  # close() has begun: no new background re-wrap
@@ -2329,29 +2391,20 @@ class ArchiveStore:
                 return {"id": row["id"], "project": row["project"], "data": data}
         return None
 
-    def outdated_entries(self, agent: str | None = None, app_id: str | None = None) -> dict[int, int]:
+    def outdated_entries(self, agent: str | None = None, app_id: str | None = None) -> Mapping[int, int]:
         """``{archive id: archive id of the newest version}`` of every entry row
         recall must not show: older versions, and the newest one of a removed
         entry. Read from the rows each time, so nothing else has to be kept."""
-        sql = ("SELECT id, agent_name, app_id, data_json FROM archive_index "
-               "WHERE app_id >= ? AND app_id < ? AND event_type = ?")
-        params: list = [app_id or _ENTRY_PREFIX, (app_id or _ENTRY_PREFIX[:-1]) + ";", EVENT_CONVERSATION]
+        if agent is None and app_id is None:
+            # Rows of an open transaction can still be taken back: never remember them.
+            kept = _EntryRows() if self._conn.in_transaction else self._outdated
+            return MappingProxyType(kept.read(self._conn))  # shared, so read-only
+        rows = _EntryRows()
+        sql, params = "app_id = ?" if app_id else _EntryRows.ALL, [app_id] if app_id else []
         if agent is not None:
-            sql += " AND agent_name = ?"
-            params.append(agent)
-        entries: dict[tuple, list[tuple[int, int, bool]]] = {}
-        for row in self._conn.execute(sql + " ORDER BY id", params):
-            try:
-                meta = json.loads(row["data_json"])["metadata"]
-                version = (meta["version"], -row["id"], bool(meta.get("removed")))
-            except (ValueError, TypeError, KeyError):
-                continue  # not written by ingest_batch
-            entries.setdefault((row["agent_name"], row["app_id"]), []).append(version)
-        out: dict[int, int] = {}
-        for versions in entries.values():
-            _, newest, removed = max(versions)
-            out.update({-row: -newest for _, row, _ in versions if row != newest or removed})
-        return out
+            sql, params = sql + " AND agent_name = ?", [*params, agent]
+        rows.add(self._conn, sql, params)
+        return rows.out
 
     def _add_word_scores(self, match: str, rows: list[dict]) -> None:
         """Set ``score`` on each row: the share of the terms in ``match`` it holds."""
