@@ -222,6 +222,7 @@ class SessionCatalog:
 
         Idempotent: if called again for the same date, old entries are deleted
         and the day is re-split. Use force=True to skip the already-done check.
+        Without a readable archive the day keeps its entries and ``error`` says why.
 
         Args:
             date: YYYY-MM-DD
@@ -237,25 +238,6 @@ class SessionCatalog:
             ).fetchone()["n"]
             if existing > 0:
                 return {"date": date, "sessions_created": existing, "skipped": True}
-
-        # Delete any existing entries for this date (idempotency)
-        existing_ids = [
-            r["id"] for r in self._conn.execute(
-                "SELECT id FROM sessions WHERE date = ?", (date,)
-            ).fetchall()
-        ]
-        if existing_ids:
-            placeholders = ",".join("?" * len(existing_ids))
-            self._conn.execute(
-                f"DELETE FROM sub_sessions WHERE session_id IN ({placeholders})",
-                existing_ids,
-            )
-            self._conn.execute(
-                f"DELETE FROM catalog_fts WHERE rowid IN ({placeholders})",
-                existing_ids,
-            )
-            self._conn.execute("DELETE FROM sessions WHERE date = ?", (date,))
-            self._conn.commit()
 
         # Locate archive file
         parts = date.split("-")
@@ -279,79 +261,99 @@ class SessionCatalog:
         # Detect session boundaries using 30-min gap heuristic
         session_groups = self._group_by_gap(events)
 
-        # Write split files and insert catalog entries
-        now = time.time()
-        split_files = []
-        for idx, group in enumerate(session_groups, 1):
-            first = group[0]
-            last = group[-1]
-            start_ts = first.get("timestamp", 0)
-            end_ts = last.get("timestamp", start_ts)
+        # One transaction, begun only when the archive has been read: a split that
+        # cannot be done, or stops halfway, leaves the day's entries as they were.
+        with self._conn:
+            # Delete any existing entries for this date (idempotency)
+            existing_ids = [
+                r["id"] for r in self._conn.execute(
+                    "SELECT id FROM sessions WHERE date = ?", (date,)
+                ).fetchall()
+            ]
+            if existing_ids:
+                placeholders = ",".join("?" * len(existing_ids))
+                self._conn.execute(
+                    f"DELETE FROM sub_sessions WHERE session_id IN ({placeholders})",
+                    existing_ids,
+                )
+                self._conn.execute(
+                    f"DELETE FROM catalog_fts WHERE rowid IN ({placeholders})",
+                    existing_ids,
+                )
+                self._conn.execute("DELETE FROM sessions WHERE date = ?", (date,))
 
-            # Derive topic from first event summary
-            summaries = [e.get("summary", "") for e in group if e.get("summary")]
-            topic = summaries[0][:80] if summaries else "Activity session"
+            # Write split files and insert catalog entries
+            now = time.time()
+            split_files = []
+            for idx, group in enumerate(session_groups, 1):
+                first = group[0]
+                last = group[-1]
+                start_ts = first.get("timestamp", 0)
+                end_ts = last.get("timestamp", start_ts)
 
-            # Derive agent_name from first event that carries the field
-            agent_names = [e.get("agent_name", "") for e in group if e.get("agent_name")]
-            session_agent = agent_names[0] if agent_names else ""
+                # Derive topic from first event summary
+                summaries = [e.get("summary", "") for e in group if e.get("summary")]
+                topic = summaries[0][:80] if summaries else "Activity session"
 
-            # Build split file path: data/sessions/YYYY/MM/DD/session-NNN-<cat>-<slug>.jsonl
-            category = "other"
-            slug = _slugify(topic)
-            session_num = f"{idx:03d}"
-            year, month, day = parts
-            split_dir = self._sessions_dir / year / month / day
-            split_dir.mkdir(parents=True, exist_ok=True)
-            split_filename = f"session-{session_num}-{category}-{slug}.jsonl"
-            split_path = split_dir / split_filename
+                # Derive agent_name from first event that carries the field
+                agent_names = [e.get("agent_name", "") for e in group if e.get("agent_name")]
+                session_agent = agent_names[0] if agent_names else ""
 
-            # Write the split file (strip internal _line_num / _file tags)
-            with open(split_path, "w", encoding="utf-8") as sf:
-                for e in group:
-                    clean = {k: v for k, v in e.items() if not k.startswith("_")}
-                    sf.write(json.dumps(clean) + "\n")
+                # Build split file path: data/sessions/YYYY/MM/DD/session-NNN-<cat>-<slug>.jsonl
+                category = "other"
+                slug = _slugify(topic)
+                session_num = f"{idx:03d}"
+                year, month, day = parts
+                split_dir = self._sessions_dir / year / month / day
+                split_dir.mkdir(parents=True, exist_ok=True)
+                split_filename = f"session-{session_num}-{category}-{slug}.jsonl"
+                split_path = split_dir / split_filename
 
-            split_files.append(str(split_path))
+                # Write the split file (strip internal _line_num / _file tags)
+                with open(split_path, "w", encoding="utf-8") as sf:
+                    for e in group:
+                        clean = {k: v for k, v in e.items() if not k.startswith("_")}
+                        sf.write(json.dumps(clean) + "\n")
 
-            # Insert catalog entry
-            cursor = self._conn.execute(
-                """INSERT INTO sessions
-                   (date, start_time, end_time, topic, description, category,
-                    archive_file, line_start, line_end, split_file,
-                    turn_count, tier, partial, created_at, agent_name)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    date,
-                    start_ts,
-                    end_ts,
-                    topic,
-                    f"{len(group)} events",
-                    category,
-                    str(archive_file),
-                    first["_line_num"],
-                    last["_line_num"],
-                    str(split_path),
-                    len(group),
-                    1,
-                    1 if partial else 0,
-                    now,
-                    session_agent,
-                ),
-            )
-            session_id = cursor.lastrowid
+                split_files.append(str(split_path))
+
+                # Insert catalog entry
+                cursor = self._conn.execute(
+                    """INSERT INTO sessions
+                       (date, start_time, end_time, topic, description, category,
+                        archive_file, line_start, line_end, split_file,
+                        turn_count, tier, partial, created_at, agent_name)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        date,
+                        start_ts,
+                        end_ts,
+                        topic,
+                        f"{len(group)} events",
+                        category,
+                        str(archive_file),
+                        first["_line_num"],
+                        last["_line_num"],
+                        str(split_path),
+                        len(group),
+                        1,
+                        1 if partial else 0,
+                        now,
+                        session_agent,
+                    ),
+                )
+                session_id = cursor.lastrowid
+                self._conn.execute(
+                    "INSERT INTO catalog_fts (rowid, topic, description, category) VALUES (?, ?, ?, ?)",
+                    (session_id, topic, f"{len(group)} events", category),
+                )
+
+            # Update last split date in meta
             self._conn.execute(
-                "INSERT INTO catalog_fts (rowid, topic, description, category) VALUES (?, ?, ?, ?)",
-                (session_id, topic, f"{len(group)} events", category),
+                """INSERT INTO catalog_meta (key, value) VALUES ('last_split_date', ?)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                (date,),
             )
-
-        # Update last split date in meta
-        self._conn.execute(
-            """INSERT INTO catalog_meta (key, value) VALUES ('last_split_date', ?)
-               ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
-            (date,),
-        )
-        self._conn.commit()
 
         return {
             "date": date,

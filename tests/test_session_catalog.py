@@ -161,6 +161,53 @@ class TestSplitter:
             f"Expected 2 sessions after two runs, got {len(sessions)}"
         )
 
+    def _forced_split_keeps_the_day(self, cat):
+        """A forced split that cannot be done leaves the day as it was, also after a restart."""
+        before = _run(cat.lookup_date("2025-04-13"))
+        assert len(before) == 2
+        try:
+            result = cat.split_day("2025-04-13", force=True)
+        except OSError:
+            result = None
+        _run(cat.close())
+
+        again = _make_catalog(self.tmp)
+        _run(again.init())
+        after = _run(again.lookup_date("2025-04-13"))
+        found = _run(again.search_topic("reviewing"))
+        _run(again.close())
+        assert after == before
+        assert len(found) == 1
+        return result
+
+    def test_forced_split_without_an_archive_file_keeps_the_day(self):
+        cat = self._catalog_with_events()
+        cat.split_day("2025-04-13")
+        (self.tmp / "archive" / "2025" / "04" / "13.jsonl").rename(self.tmp / "moved.jsonl")
+        result = self._forced_split_keeps_the_day(cat)
+        assert result["error"] == "no archive file"
+
+    def test_forced_split_of_an_empty_archive_file_keeps_the_day(self):
+        cat = self._catalog_with_events()
+        cat.split_day("2025-04-13")
+        (self.tmp / "archive" / "2025" / "04" / "13.jsonl").write_text("")
+        result = self._forced_split_keeps_the_day(cat)
+        assert result["error"] == "empty archive"
+
+    def test_forced_split_that_fails_halfway_keeps_the_day(self, monkeypatch):
+        """The second session's file cannot be written: the first one's new row must not stay either."""
+        cat = self._catalog_with_events()
+        cat.split_day("2025-04-13")
+        real_open = open
+
+        def full_disk(path, *args, **kwargs):
+            if "session-002" in str(path):
+                raise OSError(28, "No space left on device")
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr("taosmd.session_catalog.open", full_disk, raising=False)
+        assert self._forced_split_keeps_the_day(cat) is None
+
 
 class TestEnricher:
 
