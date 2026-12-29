@@ -74,7 +74,8 @@ async def test_a_word_hit_has_a_score_that_follows_its_place(tmp_path):
     )
     shown = [_format_hit(h) for h in hits]
     assert hits[0]["source_id"] == str(best)
-    assert 1 >= shown[0]["confidence"] > shown[1]["confidence"] > 0
+    # Three of the three words asked for, and one of them.
+    assert [h["confidence"] for h in shown] == pytest.approx([1.0, 1 / 3], abs=1e-3)
     assert shown[0]["score_kind"] == "bm25-rank"
     await arc.close()
 
@@ -90,4 +91,19 @@ async def test_other_agents_messages_do_not_change_what_i_get(tmp_path):
         await _post(arc, f"crane repaired {n}", "other")
     after = [(h["source_id"], h["text"]) for h in await retrieve("crane repaired", **ask)]
     assert after == before and len(after) == 1
+    await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_with_a_damaged_word_index_the_scope_and_the_score_still_hold(tmp_path):
+    arc = await _store(tmp_path)
+    mine = await _post(arc, "the harbour crane is repaired", "mine")
+    await _post(arc, "the harbour crane is repaired too", "other")
+    arc._conn.execute("DROP TABLE archive_fts")
+    hits = await retrieve(
+        "harbour crane", strategy="fast", sources={"archive": arc}, limit=5, search_agents=["mine"],
+    )
+    [shown] = [_format_hit(h) for h in hits]
+    assert hits[0]["source_id"] == str(mine)
+    assert (shown["confidence"], shown["score_kind"]) == (1.0, "bm25-rank")
     await arc.close()
