@@ -917,13 +917,14 @@ async def ingest_folder(
         try:
             source_root = store.resolve_source_path(col["source_path"])
             include_code = col["kind"] in ("codebase", "mixed")
-            prior = store.file_states(collection_id)
+            states = store.file_states(collection_id)
             # For code the index itself says what is stored. The states can miss a file:
             # an older version clears them, and a run can end between the two writes.
             indexed_code = await asyncio.to_thread(
                 _code_index.file_hashes, resolved_dir, collection_id
             ) if include_code else {}
-            prior = {rel: h for rel, h in prior.items() if not h.startswith("code:")} | indexed_code
+            # Every file either of them knows: a file that is gone is cleared from both.
+            prior = states | indexed_code
             # The walk (os.walk + per-file stat + null-byte sniff over every
             # candidate) is blocking filesystem work; run it on a worker thread so
             # the 202+poll contract holds and the single service loop keeps
@@ -963,7 +964,7 @@ async def ingest_folder(
                 if include_code and _code_index.language_of(rel):
                     try:
                         state, pieces, packed = await asyncio.to_thread(
-                            _read_code, abs_path, source_root, max_file_bytes, prior.get(rel)
+                            _read_code, abs_path, source_root, max_file_bytes, indexed_code.get(rel)
                         )
                     except Exception as exc:  # noqa: BLE001 - per-file failures are non-fatal
                         errors.append(f"{rel}: {type(exc).__name__}: {exc}")
@@ -1069,13 +1070,15 @@ async def ingest_folder(
                 code = await asyncio.to_thread(
                     _code_index.replace_files, resolved_dir, collection_id, code_files, code_gone
                 )
-                # Also hides the document rows of a file that is read as code now.
                 done.update((rel, state) for rel, state, _ in code_files)
+            # The new states hide the document rows of a file that is read as code now, also
+            # when its code was stored by a run that ended before this step.
+            fresh = {rel: h for rel, h in {**code_states, **done}.items() if states.get(rel) != h}
             chunks_superseded = _supersede_collection_rows(
-                vmem, collection_id, {**done, **dict.fromkeys(retired)}
+                vmem, collection_id, {**fresh, **dict.fromkeys(retired)}
             )
 
-            for rel, file_hash in {**code_states, **done}.items():
+            for rel, file_hash in fresh.items():
                 store.set_file_state(collection_id, rel, file_hash)
             for rel in failed:
                 # No content has this hash, so the next run reads the file again.

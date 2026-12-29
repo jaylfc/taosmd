@@ -498,3 +498,47 @@ def test_older_code_written_late_is_put_right_by_the_next_run(repo, data):
     code_index.replace_files(data, cid, late)
     assert _index(cid, data)["code_files_indexed"] == 1
     assert _find("SHOT_LIMIT", data, cid)[0]["metadata"]["exact_name"]
+
+
+def test_a_conversion_that_stopped_halfway_still_hides_the_old_document(repo, data, monkeypatch):
+    """The code was stored, the run ended before the document rows were hidden."""
+    from taosmd import collections
+    from taosmd.loaders.doc_loader import DocLoader
+
+    cid = _collection(data, repo)
+    with monkeypatch.context() as older:
+        older.setattr(collections._code_index, "language_of", lambda rel: None)
+        older.setattr(collections, "_loader_for", lambda path: DocLoader())
+        _index(cid, data)
+    assert any(h["source"] != "code" for h in _find("SHOT_LIMIT", data, cid))
+
+    def stop(*args):
+        raise RuntimeError("stopped")
+
+    with monkeypatch.context() as halfway:
+        halfway.setattr(collections, "_supersede_collection_rows", stop)
+        with pytest.raises(RuntimeError):
+            _index(cid, data)
+    stats = _index(cid, data)
+    assert (stats["files_unchanged"], stats["code_files_indexed"]) == (4, 0)
+    rows = asyncio.run(api._ensure_stores(data))["vector"]._conn.execute(
+        "SELECT metadata_json FROM vector_memory WHERE valid_to IS NULL").fetchall()
+    assert not [r for r in rows if '.py"' in r[0]]
+
+
+def test_a_deleted_file_leaves_no_state_when_its_run_stopped_halfway(repo, data, monkeypatch):
+    from taosmd import collections
+
+    cid = _collection(data, repo)
+    _index(cid, data)
+    (repo / "src" / "other.py").unlink()
+
+    def stop(*args):
+        raise RuntimeError("stopped")
+
+    with monkeypatch.context() as halfway:
+        halfway.setattr(collections, "_supersede_collection_rows", stop)
+        with pytest.raises(RuntimeError):
+            _index(cid, data)
+    stats = _index(cid, data)
+    assert (stats["files_deleted"], stats["files_total"]) == (1, 3)
