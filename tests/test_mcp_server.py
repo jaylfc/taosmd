@@ -123,6 +123,7 @@ def test_registers_full_tool_set(server):
         "a2a_members",
         "a2a_send",
         "a2a_read",
+        "a2a_search",
         "a2a_join",
         "task_add",
         "task_ready",
