@@ -264,6 +264,7 @@ remain the integration surface; the page is just a thin local viewer.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import hmac
 import json
 import logging
@@ -816,6 +817,8 @@ class _ServiceLoop:
     """
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._closed = False
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(
             target=self._loop.run_forever,
@@ -824,15 +827,23 @@ class _ServiceLoop:
         )
         self._thread.start()
 
-    def run(self, coro):
+    def _submit(self, coro):
         try:
-            future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("the service loop is closed")
+                return asyncio.run_coroutine_threadsafe(coro, self._loop)
         except RuntimeError:
-            # Loop is stopped/closing (e.g. server teardown mid-poll). Close the
-            # coroutine so it is not left un-awaited, then surface the failure.
+            # Server teardown mid-poll. Close the coroutine so it is not left
+            # un-awaited, then surface the failure.
             coro.close()
             raise
-        return future.result()
+
+    def run(self, coro):
+        try:
+            return self._submit(coro).result()
+        except concurrent.futures.CancelledError:
+            raise RuntimeError("the service loop was closed during the call") from None
 
     def spawn(self, coro) -> None:
         """Fire-and-forget: schedule ``coro`` on the loop without blocking.
@@ -841,16 +852,32 @@ class _ServiceLoop:
         request. The coroutine must handle its own exceptions (the returned
         future is intentionally not awaited).
         """
-        try:
-            asyncio.run_coroutine_threadsafe(coro, self._loop)
-        except RuntimeError:
-            coro.close()
-            raise
+        self._submit(coro)
 
     def close(self) -> None:
-        self._loop.call_soon_threadsafe(self._loop.stop)
+        """End every open call, then the thread.
+
+        A call left open would keep the locks it holds for the rest of the
+        process, and its caller would wait for ever.
+        """
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            asyncio.run_coroutine_threadsafe(self._end(), self._loop)
         self._thread.join(timeout=5)
         self._loop.close()
+
+    async def _end(self) -> None:
+        tasks = asyncio.all_tasks() - {asyncio.current_task()}
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            _, still_open = await asyncio.wait(tasks, timeout=3)
+            if still_open:
+                logger.warning("service loop: %d open calls did not end", len(still_open))
+        # One round later, so that the callers get their results first.
+        self._loop.call_soon(self._loop.stop)
 
 
 # API roots: first path segment of every route the dispatcher handles.
