@@ -903,12 +903,11 @@ async def _settle_entries(stores: dict, agent: str, app_ids=(None,)) -> None:
         outdated.update(stores["archive"].outdated_entries(agent, app_id))
     if not outdated:
         return
-    for row in vmem.rows_of(agent, "valid_to IS NULL"):
-        if row["span"] in outdated:
-            await vmem.supersede(
-                row["id"], agent=agent, reason=NEWER_VERSION,
-                ref=f"archive:{outdated[row['span']]}", caller="entries",
-            )
+    for row_id, span in vmem.visible_rows_from(outdated):
+        await vmem.supersede(
+            row_id, agent=agent, reason=NEWER_VERSION,
+            ref=f"archive:{outdated[span]}", caller="entries",
+        )
 
 
 def _may_add_vector(vmem, agent: str, data: dict) -> bool:
