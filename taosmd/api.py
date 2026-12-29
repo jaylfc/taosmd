@@ -1440,9 +1440,9 @@ async def _with_code(
     Scores of the two searches are different measures, so they take turns. In a
     search of collections only, code goes first when its best hit holds every code
     name in the query. Next to conversation memory almost every question shares some
-    word with some code, so there code goes first only for a clear code name, and
-    otherwise takes a place only when it holds more of the query's words than the
-    hit it would push back.
+    word with some code, so there code goes first only for a clear code name.
+    Otherwise the best memory stays first, and from the second place on code goes
+    before a memory only when it holds more of the query's words.
     """
     granted = _granted_collections(agent, collections, data_dir)
     if not granted:

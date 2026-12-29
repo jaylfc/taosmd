@@ -391,3 +391,19 @@ def test_a_lost_index_is_made_again_by_the_next_run(repo, data):
     stats = _index(cid, data)
     assert (stats["code_files_indexed"], stats["files_unchanged"]) == (3, 1)
     assert _files(_find("SHOT_LIMIT", data, cid))[0] == "src/limits.py"
+
+
+def test_code_that_fits_better_moves_up_to_place_two_but_not_one(talk, data):
+    question = "is the GPU queue free after the review of the PR"
+    (Path(CollectionStore(data).get(talk)["source_path"]) / "best.py").write_text(
+        "# GPU queue: free after the review of the PR\nx = 1\n")
+    _index(talk, data)
+    for i in range(4):
+        asyncio.run(api.ingest(f"The queue number {i} at the bakery was long.", agent="you", data_dir=data))
+    store = CollectionStore(data)
+    store.grant(talk, "you")
+    store.close()
+    hits = _find(question, data, talk, agent="you", collections_only=False)
+    assert hits[0]["source"] != "code"  # the best memory keeps the first place
+    assert hits[1]["metadata"].get("file_path") == "best.py"
+    assert any("bakery" in h["text"] for h in hits[2:])

@@ -100,9 +100,9 @@ of one (`StreamKey`) or in plain words ("which key is a stream stored under?").
 - **Order with `collections_only: true`:** documents and code take turns, because their
   scores are different measures. Code goes first when its best hit has `exact_name`.
 - **Order next to conversation memory:** a clear code name (`a_b`, `--a`, `a::b`, `a()`,
-  or a name that is defined in the hit) puts code first. For any other question code
-  takes a place only when it holds more of the question's words than the memory it
-  would push back.
+  or a name that is defined in the hit) puts code first. For any other question the
+  best memory keeps the first place, and from the second place on code goes before a
+  memory only when it holds more of the question's words.
 - At most two pieces of one file come back, and tests rank lower unless the query says
   "test".
 - **For a question about code, search the collection alone** (`collections_only: true`).
