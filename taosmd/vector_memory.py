@@ -699,6 +699,20 @@ class _TurnsWithoutRow:
         )
 
 
+def _expired(meta: dict, now: float, row_id: int) -> bool:
+    """True when the row's ``forget_after`` has passed. A value that is no number never hides."""
+    fa = meta.get("forget_after")
+    if fa is None and isinstance(meta.get("metadata"), dict):
+        fa = meta["metadata"].get("forget_after")
+    if fa is None:
+        return False
+    try:
+        return float(fa) < now
+    except (TypeError, ValueError):
+        logger.debug("ignore non-numeric forget_after=%r on row id=%s", fa, row_id)
+        return False
+
+
 class VectorMemory:
     """SQLite-backed vector store with pluggable embeddings.
 
@@ -2653,6 +2667,39 @@ class VectorMemory:
             })
         return out
 
+    def hidden_archive_ids(self, now: float | None = None) -> set[int]:
+        """Archive ids of the turns that recall must not show: every row made from
+        them is hidden or past its ``forget_after``. A hidden row of an early
+        version records no archive id, so its turn is not in here.
+        """
+        now = time.time() if now is None else now
+        gone: set[int] = set()
+        shown: set[int] = set()
+        for row in self._conn.execute(
+            "SELECT id, metadata_json, valid_to FROM vector_memory "
+            "WHERE valid_to IS NOT NULL OR instr(metadata_json, '\"forget_after\"') > 0"
+        ):
+            try:
+                meta = json.loads(row["metadata_json"])
+            except (ValueError, TypeError):
+                continue
+            span = meta.get("archive_span_id") if isinstance(meta, dict) else None
+            if not isinstance(span, int):
+                continue
+            hidden = row["valid_to"] is not None or _expired(meta, now, row["id"])
+            (gone if hidden else shown).add(span)
+        gone -= shown
+        if gone:
+            # A turn can have a second row that is visible (a merge, an old repair).
+            gone -= {
+                r[0] for r in self._conn.execute(
+                    "SELECT json_extract(metadata_json, '$.archive_span_id') FROM vector_memory "
+                    "WHERE valid_to IS NULL AND instr(metadata_json, '\"forget_after\"') = 0 "
+                    "AND json_valid(metadata_json)"
+                )
+            }
+        return gone
+
     def archived_rows(self, agent: str, *, fresh: bool = False) -> dict[int, int]:
         """``{archive span id: row id}`` for ``agent``, hidden rows included.
 
@@ -2944,22 +2991,8 @@ class VectorMemory:
             # nest the caller's per-item metadata under ``meta["metadata"]``.
             # Tolerating both shapes makes forget_after expire identically no
             # matter which ingest path wrote the row. Top level wins if set.
-            if not include_expired:
-                fa = meta.get("forget_after")
-                if fa is None:
-                    inner = meta.get("metadata")
-                    if isinstance(inner, dict):
-                        fa = inner.get("forget_after")
-                if fa is not None:
-                    try:
-                        if float(fa) < now:
-                            continue
-                    except (TypeError, ValueError):
-                        logger.debug(
-                            "ignore non-numeric forget_after=%r on row id=%s",
-                            fa,
-                            row["id"],
-                        )
+            if not include_expired and _expired(meta, now, row["id"]):
+                continue
 
             if session_ids is not None:
                 sid = meta.get("session_id")
