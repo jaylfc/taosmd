@@ -1,8 +1,14 @@
 from __future__ import annotations
 
 import importlib.metadata
+import os
 import re
 from pathlib import Path
+
+# onnxruntime sends usage events to its maker by default (its docs/Privacy.md) and
+# reads this once, when it starts. Memory stays local, so it is off unless the user
+# set it. It has to stay above every import that could load onnxruntime.
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
 
 
 # Allow tests to override the pyproject.toml location
