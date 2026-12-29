@@ -7,6 +7,7 @@ archive, and crystals into a common format for ranking and fusion.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 from pathlib import Path
@@ -342,6 +343,15 @@ def _deduplicate(results: list[dict], threshold: float = 0.8) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
+def _takes_kw(fn, name: str) -> bool:
+    """True when ``fn`` accepts the keyword ``name`` (a caller's own store may not)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
+
+
 async def _query_source(
     name: str,
     source: object,
@@ -383,7 +393,12 @@ async def _query_source(
             raw = await source.search_topic(query, limit=limit)
             return _adapt_catalog(raw)
         elif name == "archive":
-            raw = await source.search_fts(query, limit=limit)
+            scope = {}
+            if search_agents and _takes_kw(source.search_fts, "agents"):
+                scope["agents"] = search_agents
+            if project is not None and _takes_kw(source.search_fts, "project"):
+                scope["project"] = project
+            raw = await source.search_fts(query, limit=limit, **scope)
             return _adapt_archive(raw)
         elif name == "crystals":
             raw = await source.search(query, limit=limit)
@@ -941,8 +956,8 @@ async def retrieve(
         tasks = [
             asyncio.create_task(_query_source(
                 name, src, query, fetch_limit,
-                project=project if name == "vector" else None,
-                search_agents=search_agents if name == "vector" else None,
+                project=project if name in ("vector", "archive") else None,
+                search_agents=search_agents if name in ("vector", "archive") else None,
                 fusion=fusion, candidate_limit=candidate_top_k,
             ))
             for name, src in available.items()

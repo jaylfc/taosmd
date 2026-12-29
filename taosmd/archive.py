@@ -141,6 +141,21 @@ def _fts_match_query(text: str) -> str | None:
     return " OR ".join(quoted)
 
 
+def _scope_clause(
+    agents: list[str] | None, project: str | None, prefix: str = ""
+) -> tuple[str, list]:
+    """SQL (starting with " AND ") and values that keep one scope's rows, "" for no scope."""
+    sql, params = "", []
+    if agents:
+        marks = ",".join("?" for _ in agents)
+        sql += f" AND ({prefix}agent_name IS NULL OR {prefix}agent_name IN ({marks}))"
+        params.extend(agents)
+    if project is not None:
+        sql += f" AND ({prefix}project IS NULL OR {prefix}project = ?)"
+        params.append(project)
+    return sql, params
+
+
 def _fts_content(event_type: str, summary: str, data: dict) -> str:
     """The searchable text of one record, from its already redacted ``data``.
 
@@ -2219,30 +2234,70 @@ class ArchiveStore:
     # Full-text search
     # ------------------------------------------------------------------
 
-    async def search_fts(self, query: str, limit: int = 20) -> list[dict]:
+    async def search_fts(
+        self,
+        query: str,
+        limit: int = 20,
+        *,
+        agents: list[str] | None = None,
+        project: str | None = None,
+    ) -> list[dict]:
         """Full-text search across all archived content using FTS5.
 
         This is the key method for LongMemEval-style recall: it searches
         the raw verbatim text, not just extracted triples.
+
+        ``agents`` and ``project`` keep only those agents' and that project's
+        rows; a row without an agent (or project) passes, as in ``retrieve()``.
+        The filter is part of the query, so ``limit`` counts only rows the
+        caller may get. Each row carries ``score``: the share of the query's
+        words found in it, 0 to 1. It is worked out from the row alone, never
+        from how often a word occurs elsewhere, so it tells nothing about
+        rows of other agents.
         """
+        scope, scope_params = _scope_clause(agents, project, "a.")
         try:
             match = _fts_match_query(query)
             if match is None:
                 return []
             rows = self._conn.execute(
-                """SELECT a.*, highlight(archive_fts, 1, '<b>', '</b>') as highlight
+                f"""SELECT a.*, highlight(archive_fts, 1, '<b>', '</b>') as highlight
                    FROM archive_fts f
                    JOIN archive_index a ON a.id = f.rowid
-                   WHERE archive_fts MATCH ?
+                   WHERE archive_fts MATCH ?{scope}
                    ORDER BY bm25(archive_fts)
                    LIMIT ?""",
-                (match, limit),
+                (match, *scope_params, limit),
             ).fetchall()
-            return [dict(r) for r in rows]
+            found = [dict(r) for r in rows]
+            self._add_word_scores(match, found)
+            return found
         except Exception as e:
             # Fallback to LIKE search if FTS query syntax fails
             logger.debug("FTS MATCH failed for %r, falling back to LIKE search: %r", query, e)
-            return await self.query(search=query, limit=limit)
+            rows = await self.query(search=query, limit=limit, agents=agents, project=project)
+            for row in rows:
+                row["score"] = 1.0  # LIKE finds only rows that hold the whole query
+            return rows
+
+    def _add_word_scores(self, match: str, rows: list[dict]) -> None:
+        """Set ``score`` on each row: the share of the terms in ``match`` it holds."""
+        if not rows:
+            return
+        terms = match.split(" OR ")
+        hits = dict.fromkeys((row["id"] for row in rows), 0)
+        ids = list(hits)
+        for start in range(0, len(ids), 200):
+            part = ids[start : start + 200]
+            marks = ",".join("?" for _ in part)
+            for term in terms:
+                for (row_id,) in self._conn.execute(
+                    f"SELECT rowid FROM archive_fts WHERE archive_fts MATCH ? AND rowid IN ({marks})",
+                    (term, *part),
+                ):
+                    hits[row_id] += 1
+        for row in rows:
+            row["score"] = hits[row["id"]] / len(terms)
 
     # ------------------------------------------------------------------
     # Querying
@@ -2259,6 +2314,8 @@ class ArchiveStore:
         limit: int = 50,
         offset: int = 0,
         *,
+        agents: list[str] | None = None,
+        project: str | None = None,
         after_id: int | None = None,
         before_id: int | None = None,
         after_ts: float | None = None,
@@ -2270,7 +2327,8 @@ class ArchiveStore:
 
         ``after_id``/``before_id`` bound rows by id (strictly greater /
         less); ``after_ts``/``before_ts`` bound rows by timestamp (strictly
-        greater / less). ``ascending=True`` returns oldest first
+        greater / less). ``agents`` and ``project`` filter as in
+        :meth:`search_fts`. ``ascending=True`` returns oldest first
         (default newest first). ``order_by_id=True`` orders by id alone (a
         strict total order); the default orders by timestamp then id.
         Bounds are combined with the other filters; they are the primitive
@@ -2310,6 +2368,10 @@ class ArchiveStore:
         if search:
             conditions.append("(summary LIKE ? OR data_json LIKE ?)")
             params.extend([f"%{search}%", f"%{search}%"])
+        scope, scope_params = _scope_clause(agents, project)
+        if scope:
+            conditions.append(scope.removeprefix(" AND "))
+            params.extend(scope_params)
 
         where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         direction = "ASC" if ascending else "DESC"
