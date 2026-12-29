@@ -28,7 +28,8 @@ import asyncio
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Mapping
 
 from . import _db, a2a_delivery, a2a_link, keywrap, migrations
 
@@ -2390,14 +2391,14 @@ class ArchiveStore:
                 return {"id": row["id"], "project": row["project"], "data": data}
         return None
 
-    def outdated_entries(self, agent: str | None = None, app_id: str | None = None) -> dict[int, int]:
+    def outdated_entries(self, agent: str | None = None, app_id: str | None = None) -> Mapping[int, int]:
         """``{archive id: archive id of the newest version}`` of every entry row
         recall must not show: older versions, and the newest one of a removed
         entry. Read from the rows each time, so nothing else has to be kept."""
         if agent is None and app_id is None:
             # Rows of an open transaction can still be taken back: never remember them.
             kept = _EntryRows() if self._conn.in_transaction else self._outdated
-            return kept.read(self._conn)
+            return MappingProxyType(kept.read(self._conn))  # shared, so read-only
         rows = _EntryRows()
         sql, params = "app_id = ?" if app_id else _EntryRows.ALL, [app_id] if app_id else []
         if agent is not None:
