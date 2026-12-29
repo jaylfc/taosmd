@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import time
+from collections import Counter
 from collections.abc import Iterable
 from contextlib import closing
 from itertools import islice
@@ -80,6 +81,11 @@ _DEFINITION = re.compile(
       |(?P<shell>[A-Za-z_][\w-]*)\s*\(\)\s*\{)""",
     re.VERBOSE,
 )
+#: Lines as editors count them: only a line feed ends one, a form feed does not.
+_LINE = re.compile(r"[^\n]*\n|[^\n]+")
+#: Stands for ``.``, ``-``, ``/`` and ``::`` inside an indexed name. The index takes it for
+#: a letter, so ``pkg.load`` is one word and another one than ``pkg_load``.
+_SIGN = "\u01c0"
 _WORD = re.compile(r"[^\W_]+", re.UNICODE)
 _RUN = re.compile(r"[\w$]+(?:(?:[.\-/]|::)[\w$]+)*")
 _PART = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+|[^\W\d_a-zA-Z]+")
@@ -118,7 +124,7 @@ def split_code(text: str, max_chars: int = PIECE_CHARS) -> list[dict]:
     joined together are ``text``. Only a single line longer than ``max_chars``
     makes a piece longer than that.
     """
-    lines = text.splitlines(keepends=True)
+    lines = _LINE.findall(text)
     pieces: list[dict] = []
     start = 0
     while start < len(lines):
@@ -169,7 +175,7 @@ def _is_name(run: str) -> bool:
 
 def _exact(run: str) -> str:
     """One index word for a full name. The closing ``_`` keeps the stemmer off."""
-    return re.sub(r"[^\w]+", "_", run).strip("_").lower() + "_"
+    return re.sub(r"[^\w]+", _SIGN, run).lower() + "_"
 
 
 def _parts(run: str) -> list[str]:
@@ -230,14 +236,20 @@ def _connect(data_dir) -> sqlite3.Connection:
     return conn
 
 
-def has_collection(data_dir, collection_id: str) -> bool:
-    """True when source code of this collection was stored here before."""
+def file_hashes(data_dir, collection_id: str) -> dict[str, str]:
+    """The files of a collection that can be found now, with the hash they were stored with.
+
+    This is what an index run compares the folder with, so a run always ends with the
+    folder's state, whatever happened to an earlier one. Blocking.
+    """
     if not (Path(data_dir) / DB_FILE).is_file():
-        return False
+        return {}
     with closing(_connect(data_dir)) as conn:
-        return bool(conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE name = ?", (_table(collection_id),)
-        ).fetchone())
+        _db.run_schema(conn, _SCHEMA)
+        return dict(conn.execute(
+            "SELECT DISTINCT file_path, file_hash FROM code_pieces "
+            "WHERE collection_id = ? AND valid_to IS NULL", (collection_id,)
+        ).fetchall())
 
 
 def replace_files(
@@ -329,31 +341,38 @@ def search(data_dir, collection_ids: Iterable[str], query: str, limit: int = 5) 
     wants_tests = bool(re.search(r"\btests?\b", query, re.IGNORECASE))
     found: list[dict] = []
     with closing(_connect(data_dir)) as conn:
+        conn.execute("BEGIN")  # one state for all reads below, also when a run ends meanwhile
         for cid in dict.fromkeys(collection_ids):
             table = _table(cid)
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone():
                 continue
-            rows = conn.execute(
-                f"SELECT p.*, -f.score AS score FROM (SELECT rowid, bm25({table}, {weights}) AS score "
-                f"FROM {table} WHERE {table} MATCH ? ORDER BY score LIMIT ?) f "
-                "JOIN code_pieces p ON p.id = f.rowid WHERE p.collection_id = ? AND p.valid_to IS NULL",
-                (match, max(50, limit * 10), cid),
-            ).fetchall()
+            count = max(50, limit * 10)
+            while True:
+                rows = conn.execute(
+                    f"SELECT p.*, -f.score AS score FROM (SELECT rowid, bm25({table}, {weights}) AS score "
+                    f"FROM {table} WHERE {table} MATCH ? ORDER BY score LIMIT ?) f "
+                    "JOIN code_pieces p ON p.id = f.rowid WHERE p.collection_id = ? AND p.valid_to IS NULL",
+                    (match, count, cid),
+                ).fetchall()
+                # Enough after the limit per file, or nothing more to fetch.
+                usable = Counter(row["file_path"] for row in rows)
+                if len(rows) < count or sum(min(n, PER_FILE) for n in usable.values()) >= limit:
+                    break
+                count *= 4
             for row in rows:
                 hit = dict(row)
                 if not wants_tests and re.search(r"(^|/)tests?/|(^|/)test_|[._]test\.", hit["file_path"]):
                     hit["score"] *= TEST_FACTOR
                 found.append(hit)
-    found.sort(key=lambda h: (-h["score"], h["file_path"], h["piece_index"]))
-    out, per_file = [], {}
-    for hit in found:
-        key = (hit["collection_id"], hit["file_path"])
-        per_file[key] = per_file.get(key, 0) + 1
-        if per_file[key] <= PER_FILE:
-            out.append(hit)
-        if len(out) == limit:
-            break
-    with closing(_connect(data_dir)) as conn:
+        found.sort(key=lambda h: (-h["score"], h["file_path"], h["piece_index"]))
+        out, per_file = [], Counter()
+        for hit in found:
+            key = (hit["collection_id"], hit["file_path"])
+            per_file[key] += 1
+            if per_file[key] <= PER_FILE:
+                out.append(hit)
+            if len(out) == limit:
+                break
         _add_share(conn, match, out)
     for hit in out:
         have = set(_index_words(hit["text"])[0].split()) if names else set()

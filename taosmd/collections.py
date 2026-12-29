@@ -835,11 +835,13 @@ def _hash_and_chunk(
     return file_hash, chunk_text(text, max_chars=chunk_chars)
 
 
-def _read_code(path: Path, root: Path, max_bytes: int, prior_hash: str | None) -> tuple[str, list | None]:
-    """``(state hash, pieces)`` of one source file, run off the event loop.
+def _read_code(
+    path: Path, root: Path, max_bytes: int, prior_hash: str | None
+) -> tuple[str, list | None, bool]:
+    """``(state hash, pieces, generated)`` of one source file, run off the event loop.
 
     The pieces are None when the file is unchanged, and ``[]`` when it is empty or
-    not written by hand (a line longer than ``MAX_LINE_CHARS``).
+    ``generated``: not written by hand (a line longer than ``MAX_LINE_CHARS``).
     """
     path = resolve_within(path, root)
     check_size(path, max_bytes)
@@ -848,12 +850,12 @@ def _read_code(path: Path, root: Path, max_bytes: int, prior_hash: str | None) -
     # "code:" so that a file indexed as a document before is read again as code.
     state = "code:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
     if state == prior_hash:
-        return state, None
-    if not text.strip() or any(
-        len(line) > _code_index.MAX_LINE_CHARS for line in text.splitlines()
-    ):
-        return state, []
-    return state, _code_index.split_code(_code_index.redact_code(text))
+        return state, None, False
+    if not text.strip():
+        return state, [], False
+    if any(len(line) > _code_index.MAX_LINE_CHARS for line in text.split("\n")):
+        return state, [], True
+    return state, _code_index.split_code(_code_index.redact_code(text)), False
 
 
 async def ingest_folder(
@@ -916,9 +918,12 @@ async def ingest_folder(
             source_root = store.resolve_source_path(col["source_path"])
             include_code = col["kind"] in ("codebase", "mixed")
             prior = store.file_states(collection_id)
-            if not _code_index.has_collection(resolved_dir, collection_id):
-                # code-index.db is gone or from another copy: read all code again.
-                prior = {rel: h for rel, h in prior.items() if not h.startswith("code:")}
+            # For code the index itself says what is stored. The states can miss a file:
+            # an older version clears them, and a run can end between the two writes.
+            indexed_code = await asyncio.to_thread(
+                _code_index.file_hashes, resolved_dir, collection_id
+            ) if include_code else {}
+            prior = {rel: h for rel, h in prior.items() if not h.startswith("code:")} | indexed_code
             # The walk (os.walk + per-file stat + null-byte sniff over every
             # candidate) is blocking filesystem work; run it on a worker thread so
             # the 202+poll contract holds and the single service loop keeps
@@ -950,13 +955,14 @@ async def ingest_folder(
             errors: list[str] = []
             seen: set[str] = set()
             code_files: list[tuple[str, str, list[dict]]] = []
+            code_states: dict[str, str] = {}
             generated = 0
 
             for abs_path, rel in files:
                 seen.add(rel)
                 if include_code and _code_index.language_of(rel):
                     try:
-                        state, pieces = await asyncio.to_thread(
+                        state, pieces, packed = await asyncio.to_thread(
                             _read_code, abs_path, source_root, max_file_bytes, prior.get(rel)
                         )
                     except Exception as exc:  # noqa: BLE001 - per-file failures are non-fatal
@@ -964,11 +970,13 @@ async def ingest_folder(
                         continue
                     if pieces is None:
                         unchanged += 1
+                        code_states[rel] = state
                     elif pieces:
                         code_files.append((rel, state, pieces))
+                        code_states[rel] = state
                     else:
                         # Empty or generated: retired like an emptied document.
-                        generated += abs_path.stat().st_size > 0
+                        generated += packed
                         seen.discard(rel)
                         if rel in prior:
                             emptied.add(rel)
@@ -1056,7 +1064,7 @@ async def ingest_folder(
             failed = [rel for rel, _, ids in indexed if not ids <= stored]
             done = {rel: file_hash for rel, file_hash, ids in indexed if ids <= stored}
             code = {"added": 0, "superseded": 0}
-            code_gone = [rel for rel in retired if prior.get(rel, "").startswith("code:")]
+            code_gone = [rel for rel in retired if rel in indexed_code]
             if code_files or code_gone:
                 code = await asyncio.to_thread(
                     _code_index.replace_files, resolved_dir, collection_id, code_files, code_gone
@@ -1067,7 +1075,7 @@ async def ingest_folder(
                 vmem, collection_id, {**done, **dict.fromkeys(retired)}
             )
 
-            for rel, file_hash in done.items():
+            for rel, file_hash in {**code_states, **done}.items():
                 store.set_file_state(collection_id, rel, file_hash)
             for rel in failed:
                 # No content has this hash, so the next run reads the file again.

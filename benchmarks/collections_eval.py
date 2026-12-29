@@ -32,7 +32,7 @@ Source code (kind ``codebase``, documents and code of the whole repo in one
 collection). ``--part tuning`` is for choosing settings; ``held-out`` is scored
 once, when nothing is changed any more::
 
-    python3 benchmarks/collections_eval.py --kind codebase --docs-dir .
+    python3 benchmarks/collections_eval.py --kind codebase --docs-dir . \\
         --questions benchmarks/data/code_eval_questions.json --part tuning
 """
 from __future__ import annotations
@@ -66,6 +66,9 @@ async def run(
 
     spec = json.loads(questions_path.read_text())
     questions = [q for q in spec["questions"] if part == "all" or q.get("part") == part]
+    if not questions:
+        print(f"no question in {questions_path} belongs to part {part!r}", file=sys.stderr)
+        return 2
 
     with tempfile.TemporaryDirectory(prefix="taosmd-collections-eval-") as tmp:
         data_dir = str(Path(tmp) / "data")

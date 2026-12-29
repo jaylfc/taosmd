@@ -315,7 +315,9 @@ def test_a_file_that_was_a_document_before_is_read_as_code(repo, data):
     store = CollectionStore(data)
     store.set_file_state(cid, "src/limits.py", "0" * 64)
     store.close()
+    code_index.replace_files(data, cid, [], ["src/limits.py"])
     assert _index(cid, data)["code_files_indexed"] == 1
+    assert _files(_find("SHOT_LIMIT", data, cid))[0] == "src/limits.py"
 
 
 def test_an_unreadable_index_costs_the_code_not_the_search(repo, data):
@@ -407,3 +409,92 @@ def test_code_that_fits_better_moves_up_to_place_two_but_not_one(talk, data):
     assert hits[0]["source"] != "code"  # the best memory keeps the first place
     assert hits[1]["metadata"].get("file_path") == "best.py"
     assert any("bakery" in h["text"] for h in hits[2:])
+
+
+# --- from the review of the first version -------------------------------------
+
+@pytest.mark.parametrize("asked, others", [
+    ("_load", "load"), ("load", "_load"), ("load_", "load"), ("pkg.load", "pkg_load"), ("pkg_load", "pkg.load"),
+])
+def test_names_that_differ_only_in_signs_are_not_the_same(data, asked, others):
+    code_index.replace_files(data, "col-a", [
+        ("a.py", "h", code_index.split_code(f"{others}(1)\n{others}(2)\n")),
+        ("b.py", "h", code_index.split_code(f"x = 1\ny = 2\nz = {asked}(1)\n")),
+    ])
+    hits = code_index.search(data, ["col-a"], asked)
+    if asked != "pkg.load":  # its parts are in the other file too, which may come first
+        assert hits[0]["file_path"] == "b.py"
+    if code_index._is_name(asked):
+        assert [h["file_path"] for h in hits if h["exact"]] == ["b.py"]
+
+
+def test_one_big_file_does_not_hide_the_others(data):
+    many = [{"text": "shutter speed speed\n", "line_start": i, "line_end": i, "symbols": []} for i in range(1, 300)]
+    files = [("big.py", "h", many)]
+    files += [(f"small{i}.py", "h", code_index.split_code("shutter = 1\n" + "other = 2\n" * 30)) for i in range(4)]
+    code_index.replace_files(data, "col-a", files)
+    hits = code_index.search(data, ["col-a"], "shutter speed", 5)
+    assert len(hits) == 5 and len({h["file_path"] for h in hits}) == 4
+
+
+def test_a_form_feed_or_a_lone_return_does_not_shift_the_line_numbers():
+    text = "A_ONE = 1\n\x0c\nB_TWO = 2\rrest\n\u2028C_THREE = 3\n"
+    pieces = code_index.split_code(text, max_chars=1)
+    assert "".join(p["text"] for p in pieces) == text
+    assert [p["line_start"] for p in pieces] == [1, 2, 3, 4]
+
+
+def test_text_and_confidence_come_from_the_same_state(data, monkeypatch):
+    old = code_index.split_code("SHUTTER_SPEED = 1\n")
+    code_index.replace_files(data, "col-a", [("a.py", "1", old)])
+    real = code_index._add_share
+
+    def late(conn, match, hits):
+        code_index.replace_files(data, "col-a", [("a.py", "2", code_index.split_code("NOTHING = 1\n"))])
+        real(conn, match, hits)
+
+    monkeypatch.setattr(code_index, "_add_share", late)
+    hit = code_index.search(data, ["col-a"], "SHUTTER_SPEED")[0]
+    assert (hit["exact"], hit["share"]) == (True, 1.0)
+
+
+def test_a_file_that_vanishes_during_the_run_costs_only_itself(repo, data, monkeypatch):
+    from taosmd import collections
+
+    (repo / "empty.py").write_text("\n")
+    real = collections._read_code
+
+    def vanish(path, *args):
+        result = real(path, *args)
+        if path.name == "empty.py":
+            path.unlink()
+        return result
+
+    monkeypatch.setattr(collections, "_read_code", vanish)
+    cid = _collection(data, repo)
+    assert _index(cid, data)["code_files_indexed"] == 3
+
+
+@pytest.mark.parametrize("state", ["cleared by an older version", "never written"])
+def test_deleted_files_go_away_whatever_the_file_states_say(repo, data, state):
+    cid = _collection(data, repo)
+    _index(cid, data)
+    store = CollectionStore(data)
+    for path in list(store.file_states(cid)):
+        if path != "readme.md" and (state.startswith("cleared") or path == "src/other.py"):
+            store.remove_file_state(cid, path)
+    store.close()
+    (repo / "src" / "other.py").unlink()
+    stats = _index(cid, data)
+    assert (stats["files_deleted"], stats["code_files_indexed"], stats["files_total"]) == (1, 0, 3)
+    assert "src/other.py" not in _files(_find("SHOT_LIMITS_OLD", data, cid))
+
+
+def test_older_code_written_late_is_put_right_by_the_next_run(repo, data):
+    """A cancelled run's thread may still write after a newer run has finished."""
+    cid = _collection(data, repo)
+    _index(cid, data)
+    late = [("src/limits.py", "code:older", code_index.split_code("OLD_STATE = 1\n"))]
+    code_index.replace_files(data, cid, late)
+    assert _index(cid, data)["code_files_indexed"] == 1
+    assert _find("SHOT_LIMIT", data, cid)[0]["metadata"]["exact_name"]
