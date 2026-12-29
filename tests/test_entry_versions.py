@@ -1,5 +1,7 @@
 """Entries with versions (decisions, notes, to-do lines): only the newest one is found."""
 
+import asyncio
+
 import pytest
 
 from taosmd import api
@@ -161,3 +163,41 @@ async def test_the_id_must_name_the_version(box):
 async def test_items_without_an_entry_key_work_as_before(box):
     await box.send({"id": "1", "text": RED, "metadata": {"kind": "note", "version": "1.2"}})
     assert await box.found() == {RED}
+
+
+@pytest.mark.asyncio
+async def test_the_same_entry_in_a_second_project_is_saved_too(box):
+    assert (await box.send(entry(RED, 1), project="p1"))["ingested"] == 1
+    assert (await box.send(entry(BLUE, 1), project="p2"))["ingested"] == 1
+    assert await box.archived() == 2
+    assert await box.found(project="p1") == {RED}
+    assert await box.found(project="p2") == {BLUE}
+    again = await box.send(entry(BLUE, 1), project="p2")
+    assert (again["ingested"], again["skipped"], await box.archived()) == (0, 1, 2)
+    assert len((await box.stores())["vector"].rows_of("a", "TRUE")) == 2
+
+
+@pytest.mark.asyncio
+async def test_one_version_sent_twice_at_once_is_saved_once(box):
+    # Text with a secret makes the archive wait before it writes.
+    item = entry(f"{RED}, password = hunter2hunter2, key AKIAIOSFODNN7EXAMPLE", 1)
+    results = await asyncio.gather(*(box.send(item) for _ in range(4)))
+    assert sorted(r["ingested"] for r in results) == [0, 0, 0, 1]
+    assert await box.archived() == 1
+    assert len((await box.stores())["vector"].rows_of("a", "TRUE")) == 1
+
+
+@pytest.mark.asyncio
+async def test_reconcile_hides_what_a_cut_short_call_left_visible(box, monkeypatch):
+    await box.send(entry(RED, 1))
+    with monkeypatch.context() as m:
+        async def cut_short(*a, **k):
+            raise RuntimeError("the server stopped here")
+        m.setattr(api, "_settle_entries", cut_short)
+        with pytest.raises(RuntimeError):
+            await box.send(entry(BLUE, 2))
+    assert await box.found(mode="bm25") == {RED, BLUE}
+    await api.reconcile(agent="a", data_dir=box.data_dir, repair=False)
+    assert await box.found(mode="bm25") == {RED, BLUE}  # a check changes nothing
+    await api.reconcile(agent="a", data_dir=box.data_dir, repair=True)
+    assert await box.found(mode="bm25") == {BLUE}

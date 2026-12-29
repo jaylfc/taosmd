@@ -1263,7 +1263,18 @@ async def ingest_batch(
     entry_ids = [_entry_app_id(item, project, f"items[{i}]") for i, item in enumerate(items)]
 
     stores = await _ensure_stores(data_dir)
+    if not any(entry_ids):
+        return await _ingest_items(items, entry_ids, stores, agent, project, data_dir)
+    # One call at a time: two that send the same version must not both save it.
+    async with stores.setdefault("entries_lock", asyncio.Lock()):
+        return await _ingest_items(items, entry_ids, stores, agent, project, data_dir)
 
+
+async def _ingest_items(
+    items: list[dict], entry_ids: list[str | None], stores: dict,
+    agent: str, project: str | None, data_dir,
+) -> dict:
+    """The writing part of :func:`ingest_batch`, for items it has checked."""
     from taosmd.agents import ensure_agent, update_stats
     from taosmd.secret_filter import redact_secrets
 
@@ -1274,19 +1285,26 @@ async def ingest_batch(
     ingested = 0
     skipped = 0
     vector_failures = 0
+    rows_read = False  # the vector rows were read again in this call
     claims_step = _ClaimsStep(stores, agent, "ingest_batch")
     since = _rows_from_now(stores["vector"], agent)
     for item, entry_id in zip(items, entry_ids):
         raw_text = item["text"]
         sid = item.get("id")
 
+        # An entry can have the same id in another project, so for a version only
+        # the archive tells whether it is known.
+        known = bool(sid) and not entry_id and sid in seen
         earlier = None
-        if entry_id and sid not in seen:
+        if entry_id:
             earlier = stores["archive"].entry_version(agent, entry_id, item["metadata"]["version"])
-            if earlier and earlier["id"] in stores["vector"].archived_rows(agent, fresh=True):
-                skipped += 1  # known, and hidden by a newer version or a person
-                continue
-        elif sid and sid not in seen:
+            if earlier:
+                rows = stores["vector"].archived_rows(agent, fresh=not rows_read)
+                rows_read = True
+                if earlier["id"] in rows:
+                    skipped += 1  # known, visible or hidden
+                    continue
+        elif sid and not known:
             if archived is None:
                 archived = _archived_without_vector(
                     stores["archive"], stores["vector"], agent
@@ -1302,7 +1320,7 @@ async def ingest_batch(
             # The archive has it, so its vector is made from what is archived.
             span_id = earlier["id"]
             raw_text = str(earlier["data"].get("content", ""))
-        elif not (sid and sid in seen):
+        elif not known:
             user_md = dict(item.get("metadata") or {})
             if sid:
                 user_md["source_id"] = sid
@@ -1325,7 +1343,7 @@ async def ingest_batch(
                 seen.add(sid)
             skipped += 1
             continue
-        if sid and sid in seen:
+        if known:
             # Duplicate non-empty item in the same batch.
             skipped += 1
             continue
@@ -2732,6 +2750,8 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
             if new_id != -1 and new_id not in hides.added:
                 readded += 1
 
+    if repair:
+        # Also when no vector is missing: a call can stop just before it settles.
         await _settle_entries(stores, agent)
 
     added_hidden = len(hides.added) if hides else 0
