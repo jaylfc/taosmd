@@ -2251,7 +2251,8 @@ class ArchiveStore:
         rows; a row without an agent (or project) passes, as in ``retrieve()``.
         The filter is part of the query, so ``limit`` counts only rows the
         caller may get. Each row carries ``score``: the share of the query's
-        words found in it, 0 to 1. It is worked out from the row alone, never
+        different words found in it, 0 to 1, common words ("what", "the") and
+        single letters not counted. It is worked out from the row alone, never
         from how often a word occurs elsewhere, so it tells nothing about
         rows of other agents.
         """
@@ -2270,15 +2271,20 @@ class ArchiveStore:
                 (match, *scope_params, limit),
             ).fetchall()
             found = [dict(r) for r in rows]
-            self._add_word_scores(match, found)
-            return found
         except Exception as e:
             # Fallback to LIKE search if FTS query syntax fails
             logger.debug("FTS MATCH failed for %r, falling back to LIKE search: %r", query, e)
             rows = await self.query(search=query, limit=limit, agents=agents, project=project)
+            terms = [t.strip('"') for t in (_fts_match_query(query) or "").split(" OR ")]
             for row in rows:
-                row["score"] = 1.0  # LIKE finds only rows that hold the whole query
+                words = set(re.findall(r"\w+", f"{row['summary']} {row['data_json']}".lower()))
+                row["score"] = sum(t in words for t in terms) / len(terms)
             return rows
+        try:
+            self._add_word_scores(match, found)
+        except Exception as e:  # the matches are good without it
+            logger.warning("could not work out the scores of a word search: %s", type(e).__name__)
+        return found
 
     def _add_word_scores(self, match: str, rows: list[dict]) -> None:
         """Set ``score`` on each row: the share of the terms in ``match`` it holds."""
