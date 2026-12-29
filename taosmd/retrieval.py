@@ -260,6 +260,11 @@ def _rrf_merge(
 ) -> list[dict]:
     """Merge multiple ranked result lists using Reciprocal Rank Fusion.
 
+    A place in a list says nothing about how good the hit is: the only vector
+    an agent has is always first. So when archive word matches are present, a
+    vector hit whose own archive row did not match gets no intent boost, and
+    equal scores are settled by ``source_score``.
+
     Each input list contains normalised result dicts with "text", "source",
     "source_id", "rank", "source_score", and "metadata" fields.
 
@@ -276,13 +281,24 @@ def _rrf_merge(
     """
     rrf_scores: dict[str, float] = {}
     result_by_key: dict[str, dict] = {}
+    # Ids of the archive rows that matched the words of the question.
+    word_hits = {
+        str(r["source_id"])
+        for ranked_list in ranked_lists for r in ranked_list if r["source"] == "archive"
+    }
 
     for ranked_list in ranked_lists:
         for result in ranked_list:
             key = f"{result['source']}:{result['source_id']}"
             score = 1.0 / (k + result["rank"])
             if intent_primary is not None and result["source"] == intent_primary:
-                score *= intent_boost
+                lone = (
+                    word_hits
+                    and result["source"] == "vector"
+                    and str(_user_metadata(result).get("archive_span_id")) not in word_hits
+                )
+                if not lone:
+                    score *= intent_boost
             rrf_scores[key] = rrf_scores.get(key, 0.0) + score
             if key not in result_by_key:
                 result_by_key[key] = result
@@ -293,7 +309,12 @@ def _rrf_merge(
         entry["rrf_score"] = score
         merged.append(entry)
 
-    merged.sort(key=lambda x: x["rrf_score"], reverse=True)
+    # Equal scores are common (first of one list against first of another).
+    # Only with word matches is there a second measure to settle them.
+    if word_hits:
+        merged.sort(key=lambda x: (x["rrf_score"], x["source_score"] or 0.0), reverse=True)
+    else:
+        merged.sort(key=lambda x: x["rrf_score"], reverse=True)
     logger.debug("_rrf_merge: %d results from %d lists", len(merged), len(ranked_lists))
     return merged
 
