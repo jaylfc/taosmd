@@ -169,6 +169,7 @@ OPEN_ROUTES = [
     "/a2a/census",
     "/a2a/members?channel=general",
     "/a2a/messages",
+    "/a2a/search?q=hello",
     "/a2a/mentions",
     "/a2a/inbox",
     "/a2a/inbox/unhandled",

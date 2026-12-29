@@ -170,7 +170,7 @@ class _EntryRows:
         self.out: dict[int, int] = {}
         self._entries: dict[tuple, list[tuple[int, int, bool]]] = {}
         self._last = 0
-        self._count = 0
+        self._seen = (0, 0)  # number of rows, sum of their ids
 
     def add(self, conn, where: str, params=()) -> None:
         changed = set()
@@ -178,7 +178,8 @@ class _EntryRows:
             "SELECT id, event_type, agent_name, app_id, data_json FROM archive_index "
             f"WHERE {where} ORDER BY id", params,
         ):
-            self._last, self._count = max(self._last, row["id"]), self._count + 1
+            self._last = max(self._last, row["id"])
+            self._seen = (self._seen[0] + 1, self._seen[1] + row["id"])
             if row["event_type"] != EVENT_CONVERSATION:
                 continue
             try:
@@ -203,9 +204,10 @@ class _EntryRows:
         stamp = (id(conn), conn.execute("PRAGMA data_version").fetchone()[0], conn.total_changes)
         if stamp != self._stamp:
             self.add(conn, f"{self.ALL} AND id > ?", (self._last,))
-            if conn.execute(
-                f"SELECT COUNT(*) FROM archive_index WHERE {self.ALL}"
-            ).fetchone()[0] != self._count:
+            there = conn.execute(
+                f"SELECT COUNT(*), COALESCE(SUM(id), 0) FROM archive_index WHERE {self.ALL}"
+            ).fetchone()
+            if tuple(there) != self._seen:
                 # An index rebuild took rows away or put some in between.
                 self._forget()
                 self.add(conn, self.ALL)
@@ -2330,8 +2332,9 @@ class ArchiveStore:
         The filter is part of the query, so ``limit`` counts only rows the
         caller may get. ``event_type``, ``app_ids`` and ``since`` (later than
         this time) narrow it further, ``without_app_ids`` and ``without_ids``
-        leave rows out, also before ``limit``. Each row carries ``score``: the share of the query's
-        words found in it, 0 to 1. It is worked out from the row alone, never
+        leave rows out, also before ``limit``. Each row carries ``score``: the
+        share of the query's different words found in it, 0 to 1, common words
+        ("what", "the") and single letters not counted. It is worked out from the row alone, never
         from how often a word occurs elsewhere, so it tells nothing about
         rows of other agents.
         """
@@ -2366,8 +2369,6 @@ class ArchiveStore:
                 (match, *scope_params, limit),
             ).fetchall()
             found = [dict(r) for r in rows]
-            self._add_word_scores(match, found)
-            return found
         except Exception as e:
             # Fallback to LIKE search if FTS query syntax fails
             logger.debug("FTS MATCH failed for %r, falling back to LIKE search: %r", query, e)
@@ -2375,9 +2376,16 @@ class ArchiveStore:
                     or without_app_ids or without_ids):
                 return []  # the LIKE search cannot keep these limits
             rows = await self.query(search=query, limit=limit, agents=agents, project=project)
+            terms = [t.strip('"') for t in (_fts_match_query(query) or "").split(" OR ")]
             for row in rows:
-                row["score"] = 1.0  # LIKE finds only rows that hold the whole query
+                words = set(re.findall(r"\w+", f"{row['summary']} {row['data_json']}".lower()))
+                row["score"] = sum(t in words for t in terms) / len(terms)
             return rows
+        try:
+            self._add_word_scores(match, found)
+        except Exception as e:  # the matches are good without it
+            logger.warning("could not work out the scores of a word search: %s", type(e).__name__)
+        return found
 
     def entry_version(self, agent: str, app_id: str, version: int) -> dict | None:
         """The archived row of one version of an entry, or None."""
@@ -2394,7 +2402,8 @@ class ArchiveStore:
     def outdated_entries(self, agent: str | None = None, app_id: str | None = None) -> Mapping[int, int]:
         """``{archive id: archive id of the newest version}`` of every entry row
         recall must not show: older versions, and the newest one of a removed
-        entry. Read from the rows each time, so nothing else has to be kept."""
+        entry. Worked out from the rows alone; the full answer is kept in memory
+        and brought up to date at each call."""
         if agent is None and app_id is None:
             # Rows of an open transaction can still be taken back: never remember them.
             kept = _EntryRows() if self._conn.in_transaction else self._outdated
@@ -2404,7 +2413,7 @@ class ArchiveStore:
         if agent is not None:
             sql, params = sql + " AND agent_name = ?", [*params, agent]
         rows.add(self._conn, sql, params)
-        return rows.out
+        return MappingProxyType(rows.out)
 
     def _add_word_scores(self, match: str, rows: list[dict]) -> None:
         """Set ``score`` on each row: the share of the terms in ``match`` it holds."""

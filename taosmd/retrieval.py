@@ -262,8 +262,8 @@ def _rrf_merge(
 
     A place in a list says nothing about how good the hit is: the only vector
     an agent has is always first. So when archive word matches are present, a
-    vector hit whose own archive row did not match gets no intent boost, and
-    equal scores are settled by ``source_score``.
+    vector hit whose own archive row is not among them gets no intent boost, and
+    of equal scores a hit found both ways comes first, a vector hit alone last.
 
     Each input list contains normalised result dicts with "text", "source",
     "source_id", "rank", "source_score", and "metadata" fields.
@@ -293,7 +293,7 @@ def _rrf_merge(
             score = 1.0 / (k + result["rank"])
             if intent_primary is not None and result["source"] == intent_primary:
                 lone = (
-                    word_hits
+                    bool(word_hits)
                     and result["source"] == "vector"
                     and str(_user_metadata(result).get("archive_span_id")) not in word_hits
                 )
@@ -376,7 +376,11 @@ def _takes_kw(fn, name: str) -> bool:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
-    return name in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
+    return any(
+        p.kind is p.VAR_KEYWORD
+        or (p.name == name and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY))
+        for p in params.values()
+    )
 
 
 class _VisibleArchive:

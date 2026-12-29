@@ -154,8 +154,29 @@ async def test_a_search_after_the_first_reads_no_metadata_again(tmp_path):
 async def test_a_caller_cannot_change_what_is_kept(tmp_path):
     arc = ArchiveStore(str(tmp_path / "archive"), str(tmp_path / "i.db"))
     await arc.init()
-    with pytest.raises(TypeError):
-        arc.outdated_entries()[1] = 2
+    for kept in (arc.outdated_entries(), arc.outdated_entries("a"), arc.outdated_entries("a", "entry:x")):
+        with pytest.raises(TypeError):
+            kept[1] = 2
+    await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_a_row_lost_and_an_older_one_recovered_at_once_is_noticed(tmp_path):
+    # An index rebuild can do both. The number of rows is then the same as before.
+    arc = ArchiveStore(str(tmp_path / "archive"), str(tmp_path / "i.db"))
+    await arc.init()
+    for version in (1, 2, 3):
+        await arc.record("conversation", {"content": f"t{version}", "metadata": {"version": version}},
+                         agent_name="a", app_id=entry_app_id(None, "p", "k"))
+    columns = "timestamp, event_type, agent_name, app_id, project, summary, file_path, line_number, data_json"
+    arc._conn.execute(f"CREATE TABLE lost AS SELECT id, {columns} FROM archive_index WHERE id = 1")
+    arc._conn.execute("DELETE FROM archive_index WHERE id = 1")
+    arc._conn.commit()
+    assert arc.outdated_entries() == {2: 3}
+    arc._conn.execute("DELETE FROM archive_index WHERE id = 2")
+    arc._conn.execute(f"INSERT INTO archive_index (id, {columns}) SELECT id, {columns} FROM lost")
+    arc._conn.commit()
+    assert arc.outdated_entries() == {1: 3}
     await arc.close()
 
 

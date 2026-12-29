@@ -86,10 +86,10 @@ async def test_other_agents_messages_do_not_change_what_i_get(tmp_path):
     arc = await _store(tmp_path)
     await _post(arc, "the crane is repaired", "mine")
     ask = dict(strategy="fast", sources={"archive": arc}, limit=5, search_agents=["mine"])
-    before = [(h["source_id"], h["text"]) for h in await retrieve("crane repaired", **ask)]
+    before = [(h["source_id"], h["text"], _format_hit(h)["confidence"]) for h in await retrieve("crane repaired", **ask)]
     for n in range(40):
         await _post(arc, f"crane repaired {n}", "other")
-    after = [(h["source_id"], h["text"]) for h in await retrieve("crane repaired", **ask)]
+    after = [(h["source_id"], h["text"], _format_hit(h)["confidence"]) for h in await retrieve("crane repaired", **ask)]
     assert after == before and len(after) == 1
     await arc.close()
 
@@ -107,3 +107,36 @@ async def test_with_a_damaged_word_index_the_scope_and_the_score_still_hold(tmp_
     assert hits[0]["source_id"] == str(mine)
     assert (shown["confidence"], shown["score_kind"]) == (1.0, "bm25-rank")
     await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_with_a_damaged_word_index_a_part_of_a_word_is_no_word(tmp_path):
+    arc = await _store(tmp_path)
+    whole = await _post(arc, "the cat sleeps", "mine")
+    part = await _post(arc, "concatenate the lines", "mine")
+    arc._conn.execute("DROP TABLE archive_fts")
+    assert {r["id"]: r["score"] for r in await arc.search_fts("cat")} == {whole: 1.0, part: 0.0}
+    await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_matches_are_kept_when_the_score_cannot_be_worked_out(tmp_path, monkeypatch):
+    arc = await _store(tmp_path)
+    wanted = await _post(arc, "the harbour is quiet", "mine")
+
+    def broken(self, match, rows):
+        raise RuntimeError("no score")
+
+    monkeypatch.setattr(type(arc), "_add_word_scores", broken)
+    assert [r["id"] for r in await arc.search_fts("quiet absent")] == [wanted]
+    await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_a_store_that_takes_agents_by_position_only_still_answers():
+    class Own:
+        async def search_fts(self, query, agents=None, /, limit=20):
+            return [{"id": 1, "summary": "crane", "data_json": "{}", "timestamp": 1.0, "agent_name": "mine"}]
+
+    hits = await retrieve("crane", strategy="fast", sources={"archive": Own()}, limit=5, search_agents=["mine"])
+    assert len(hits) == 1

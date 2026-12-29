@@ -73,9 +73,10 @@ async def test_similarity_is_not_compared_with_the_share_of_words(tmp_path, stra
 @pytest.mark.asyncio
 @STRATEGIES
 async def test_a_vector_hit_whose_own_message_matched_is_first(tmp_path, strategy):
+    # Two rows match. The vector belongs to the second one, so it ties with the first.
     arc, ids = await _archive(tmp_path, "the harbour crane was repaired on monday", "the harbour is quiet")
-    got = await _ask(strategy, Vectors((9, "the harbour crane was repaired on monday", 0.2, ids[0])), arc)
-    assert got[0] == ("vector", "9")
+    got = await _ask(strategy, Vectors((9, "the harbour is quiet", 0.2, ids[1])), arc)
+    assert got == [("vector", "9"), ("archive", str(ids[0]))]
     await arc.close()
 
 

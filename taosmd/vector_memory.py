@@ -684,6 +684,9 @@ class _HiddenWords:
 
 
 #: ``store_meta`` key, set anew by a merge that rewrote the metadata of rows.
+#: Whoever rewrites ``archive_span_id`` or ``forget_after`` of an existing row must
+#: set it to a new value in the same transaction: :class:`_RowHides` reads the
+#: metadata of a row only once, and would go on with the old values.
 METADATA_CHANGED = "metadata_changed"
 
 
@@ -2774,7 +2777,8 @@ class VectorMemory:
         return self._read_hides().at(now)
 
     def visible_rows_from(self, archive_ids) -> list[tuple[int, int]]:
-        """``(row id, archive id)`` of every visible row made from these turns."""
+        """``(row id, archive id)`` of every row made from these turns that is not
+        hidden. One past its ``forget_after`` is in here: nothing has hidden it yet."""
         return self._read_hides().visible_from(archive_ids)
 
     def _read_hides(self) -> _RowHides:
