@@ -51,6 +51,25 @@ def _adapt_vector(results: list[dict]) -> list[dict]:
     return adapted
 
 
+def _weigh_vector(hits: list[dict], source: object) -> list[dict]:
+    """Drop vector hits below the model's minimum similarity, weigh the others.
+
+    ``strength`` goes from 0 at the minimum to 1 at the similarity real evidence
+    typically has; :func:`_rrf_merge` uses it for hits nothing else confirms.
+    A model without a known scale changes nothing.
+    """
+    scale = getattr(source, "similarity_scale", None)
+    scale = scale() if callable(scale) else None
+    if not isinstance(scale, tuple):
+        return hits
+    low, typical = scale
+    kept = [h for h in hits if h["source_score"] >= low]
+    for rank, hit in enumerate(kept):
+        hit["rank"] = rank
+        hit["strength"] = min(1.0, (hit["source_score"] - low) / (typical - low)) if typical > low else 1.0
+    return kept
+
+
 def _adapt_kg(results: list[dict]) -> list[dict]:
     """Adapt knowledge graph query results to the normalised format.
 
@@ -264,6 +283,8 @@ def _rrf_merge(
     an agent has is always first. So when archive word matches are present, a
     vector hit whose own archive row is not among them gets no intent boost, and
     of equal scores a hit found both ways comes first, a vector hit alone last.
+    Such a lone hit also counts only as much as its similarity says
+    (``strength``, see :func:`_weigh_vector`).
 
     Each input list contains normalised result dicts with "text", "source",
     "source_id", "rank", "source_score", and "metadata" fields.
@@ -291,6 +312,10 @@ def _rrf_merge(
         for result in ranked_list:
             key = f"{result['source']}:{result['source_id']}"
             score = 1.0 / (k + result["rank"])
+            if word_hits and result["source"] == "vector" and (
+                str(_user_metadata(result).get("archive_span_id")) not in word_hits
+            ):
+                score *= result.get("strength", 1.0)
             if intent_primary is not None and result["source"] == intent_primary:
                 lone = (
                     bool(word_hits)
@@ -439,7 +464,7 @@ async def _query_source(
                 project=project,
                 search_agents=search_agents,
             )
-            return _adapt_vector(raw)
+            return _weigh_vector(_adapt_vector(raw), source)
         elif name == "kg":
             words = [w for w in query.split() if len(w) > 2]
             kg_results: list[dict] = []
