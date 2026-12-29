@@ -263,7 +263,7 @@ def _rrf_merge(
     A place in a list says nothing about how good the hit is: the only vector
     an agent has is always first. So when archive word matches are present, a
     vector hit whose own archive row did not match gets no intent boost, and
-    equal scores are settled by ``source_score``.
+    of equal scores a hit found both ways comes first, a vector hit alone last.
 
     Each input list contains normalised result dicts with "text", "source",
     "source_id", "rank", "source_score", and "metadata" fields.
