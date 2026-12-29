@@ -1042,6 +1042,13 @@ async def ingest_folder(
             else:
                 store.set_status(collection_id, "ready", last_indexed=now)
             return stats
+        except asyncio.CancelledError:
+            # Left as "indexing", every later start would be refused.
+            store.set_status(
+                collection_id, "error",
+                error="the index was stopped before it was done; index again",
+            )
+            raise
         except Exception as exc:
             store.set_status(collection_id, "error", error=f"{type(exc).__name__}: {exc}")
             raise

@@ -732,3 +732,34 @@ def test_ingest_folder_markdown_extension_front_matter(data_dir, source_dir):
     assert md["doc_id"] == "doc-md-ext"
     assert md["version"] == 1
     assert md["review_by"] == "2025-01-01"
+
+
+def test_an_interrupted_index_can_be_started_again(data_dir, source_dir, monkeypatch):
+    """The server stops in the middle of an index: the collection must not stay
+    ``indexing``, because a new start is refused as long as it is."""
+    import threading
+
+    from taosmd import service
+    from taosmd.http_server import _ServiceLoop
+
+    _patch_embedder(data_dir)
+    store, col = _make_collection(data_dir, source_dir)
+    reached = threading.Event()
+
+    async def wait_for_ever(*args, **kwargs):
+        reached.set()
+        await asyncio.Event().wait()
+
+    loop = _ServiceLoop()
+    with monkeypatch.context() as m:
+        m.setattr(taosmd_api, "ingest_batch", wait_for_ever)
+        loop.run(service.collections_index_start(col["id"], data_dir=data_dir))
+        loop.spawn(service.collections_index_background(col["id"], data_dir=data_dir))
+        assert reached.wait(10)
+        loop.close()
+    after = store.get(col["id"])
+    assert after["status"] == "error"
+    assert "index again" in str(after)
+    again = asyncio.run(service.collections_index_start(col["id"], data_dir=data_dir))
+    assert again["status"] == "indexing"
+    store.close()
