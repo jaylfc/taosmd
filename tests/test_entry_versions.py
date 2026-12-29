@@ -179,6 +179,7 @@ async def test_the_same_entry_in_a_second_project_is_saved_too(box):
 
 @pytest.mark.asyncio
 async def test_one_version_sent_twice_at_once_is_saved_once(box):
+    await box.stores()  # opened first: only the sending is tested here
     # Text with a secret makes the archive wait before it writes.
     item = entry(f"{RED}, password = hunter2hunter2, key AKIAIOSFODNN7EXAMPLE", 1)
     results = await asyncio.gather(*(box.send(item) for _ in range(4)))
