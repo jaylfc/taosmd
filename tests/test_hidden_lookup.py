@@ -9,6 +9,7 @@ import pytest
 from taosmd import api
 from taosmd.archive import ArchiveStore, _EntryRows, entry_app_id
 from taosmd.vector_memory import METADATA_CHANGED, VectorMemory
+from tests.test_hidden_not_found_by_words import words_as_vectors  # noqa: F401 - autouse fixture
 
 
 def _fresh(path, now):
@@ -147,3 +148,28 @@ async def test_a_search_after_the_first_reads_no_metadata_again(tmp_path):
         stores["vector"].hidden_archive_ids()
         stores["archive"].outdated_entries()
     assert {s for s in seen} == {"PRAGMA data_version"}
+
+
+@pytest.mark.asyncio
+async def test_a_caller_cannot_change_what_is_kept(tmp_path):
+    arc = ArchiveStore(str(tmp_path / "archive"), str(tmp_path / "i.db"))
+    await arc.init()
+    with pytest.raises(TypeError):
+        arc.outdated_entries()[1] = 2
+    await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_a_new_version_never_hides_a_row_of_another_agent(tmp_path):
+    def item(v):
+        return {"id": f"p#k@{v}", "text": f"crane {v}",
+                "metadata": {"source_path": "p", "entry_key": "k", "version": v}}
+
+    await api.ingest_batch([item(1)], agent="a", data_dir=str(tmp_path))
+    vmem = (await api._ensure_stores(str(tmp_path)))["vector"]
+    span = vmem.rows_of("a", "TRUE")[0]["span"]
+    # A row that names the archive entry of agent a but belongs to agent b.
+    await vmem.add("a note of b", metadata={"agent": "b", "archive_span_id": span})
+    await api.ingest_batch([item(2)], agent="a", data_dir=str(tmp_path))
+    assert [r["hidden"] for r in vmem.rows_of("a", "TRUE")] == [True, False]
+    assert [r["hidden"] for r in vmem.rows_of("b", "TRUE")] == [False]
