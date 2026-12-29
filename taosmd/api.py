@@ -865,6 +865,51 @@ def _turn_meta(
     return meta
 
 
+def _entry_app_id(item: dict, project: str | None, where: str) -> str | None:
+    """The archive ``app_id`` of an item that is one version of an entry, else None.
+
+    An item is one when its metadata has an ``entry_key``. Raises ValueError when
+    another field it then needs is missing or wrong; nothing is guessed.
+    """
+    meta = item.get("metadata") or {}
+    if "entry_key" not in meta:
+        return None
+    from .archive import entry_app_id  # noqa: PLC0415
+
+    for field in ("entry_key", "source_path"):
+        if not isinstance(meta.get(field), str) or not meta[field].strip():
+            raise ValueError(f"{where}.metadata.{field} (non-empty string) is required for an entry")
+    version = meta.get("version")
+    if type(version) is not int or not 0 <= version < 2**53:
+        raise ValueError(f"{where}.metadata.version (whole number, 0 to 2**53 - 1) is required for an entry")
+    if not isinstance(meta.get("removed", False), bool):
+        raise ValueError(f"{where}.metadata.removed must be true or false")
+    if item.get("id") != f"{meta['source_path']}#{meta['entry_key']}@{version}":
+        raise ValueError(f"{where}.id must be '<source_path>#<entry_key>@<version>' for an entry")
+    return entry_app_id(project, meta["source_path"], meta["entry_key"])
+
+
+async def _settle_entries(stores: dict, agent: str, app_ids=(None,)) -> None:
+    """Hide the vector rows of older versions and of removed entries.
+
+    Worked out from the archive, so the order in which versions arrive does not
+    matter and a run that was cut short is made good by the next one.
+    """
+    from .vector_memory import NEWER_VERSION  # noqa: PLC0415
+
+    vmem = stores["vector"]
+    outdated: dict[int, int] = {}
+    for app_id in app_ids:
+        outdated.update(stores["archive"].outdated_entries(agent, app_id))
+    if not outdated:
+        return
+    for row_id, span in vmem.visible_rows_from(outdated):
+        await vmem.supersede(
+            row_id, agent=agent, reason=NEWER_VERSION,
+            ref=f"archive:{outdated[span]}", caller="entries",
+        )
+
+
 def _may_add_vector(vmem, agent: str, data: dict) -> bool:
     """Whether a retry may add the vector of an archived turn that has none.
 
@@ -1170,6 +1215,15 @@ async def ingest_batch(
         project: Optional project fingerprint, as in :func:`ingest`.
         data_dir: Optional taosmd data dir (see :func:`ingest`).
 
+    **Entries with versions.** An item whose metadata has an ``entry_key`` is one
+    version of an entry (a decision, a note, a to-do line). It then needs
+    ``source_path`` and ``version`` (a whole number that grows with every
+    change) in its metadata, and its ``id`` must be
+    ``<source_path>#<entry_key>@<version>``. Search shows only the newest
+    version for this agent, project, path and key, in whatever order they
+    arrive, and none when the newest has ``"removed": true``. Every version is
+    kept in the archive. A version sent again changes nothing.
+
     Returns:
         ``{"ingested": int, "skipped": int, "agent": str, "data_dir": str}``.
         ``ingested`` counts items that were archived AND indexed (non-empty,
@@ -1206,6 +1260,7 @@ async def ingest_batch(
             raise ValueError(f"items[{i}].id must be a string when provided")
         if item.get("metadata") is not None and not isinstance(item["metadata"], dict):
             raise ValueError(f"items[{i}].metadata must be an object when provided")
+    entry_ids = [_entry_app_id(item, project, f"items[{i}]") for i, item in enumerate(items)]
 
     stores = await _ensure_stores(data_dir)
 
@@ -1221,12 +1276,17 @@ async def ingest_batch(
     vector_failures = 0
     claims_step = _ClaimsStep(stores, agent, "ingest_batch")
     since = _rows_from_now(stores["vector"], agent)
-    for item in items:
+    for item, entry_id in zip(items, entry_ids):
         raw_text = item["text"]
         sid = item.get("id")
 
         earlier = None
-        if sid and sid not in seen:
+        if entry_id and sid not in seen:
+            earlier = stores["archive"].entry_version(agent, entry_id, item["metadata"]["version"])
+            if earlier and earlier["id"] in stores["vector"].archived_rows(agent, fresh=True):
+                skipped += 1  # known, and hidden by a newer version or a person
+                continue
+        elif sid and sid not in seen:
             if archived is None:
                 archived = _archived_without_vector(
                     stores["archive"], stores["vector"], agent
@@ -1250,6 +1310,7 @@ async def ingest_batch(
                 "conversation",
                 {"content": raw_text, "metadata": user_md},
                 agent_name=agent,
+                app_id=entry_id,
                 summary=safe_summary(raw_text, 80),
                 project=project,
             )
@@ -1308,6 +1369,8 @@ async def ingest_batch(
             seen.add(sid)
         ingested += 1
 
+    if any(entry_ids):
+        await _settle_entries(stores, agent, sorted({e for e in entry_ids if e}))
     await claims_step.restore_pending()
     if ingested:
         update_stats(agent, last_ingest_at=int(time.time()), data_dir=data_dir)
@@ -2669,6 +2732,8 @@ async def reconcile(*, agent: str, data_dir=None, repair: bool = True) -> dict:
             if new_id != -1 and new_id not in hides.added:
                 readded += 1
 
+        await _settle_entries(stores, agent)
+
     added_hidden = len(hides.added) if hides else 0
     vector_total = sum(vector_counter.values())
     all_added = readded + added_hidden == total_missing and not unsure
@@ -2963,6 +3028,7 @@ async def reindex(*, agent: str, data_dir=None, check: bool = False) -> dict:
         elif new_id not in hides.added:
             readded += 1
 
+    await _settle_entries(stores, agent)
     if failed:  # the rebuild stays unfinished, whoever began the last one
         last = vmem.reindex_needed(agent)
         overtaken = last["unfinished"] and last["attempt"] != attempt

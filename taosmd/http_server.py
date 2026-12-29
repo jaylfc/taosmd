@@ -155,6 +155,7 @@ Endpoints
                             ``blocks``: optional list of arbitrary objects (no schema validation); when present, ``body`` must be non-empty
                             ``kind``: optional chat|alarm|ack|digest|receipt|review|system (default chat); ``intent``: optional request|inform|done (default request), stating whether the message asks for an answer, only informs, or reports finished work
 ``GET  /a2a/messages``     ``?thread=&since=&limit=&fields=&format=``  -> ``{"messages": [...]}`` (``fields=id,sender,body`` projects keys; ``format=ndjson`` emits one message per line; ``since`` is an epoch timestamp in seconds, not a message id; values below 1e9 return 400)
+``GET  /a2a/search``       ``?q=&limit=&thread=&sender=&since=``      -> ``{"messages": [...], "notice"}`` word search over the messages the caller may read, best match first; each message has the feed shape plus ``source``, ``confidence``, ``score_kind``; ``limit`` is 1 to 50, default 5
 ``GET  /a2a/mentions``    ``?since=&limit=&reader=``                  -> ``{"messages": [...]}`` (requires registry auth; ``reader`` is derived from the verified token ``sub``, or supplied as a query parameter when no verifier is configured)
 ``GET  /a2a/inbox``       ``?consumer=&limit=&include_kinds=&exclude_acked_by=&exclude_intents=``         -> ``{"messages": [...]}`` (``consumer`` is derived from the verified token ``sub`` when registry auth is configured; otherwise required as a query parameter; ``exclude_acked_by`` omits messages whose ``acked_by`` list contains the named principal; ``exclude_intents`` omits messages whose ``intent`` is one of the comma-separated values)
 ``POST /a2a/inbox/advance`` ``{"to_id": int}``                           -> ``{"ok": true}`` (principal derived from the verified token ``sub``)
@@ -1751,6 +1752,8 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                     self._handle_a2a_members(query)
                 elif method == "GET" and path == "/a2a/messages":
                     self._handle_a2a_messages(query)
+                elif method == "GET" and path == "/a2a/search":
+                    self._handle_a2a_search(query)
                 elif method == "GET" and path == "/a2a/mentions":
                     self._handle_a2a_mentions(query)
                 elif method == "GET" and path == "/a2a/inbox":
@@ -3192,6 +3195,49 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
                 self.wfile.write(body)
                 return
             self._send_json(200, {"messages": messages})
+
+        def _handle_a2a_search(self, qs: dict) -> None:
+            _validate_a2a_params(
+                qs, frozenset({"q", "limit", "thread", "sender", "since"}), self._raw_qs
+            )
+            query = (qs.get("q") or [""])[0]
+            if not query.strip():
+                raise _BadRequest("'q' (non-empty string) is required")
+            if len(query) > 1000:
+                raise _BadRequest("'q' must have at most 1000 characters")
+            try:
+                limit = int((qs.get("limit") or [5])[0])
+            except (TypeError, ValueError) as exc:
+                raise _BadRequest("'limit' must be an integer") from exc
+            if not 1 <= limit <= 50:
+                raise _BadRequest("'limit' must be between 1 and 50")
+            since = _parse_since((qs.get("since") or [None])[0])
+            aliases = self._channel_aliases()
+            acl_map: dict = {}
+            membership_map: dict = {}
+            thread = (qs.get("thread") or [None])[0]
+            # A thread the caller may not read is left out of the search itself,
+            # so its messages neither show nor use up the limit. Worked out once,
+            # with the same check as every read: one request is one search.
+            names = runner.run(service._a2a_thread_names(thread=thread, data_dir=data_dir))
+            readable = self._filter_readable(
+                [{"thread": name} for name in names], acl_map, aliases, membership_map
+            )
+            closed = set(names) - {row["thread"] for row in readable}
+            found = runner.run(
+                service.a2a_search(
+                    query,
+                    limit=limit,
+                    thread=thread,
+                    sender=(qs.get("sender") or [None])[0],
+                    since=since,
+                    closed_threads=closed,
+                    data_dir=data_dir,
+                )
+            )
+            # Last check, for a thread that appeared in between. It only drops.
+            readable = self._filter_readable(found, acl_map, aliases, membership_map)
+            self._send_json(200, {"messages": readable, "notice": service.A2A_SEARCH_NOTICE})
 
         def _handle_a2a_mentions(self, qs: dict) -> None:
             _validate_a2a_params(
@@ -5100,7 +5146,7 @@ def serve(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT, data_dir=None) -> 
         "Endpoints: GET /health, GET /version, POST /ingest, POST /ingest/batch, GET|POST /search, POST /answer-context, "
         "GET /projects, GET /shelves, "
         "GET /pending, POST /pending/resolve, "
-        "POST /a2a/send, GET /a2a/messages, GET /a2a/mentions, GET /a2a/stream, "
+        "POST /a2a/send, GET /a2a/messages, GET /a2a/search, GET /a2a/mentions, GET /a2a/stream, "
         "GET /a2a/channels, GET /a2a/members, "
         "POST /tasks, GET /tasks, GET /tasks/ready, GET /tasks/prime, "
         "GET /tasks/edges, "
