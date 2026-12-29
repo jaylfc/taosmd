@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 from pathlib import Path
+
+import pytest
 
 
 from taosmd.session_catalog import SessionCatalog
@@ -160,6 +163,77 @@ class TestSplitter:
         assert len(sessions) == 2, (
             f"Expected 2 sessions after two runs, got {len(sessions)}"
         )
+
+    def _forced_split_keeps_the_day(self, cat):
+        """A forced split that cannot be done leaves the day as it was, also after a restart."""
+        before = _run(cat.lookup_date("2025-04-13"))
+        assert len(before) == 2
+        files = {s["split_file"]: Path(s["split_file"]).read_bytes() for s in before}
+        try:
+            result = cat.split_day("2025-04-13", force=True)
+        except OSError:
+            result = None
+        _run(cat.close())
+
+        again = _make_catalog(self.tmp)
+        _run(again.init())
+        after = _run(again.lookup_date("2025-04-13"))
+        found = _run(again.search_topic("reviewing"))
+        _run(again.close())
+        assert after == before
+        assert len(found) == 1
+        # the files the kept entries point to are the old ones too, and nothing half-written lies beside them
+        assert {str(f): f.read_bytes() for f in (self.tmp / "sessions").rglob("*") if f.is_file()} == files
+        return result
+
+    def _grow_first_session(self):
+        """The archive gained an event since the day was sorted, so a new split writes other bytes."""
+        events = _make_five_events()
+        events.insert(3, _make_event(BASE_TS + 12 * 60, "one more thing"))
+        _write_archive(self.tmp / "archive", events)
+
+    def test_forced_split_without_an_archive_file_keeps_the_day(self):
+        cat = self._catalog_with_events()
+        cat.split_day("2025-04-13")
+        (self.tmp / "archive" / "2025" / "04" / "13.jsonl").rename(self.tmp / "moved.jsonl")
+        result = self._forced_split_keeps_the_day(cat)
+        assert result["error"] == "no archive file"
+
+    def test_forced_split_of_an_empty_archive_file_keeps_the_day(self):
+        cat = self._catalog_with_events()
+        cat.split_day("2025-04-13")
+        (self.tmp / "archive" / "2025" / "04" / "13.jsonl").write_text("")
+        result = self._forced_split_keeps_the_day(cat)
+        assert result["error"] == "empty archive"
+
+    @pytest.mark.parametrize("name,content", [
+        ("13.jsonl", b'{"timestamp": 1744531200, "summary": "\xff\xfe"}\n'),
+        ("13.jsonl.gz", gzip.compress(b'{"timestamp": 1744531200}\n' * 500)[:-20]),
+        ("13.jsonl.gz", b"this is not gzip"),
+    ])
+    def test_forced_split_of_an_unreadable_archive_keeps_the_day(self, name, content):
+        cat = self._catalog_with_events()
+        cat.split_day("2025-04-13")
+        day = self.tmp / "archive" / "2025" / "04"
+        (day / "13.jsonl").unlink()
+        (day / name).write_bytes(content)
+        result = self._forced_split_keeps_the_day(cat)
+        assert result["error"].startswith("unreadable archive")
+
+    def test_forced_split_that_fails_halfway_keeps_the_day(self, monkeypatch):
+        """The second session's file cannot be written: the first one's new row must not stay either."""
+        cat = self._catalog_with_events()
+        cat.split_day("2025-04-13")
+        self._grow_first_session()
+        real_open = open
+
+        def full_disk(path, *args, **kwargs):
+            if "session-002" in str(path):
+                raise OSError(28, "No space left on device")
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr("taosmd.session_catalog.open", full_disk, raising=False)
+        assert self._forced_split_keeps_the_day(cat) is None
 
 
 class TestEnricher:

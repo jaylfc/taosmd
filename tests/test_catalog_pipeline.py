@@ -110,6 +110,36 @@ class TestPipelineIndexDay:
         assert result["enrich"]["enriched"] == 2, (
             f"Expected 2 enriched sessions, got {result['enrich']['enriched']}"
         )
+
+    def test_a_forced_split_that_cannot_be_done_stops_there(self, monkeypatch):
+        """Without the archive the day keeps its sessions, and no later stage rewrites them."""
+        pipeline = _make_pipeline(self.tmp)
+        archive = _write_archive(self.tmp / "archive", _make_three_events())
+        enriched = []
+
+        async def best():
+            return 2, "ollama:some-model"
+
+        async def enrich(**kwargs):
+            enriched.append(kwargs["session_id"])
+
+        async def run():
+            await pipeline.init()
+            await pipeline.index_day("2025-04-13", skip_crystallize=True)
+            before = await pipeline.catalog.lookup_date("2025-04-13")
+            archive.rename(self.tmp / "moved.jsonl")
+            monkeypatch.setattr(pipeline, "detect_best_tier", best)
+            monkeypatch.setattr(pipeline.catalog, "enrich_session", enrich)
+            result = await pipeline.index_day("2025-04-13", force=True)
+            after = await pipeline.catalog.lookup_date("2025-04-13")
+            await pipeline.close()
+            return before, result, after
+
+        before, result, after = _run(run())
+        assert result["split"]["error"] == "no archive file"
+        assert enriched == []
+        assert len(before) == 2 and after == before
+        assert result["enrich"]["enriched"] == 0 and result["enrich"]["errors"] == []
         assert "total_time" in result
 
 
