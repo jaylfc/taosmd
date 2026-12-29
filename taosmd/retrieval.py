@@ -293,7 +293,7 @@ def _rrf_merge(
             score = 1.0 / (k + result["rank"])
             if intent_primary is not None and result["source"] == intent_primary:
                 lone = (
-                    word_hits
+                    bool(word_hits)
                     and result["source"] == "vector"
                     and str(_user_metadata(result).get("archive_span_id")) not in word_hits
                 )
