@@ -241,6 +241,12 @@ class CatalogPipeline:
         # --- Stage 1: Split ---
         split_result = self.catalog.split_day(date, force=force)
         result["split"] = split_result
+        if split_result.get("error"):
+            # The day keeps what it had: the later stages must not rewrite it.
+            result["intake_classify"] = {"count": 0, "results": [], "errors": []}
+            result["enrich"] = {"enriched": 0, "tier": None, "model": None, "errors": []}
+            result["total_time"] = round(time.time() - t0, 3)
+            return result
 
         tier, model = await self.detect_best_tier()
         # The memory model is a system-wide setting. When configured it

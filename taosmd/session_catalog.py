@@ -20,9 +20,12 @@ from __future__ import annotations
 import gzip
 import json
 import logging
+import os
 import re
 import sqlite3
 import time
+import zlib
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -130,6 +133,17 @@ def _format_time(ts: float) -> str:
 def _format_date(ts: float) -> str:
     """Format a unix timestamp as YYYY-MM-DD."""
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+@contextmanager
+def _removed_on_failure(written: list[tuple[Path, Path]]):
+    """Take the half-written files away again when the block stops with an error."""
+    try:
+        yield
+    except BaseException:
+        for part_path, _ in written:
+            part_path.unlink(missing_ok=True)
+        raise
 
 
 class SessionCatalog:
@@ -254,7 +268,11 @@ class SessionCatalog:
         if not archive_file:
             return {"date": date, "sessions_created": 0, "error": "no archive file"}
 
-        events = self._read_archive_file(archive_file)
+        try:
+            events = self._read_archive_file(archive_file)
+        except (OSError, EOFError, UnicodeDecodeError, zlib.error) as exc:
+            logger.warning("Archive of %s cannot be read: %s", date, exc)
+            return {"date": date, "sessions_created": 0, "error": f"unreadable archive ({type(exc).__name__})"}
         if not events:
             return {"date": date, "sessions_created": 0, "error": "empty archive"}
 
@@ -263,7 +281,9 @@ class SessionCatalog:
 
         # One transaction, begun only when the archive has been read: a split that
         # cannot be done, or stops halfway, leaves the day's entries as they were.
-        with self._conn:
+        # The files are written beside the old ones and take their names last.
+        written: list[tuple[Path, Path]] = []
+        with _removed_on_failure(written), self._conn:
             # Delete any existing entries for this date (idempotency)
             existing_ids = [
                 r["id"] for r in self._conn.execute(
@@ -310,7 +330,9 @@ class SessionCatalog:
                 split_path = split_dir / split_filename
 
                 # Write the split file (strip internal _line_num / _file tags)
-                with open(split_path, "w", encoding="utf-8") as sf:
+                part_path = split_path.with_name(split_filename + ".part")
+                written.append((part_path, split_path))
+                with open(part_path, "w", encoding="utf-8") as sf:
                     for e in group:
                         clean = {k: v for k, v in e.items() if not k.startswith("_")}
                         sf.write(json.dumps(clean) + "\n")
@@ -354,6 +376,8 @@ class SessionCatalog:
                    ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
                 (date,),
             )
+            for part_path, split_path in written:
+                os.replace(part_path, split_path)
 
         return {
             "date": date,
