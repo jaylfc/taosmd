@@ -52,9 +52,29 @@ async def test_a_lone_unrelated_vector_hit_is_not_first(tmp_path, strategy):
 
 @pytest.mark.asyncio
 @STRATEGIES
-async def test_a_close_vector_hit_stays_first_without_a_shared_word(tmp_path, strategy):
-    arc, _ = await _archive(tmp_path, "the harbour is quiet")
+async def test_a_close_vector_hit_stays_near_the_top_without_a_shared_word(tmp_path, strategy):
+    arc, _ = await _archive(tmp_path, "the harbour is quiet", "harbour lights are on", "a crane")
     got = await _ask(strategy, Vectors((9, "lifting gear works again since monday", 0.71, None)), arc)
+    assert ("vector", "9") in got[:2]
+    await arc.close()
+
+
+@pytest.mark.asyncio
+@STRATEGIES
+async def test_similarity_is_not_compared_with_the_share_of_words(tmp_path, strategy):
+    # One of six words matches: a share of 0.17 to 0.25, below the similarity of 0.4.
+    arc, ids = await _archive(tmp_path, "the harbour is quiet")
+    got = await _ask(strategy, Vectors((9, "a rule about lunch", 0.4, None)), arc,
+                     query="when was the old harbour crane engine repaired")
+    assert got == [("archive", str(ids[0])), ("vector", "9")]
+    await arc.close()
+
+
+@pytest.mark.asyncio
+@STRATEGIES
+async def test_a_vector_hit_whose_own_message_matched_is_first(tmp_path, strategy):
+    arc, ids = await _archive(tmp_path, "the harbour crane was repaired on monday", "the harbour is quiet")
+    got = await _ask(strategy, Vectors((9, "the harbour crane was repaired on monday", 0.2, ids[0])), arc)
     assert got[0] == ("vector", "9")
     await arc.close()
 

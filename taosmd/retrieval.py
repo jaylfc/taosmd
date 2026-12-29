@@ -281,7 +281,7 @@ def _rrf_merge(
     """
     rrf_scores: dict[str, float] = {}
     result_by_key: dict[str, dict] = {}
-    # Ids of the archive rows that matched the words of the question.
+    # Ids of the archive rows found by the word search.
     word_hits = {
         str(r["source_id"])
         for ranked_list in ranked_lists for r in ranked_list if r["source"] == "archive"
@@ -310,9 +310,15 @@ def _rrf_merge(
         merged.append(entry)
 
     # Equal scores are common (first of one list against first of another).
-    # Only with word matches is there a second measure to settle them.
+    # Similarity and the share of matched words are different measures, so they
+    # are never compared: a hit found both ways goes first, a vector hit alone last.
     if word_hits:
-        merged.sort(key=lambda x: (x["rrf_score"], x["source_score"] or 0.0), reverse=True)
+        def evidence(x: dict) -> int:
+            if x["source"] != "vector":
+                return 1
+            return 2 if str(_user_metadata(x).get("archive_span_id")) in word_hits else 0
+
+        merged.sort(key=lambda x: (x["rrf_score"], evidence(x)), reverse=True)
     else:
         merged.sort(key=lambda x: x["rrf_score"], reverse=True)
     logger.debug("_rrf_merge: %d results from %d lists", len(merged), len(ranked_lists))
