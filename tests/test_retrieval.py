@@ -1198,9 +1198,9 @@ def test_end_to_end_archive_span_dedup_and_confidence(tmp_path, monkeypatch):
     assert len(span_ids) == 2
     # No archive hit repeats a vector hit's span.
     assert not [h for h in archive_hits if str(h["metadata"]["id"]) in span_ids]
-    # The archive-only row survives, with full text and a null score.
+    # The archive-only row survives, with full text and its word score.
     extra = [h for h in archive_hits if str(h["metadata"]["id"]) == str(extra_id)]
     assert len(extra) == 1
     assert extra[0]["text"] == extra_text
-    assert extra[0]["confidence"] == 0.0
-    assert extra[0]["score_kind"] == "none"
+    assert extra[0]["confidence"] == 1.0
+    assert extra[0]["score_kind"] == "bm25-rank"
