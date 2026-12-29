@@ -27,6 +27,13 @@ Usage::
 
     python3 benchmarks/collections_eval.py [--mode auto|semantic|lexical]
         [--docs-dir docs] [--k 5] [--questions benchmarks/data/...json]
+
+Source code (kind ``codebase``, documents and code of the whole repo in one
+collection). ``--part tuning`` is for choosing settings; ``held-out`` is scored
+once, when nothing is changed any more::
+
+    python3 benchmarks/collections_eval.py --kind codebase --docs-dir .
+        --questions benchmarks/data/code_eval_questions.json --part tuning
 """
 from __future__ import annotations
 
@@ -36,6 +43,7 @@ import json
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -50,12 +58,14 @@ async def _hash_embed(text: str, task: str = "search_document") -> list[float]:
     return [((h >> (i * 4)) & 0xFF) / 255.0 for i in range(8)]
 
 
-async def run(docs_dir: Path, questions_path: Path, mode: str, k: int) -> int:
+async def run(
+    docs_dir: Path, questions_path: Path, mode: str, k: int, kind: str = "docs", part: str = "all"
+) -> int:
     from taosmd import api, config
     from taosmd.collections import CollectionStore, ingest_folder
 
     spec = json.loads(questions_path.read_text())
-    questions = spec["questions"]
+    questions = [q for q in spec["questions"] if part == "all" or q.get("part") == part]
 
     with tempfile.TemporaryDirectory(prefix="taosmd-collections-eval-") as tmp:
         data_dir = str(Path(tmp) / "data")
@@ -75,7 +85,7 @@ async def run(docs_dir: Path, questions_path: Path, mode: str, k: int) -> int:
         search_opts = {"mode": "bm25"} if mode == "lexical" else {}
 
         store = CollectionStore(data_dir)
-        col = store.create(name="repo-docs", kind="docs", source_path=str(docs_dir))
+        col = store.create(name="repo-docs", kind=kind, source_path=str(docs_dir))
         store.grant(col["id"], AGENT)
 
         t0 = time.time()
@@ -90,6 +100,7 @@ async def run(docs_dir: Path, questions_path: Path, mode: str, k: int) -> int:
             return 2
 
         hits_n = 0
+        by_class: Counter = Counter()
         for q in questions:
             results = await api.search(
                 q["question"], agent=AGENT, limit=k,
@@ -99,10 +110,13 @@ async def run(docs_dir: Path, questions_path: Path, mode: str, k: int) -> int:
             got_files = [h["metadata"].get("file_path") for h in results]
             hit = any(f in q["answer_files"] for f in got_files)
             hits_n += hit
+            by_class[q.get("class")] += hit
             mark = "HIT " if hit else "MISS"
             print(f"  [{mark}] {q['question'][:70]:<70} -> {got_files[:3]}")
 
         recall = hits_n / len(questions)
+        for cls in sorted({q["class"] for q in questions if "class" in q}):
+            print(f"  {cls}: {by_class[cls]}/{sum(q.get('class') == cls for q in questions)}")
         print(f"\nmode={mode}  file-level Recall@{k}: {hits_n}/{len(questions)} = {recall:.3f}")
         if mode == "lexical":
             print("note: lexical fallback smoke. The pre-registered kill bar "
@@ -118,10 +132,12 @@ def main() -> int:
     p.add_argument("--questions",
                    default=str(REPO_ROOT / "benchmarks" / "data" / "collections_eval_questions.json"))
     p.add_argument("--mode", choices=["auto", "semantic", "lexical"], default="auto")
+    p.add_argument("--kind", choices=["docs", "codebase", "mixed"], default="docs")
+    p.add_argument("--part", choices=["all", "tuning", "held-out"], default="all")
     p.add_argument("--k", type=int, default=5)
     args = p.parse_args()
     return asyncio.run(run(Path(args.docs_dir).resolve(),
-                           Path(args.questions), args.mode, args.k))
+                           Path(args.questions), args.mode, args.k, args.kind, args.part))
 
 
 if __name__ == "__main__":

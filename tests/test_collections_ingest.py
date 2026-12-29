@@ -13,6 +13,7 @@ import hashlib
 import asyncio
 import json
 import os
+import time
 
 import pytest
 
@@ -763,3 +764,31 @@ def test_an_interrupted_index_can_be_started_again(data_dir, source_dir, monkeyp
     again = asyncio.run(service.collections_index_start(col["id"], data_dir=data_dir))
     assert again["status"] == "indexing"
     store.close()
+
+
+def test_a_run_lets_other_calls_through(data_dir, source_dir):
+    """The embedder blocks the event loop; a run must give it back after each chunk,
+    or the whole server stands still until the folder is done."""
+    for i in range(40):
+        (source_dir / f"page{i}.md").write_text(f"# Page {i}\n\nText number {i}.")
+
+    async def slow_embed(text, task="search_document"):
+        time.sleep(0.02)
+        return [1.0, float(len(text)), 0.5]
+
+    async def go():
+        stores = await taosmd_api._ensure_stores(data_dir)
+        stores["vector"].embed = slow_embed
+        store = CollectionStore(data_dir)
+        cid = store.create(name="d", kind="docs", source_path=str(source_dir))["id"]
+        store.close()
+        task = asyncio.create_task(ingest_folder(cid, data_dir=data_dir))
+        longest = 0.0
+        while not task.done():
+            start = time.monotonic()
+            await asyncio.sleep(0)
+            longest = max(longest, time.monotonic() - start)
+        assert (await task)["files_indexed"] == 44
+        return longest
+
+    assert asyncio.run(go()) < 0.4  # all 44 in one go: 0.9 s and more

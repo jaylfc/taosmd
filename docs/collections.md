@@ -3,11 +3,10 @@
 A collection is a named container of content indexed from one folder. Point
 it at a repo's `docs/` (or any documentation folder inside an allowed root),
 index it, grant agents access, and they can query it alongside their
-conversation memory. Phase 1 indexes docs-shaped files (md, txt, markdown,
+conversation memory. Every kind indexes docs-shaped files (md, txt, markdown,
 rst, plus anything another registered loader claims, such as `*.chat.json`).
-The `codebase` and `mixed` kinds are accepted when you create a collection,
-but they index the same docs-shaped files today; code-aware indexing is
-listed under Planned at the end of this page.
+The `codebase` and `mixed` kinds also index source code, see
+[Source code](#source-code).
 
 ## Enable the feature (off by default)
 
@@ -72,6 +71,54 @@ Stopping the server ends a running index: the status is then `error` with the
 text "index again", and the collection can be indexed again.
 A server that is killed cannot do this and leaves the status `indexing`.
 
+## Source code
+
+```bash
+taosmd collections create --name "my app" --kind codebase --source /srv/repos/my-app
+taosmd collections index col-ab12cd34ef56
+taosmd collections grant col-ab12cd34ef56 my-agent
+```
+
+Code is found by its exact names, which the search for messages and documents
+cannot do: there `SHOT_LIMIT` and `SHOT_LIMITS_OLD` are the same word. Ask for a
+name (`SHOT_LIMIT`, `makeStreamKey`, `--list-hidden`, `os.path.join`), for a part
+of one (`StreamKey`) or in plain words ("which key is a stream stored under?").
+
+- **Files:** Python, shell, PowerShell, JavaScript, TypeScript, Vue, Svelte, CSS,
+  HTML, Go, Rust, C, C++, Java, Kotlin, Swift, Ruby, PHP, Lua, SQL, TOML, YAML,
+  `Dockerfile` and `Makefile`, by file name. JSON and scripts without an extension
+  are not read. A file with a line above 5000 characters counts as generated and is
+  left out (`skipped_generated`), as are `*.min.js` and `*.min.css`.
+- **Secrets** are replaced with `[REDACTED:...]` before anything is stored. The
+  filter knows common token formats, not every password: do not index a folder that
+  holds credentials.
+- **Hits** have `source: "code"` and carry `file_path`, `line_start`, `line_end`,
+  `symbol` (the first name defined there), `symbols`, `language` and `exact_name` (true
+  when the piece holds every code name in the query) in their metadata. The text is
+  the piece of the file, unchanged except for secrets.
+- **Long queries:** only the first 64 words are used to look for code.
+- **Order with `collections_only: true`:** documents and code take turns, because their
+  scores are different measures. Code goes first when its best hit has `exact_name`.
+- **Order next to conversation memory:** a clear code name (`a_b`, `--a`, `a::b`, `a()`,
+  or a name that is defined in the hit) puts code first. For any other question the
+  best memory keeps the first place, and from the second place on code goes before a
+  memory only when it holds more of the question's words.
+- At most two pieces of one file come back, and tests rank lower unless the query says
+  "test".
+- **For a question about code, search the collection alone** (`collections_only: true`).
+  Naming a collection next to conversation memory lets its documents compete with the
+  memories for the same places.
+- **Storage:** `code-index.db` in the data dir. Code is not embedded, makes no claims
+  and no facts, and adds nothing to the archive. The older versions of a file stay in
+  `code-index.db`, marked and not searched. To destroy them, stop the server and delete
+  that file; the next index run reads the code as it is then.
+- **During a run** a search finds the code as it was before the run; all of it
+  changes in one step at the end. Documents change file by file, so for a moment the
+  old and the new version of one can both come up.
+- A renamed file is a deleted one plus a new one.
+
+To see whether a server has this, look for `code-search.v1` in `GET /version`.
+
 ## Response shapes
 
 Every collection endpoint wraps its payload in an envelope. Read the inner
@@ -112,11 +159,14 @@ files_unchanged    files skipped because their content hash matched
 files_deleted      previously-indexed files no longer present on disk
 files_emptied      previously-indexed files still present but now empty
 files_total        files currently tracked in the collection's hash state
-chunks_ingested    chunks written this pass
+chunks_ingested    chunks written this pass (documents and code)
 chunks_skipped     chunks the batch deduped away
 chunks_superseded  active rows retired this pass (never destroyed)
 errors             up to 20 per-file failure strings
 ```
+
+Collections of kind `codebase` and `mixed` also have `code_files_indexed` (part of
+`files_indexed`) and `skipped_generated`.
 
 `files_deleted` and `files_emptied` count disjoint sets, and both are
 present (as `0`) when nothing was retired.
@@ -230,7 +280,7 @@ default embedder.
 ## Zero-loss guarantees
 
 Delete archives, it never destroys: the collection row, its vector rows,
-and its archive entries all stay on disk; archived collections simply stop
+its archive entries and its code all stay on disk; archived collections simply stop
 contributing to search. Re-index supersedes replaced rows with the same
 `valid_to` machinery corrections use. Destruction remains exclusive to the
 wipe surface.
@@ -250,6 +300,4 @@ Nothing changes when the key is unset: the default is today's URL, byte for byte
 
 ## Planned
 
-Not shipped yet: code-aware indexing for the `codebase` and `mixed` kinds
-(Phase 2). Until it lands those kinds index the
-same docs-shaped files as `docs`.
+Not shipped yet: which function calls which (a call graph).

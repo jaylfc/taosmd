@@ -114,6 +114,13 @@ CAPABILITY_PROBES: tuple[CapabilityProbe, ...] = (
         route_markers=('"/grants"', '"/grants/"'),
     ),
     CapabilityProbe(
+        # Source code in collections of kind codebase and mixed.
+        name="code-search.v1",
+        module="taosmd.code_index",
+        symbols=("replace_files", "search"),
+        route_markers=('"/collections/"', '"/index"', '"/search"'),
+    ),
+    CapabilityProbe(
         name="graph.v1",
         module="taosmd.service",
         symbols=("graph", "graph_activations"),

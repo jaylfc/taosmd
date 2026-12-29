@@ -153,3 +153,13 @@ Settled with Jay and @taOS-dev; these bind the Phase 1 build.
 **Links and grants verdict.** Link rows are typed `{type: "taos" | "git", id}`, multiple per collection, metadata only, and strictly non-transitive: a project link never grants query access. Grants are their own table, `(canonical_id, scope, collection_id)` UNIQUE together with `scope='collection'`, stored in taosmd, enforced on search per requesting agent.
 
 **Safety and zero-loss (confirmed).** `collections.allowed_roots` defaults to EMPTY (feature off); `source_path` must `resolve_within` an allowed root at create and at every index, symlink escapes rejected, `check_size` per file. DELETE archives (reversible status change); re-index supersedes changed-file rows via the existing supersede machinery; destruction stays exclusive to wipe.
+
+## 10. Phase 2 as built (2026-12-29)
+
+- Code is **not embedded**: the exact word index alone met the bar of section 5, and
+  embedding would have taken most of the five minutes on a small board.
+- Code is **not written to the archive**, as section 3 had planned. Thousands of code
+  pieces would sit in the word index that every message search uses. Zero-loss is kept in
+  `code-index.db`: an older version of a file is marked with `valid_to`, never deleted.
+- Each collection has its own word table, so one collection never changes the order or
+  the score in another.

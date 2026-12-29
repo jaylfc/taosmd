@@ -539,3 +539,29 @@ def test_delete_archives_reversibly(live_server):
     status, body = _req("GET", f"{base}/collections/{col['id']}", token=_TOKEN)
     assert status == 200
     assert body["collection"]["status"] == "archived"
+
+
+def test_code_search_from_create_to_search(live_server):
+    """The calls an integrator makes, in order: create, index, wait, grant, search."""
+    base, _, source_dir = live_server
+    (source_dir / "limits.py").write_text("SHOT_LIMIT = 12\n\n\ndef rewind(roll):\n    return roll[::-1]\n")
+    status, version = _req("GET", f"{base}/version")
+    assert status == 200 and "code-search.v1" in version["capabilities"]
+    status, body = _req("POST", f"{base}/collections", {
+        "name": "code", "kind": "codebase", "source_path": str(source_dir)}, token=_TOKEN)
+    assert status == 200, body
+    cid = body["collection"]["id"]
+    assert _req("POST", f"{base}/collections/{cid}/index", {}, token=_TOKEN)[0] == 202
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        col = _req("GET", f"{base}/collections/{cid}", token=_TOKEN)[1]["collection"]
+        if col["status"] in ("ready", "error"):
+            break
+        time.sleep(0.05)
+    assert col["status"] == "ready" and col["stats"]["code_files_indexed"] == 1
+    ask = {"query": "SHOT_LIMIT", "agent": "coder", "collections": [cid], "collections_only": True}
+    assert _req("POST", f"{base}/search", ask, token=_TOKEN) == (200, {"hits": []})
+    assert _req("POST", f"{base}/collections/{cid}/grants", {"agent": "coder"}, token=_TOKEN)[0] == 200
+    hit = _req("POST", f"{base}/search", ask, token=_TOKEN)[1]["hits"][0]
+    assert (hit["source"], hit["place"], hit["metadata"]["file_path"]) == ("code", 1, "limits.py")
+    assert (hit["metadata"]["line_start"], hit["metadata"]["symbol"]) == (1, "SHOT_LIMIT")
