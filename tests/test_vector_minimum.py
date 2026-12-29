@@ -79,3 +79,50 @@ def test_the_scale_belongs_to_the_model_and_the_measure(tmp_path, folder, option
 def test_the_hits_say_their_order():
     hits = api._with_place([{"confidence": 0.5}, {"confidence": 0.75}])
     assert [h["place"] for h in hits] == [1, 2]
+
+
+# Every way to a vector hit: its similarity is the model's own cosine, never a merged or word score.
+FUSIONS = ["boost", "rrf", "bm25_rrf"]
+
+
+async def _store(tmp_path):
+    store = VectorMemory(tmp_path / "v.db", embed_mode="onnx", onnx_path=str(tmp_path / "minilm-onnx"))
+
+    async def embed(text, task=None):
+        # The question lies at cosine 0.6 to "fits" and 0.1 to every other text.
+        angle = {"harbour cranes": 1.0, "fits": 0.6}.get(text, 0.1)
+        return [angle, (1 - angle ** 2) ** 0.5, 0.0]
+
+    store.embed = embed
+    await store.init()
+    store._embed_mode = "onnx"  # without the model files init() turns to another mode
+    assert store.similarity_scale() == (LOW, TYPICAL)
+    return store
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fusion", FUSIONS)
+@pytest.mark.parametrize("strategy", ["fast", "thorough", "minimal"])
+async def test_every_fusion_hands_over_the_cosine(tmp_path, strategy, fusion):
+    store = await _store(tmp_path)
+    for text in ("fits", "far away", "far off"):
+        await store.add(text)
+    hits = await retrieve("harbour cranes", strategy=strategy, fusion=fusion, sources={"vector": store}, limit=5)
+    assert [(h["text"], h["source_score"]) for h in hits] == [("fits", pytest.approx(0.6, abs=1e-3))]
+    await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy", ["fast", "thorough", "minimal"])
+async def test_word_hits_of_a_store_without_its_model_are_not_weighed(tmp_path, strategy):
+    store = await _store(tmp_path)
+    for text in ("harbour master on duty today in the rain", "one", "two", "three"):
+        await store.add(text)
+
+    store.vectors_disabled = True  # as when the store belongs to another model
+    assert store.similarity_scale() == (LOW, TYPICAL)
+    raw = await store.search("harbour crane repaired by whom and when")
+    assert raw and raw[0]["similarity"] < LOW, "the word score has to lie below the minimum here"
+    hits = await retrieve("harbour crane repaired by whom and when", strategy=strategy, sources={"vector": store}, limit=5)
+    assert [h["text"] for h in hits] == [raw[0]["text"]]
+    await store.close()

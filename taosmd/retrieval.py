@@ -57,10 +57,15 @@ def _weigh_vector(hits: list[dict], source: object) -> list[dict]:
     ``strength`` goes from 0 at the minimum to 1 at the similarity real evidence
     typically has; :func:`_rrf_merge` uses it for hits nothing else confirms.
     A model without a known scale changes nothing.
+
+    ``source_score`` is the store's ``similarity``, the plain cosine for every
+    fusion (merged scores travel as ``rrf_score``), plus a word bonus with
+    "boost". Only a store that cannot use its vectors answers with a word score
+    there; it marks those hits with ``bm25_score`` and they are left as they are.
     """
     scale = getattr(source, "similarity_scale", None)
     scale = scale() if callable(scale) else None
-    if not isinstance(scale, tuple):
+    if not isinstance(scale, tuple) or any("bm25_score" in h["metadata"] for h in hits):
         return hits
     low, typical = scale
     kept = [h for h in hits if h["source_score"] >= low]
