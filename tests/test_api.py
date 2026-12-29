@@ -297,6 +297,7 @@ def test_search_returns_agent_contract_shape(isolated_data_dir):
     assert hits, "expected at least one hit for an exact-content query"
     hit = hits[0]
     assert set(hit.keys()) >= {"text", "source", "timestamp", "confidence", "metadata"}
+    assert [h["place"] for h in hits] == list(range(1, len(hits) + 1))
     assert hit["source"] in {"vector", "kg", "archive", "catalog", "crystals"}
     assert isinstance(hit["confidence"], float)
     # The fake embedder is deterministic, so identical query and document yield

@@ -1417,6 +1417,13 @@ async def _ingest_items(
     return result
 
 
+def _with_place(hits: list[dict]) -> list[dict]:
+    """Number the hits, best first. ``confidence`` measures each hit alone, not the order."""
+    for place, hit in enumerate(hits, 1):
+        hit["place"] = place
+    return hits
+
+
 async def _attach_and_gate_claims(
     hits: list[dict], claim_store, mode: str, vmem=None
 ) -> list[dict]:
@@ -1815,9 +1822,9 @@ async def search(
                     }
                 )
             )
-        return await _attach_and_gate_claims(
+        return _with_place(await _attach_and_gate_claims(
             hits, stores.get("claims"), prefer_verified, stores["vector"]
-        )
+        ))
 
     # Resolve the active recipe (per-agent -> global default -> recommend()[0])
     # and map its retrieval knobs onto the retrieve() call below. The recipe is
@@ -1889,7 +1896,9 @@ async def search(
     hits = [_format_hit(hit) for hit in raw]
     if degraded and hits:
         hits[0].setdefault("metadata", {})["recipe_degraded"] = degraded
-    return await _attach_and_gate_claims(hits, stores.get("claims"), prefer_verified, stores["vector"])
+    return _with_place(await _attach_and_gate_claims(
+        hits, stores.get("claims"), prefer_verified, stores["vector"]
+    ))
 
 
 async def list_projects(*, data_dir=None) -> list[dict]:

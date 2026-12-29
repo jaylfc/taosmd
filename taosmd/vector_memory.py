@@ -165,6 +165,17 @@ class SupersedeRefused(ValueError):
     """
 
 
+# What a similarity means depends on the model: 0.4 is a good match for MiniLM and
+# no match at all for arctic-embed-s. Per model, measured on the 1,531 LoCoMo
+# questions with evidence: below the first value nothing answered a question (no
+# evidence of a vector top 5 is lost, about 9 of 10 passages from other
+# conversations are); the second is the median similarity of real evidence.
+SIMILARITY_SCALE: dict[str, tuple[float, float]] = {
+    "minilm-onnx": (0.25, 0.51),
+    "all-MiniLM-L6-v2": (0.25, 0.51),
+    "arctic-embed-s": (0.55, 0.68),
+}
+
 # A needle shorter than this is too likely to match unrelated text.
 MIN_SUPERSEDE_NEEDLE = 12
 # More matches than this is almost certainly not one corrected fact.
@@ -1569,6 +1580,16 @@ class VectorMemory:
         if self._embed_mode == "local":
             return self._local_model_name
         return f"qmd:{self._embed_mode}"
+
+    def similarity_scale(self) -> tuple[float, float] | None:
+        """``(minimum, typical)`` similarity of this store's model, or None when unknown.
+
+        See :data:`SIMILARITY_SCALE`. Late interaction and binary vectors measure
+        similarity in another way, so they have no scale.
+        """
+        if self.late_interaction or self.binary_quant:
+            return None
+        return SIMILARITY_SCALE.get(self._embedder_identity())
 
     @staticmethod
     def _parse_mode(sig: str) -> dict:

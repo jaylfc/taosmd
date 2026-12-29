@@ -259,7 +259,8 @@ def build_server(data_dir=None, *, runner: _ServiceLoop | None = None):
         """Search an agent's memory for passages relevant to ``query``.
 
         Returns up to ``limit`` ranked hits, each with
-        ``text``/``source``/``timestamp``/``confidence``/``metadata``/``score_kind``.
+        ``text``/``source``/``timestamp``/``confidence``/``metadata``/``score_kind``/``place``.
+        ``place`` is the order (1 = best); ``confidence`` measures one hit alone.
         ``score_kind`` is one of ``"graph"`` (KG confidence), ``"cosine"``
         (vector similarity), ``"bm25-rank"`` (BM25 rank), or ``"none"``
         (unknown/absent). Scoped to ``agent``. Optional ``project`` scopes the
