@@ -540,17 +540,22 @@ class ArchiveStore:
             self._conn.execute("BEGIN IMMEDIATE")
             # Read again under the write lock: another process may have done it.
             done = self._read_int_setting(self.FTS_BODY_KEY)
-            upto = min(done + self.FTS_BODY_STEP, top)
+            # Counted in rows, not ids: ids from a damaged raw file can have huge gaps.
+            step = self._conn.execute(
+                "SELECT id FROM archive_index WHERE id > ? AND id <= ? ORDER BY id LIMIT 1 OFFSET ?",
+                (done, top, self.FTS_BODY_STEP - 1),
+            ).fetchone()
+            upto = step[0] if step else max(done, top)
             rows = self._conn.execute(
-                """SELECT a.id, a.data_json, f.content FROM archive_index a
-                   JOIN archive_fts f ON f.rowid = a.id
+                """SELECT a.id, a.summary, a.data_json, f.rowid AS fts_id, f.content
+                   FROM archive_index a LEFT JOIN archive_fts f ON f.rowid = a.id
                    WHERE a.id > ? AND a.id <= ? AND a.event_type = ?""",
                 (done, upto, EVENT_A2A),
             ).fetchall()
             for row in rows:
                 try:
                     data = json.loads(row["data_json"] or "{}")
-                except (json.JSONDecodeError, TypeError, RecursionError):
+                except (ValueError, TypeError, RecursionError):
                     continue
                 body = data.get("body") if isinstance(data, dict) else None
                 if not isinstance(body, str) or body == row["content"]:
@@ -563,11 +568,18 @@ class ArchiveStore:
                         "message %d keeps its short search text: %s", row["id"], type(exc).__name__
                     )
                     continue
-                if text.strip() and text != row["content"]:
+                if not text.strip() or text == row["content"]:
+                    continue
+                if row["fts_id"] is None:
+                    self._conn.execute(
+                        "INSERT INTO archive_fts (rowid, summary, content) VALUES (?, ?, ?)",
+                        (row["id"], row["summary"], text),
+                    )
+                else:
                     self._conn.execute(
                         "UPDATE archive_fts SET content = ? WHERE rowid = ?", (text, row["id"])
                     )
-                    changed += 1
+                changed += 1
             self._raise_setting_to(self.FTS_BODY_KEY, upto)
             self._conn.commit()
 

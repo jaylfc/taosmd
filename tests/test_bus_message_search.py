@@ -198,3 +198,73 @@ async def test_rebuild_keeps_the_whole_message_searchable(tmp_path):
 def test_a_hit_shows_the_message_and_not_only_its_first_200_characters():
     row = {"id": 1, "summary": LONG[:200], "event_type": "a2a", "data_json": json.dumps({"from": "writer", "body": LONG})}
     assert _adapt_archive([row])[0]["text"] == LONG
+
+
+@pytest.mark.asyncio
+async def test_an_old_message_without_a_search_row_gets_one(tmp_path):
+    arc = _store(tmp_path)
+    await arc.init()
+    row_id = await _post(arc, " " * 201 + "zanzibar")
+    await arc.close()
+    _as_old_code_left_it(tmp_path)
+    conn = sqlite3.connect(tmp_path / "index.db")
+    # An older version wrote no search row when the summary was only spaces.
+    conn.execute("DELETE FROM archive_fts WHERE rowid = ?", (row_id,))
+    conn.commit()
+    conn.close()
+    arc = _store(tmp_path)
+    await arc.init()
+    assert [r["id"] for r in await arc.search_fts("zanzibar")] == [row_id]
+    await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_stored_json_that_cannot_be_read_does_not_hold_up_the_rest(tmp_path):
+    arc = _store(tmp_path)
+    await arc.init()
+    odd = await _post(arc, "odd one")
+    good = await _post(arc, LONG)
+    await arc.close()
+    _as_old_code_left_it(tmp_path)
+    conn = sqlite3.connect(tmp_path / "index.db")
+    # Valid JSON, but Python refuses to convert so long a number (ValueError).
+    conn.execute(
+        "UPDATE archive_index SET data_json = ? WHERE id = ?", ('{"body": %s}' % ("9" * 5000), odd)
+    )
+    conn.commit()
+    conn.close()
+    arc = _store(tmp_path)
+    await arc.init()
+    assert [r["id"] for r in await arc.search_fts("zanzibar")] == [good]
+    await arc.close()
+
+
+@pytest.mark.asyncio
+async def test_a_huge_gap_between_ids_costs_no_extra_steps(tmp_path, monkeypatch):
+    arc = _store(tmp_path)
+    await arc.init()
+    row_id = await _post(arc, LONG)
+    await arc.close()
+    _as_old_code_left_it(tmp_path)
+    far = 2**40
+    conn = sqlite3.connect(tmp_path / "index.db")
+    conn.execute("UPDATE archive_index SET id = ? WHERE id = ?", (far, row_id))
+    conn.execute("UPDATE archive_fts SET rowid = ? WHERE rowid = ?", (far, row_id))
+    conn.commit()
+    conn.close()
+    steps = []
+    real = ArchiveStore._raise_setting_to
+
+    def count(self, key, value):
+        if key == self.FTS_BODY_KEY:
+            steps.append(value)
+            if len(steps) > 3:
+                raise RuntimeError("too many steps")
+        real(self, key, value)
+
+    monkeypatch.setattr(ArchiveStore, "_raise_setting_to", count)
+    arc = _store(tmp_path)
+    await arc.init()
+    assert steps == [far]
+    assert [r["id"] for r in await arc.search_fts("zanzibar")] == [far]
+    await arc.close()
