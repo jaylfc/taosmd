@@ -170,7 +170,7 @@ class _EntryRows:
         self.out: dict[int, int] = {}
         self._entries: dict[tuple, list[tuple[int, int, bool]]] = {}
         self._last = 0
-        self._count = 0
+        self._seen = (0, 0)  # number of rows, sum of their ids
 
     def add(self, conn, where: str, params=()) -> None:
         changed = set()
@@ -178,7 +178,8 @@ class _EntryRows:
             "SELECT id, event_type, agent_name, app_id, data_json FROM archive_index "
             f"WHERE {where} ORDER BY id", params,
         ):
-            self._last, self._count = max(self._last, row["id"]), self._count + 1
+            self._last = max(self._last, row["id"])
+            self._seen = (self._seen[0] + 1, self._seen[1] + row["id"])
             if row["event_type"] != EVENT_CONVERSATION:
                 continue
             try:
@@ -203,9 +204,10 @@ class _EntryRows:
         stamp = (id(conn), conn.execute("PRAGMA data_version").fetchone()[0], conn.total_changes)
         if stamp != self._stamp:
             self.add(conn, f"{self.ALL} AND id > ?", (self._last,))
-            if conn.execute(
-                f"SELECT COUNT(*) FROM archive_index WHERE {self.ALL}"
-            ).fetchone()[0] != self._count:
+            there = conn.execute(
+                f"SELECT COUNT(*), COALESCE(SUM(id), 0) FROM archive_index WHERE {self.ALL}"
+            ).fetchone()
+            if tuple(there) != self._seen:
                 # An index rebuild took rows away or put some in between.
                 self._forget()
                 self.add(conn, self.ALL)
@@ -2411,7 +2413,7 @@ class ArchiveStore:
         if agent is not None:
             sql, params = sql + " AND agent_name = ?", [*params, agent]
         rows.add(self._conn, sql, params)
-        return rows.out
+        return MappingProxyType(rows.out)
 
     def _add_word_scores(self, match: str, rows: list[dict]) -> None:
         """Set ``score`` on each row: the share of the terms in ``match`` it holds."""

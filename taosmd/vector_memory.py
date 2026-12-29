@@ -2777,7 +2777,8 @@ class VectorMemory:
         return self._read_hides().at(now)
 
     def visible_rows_from(self, archive_ids) -> list[tuple[int, int]]:
-        """``(row id, archive id)`` of every visible row made from these turns."""
+        """``(row id, archive id)`` of every row made from these turns that is not
+        hidden. One past its ``forget_after`` is in here: nothing has hidden it yet."""
         return self._read_hides().visible_from(archive_ids)
 
     def _read_hides(self) -> _RowHides:
