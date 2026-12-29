@@ -352,6 +352,35 @@ def _takes_kw(fn, name: str) -> bool:
     return name in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
 
 
+class _VisibleArchive:
+    """The archive as recall may show it: without the turns hidden in vector memory.
+
+    Hiding a memory marks its vector row only; the archive keeps every word.
+    """
+
+    def __init__(self, archive, hidden: set[int]):
+        self._archive, self._hidden = archive, hidden
+
+    def __getattr__(self, name):
+        return getattr(self._archive, name)
+
+    async def search_fts(self, query, limit=20, *, agents=None, project=None):
+        search = self._archive.search_fts
+        given = {"agents": agents or None, "project": project, "without_ids": self._hidden}
+        kw = {k: v for k, v in given.items() if v is not None and _takes_kw(search, k)}
+        rows = await search(query, limit=limit, **kw)
+        return [row for row in rows if row.get("id") not in self._hidden]
+
+
+def _visible_sources(sources: dict) -> dict:
+    """``sources`` with hidden and expired memories left out of the archive too."""
+    archive, vmem = sources.get("archive"), sources.get("vector")
+    if archive is None or not callable(getattr(type(vmem), "hidden_archive_ids", None)):
+        return sources
+    hidden = vmem.hidden_archive_ids()
+    return {**sources, "archive": _VisibleArchive(archive, hidden)} if hidden else sources
+
+
 async def _query_source(
     name: str,
     source: object,
@@ -936,8 +965,7 @@ async def retrieve(
     """
     from taosmd.intent_classifier import get_search_strategy  # noqa: PLC0415
 
-    if sources is None:
-        sources = {}
+    sources = _visible_sources(sources or {})
     result_limit = limit
     # Resolve effective K from per-agent fanout config when an agent is given.
     if agent is not None:
