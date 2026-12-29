@@ -68,6 +68,10 @@ exists but whose content has been emptied is retired the same way, and
 reported separately as `files_emptied` rather than `files_deleted`, so a
 blanked file is never mistaken for one that vanished from disk.
 
+Stopping the server ends a running index: the status is then `error` with the
+text "index again", and the collection can be indexed again.
+A server that is killed cannot do this and leaves the status `indexing`.
+
 ## Response shapes
 
 Every collection endpoint wraps its payload in an envelope. Read the inner
