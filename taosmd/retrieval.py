@@ -136,12 +136,24 @@ def _adapt_catalog(results: list[dict]) -> list[dict]:
     return adapted
 
 
+def _message_body(raw) -> str:
+    """The body in an agent message's data, "" when there is none."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except (json.JSONDecodeError, RecursionError):
+            return ""
+    body = raw.get("body") if isinstance(raw, dict) else None
+    return body if isinstance(body, str) else ""
+
+
 def _adapt_archive(results: list[dict]) -> list[dict]:
     """Adapt archive FTS results to the normalised format.
 
     Input fields: id, summary, data_json, event_type, timestamp.
 
-    Precedence for text: data_json content > data_json text > summary > empty string.
+    Precedence for text: data_json content > data_json text > the body of an agent
+    message (event_type "a2a") > summary > empty string.
     data_json may be a str or an already-parsed dict. A None summary never raises.
     Text is truncated to ARCHIVE_TEXT_MAX_CHARS.
     Score-less archive rows keep source_score None (confidence stays null).
@@ -187,6 +199,8 @@ def _adapt_archive(results: list[dict]) -> list[dict]:
                     text = raw
             else:
                 text = str(raw)
+        if not text and r.get("event_type") == "a2a":
+            text = _message_body(raw)
         # Fall back to summary only if data_json produced no text
         if not text:
             summary = r.get("summary")

@@ -141,6 +141,25 @@ def _fts_match_query(text: str) -> str | None:
     return " OR ".join(quoted)
 
 
+def _fts_content(event_type: str, summary: str, data: dict) -> str:
+    """The searchable text of one record, from its already redacted ``data``.
+
+    An agent message keeps its text in ``body`` and its summary is only the
+    start of it, so the body stands alone: with the summary in front its first
+    200 characters would count twice.
+    """
+    if event_type == EVENT_A2A:
+        body = data.get("body")
+        if isinstance(body, str) and body.strip():
+            return _escape_surrogates(body)
+    parts = [summary]
+    for key in ("content", "text", "msg", "query", "tool", "result", "error"):
+        val = data.get(key)
+        if val and isinstance(val, str):
+            parts.append(_escape_surrogates(val))
+    return " ".join(parts)
+
+
 # Code points SQLite TEXT columns cannot store: lone surrogates (and half of a
 # surrogate pair). The raw JSONL line is the source of truth and keeps the
 # original text byte-for-byte (JSON round-trips surrogates losslessly); this
@@ -468,6 +487,12 @@ class ArchiveStore:
             # Read-only directory: rebuild() retries and raises if it still
             # cannot write the map.
             logger.warning("could not extend the legacy id map on open", exc_info=True)
+        try:
+            self._index_message_bodies()
+        except sqlite3.Error:
+            # Only the search text is behind; the next open tries again.
+            self._conn.rollback()
+            logger.warning("could not add message texts to the search index on open", exc_info=True)
         # Sealing has its own state and never makes init fail: Sealer.open()
         # does not raise, and a failed re-wrap only leaves the spool in place.
         self._sealer = keywrap.Sealer(self._keys_dir, refuse=self._keys_refuse)
@@ -487,6 +512,51 @@ class ArchiveStore:
         self._remember_install_key()
         if not drained.get("complete", True):
             self._rewrap_task = asyncio.ensure_future(self._background_rewrap())
+
+    def _index_message_bodies(self) -> int:
+        """Make the whole text of older agent messages searchable; returns the rows changed.
+
+        Older versions put only a message's summary (200 characters) in the
+        search index. The text comes from ``archive_index``, never from the raw
+        files, because some rows exist only there. Each open looks at the rows
+        added since the last one, so messages an older version wrote after a
+        downgrade are picked up too. Nothing but the search text is written.
+        """
+        changed = 0
+        while True:
+            top = self._conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM archive_index"
+            ).fetchone()[0]
+            if top <= self._read_int_setting(self.FTS_BODY_KEY):
+                return changed
+            # Short steps, each saved: a stop half way loses nothing and other
+            # processes can write in between.
+            self._conn.execute("BEGIN IMMEDIATE")
+            # Read again under the write lock: another process may have done it.
+            done = self._read_int_setting(self.FTS_BODY_KEY)
+            upto = min(done + self.FTS_BODY_STEP, top)
+            rows = self._conn.execute(
+                """SELECT a.id, a.data_json, f.content FROM archive_index a
+                   JOIN archive_fts f ON f.rowid = a.id
+                   WHERE a.id > ? AND a.id <= ? AND a.event_type = ?""",
+                (done, upto, EVENT_A2A),
+            ).fetchall()
+            for row in rows:
+                try:
+                    data = json.loads(row["data_json"] or "{}")
+                except (json.JSONDecodeError, TypeError, RecursionError):
+                    continue
+                body = data.get("body") if isinstance(data, dict) else None
+                if not isinstance(body, str) or body == row["content"]:
+                    continue
+                text = _fts_content(EVENT_A2A, "", {"body": _redact_leaves(body)})
+                if text.strip() and text != row["content"]:
+                    self._conn.execute(
+                        "UPDATE archive_fts SET content = ? WHERE rowid = ?", (text, row["id"])
+                    )
+                    changed += 1
+            self._raise_setting_to(self.FTS_BODY_KEY, upto)
+            self._conn.commit()
 
     async def wait_background(self) -> None:
         """Wait for the re-wrap that init started (it ends on its own)."""
@@ -1011,12 +1081,7 @@ class ArchiveStore:
 
                 # Index in FTS for full-text search
                 # Build searchable content from data fields (use fully redacted derived)
-                content_parts = [_escape_surrogates(summary)]
-                for key in ("content", "text", "msg", "query", "tool", "result", "error"):
-                    val = derived.get(key)
-                    if val and isinstance(val, str):
-                        content_parts.append(_escape_surrogates(val))
-                content_text = " ".join(content_parts)
+                content_text = _fts_content(event_type, _escape_surrogates(summary), derived)
                 if content_text.strip():
                     self._conn.execute(
                         "INSERT INTO archive_fts (rowid, summary, content) VALUES (?, ?, ?)",
@@ -1504,6 +1569,9 @@ class ArchiveStore:
     LEGACY_MAP_PENDING_KEY = "legacy_id_map_pending"
     # Set once a full pass has run under this rule.
     LEGACY_MAP_AUDITED_KEY = "legacy_id_map_audited"
+    # Highest row id whose agent message text is known to be in the search index.
+    FTS_BODY_KEY = "fts_bus_body_upto"
+    FTS_BODY_STEP = 1000
 
     def _legacy_map_path(self) -> Path:
         return self._archive_dir / self.LEGACY_ID_MAP
@@ -2032,12 +2100,7 @@ class ArchiveStore:
                         digest = self._record_digest(record) if row_id in outside or loose else None
                     except (_NotIndexable, RecursionError):
                         return False
-                    content_parts = [summary]
-                    for key in ("content", "text", "msg", "query", "tool", "result", "error"):
-                        val = derived.get(key)
-                        if val and isinstance(val, str):
-                            content_parts.append(_escape_surrogates(val))
-                    content_text = " ".join(content_parts)
+                    content_text = _fts_content(header[1], summary, derived)
                     self._conn.execute(
                         """INSERT INTO archive_index
                            (id, timestamp, event_type, agent_name, app_id, project, summary, file_path, line_number, data_json)
