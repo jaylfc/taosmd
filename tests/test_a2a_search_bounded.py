@@ -68,7 +68,7 @@ def test_a_thread_closed_after_the_check_is_still_dropped(srv, searches, monkeyp
     async def before_it_existed(**kw):
         return ["general"]
 
-    monkeypatch.setattr(service, "a2a_thread_names", before_it_existed)
+    monkeypatch.setattr(service, "_a2a_thread_names", before_it_existed)
     status, answer = _search(srv, SECRET, _token(ALICE))
     assert status == 200 and answer["messages"] == []
     assert len(searches) == 1

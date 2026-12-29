@@ -884,7 +884,7 @@ A2A_SEARCH_NOTICE = (
 )
 
 
-async def _a2a_thread_names(archive) -> list[str]:
+async def _distinct_a2a_threads(archive) -> list[str]:
     return [
         row[0] for row in archive._conn.execute(
             "SELECT DISTINCT COALESCE(app_id, 'general') FROM archive_index WHERE event_type = ?",
@@ -893,18 +893,19 @@ async def _a2a_thread_names(archive) -> list[str]:
     ]
 
 
-async def a2a_thread_names(*, thread: str | None = None, data_dir=None) -> list[str]:
+async def _a2a_thread_names(*, thread: str | None = None, data_dir=None) -> list[str]:
     """Names of all threads with messages, deleted and renamed ones included.
 
     With ``thread``, only that name and the names that were renamed to it: what
     a read of ``thread`` can show. Empty when a remote server holds the bus.
+    Private: the names include threads the caller may not know of.
     """
     if _get_remote(data_dir) is not None:
         return []
     if thread is not None:
         return [thread, *_a2a_admin_names(thread, data_dir)[0]]
     stores = await _api._ensure_stores(data_dir)
-    return await _a2a_thread_names(stores["archive"])
+    return await _distinct_a2a_threads(stores["archive"])
 
 
 async def a2a_search(
@@ -937,7 +938,7 @@ async def a2a_search(
     stores = await _api._ensure_stores(data_dir)
     alias_sources, deleted, superseded, final_aliases = _a2a_admin_names(thread, data_dir)
     removed = {
-        name for name in await _a2a_thread_names(stores["archive"])
+        name for name in await _distinct_a2a_threads(stores["archive"])
         if _a2a_thread_removed(name, alias_sources, deleted, final_aliases)
     } if deleted else set()
     # Some more than asked for: the log entries of admin actions drop out below.
@@ -3006,7 +3007,7 @@ async def a2a_remove_member(
 
 
 __all__ = ["ingest", "search", "pending_list", "pending_resolve", "reconcile", "stats",
-           "supersede", "fetch_by_ref", "a2a_import", "a2a_send", "a2a_feed", "a2a_feed_page", "a2a_search", "a2a_thread_names",
+           "supersede", "fetch_by_ref", "a2a_import", "a2a_send", "a2a_feed", "a2a_feed_page", "a2a_search",
            "a2a_stream_start", "a2a_write_signal", "a2a_channels", "a2a_sender_census",
            "a2a_members", "a2a_threads", "a2a_thread_messages",
            "a2a_mentions_feed", "a2a_migrate_kinds", "a2a_alarms_clear", "can_read",

@@ -3219,7 +3219,7 @@ def _make_handler(data_dir, runner: _ServiceLoop, verifier=None, grants_verifier
             # A thread the caller may not read is left out of the search itself,
             # so its messages neither show nor use up the limit. Worked out once,
             # with the same check as every read: one request is one search.
-            names = runner.run(service.a2a_thread_names(thread=thread, data_dir=data_dir))
+            names = runner.run(service._a2a_thread_names(thread=thread, data_dir=data_dir))
             readable = self._filter_readable(
                 [{"thread": name} for name in names], acl_map, aliases, membership_map
             )
