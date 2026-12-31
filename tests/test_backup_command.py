@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import sqlite3
 import stat
 import threading
@@ -261,10 +260,7 @@ def test_sqlite_first_then_other_and_order_recorded(tmp_path):
         backup_mod._copy_regular = orig_other
     assert rc == 0
     kinds = [k for k, _ in order]
-    # all db copies come before all other copies
-    if "other" in kinds:
-        first_other = kinds.index("other")
-        assert "db" not in kinds[first_other:]
+    assert kinds == ["db", "other"]
 
 
 def test_jsonl_replaced_by_gz_and_grows_and_agents_replaced(tmp_path, monkeypatch):
@@ -313,30 +309,144 @@ def test_jsonl_replaced_by_gz_and_grows_and_agents_replaced(tmp_path, monkeypatc
     assert "v" in copied_agents
 
 
-def test_jsonl_grows_during_copy(tmp_path, monkeypatch):
+def _change_after_read(monkeypatch, name, change, times=1):
+    """Run *change* right after the file *name* was read, before the copy is judged."""
+    import taosmd.backup as backup_mod
+    real, left = backup_mod._copy_bytes, [times]
+
+    def copy_then_change(src, dst):
+        result = real(src, dst)
+        if src.name == name and left[0]:
+            left[0] -= 1
+            change(src)
+        return result
+
+    monkeypatch.setattr(backup_mod, "_copy_bytes", copy_then_change)
+
+
+def test_jsonl_that_grows_is_copied_up_to_what_was_read(tmp_path, monkeypatch):
     data = tmp_path / "data"
-    data.mkdir()
     _make_db(data / "kg.db", [1])
     log = data / "events.jsonl"
     log.write_text("line1\n")
+    _change_after_read(monkeypatch, "events.jsonl", lambda p: p.write_text("line1\nline2\n"))
+    assert _run(["--data-dir", str(data), "backup", "--to", str(tmp_path / "bk")]) == 0
+    assert (_backup_dirs(tmp_path / "bk")[0] / "events.jsonl").read_text() == "line1\n"
 
+
+def test_replaced_file_is_read_again_and_given_up_after_three(tmp_path, monkeypatch, capsys):
+    data = tmp_path / "data"
+    _make_db(data / "kg.db", [1])
+    agents = data / "agents.json"
+    agents.write_text('{"v":1}')
+
+    def replace(p):
+        new = p.with_name("new")
+        new.write_text(json.dumps({"v": json.loads(p.read_text())["v"] + 1}))
+        os.replace(new, p)
+
+    with monkeypatch.context() as m:
+        _change_after_read(m, "agents.json", replace)
+        assert _run(["--data-dir", str(data), "backup", "--to", str(tmp_path / "bk")]) == 0
+    assert json.loads((_backup_dirs(tmp_path / "bk")[0] / "agents.json").read_text()) == {"v": 2}
+    _change_after_read(monkeypatch, "agents.json", replace, times=99)
+    assert _run(["--data-dir", str(data), "backup", "--to", str(tmp_path / "bk2")]) == 1
+    assert "agents.json" in capsys.readouterr().err
+    assert list((tmp_path / "bk2").iterdir()) == []
+
+
+def test_file_that_vanishes_while_listing_is_no_failure(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    _make_db(data / "kg.db", [1])
+    gone = data / "agents.json.tmp"
+    gone.write_text("x")
+    real = Path.lstat
+
+    def lstat(self):
+        if self.name == gone.name and os.path.exists(gone):
+            os.unlink(gone)
+        return real(self)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    assert _run(["--data-dir", str(data), "backup", "--to", str(tmp_path / "bk")]) == 0
+    assert _row_set(_backup_dirs(tmp_path / "bk")[0] / "kg.db") == {1}
+
+
+def test_day_file_made_while_the_index_is_copied_is_in_the_copy(tmp_path, monkeypatch):
     import taosmd.backup as backup_mod
-    real = backup_mod._copy_regular
+    data = tmp_path / "data"
+    _make_db(data / "archive-index.db", [1])
+    day = data / "archive" / "2027" / "01" / "01.jsonl"
+    real = backup_mod._copy_sqlite
 
-    def grow(src, dst):
-        if src.name == "events.jsonl":
-            # append after we read? simulate by making file bigger before copy reads
-            src.write_text("line1\nline2\n")
+    def midnight(src, dst):
+        day.parent.mkdir(parents=True, exist_ok=True)
+        day.write_text("first line of the new day\n")
         return real(src, dst)
 
-    monkeypatch.setattr(backup_mod, "_copy_regular", grow)
-    rc = _run(["--data-dir", str(data), "backup", "--to", str(tmp_path / "bk")])
-    assert rc == 0
-    bk = _backup_dirs(tmp_path / "bk")[0]
-    copied = (bk / "events.jsonl").read_text()
-    # must equal beginning of source at time of read (at least line1)
-    assert copied.startswith("line1\n")
-    assert copied == "line1\nline2\n" or copied == "line1\n"
+    monkeypatch.setattr(backup_mod, "_copy_sqlite", midnight)
+    assert _run(["--data-dir", str(data), "backup", "--to", str(tmp_path / "bk")]) == 0
+    assert (_backup_dirs(tmp_path / "bk")[0] / "archive/2027/01/01.jsonl").read_text() == "first line of the new day\n"
+
+
+def test_folder_that_was_there_keeps_its_rights_and_subfolders_too(tmp_path):
+    data = tmp_path / "data"
+    _make_db(data / "kg.db", [1])
+    (data / "private").mkdir(mode=0o700)
+    (data / "private" / "a.txt").write_text("a")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o755)
+    assert _run(["--data-dir", str(data), "backup", "--to", str(shared)]) == 0
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o755
+    assert stat.S_IMODE((_backup_dirs(shared)[0] / "private").stat().st_mode) == 0o700
+
+
+def test_new_copy_stays_when_the_clock_went_back(tmp_path, monkeypatch, capsys):
+    import taosmd.backup as backup_mod
+    data = tmp_path / "data"
+    _make_db(data / "kg.db", [1])
+    stamps = iter(["20260105T000000Z", "20260106T000000Z", "20200101T000000Z"])
+    monkeypatch.setattr(backup_mod, "_utc_stamp", lambda: next(stamps))
+    for _ in range(3):
+        assert _run(["--data-dir", str(data), "backup", "--to", str(tmp_path / "bk")]) == 0
+    assert Path(capsys.readouterr().out.splitlines()[-1]).is_dir()
+    assert [p.name[14:] for p in _backup_dirs(tmp_path / "bk")] == ["20200101T000000Z", "20260106T000000Z"]
+
+
+def test_copy_holds_no_leftovers_of_the_check(tmp_path):
+    data = tmp_path / "data"
+    _make_db(data / "kg.db", [1], wal=True)
+    assert _run(["--data-dir", str(data), "backup", "--to", str(tmp_path / "bk")]) == 0
+    assert sorted(p.name for p in _backup_dirs(tmp_path / "bk")[0].iterdir()) == ["kg.db", "taosmd-backup.json"]
+
+
+def test_large_files_are_not_read_into_memory(tmp_path):
+    import tracemalloc
+    data = tmp_path / "data"
+    _make_db(data / "kg.db", [1])
+    conn = sqlite3.connect(data / "kg.db")
+    conn.execute("CREATE TABLE big(b BLOB)")
+    conn.execute("INSERT INTO big VALUES (zeroblob(30000000))")
+    conn.commit()
+    conn.close()
+    (data / "big.bin").write_bytes(b"x" * 30_000_000)
+    tracemalloc.start()
+    try:
+        assert _run(["--data-dir", str(data), "backup", "--to", str(tmp_path / "bk")]) == 0
+        assert tracemalloc.get_traced_memory()[1] < 10_000_000
+    finally:
+        tracemalloc.stop()
+
+
+def test_link_is_named_because_its_target_is_not_in_the_copy(tmp_path, capsys):
+    data = tmp_path / "data"
+    _make_db(data / "kg.db", [1])
+    _make_db(tmp_path / "elsewhere.db", [2])
+    (data / "linked.db").symlink_to(tmp_path / "elsewhere.db")
+    assert _run(["--data-dir", str(data), "backup", "--to", str(tmp_path / "bk")]) == 0
+    assert (_backup_dirs(tmp_path / "bk")[0] / "linked.db").is_symlink()
+    assert "linked.db" in capsys.readouterr().err
 
 
 def test_weird_dir_name_space_hash_question_percent(tmp_path):

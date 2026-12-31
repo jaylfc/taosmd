@@ -274,7 +274,8 @@ registry that is valid JSON but not an object is skipped with a warning.
 consistent copy of the whole data folder while the server is running. Each run
 creates a new folder named `taosmd-backup-<UTC time>` in `DIR` (mode 0700),
 copies every SQLite database with SQLite's online backup API, then copies the
-other files. The copy includes `config.json`, which can hold access tokens, so
+other files. The last line of the output is the path of the copy; `--json` prints one
+object with `path`, `files`, `databases`, `bytes`, `seconds` and `removed`. The copy includes `config.json`, which can hold access tokens, so
 keep the backup private.
 
 Exit codes: 0 means the new copy passed its check and has its final name. 1
@@ -287,6 +288,9 @@ from argument parsing (for example a missing `--to`).
 
 Limits: each database is consistent in itself, but databases are copied one
 after another, so the copy is not one single moment across every database.
+Links are copied as links; the command names each one, because what a link points
+to is not in the copy. When the command is killed, a folder ending in `.part` can
+stay behind: it is not a finished copy and may be deleted by hand.
 `--keep N` (default 2) removes only older backup folders made by this command
 for the same data folder after a new copy succeeds; `--keep 0` keeps all of
 them.
