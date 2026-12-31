@@ -188,6 +188,8 @@ def test_source_unchanged_and_no_store_open(tmp_path, monkeypatch):
         opened.append(str(target))
         return real_connect(target, *args, **kwargs)
 
+    monkeypatch.setattr(sqlite3, "connect", tracked_connect)
+
     # block store classes from being used
     import taosmd.vector_memory as vm
     import taosmd.knowledge_graph as kg
@@ -211,12 +213,22 @@ def test_source_unchanged_and_no_store_open(tmp_path, monkeypatch):
     copied_db = _backup_dirs(to_dir)[0] / "vector-memory.db"
     assert _user_version(copied_db) == 7
 
-    # only read-only sqlite connects to source via file: uri and the target copies
+    # any sqlite connect to a source-db path must be a read-only file: URI
     data_resolved = str(data.resolve())
+    source_opens = []
     for target in opened:
-        if data_resolved in os.path.realpath(target.replace("file:", "").split("?")[0]):
-            assert "mode=ro" in target or target.endswith(".db") is False or True
-    # stronger: no store open happened (classes were None)
+        raw = str(target).replace("file:", "").split("?")[0]
+        try:
+            resolved = os.path.realpath(raw)
+        except OSError:
+            resolved = raw
+        if resolved.startswith(data_resolved + os.sep) or resolved == data_resolved:
+            source_opens.append(str(target))
+    assert source_opens, "backup must open the source database"
+    for target in source_opens:
+        assert str(target).startswith("file:"), target
+        assert "mode=ro" in str(target), target
+
 
 
 def test_sqlite_first_then_other_and_order_recorded(tmp_path):
@@ -349,7 +361,7 @@ def test_exit3_dir_in_data_dir_and_reverse_and_links(tmp_path):
     inside = data / "bk"
     rc = _run(["--data-dir", str(data), "backup", "--to", str(inside)])
     assert rc == 3
-    assert not inside.exists() or not any(inside.iterdir()) if inside.exists() else True
+    assert not inside.exists()
 
     # data dir inside DIR
     outside = tmp_path / "outside"
