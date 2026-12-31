@@ -979,7 +979,7 @@ The same queue is `GET /pending` and `POST /pending/resolve` over HTTP, `memory_
 
 ### Schema migrations, store upgrades and re-embedding
 
-Stores migrate their own schema when they open. `taosmd migrate --status` or `--check` (exit non-zero when anything is pending) is the deploy pre-flight; `--probe` is a read-only format check; `--convert-vectors` converts an older vector store to float32 after a verified backup; and `--import-legacy SRC [--apply]` copies a legacy `./data` tree into the data dir (a dry run unless `--apply` is given). `taosmd reindex [--agent NAME] [--check]` re-embeds an agent's vectors from the archive under the currently configured embedder. Details, exit codes and the upgrade order are in [docs/migrations.md](docs/migrations.md).
+Stores migrate their own schema when they open. `taosmd migrate --status` or `--check` (exit non-zero when anything is pending) is the deploy pre-flight; `--probe` is a read-only format check; `--convert-vectors` converts an older vector store to float32 after a verified backup; and `--import-legacy SRC [--apply]` copies a legacy `./data` tree into the data dir (a dry run unless `--apply` is given). `taosmd backup --to DIR` makes a consistent copy of the whole data folder (including `config.json`, which can hold access tokens) while the server runs; see [docs/migrations.md](docs/migrations.md). `taosmd reindex [--agent NAME] [--check]` re-embeds an agent's vectors from the archive under the currently configured embedder. Details, exit codes and the upgrade order are in [docs/migrations.md](docs/migrations.md).
 
 ### Hidden rows: list and restore
 
