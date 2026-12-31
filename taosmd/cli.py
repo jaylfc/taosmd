@@ -2356,6 +2356,24 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Claims to pull per batch (default: 100)",
     )
 
+    # ----- backup subcommand -------------------------------------------
+    backup_p = sub.add_parser(
+        "backup",
+        help="Make a consistent copy of the data folder while the server runs",
+    )
+    backup_p.add_argument(
+        "--to", required=True,
+        help="Directory where the backup folder is created",
+    )
+    backup_p.add_argument(
+        "--keep", type=int, default=2,
+        help="Keep this many newest backups (default 2, 0 keeps all)",
+    )
+    backup_p.add_argument(
+        "--json", action="store_true", dest="backup_json",
+        help="Print one JSON object to stdout and nothing else",
+    )
+
     return parser
 
 
@@ -2446,6 +2464,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "migrate":
         return _migrate_cmd(args)
+
+    if args.cmd == "backup":
+        from . import backup as _backup  # noqa: PLC0415
+        return _backup.run_backup(
+            data_dir=args.data_dir,
+            to_dir=args.to,
+            keep=args.keep,
+            json_output=args.backup_json,
+        )
 
     if args.cmd in ("projects", "shelves"):
         return _projects_cmd(args)

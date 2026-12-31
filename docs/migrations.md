@@ -267,3 +267,30 @@ dir (`TAOSMD_DATA_DIR` or `--serve-data-dir`) that has no `agents.json` yet but
 librarian settings carry over. If both files exist the served one wins and a
 single warning is logged when they differ; records are never merged. A default
 registry that is valid JSON but not an object is skipped with a warning.
+
+## Copy the data before an update
+
+`taosmd [--data-dir DATA] backup --to DIR [--keep N] [--json]` makes one
+consistent copy of the whole data folder while the server is running. Each run
+creates a new folder named `taosmd-backup-<UTC time>` in `DIR` (mode 0700),
+copies every SQLite database with SQLite's online backup API, then copies the
+other files. The copy includes `config.json`, which can hold access tokens, so
+keep the backup private.
+
+Exit codes: 0 means the new copy passed its check and has its final name. 1
+means the copy failed; only that run's unfinished `.part` folder is removed and
+older copies are left as they were. 3 means the command was refused and nothing
+changed (missing data folder, no SQLite file in it, `DIR` inside the data folder
+or the other way round, or a negative `--keep`). 4 means there is not enough
+free space (less than 1.2 times the size of the data folder). Exit code 2 comes
+from argument parsing (for example a missing `--to`).
+
+Limits: each database is consistent in itself, but databases are copied one
+after another, so the copy is not one single moment across every database.
+`--keep N` (default 2) removes only older backup folders made by this command
+for the same data folder after a new copy succeeds; `--keep 0` keeps all of
+them.
+
+To put a backup back by hand: stop the server, move the current data folder
+aside, copy the backup folder contents into its place as the data folder, then
+start the server.

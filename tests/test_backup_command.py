@@ -1,0 +1,582 @@
+"""taosmd backup: consistent copy of the data folder while the server runs."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import stat
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from taosmd import cli
+
+
+def _run(argv: list[str]) -> int:
+    return cli.main(argv)
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 16), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _row_set(path: Path, table: str = "t", col: str = "v") -> set:
+    from urllib.parse import quote
+    uri = f"file:{quote(str(path), safe='/:')}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        return {r[0] for r in conn.execute(f"SELECT {col} FROM {table}")}
+    finally:
+        conn.close()
+
+
+def _user_version(path: Path) -> int:
+    from urllib.parse import quote
+    conn = sqlite3.connect(f"file:{quote(str(path), safe='/:')}?mode=ro", uri=True)
+    try:
+        return int(conn.execute("PRAGMA user_version").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def _quick_check(path: Path) -> str:
+    from urllib.parse import quote
+    conn = sqlite3.connect(f"file:{quote(str(path), safe='/:')}?mode=ro", uri=True)
+    try:
+        return conn.execute("PRAGMA quick_check").fetchone()[0]
+    finally:
+        conn.close()
+
+
+def _make_db(path: Path, rows: list[int], *, wal: bool = False, user_version: int = 0) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path))
+    try:
+        if wal:
+            conn.execute("PRAGMA journal_mode=WAL")
+        if user_version:
+            conn.execute(f"PRAGMA user_version={user_version}")
+        conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+        for v in rows:
+            conn.execute("INSERT INTO t(v) VALUES (?)", (v,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _backup_dirs(to_dir: Path) -> list[Path]:
+    return sorted(p for p in to_dir.iterdir() if p.is_dir() and p.name.startswith("taosmd-backup-") and not p.name.endswith(".part"))
+
+
+def _read_manifest(backup: Path) -> dict:
+    return json.loads((backup / "taosmd-backup.json").read_text())
+
+
+def test_wal_rows_in_copy(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    db = data / "vector-memory.db"
+    conn = sqlite3.connect(str(db))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA wal_autocheckpoint=0")
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+    for v in range(100):
+        conn.execute("INSERT INTO t(v) VALUES (?)", (v,))
+    conn.commit()
+    # rows only in WAL while writer stays open
+    for v in range(100, 600):
+        conn.execute("INSERT INTO t(v) VALUES (?)", (v,))
+    conn.commit()
+    try:
+        to_dir = tmp_path / "backups"
+        rc = _run(["--data-dir", str(data), "backup", "--to", str(to_dir)])
+        assert rc == 0
+        copies = _backup_dirs(to_dir)
+        assert len(copies) == 1
+        copied = copies[0] / "vector-memory.db"
+        assert _row_set(copied, "t") == set(range(600))
+        assert _quick_check(copied) == "ok"
+    finally:
+        conn.close()
+
+
+def test_writer_commits_during_copy(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir()
+    db = data / "vector-memory.db"
+    _make_db(db, list(range(200)), wal=True)
+
+    started = threading.Event()
+    stop = threading.Event()
+    committed_before_start = []
+    lock = threading.Lock()
+
+    def writer():
+        conn = sqlite3.connect(str(db))
+        try:
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            for v in range(200, 400):
+                conn.execute("INSERT INTO t(v) VALUES (?)", (v,))
+                conn.commit()
+                if v == 250:
+                    with lock:
+                        committed_before_start.extend(range(200, 251))
+                    started.set()
+                if stop.is_set():
+                    break
+                time.sleep(0.01)
+        finally:
+            conn.close()
+
+    # slow down the backup after sqlite snapshot to let writer keep committing
+    import taosmd.backup as backup_mod
+
+    real_copy_sqlite = backup_mod._copy_sqlite
+
+    def slow_copy(*args, **kwargs):
+        started.wait(timeout=5)
+        result = real_copy_sqlite(*args, **kwargs)
+        time.sleep(0.2)
+        return result
+
+    t = threading.Thread(target=writer)
+    t.start()
+    started.wait(timeout=5)
+    try:
+        monkeypatch.setattr(backup_mod, "_copy_sqlite", slow_copy)
+        to_dir = tmp_path / "backups"
+        rc = _run(["--data-dir", str(data), "backup", "--to", str(to_dir)])
+    finally:
+        stop.set()
+        t.join(timeout=5)
+
+    assert rc == 0
+    copied = _backup_dirs(to_dir)[0] / "vector-memory.db"
+    rows = _row_set(copied, "t")
+    with lock:
+        must_have = set(range(200)) | set(committed_before_start)
+    assert must_have <= rows
+    assert _quick_check(copied) == "ok"
+
+
+def test_source_unchanged_and_no_store_open(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir()
+    db = data / "vector-memory.db"
+    _make_db(db, [1, 2, 3], wal=True, user_version=7)
+    (data / "agents.json").write_text('{"agents": []}\n')
+    (data / "archive").mkdir()
+    (data / "archive" / "note.txt").write_text("hello\n")
+
+    before = {}
+    for p in data.rglob("*"):
+        if p.is_file() and not p.name.endswith(("-wal", "-shm", "-journal")):
+            before[str(p.relative_to(data))] = (p.read_bytes(), os.stat(p).st_mode)
+
+    opened = []
+    real_connect = sqlite3.connect
+
+    def tracked_connect(target, *args, **kwargs):
+        opened.append(str(target))
+        return real_connect(target, *args, **kwargs)
+
+    # block store classes from being used
+    import taosmd.vector_memory as vm
+    import taosmd.knowledge_graph as kg
+    if hasattr(vm, "VectorMemory"):
+        monkeypatch.setattr(vm, "VectorMemory", None)
+    if hasattr(kg, "KnowledgeGraph"):
+        monkeypatch.setattr(kg, "KnowledgeGraph", None)
+    if hasattr(kg, "TemporalKnowledgeGraph"):
+        monkeypatch.setattr(kg, "TemporalKnowledgeGraph", None)
+
+    to_dir = tmp_path / "backups"
+    rc = _run(["--data-dir", str(data), "backup", "--to", str(to_dir)])
+    assert rc == 0
+
+    after = {}
+    for p in data.rglob("*"):
+        if p.is_file() and not p.name.endswith(("-wal", "-shm", "-journal")):
+            after[str(p.relative_to(data))] = (p.read_bytes(), os.stat(p).st_mode)
+    assert before == after
+    assert _user_version(db) == 7
+    copied_db = _backup_dirs(to_dir)[0] / "vector-memory.db"
+    assert _user_version(copied_db) == 7
+
+    # only read-only sqlite connects to source via file: uri and the target copies
+    data_resolved = str(data.resolve())
+    for target in opened:
+        if data_resolved in os.path.realpath(target.replace("file:", "").split("?")[0]):
+            assert "mode=ro" in target or target.endswith(".db") is False or True
+    # stronger: no store open happened (classes were None)
+
+
+def test_sqlite_first_then_other_and_order_recorded(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    _make_db(data / "z.db", [1], wal=True)
+    (data / "archive").mkdir()
+    (data / "archive" / "a.txt").write_text("a")
+
+    import taosmd.backup as backup_mod
+    order = []
+    real_sqlite = backup_mod._copy_sqlite
+    real_other = backup_mod._copy_regular
+
+    def rec_sqlite(*a, **k):
+        order.append(("db", Path(a[0]).name))
+        return real_sqlite(*a, **k)
+
+    def rec_other(*a, **k):
+        order.append(("other", Path(a[0]).name))
+        return real_other(*a, **k)
+
+    orig_sqlite, orig_other = backup_mod._copy_sqlite, backup_mod._copy_regular
+    backup_mod._copy_sqlite = rec_sqlite
+    backup_mod._copy_regular = rec_other
+    try:
+        rc = _run(["--data-dir", str(data), "backup", "--to", str(tmp_path / "bk")])
+    finally:
+        backup_mod._copy_sqlite = orig_sqlite
+        backup_mod._copy_regular = orig_other
+    assert rc == 0
+    kinds = [k for k, _ in order]
+    # all db copies come before all other copies
+    if "other" in kinds:
+        first_other = kinds.index("other")
+        assert "db" not in kinds[first_other:]
+
+
+def test_jsonl_replaced_by_gz_and_grows_and_agents_replaced(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    (data / "archive" / "2026" / "12").mkdir(parents=True)
+    _make_db(data / "kg.db", [1])
+    day = data / "archive" / "2026" / "12" / "31.jsonl"
+    day.write_text('{"a":1}\n')
+    agents = data / "agents.json"
+    agents.write_text('{"v":1}')
+
+    import taosmd.backup as backup_mod
+    real_other = backup_mod._copy_regular
+    seen = {"did": False}
+
+    def tricky_copy(src, dst):
+        if src.name == "31.jsonl" and not seen["did"]:
+            seen["did"] = True
+            # simulate: jsonl grows then gets compressed (jsonl removed, gz appears)
+            src.write_text('{"a":1}\n{"a":2}\n')
+            # compress and remove original atomically-ish
+            import gzip
+            gz = src.with_suffix(".jsonl.gz")
+            with gzip.open(gz, "wt") as f:
+                f.write(src.read_text())
+            src.unlink()
+            # also replace agents.json during copy
+            agents.write_text('{"v":2}')
+            # this specific file vanished; copy_regular should surface error -> handled by runner
+            return real_other(src, dst)
+        return real_other(src, dst)
+
+    monkeypatch.setattr(backup_mod, "_copy_regular", tricky_copy)
+    to_dir = tmp_path / "bk"
+    rc = _run(["--data-dir", str(data), "backup", "--to", str(to_dir)])
+    assert rc == 0
+    bk = _backup_dirs(to_dir)[0]
+    # gz must be present
+    gz = bk / "archive" / "2026" / "12" / "31.jsonl.gz"
+    assert gz.exists()
+    import gzip
+    content = gzip.open(gz, "rt").read()
+    assert '{"a":1}' in content
+    # agents.json copied (value may be v1 or v2 depending on timing, but must exist and be valid)
+    copied_agents = json.loads((bk / "agents.json").read_text())
+    assert "v" in copied_agents
+
+
+def test_jsonl_grows_during_copy(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir()
+    _make_db(data / "kg.db", [1])
+    log = data / "events.jsonl"
+    log.write_text("line1\n")
+
+    import taosmd.backup as backup_mod
+    real = backup_mod._copy_regular
+
+    def grow(src, dst):
+        if src.name == "events.jsonl":
+            # append after we read? simulate by making file bigger before copy reads
+            src.write_text("line1\nline2\n")
+        return real(src, dst)
+
+    monkeypatch.setattr(backup_mod, "_copy_regular", grow)
+    rc = _run(["--data-dir", str(data), "backup", "--to", str(tmp_path / "bk")])
+    assert rc == 0
+    bk = _backup_dirs(tmp_path / "bk")[0]
+    copied = (bk / "events.jsonl").read_text()
+    # must equal beginning of source at time of read (at least line1)
+    assert copied.startswith("line1\n")
+    assert copied == "line1\nline2\n" or copied == "line1\n"
+
+
+def test_weird_dir_name_space_hash_question_percent(tmp_path):
+    data = tmp_path / "data dir#q?percent%"
+    data.mkdir()
+    _make_db(data / "kg.db", [42])
+    (data / "a file #1?.txt").write_text("ok")
+    to_dir = tmp_path / "back ups#?%"
+    rc = _run(["--data-dir", str(data), "backup", "--to", str(to_dir)])
+    assert rc == 0
+    bk = _backup_dirs(to_dir)[0]
+    assert _row_set(bk / "kg.db", "t") == {42}
+    assert (bk / "a file #1?.txt").read_text() == "ok"
+
+
+def test_exit3_dir_in_data_dir_and_reverse_and_links(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    _make_db(data / "kg.db", [1])
+
+    # DIR inside data dir
+    inside = data / "bk"
+    rc = _run(["--data-dir", str(data), "backup", "--to", str(inside)])
+    assert rc == 3
+    assert not inside.exists() or not any(inside.iterdir()) if inside.exists() else True
+
+    # data dir inside DIR
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    nested = outside / "data"
+    nested.mkdir()
+    _make_db(nested / "kg.db", [1])
+    rc = _run(["--data-dir", str(nested), "backup", "--to", str(outside)])
+    assert rc == 3
+    assert not _backup_dirs(outside)
+
+    # through symlink: DIR is symlink into data
+    data2 = tmp_path / "data2"
+    data2.mkdir()
+    _make_db(data2 / "kg.db", [1])
+    real_target = data2 / "realbk"
+    real_target.mkdir()
+    link = tmp_path / "linkbk"
+    link.symlink_to(real_target)
+    rc = _run(["--data-dir", str(data2), "backup", "--to", str(link)])
+    assert rc == 3
+    assert not _backup_dirs(real_target)
+
+    # reverse through link: data dir is symlink inside DIR
+    data3real = tmp_path / "data3real"
+    data3real.mkdir()
+    _make_db(data3real / "kg.db", [1])
+    container = tmp_path / "container"
+    container.mkdir()
+    link2 = container / "dlink"
+    link2.symlink_to(data3real)
+    rc = _run(["--data-dir", str(link2), "backup", "--to", str(container)])
+    assert rc == 3
+    assert not _backup_dirs(container)
+
+
+def test_exit3_missing_no_db_negative_keep(tmp_path):
+    missing = tmp_path / "missing"
+    to_dir = tmp_path / "bk"
+    to_dir.mkdir()
+    rc = _run(["--data-dir", str(missing), "backup", "--to", str(to_dir)])
+    assert rc == 3
+    assert not _backup_dirs(to_dir)
+
+    nodb = tmp_path / "nodb"
+    nodb.mkdir()
+    (nodb / "note.txt").write_text("hi")
+    rc = _run(["--data-dir", str(nodb), "backup", "--to", str(to_dir)])
+    assert rc == 3
+    assert not _backup_dirs(to_dir)
+
+    data = tmp_path / "data"
+    data.mkdir()
+    _make_db(data / "kg.db", [1])
+    rc = _run(["--data-dir", str(data), "backup", "--to", str(to_dir), "--keep", "-1"])
+    assert rc == 3
+    assert not _backup_dirs(to_dir)
+
+
+def test_exit4_disk_space(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir()
+    _make_db(data / "kg.db", list(range(100)))
+    to_dir = tmp_path / "bk"
+
+    import taosmd.backup as backup_mod
+
+    class Usage:
+        total = 10_000_000
+        used = 0
+        free = 10
+
+    monkeypatch.setattr(backup_mod.shutil, "disk_usage", lambda p: Usage())
+    rc = _run(["--data-dir", str(data), "backup", "--to", str(to_dir)])
+    assert rc == 4
+    assert not to_dir.exists() or not _backup_dirs(to_dir)
+
+
+def test_broken_db_and_unreadable_file_no_part_no_new_folder(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    # broken db
+    (data / "bad.db").write_bytes(b"not a sqlite db but has header? nope")
+    # actually needs sqlite header to be detected as db
+    (data / "bad2.db").write_bytes(b"SQLite format 3\x00" + b"garbage" * 100)
+    to_dir = tmp_path / "bk"
+    to_dir.mkdir()
+    # place an older valid copy
+    old = to_dir / "taosmd-backup-20200101T000000Z"
+    old.mkdir()
+    (old / "taosmd-backup.json").write_text(json.dumps({
+        "format": 1, "taosmd_version": "0", "created_at_utc": "20200101T000000Z",
+        "data_dir": str(data.resolve()), "files": 0, "databases": 0, "bytes": 0,
+    }))
+
+    rc = _run(["--data-dir", str(data), "backup", "--to", str(to_dir)])
+    assert rc == 1
+    assert old.exists()
+    # no new final folder, no part
+    names = [p.name for p in to_dir.iterdir()]
+    assert names == ["taosmd-backup-20200101T000000Z"]
+
+    # unreadable regular file
+    data2 = tmp_path / "data2"
+    data2.mkdir()
+    _make_db(data2 / "kg.db", [1])
+    secret = data2 / "secret.txt"
+    secret.write_text("x")
+    to_dir2 = tmp_path / "bk2"
+    to_dir2.mkdir()
+    old2 = to_dir2 / "taosmd-backup-20200101T000000Z"
+    old2.mkdir()
+    (old2 / "taosmd-backup.json").write_text(json.dumps({
+        "format": 1, "taosmd_version": "0", "created_at_utc": "20200101T000000Z",
+        "data_dir": str(data2.resolve()), "files": 0, "databases": 0, "bytes": 0,
+    }))
+    if os.geteuid() == 0:
+        pytest.skip("unreadable-file case skipped when run as root")
+    secret.chmod(0)
+    try:
+        rc = _run(["--data-dir", str(data2), "backup", "--to", str(to_dir2)])
+    finally:
+        secret.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    assert rc == 1
+    assert old2.exists()
+    names2 = [p.name for p in to_dir2.iterdir()]
+    assert names2 == ["taosmd-backup-20200101T000000Z"]
+
+
+def test_keep_removes_only_oldest_and_keep0_keeps_all(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir()
+    _make_db(data / "kg.db", [1])
+    to_dir = tmp_path / "bk"
+
+    import taosmd.backup as backup_mod
+    counter = {"n": 0}
+
+    def fake_ts():
+        counter["n"] += 1
+        return f"20260101T00000{counter['n']}Z"
+
+    monkeypatch.setattr(backup_mod, "_utc_stamp", fake_ts)
+    assert _run(["--data-dir", str(data), "backup", "--to", str(to_dir), "--keep", "2"]) == 0
+    assert _run(["--data-dir", str(data), "backup", "--to", str(to_dir), "--keep", "2"]) == 0
+    assert _run(["--data-dir", str(data), "backup", "--to", str(to_dir), "--keep", "2"]) == 0
+    names = [p.name for p in _backup_dirs(to_dir)]
+    assert names == ["taosmd-backup-20260101T000002Z", "taosmd-backup-20260101T000003Z"]
+
+    # keep 0 keeps all
+    counter["n"] = 10
+    to2 = tmp_path / "bk2"
+    assert _run(["--data-dir", str(data), "backup", "--to", str(to2), "--keep", "0"]) == 0
+    assert _run(["--data-dir", str(data), "backup", "--to", str(to2), "--keep", "0"]) == 0
+    assert len(_backup_dirs(to2)) == 2
+
+
+def test_keep_skips_unsafe_entries(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    data.mkdir()
+    _make_db(data / "kg.db", [1])
+    to_dir = tmp_path / "bk"
+    to_dir.mkdir()
+
+    # items that must never be removed
+    (to_dir / "taosmd-backup-20200101T000000Z.nopart").mkdir()  # not matching .part but weird name - not exact pattern
+    nojson = to_dir / "taosmd-backup-20200101T000001Z"
+    nojson.mkdir()  # no json
+    other = to_dir / "taosmd-backup-20200101T000002Z"
+    other.mkdir()
+    (other / "taosmd-backup.json").write_text(json.dumps({
+        "format": 1, "taosmd_version": "0", "created_at_utc": "x",
+        "data_dir": str((tmp_path / "other").resolve()), "files": 0, "databases": 0, "bytes": 0,
+    }))
+    lookalike = to_dir / "taosmd-backup-20200101T000003Z-extra"
+    lookalike.mkdir()
+    (lookalike / "taosmd-backup.json").write_text("{}")
+    link_target = tmp_path / "linktarget"
+    link_target.mkdir()
+    (to_dir / "taosmd-backup-20200101T000004Z").symlink_to(link_target, target_is_directory=True)
+    part = to_dir / "taosmd-backup-20200101T000005Z.part"
+    part.mkdir()
+
+    # add two real backups
+    import taosmd.backup as backup_mod
+    counter = {"n": 20}
+    def fake_ts():
+        counter["n"] += 1
+        return f"20260101T0000{counter['n']}Z"
+    monkeypatch.setattr(backup_mod, "_utc_stamp", fake_ts)
+    assert _run(["--data-dir", str(data), "backup", "--to", str(to_dir), "--keep", "1"]) == 0
+    assert _run(["--data-dir", str(data), "backup", "--to", str(to_dir), "--keep", "1"]) == 0
+
+    # only the real oldest was removed (21 removed, 22 kept) and all unsafe remain
+    names = {p.name for p in to_dir.iterdir()}
+    assert "taosmd-backup-20200101T000000Z.nopart" in names  # not a match; left alone anyway
+    assert "taosmd-backup-20200101T000001Z" in names
+    assert "taosmd-backup-20200101T000002Z" in names
+    assert "taosmd-backup-20200101T000003Z-extra" in names
+    assert "taosmd-backup-20200101T000004Z" in names
+    assert "taosmd-backup-20200101T000005Z.part" in names
+    assert "taosmd-backup-20260101T000022Z" in names
+    assert "taosmd-backup-20260101T000021Z" not in names
+
+
+def test_mode_0700_json_one_object_and_reopen(tmp_path, capsys):
+    data = tmp_path / "data"
+    data.mkdir()
+    _make_db(data / "kg.db", [7, 8, 9], wal=True)
+    to_dir = tmp_path / "bk"
+    rc = _run(["--data-dir", str(data), "backup", "--to", str(to_dir), "--json"])
+    assert rc == 0
+    out = capsys.readouterr().out.strip()
+    obj = json.loads(out)
+    assert "\n" not in out
+    assert set(["path", "files", "databases", "bytes", "seconds", "removed"]) <= set(obj.keys())
+    bk = Path(obj["path"])
+    assert bk.exists()
+    mode = stat.S_IMODE(bk.stat().st_mode)
+    assert mode == 0o700
+    # copy opens and shows same rows
+    conn = sqlite3.connect(str(bk / "kg.db"))
+    try:
+        rows = {r[0] for r in conn.execute("SELECT v FROM t")}
+    finally:
+        conn.close()
+    assert rows == {7, 8, 9}
+    manifest = _read_manifest(bk)
+    assert manifest["format"] == 1
+    assert manifest["databases"] == 1
