@@ -389,6 +389,114 @@ def test_day_file_made_while_the_index_is_copied_is_in_the_copy(tmp_path, monkey
     assert (_backup_dirs(tmp_path / "bk")[0] / "archive/2027/01/01.jsonl").read_text() == "first line of the new day\n"
 
 
+def test_index_that_appears_during_the_copy_finds_its_day_file(tmp_path, monkeypatch):
+    import taosmd.backup as backup_mod
+    data = tmp_path / "data"
+    _make_db(data / "kg.db", [1])
+    index, day = data / "archive-index.db", data / "archive" / "01.jsonl"
+    real = backup_mod._copy_sqlite
+
+    def appear(src, dst):
+        if src.name == "kg.db":
+            _make_db(index, [1])
+        else:
+            day.parent.mkdir(exist_ok=True)
+            day.write_text("line\n")
+        return real(src, dst)
+
+    monkeypatch.setattr(backup_mod, "_copy_sqlite", appear)
+    assert _run(["--data-dir", str(data), "backup", "--to", str(tmp_path / "bk")]) == 0
+    copy = _backup_dirs(tmp_path / "bk")[0]
+    assert _row_set(copy / "archive-index.db") == {1}
+    assert (copy / "archive" / "01.jsonl").read_text() == "line\n"
+
+
+def test_temporary_file_that_gets_its_name_during_the_copy(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    _make_db(data / "kg.db", [1])
+    (data / "a.json").write_text("{}")
+    (data / "new-x7f3").write_text('{"v":2}')
+    _change_after_read(monkeypatch, "a.json", lambda p: os.rename(data / "new-x7f3", data / "registry.json"))
+    assert _run(["--data-dir", str(data), "backup", "--to", str(tmp_path / "bk")]) == 0
+    copy = _backup_dirs(tmp_path / "bk")[0]
+    assert (copy / "registry.json").read_text() == '{"v":2}'
+    assert not (copy / "new-x7f3").exists()
+
+
+def test_unfinished_write_is_left_out(tmp_path):
+    data = tmp_path / "data"
+    _make_db(data / "kg.db", [1])
+    (data / "agents.json").write_text("{}")
+    (data / "agents.json.tmp").write_text("{")
+    assert _run(["--data-dir", str(data), "backup", "--to", str(tmp_path / "bk")]) == 0
+    assert sorted(p.name for p in _backup_dirs(tmp_path / "bk")[0].iterdir()) == [
+        "agents.json", "kg.db", "taosmd-backup.json"]
+
+
+def test_day_file_that_is_gone_without_a_packed_one_is_a_failure(tmp_path, monkeypatch, capsys):
+    data = tmp_path / "data"
+    _make_db(data / "kg.db", [1])
+    (data / "a.json").write_text("{}")
+    (data / "z.jsonl").write_text("line\n")
+    _change_after_read(monkeypatch, "a.json", lambda p: os.unlink(data / "z.jsonl"))
+    assert _run(["--data-dir", str(data), "backup", "--to", str(tmp_path / "bk")]) == 1
+    assert "z.jsonl" in capsys.readouterr().err
+    assert list((tmp_path / "bk").iterdir()) == []
+
+
+def test_second_backup_into_the_same_folder_waits_for_no_one(tmp_path, monkeypatch, capsys):
+    import taosmd.backup as backup_mod
+    data, to = tmp_path / "data", tmp_path / "bk"
+    _make_db(data / "kg.db", [1])
+    argv = ["--data-dir", str(data), "backup", "--to", str(to), "--keep", "1"]
+    real, codes = backup_mod._copy_sqlite, []
+
+    def second(src, dst):
+        if not codes:
+            codes.append(None)
+            codes[0] = _run(argv)
+        return real(src, dst)
+
+    monkeypatch.setattr(backup_mod, "_copy_sqlite", second)
+    assert _run(argv) == 0
+    assert codes == [1]
+    assert "running" in capsys.readouterr().err
+    assert len(list(to.iterdir())) == 1
+
+
+def test_read_only_folder_can_be_copied_and_removed_again(tmp_path, monkeypatch):
+    if os.geteuid() == 0:
+        pytest.skip("rights do not stop root")
+    import taosmd.backup as backup_mod
+    data, to = tmp_path / "data", tmp_path / "bk"
+    _make_db(data / "kg.db", [1])
+    closed = data / "closed" / "inner"
+    closed.mkdir(parents=True)
+    (closed / "a.txt").write_text("a")
+    closed.chmod(0o555)
+    closed.parent.chmod(0o555)
+    stamps = iter(["20260101T000001Z", "20260101T000002Z", "20260101T000003Z"])
+    monkeypatch.setattr(backup_mod, "_utc_stamp", lambda: next(stamps))
+    argv = ["--data-dir", str(data), "backup", "--to", str(to), "--keep", "1"]
+    try:
+        assert _run(argv) == 0
+        assert _run(argv) == 0
+        assert [p.name for p in to.iterdir()] == ["taosmd-backup-20260101T000002Z"]
+        assert stat.S_IMODE((to / "taosmd-backup-20260101T000002Z" / "closed").stat().st_mode) == 0o555
+
+        def no_rename(self, target):
+            raise OSError("no")
+
+        with monkeypatch.context() as m:
+            m.setattr(Path, "rename", no_rename)
+            assert _run(argv) == 1
+        assert [p.name for p in to.iterdir()] == ["taosmd-backup-20260101T000002Z"]
+        assert stat.S_IMODE(closed.stat().st_mode) == 0o555
+    finally:
+        for folder in [data / "closed", closed, *to.rglob("closed"), *to.rglob("closed/inner")]:
+            folder.chmod(0o755)
+
+
 def test_folder_that_was_there_keeps_its_rights_and_subfolders_too(tmp_path):
     data = tmp_path / "data"
     _make_db(data / "kg.db", [1])

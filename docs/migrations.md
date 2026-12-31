@@ -288,7 +288,8 @@ from argument parsing (for example a missing `--to`).
 
 Limits: each database is consistent in itself, but databases are copied one
 after another, so the copy is not one single moment across every database.
-Links are copied as links; the command names each one, because what a link points
+Unfinished writes (`*.tmp`) are left out. A second run into the same `DIR` at the
+same time ends with 1. Links are copied as links; the command names each one, because what a link points
 to is not in the copy. When the command is killed, a folder ending in `.part` can
 stay behind: it is not a finished copy and may be deleted by hand.
 `--keep N` (default 2) removes only older backup folders made by this command
@@ -296,5 +297,6 @@ for the same data folder after a new copy succeeds; `--keep 0` keeps all of
 them.
 
 To put a backup back by hand: stop the server, move the current data folder
-aside, copy the backup folder contents into its place as the data folder, then
-start the server.
+aside, copy the backup in its place with its rights (`cp -a COPY DATA`, as the
+user the server runs as), then start the server. Without `-a` the new folder and
+`config.json` with its tokens can become readable by other users of the machine.

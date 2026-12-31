@@ -7,6 +7,7 @@ of this command runs while the older server still serves, and must not migrate.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -22,10 +23,16 @@ from urllib.parse import quote
 
 from . import __version__
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
 SQLITE_MAGIC = b"SQLite format 3\x00"
 MANIFEST_NAME = "taosmd-backup.json"
 _NAME = re.compile(r"taosmd-backup-[0-9]{8}T[0-9]{6}Z")
 _TRIES = 3
+_ROUNDS = 10
 _CHUNK = 1 << 20
 
 FAILED, REFUSED, NO_ROOM = 1, 3, 4   # 2 belongs to argparse
@@ -75,7 +82,8 @@ class _Listing:
                     (self.databases if is_database else files).append(path)
         left_out = {Path(f"{db}{end}") for db in self.databases for end in ("-wal", "-shm", "-journal")}
         left_out.add(data / MANIFEST_NAME)   # there when the folder was put back from a copy
-        self.files = sorted(path for path in files if path not in left_out)
+        # A .tmp is an unfinished write; the finished file has its own name.
+        self.files = sorted(path for path in files if path not in left_out and path.suffix != ".tmp")
         for found in (self.folders, self.databases, self.links):
             found.sort()
 
@@ -151,6 +159,7 @@ def _copy_regular(src: Path, dst: Path) -> int:
         info = src.lstat()
         return info.st_ino, info.st_size, info.st_mtime_ns
 
+    dst.unlink(missing_ok=True)   # from an earlier round, perhaps read-only
     for _ in range(_TRIES):
         before = state()
         size, digest = _copy_bytes(src, dst)
@@ -163,42 +172,45 @@ def _copy_regular(src: Path, dst: Path) -> int:
 
 
 def _copy_all(data: Path, part: Path, found: _Listing) -> dict:
+    """Copy until a listing holds nothing new: files come, go and get their final names meanwhile."""
     def place(path: Path) -> Path:
         return part / path.relative_to(data)
 
-    copied: set[Path] = set()
-
-    def copy_databases() -> int:
+    databases: dict[Path, int] = {}   # path to bytes
+    files: dict[Path, int] = {}
+    for _ in range(_ROUNDS):
         for folder in found.folders:
             place(folder).mkdir(exist_ok=True)
-        new = [path for path in found.databases if path not in copied]
-        copied.update(new)
-        return sum(_copy_sqlite(path, place(path)) for path in new)
-
-    written = copy_databases()
-    # Look again: a file made meanwhile (a new day) may stand in an index that was just copied.
-    found = _list(data)
-    written += copy_databases()
-    files = len(copied)
-    for path in found.files:
-        try:
-            written += _copy_regular(path, place(path))
-        except FileNotFoundError:
-            # The nightly job packs a day: DD.jsonl goes, DD.jsonl.gz comes.
-            place(path).unlink(missing_ok=True)
-            packed = path.with_name(path.name + ".gz")
-            if path.suffix != ".jsonl" or not packed.exists():
-                raise BackupError(f"{path} disappeared during the copy") from None
-            if packed in found.files:
-                continue   # copied under its own name
-            written += _copy_regular(packed, place(packed))
-        files += 1
+        new = [path for path in found.databases if path not in databases]
+        if new:
+            databases.update((path, _copy_sqlite(path, place(path))) for path in new)
+            files.clear()   # a new index may name lines written after the files were copied
+            found = _list(data)
+            continue
+        gone = False
+        for path in found.files:
+            if path in files:
+                continue
+            try:
+                files[path] = _copy_regular(path, place(path))
+            except FileNotFoundError:
+                place(path).unlink(missing_ok=True)
+                # The nightly job packs a day: DD.jsonl goes, DD.jsonl.gz comes. Without it, lines are lost.
+                if path.suffix == ".jsonl" and not path.with_name(path.name + ".gz").exists():
+                    raise BackupError(f"{path} disappeared during the copy") from None
+                gone = True
+        if not gone:
+            break
+        found = _list(data)
+    else:
+        raise BackupError("the data folder keeps changing, no complete copy was possible")
     for link in found.links:
         os.symlink(os.readlink(link), place(link))
         _say(f"warning: {link} is a link; the copy holds the link, not what it points to")
     for folder in reversed(found.folders):   # last, or a read-only folder could not be filled
         shutil.copystat(folder, place(folder))
-    return {"files": files + len(found.links), "databases": len(copied), "bytes": written}
+    return {"files": len(databases) + len(files) + len(found.links), "databases": len(databases),
+            "bytes": sum(databases.values()) + sum(files.values())}
 
 
 # ----- the folder of the copies ----------------------------------------------
@@ -229,9 +241,34 @@ def _check(data: Path, to: Path, keep: int) -> _Listing:
     return found
 
 
+@contextlib.contextmanager
+def _alone(to: Path):
+    """Hold *to* for one run: two at once could each remove the finished copy of the other."""
+    if fcntl is None:   # Windows
+        yield
+        return
+    handle = os.open(to, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise BackupError(f"another backup into {to} is running") from None
+        yield
+    finally:
+        os.close(handle)
+
+
+def _remove(folder: Path) -> None:
+    """Delete a copy, also when it holds read-only folders."""
+    for root, folders, _ in os.walk(folder):
+        for path in (Path(root) / name for name in folders):
+            if not path.is_symlink():
+                path.chmod(0o700)
+    shutil.rmtree(folder)
+
+
 def _new_folder(to: Path) -> tuple[Path, Path]:
     """Make the folder to build in. Returns it and the name it gets at the end."""
-    to.mkdir(mode=0o700, parents=True, exist_ok=True)
     for _ in range(5):
         final = to / f"taosmd-backup-{_utc_stamp()}"
         part = to / f"{final.name}.part"
@@ -242,7 +279,7 @@ def _new_folder(to: Path) -> tuple[Path, Path]:
             except FileExistsError:
                 pass
         time.sleep(1)
-    raise BackupError(f"another backup into {to} is running")
+    raise BackupError(f"no free name for a copy in {to}")
 
 
 def _is_own_copy(path: Path, data: Path) -> bool:
@@ -263,7 +300,7 @@ def _remove_old(to: Path, new: Path, data: Path, keep: int) -> list[str]:
     removed = []
     for path in others[keep - 1:]:
         try:
-            shutil.rmtree(path)
+            _remove(path)
             removed.append(str(path))
         except OSError as exc:
             _say(f"warning: the old copy {path} could not be removed: {exc}")
@@ -274,22 +311,25 @@ def run_backup(*, data_dir: str | Path, to_dir: str | Path, keep: int = 2, json_
     """Make one checked copy and print where it is. Returns the exit code."""
     started, stamp = time.monotonic(), datetime.now(timezone.utc).isoformat(timespec="seconds")
     data, to = Path(data_dir).expanduser(), Path(to_dir).expanduser()
-    part = None
     try:
         found = _check(data, to, keep)
-        part, final = _new_folder(to)
-        counts = _copy_all(data, part, found)
-        manifest = {"format": 1, "taosmd_version": __version__, "created_at": stamp,
-                    "data_dir": str(data.resolve()), **counts}
-        (part / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        part.rename(final)
-        removed = _remove_old(to, final, data, keep)
+        to.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with _alone(to):
+            part, final = _new_folder(to)
+            try:
+                counts = _copy_all(data, part, found)
+                manifest = {"format": 1, "taosmd_version": __version__, "created_at": stamp,
+                            "data_dir": str(data.resolve()), **counts}
+                (part / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+                part.rename(final)
+            finally:
+                if part.exists():
+                    with contextlib.suppress(OSError):
+                        _remove(part)
+            removed = _remove_old(to, final, data, keep)
     except (BackupError, OSError) as exc:
         _say(f"error: {exc}")
         return exc.exit_code if isinstance(exc, BackupError) else FAILED
-    finally:
-        if part is not None and part.exists():
-            shutil.rmtree(part, ignore_errors=True)
     if json_output:
         print(json.dumps({"path": str(final), **counts, "seconds": round(time.monotonic() - started, 3),
                           "removed": removed}))
