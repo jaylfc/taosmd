@@ -440,6 +440,22 @@ def test_files_that_appear_while_files_are_copied_are_in_the_copy(tmp_path, monk
     assert _row_set(copy / "new" / "late.db") == {5}
 
 
+def test_folder_without_files_that_appears_at_the_end(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    _make_db(data / "kg.db", [1])
+    (data / "a.json").write_text("{}")
+
+    def appear(path):
+        (data / "late" / "empty").mkdir(parents=True)
+        (data / "late" / "link").symlink_to("../a.json")
+
+    _change_after_read(monkeypatch, "a.json", appear)
+    assert _run(["--data-dir", str(data), "backup", "--to", str(tmp_path / "bk")]) == 0
+    copy = _backup_dirs(tmp_path / "bk")[0]
+    assert (copy / "late" / "empty").is_dir()
+    assert (copy / "late" / "link").read_text() == "{}"
+
+
 def test_unfinished_write_is_left_out(tmp_path):
     data = tmp_path / "data"
     _make_db(data / "kg.db", [1])

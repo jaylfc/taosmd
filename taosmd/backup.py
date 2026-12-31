@@ -202,6 +202,8 @@ def _copy_all(data: Path, part: Path, found: _Listing) -> dict:
             break
     else:
         raise BackupError("the data folder keeps changing, no complete copy was possible")
+    for folder in found.folders:   # those of the last listing too
+        place(folder).mkdir(exist_ok=True)
     for link in found.links:
         os.symlink(os.readlink(link), place(link))
         _say(f"warning: {link} is a link; the copy holds the link, not what it points to")
