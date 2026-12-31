@@ -172,7 +172,7 @@ def _copy_regular(src: Path, dst: Path) -> int:
 
 
 def _copy_all(data: Path, part: Path, found: _Listing) -> dict:
-    """Copy until a listing holds nothing new: files come, go and get their final names meanwhile."""
+    """Copy, list again, and finish when that listing holds nothing that is not in the copy."""
     def place(path: Path) -> Path:
         return part / path.relative_to(data)
 
@@ -187,7 +187,6 @@ def _copy_all(data: Path, part: Path, found: _Listing) -> dict:
             files.clear()   # a new index may name lines written after the files were copied
             found = _list(data)
             continue
-        gone = False
         for path in found.files:
             if path in files:
                 continue
@@ -198,10 +197,9 @@ def _copy_all(data: Path, part: Path, found: _Listing) -> dict:
                 # The nightly job packs a day: DD.jsonl goes, DD.jsonl.gz comes. Without it, lines are lost.
                 if path.suffix == ".jsonl" and not path.with_name(path.name + ".gz").exists():
                     raise BackupError(f"{path} disappeared during the copy") from None
-                gone = True
-        if not gone:
+        found = _list(data)   # files come and get their final names meanwhile
+        if files.keys() >= set(found.files) and databases.keys() >= set(found.databases):
             break
-        found = _list(data)
     else:
         raise BackupError("the data folder keeps changing, no complete copy was possible")
     for link in found.links:

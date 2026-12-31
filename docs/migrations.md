@@ -289,7 +289,7 @@ from argument parsing (for example a missing `--to`).
 Limits: each database is consistent in itself, but databases are copied one
 after another, so the copy is not one single moment across every database.
 Unfinished writes (`*.tmp`) are left out. A second run into the same `DIR` at the
-same time ends with 1. Links are copied as links; the command names each one, because what a link points
+same time ends with 1 (Windows has no such lock: do not start two there). Links are copied as links; the command names each one, because what a link points
 to is not in the copy. When the command is killed, a folder ending in `.part` can
 stay behind: it is not a finished copy and may be deleted by hand.
 `--keep N` (default 2) removes only older backup folders made by this command

@@ -423,6 +423,23 @@ def test_temporary_file_that_gets_its_name_during_the_copy(tmp_path, monkeypatch
     assert not (copy / "new-x7f3").exists()
 
 
+def test_files_that_appear_while_files_are_copied_are_in_the_copy(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    _make_db(data / "kg.db", [1])
+    (data / "a.json").write_text("{}")
+    (data / "agents.json.tmp").write_text('{"agents":[]}')
+
+    def appear(path):
+        os.rename(data / "agents.json.tmp", data / "agents.json")
+        _make_db(data / "new" / "late.db", [5])
+
+    _change_after_read(monkeypatch, "a.json", appear)
+    assert _run(["--data-dir", str(data), "backup", "--to", str(tmp_path / "bk")]) == 0
+    copy = _backup_dirs(tmp_path / "bk")[0]
+    assert (copy / "agents.json").read_text() == '{"agents":[]}'
+    assert _row_set(copy / "new" / "late.db") == {5}
+
+
 def test_unfinished_write_is_left_out(tmp_path):
     data = tmp_path / "data"
     _make_db(data / "kg.db", [1])
